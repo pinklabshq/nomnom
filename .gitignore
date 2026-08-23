@@ -1,3 +1,7 @@
 build/
 *.o
 .DS_Store
+
+# local-only planning / agent material
+docs/
+AGENTS.md
