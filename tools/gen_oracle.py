@@ -55,7 +55,10 @@ def bf16_stream(n, seed):
     return bytes(out)
 
 
-def main(outdir):
+def main(outdir, layers=None):
+    global LAYERS
+    if layers is not None:
+        LAYERS = layers
     os.makedirs(outdir, exist_ok=True)
     hdr = {}
     body = bytearray()
@@ -117,7 +120,12 @@ def main(outdir):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
+    args = [a for a in sys.argv[1:] if not a.startswith("--")]
+    layers = None
+    for i, a in enumerate(sys.argv[1:]):
+        if a == "--layers" and i + 2 < len(sys.argv) + 1:
+            layers = int(sys.argv[i + 2])
+    if not args:
         print(__doc__)
         sys.exit(2)
-    sys.exit(main(sys.argv[1]))
+    sys.exit(main(args[0], layers))
