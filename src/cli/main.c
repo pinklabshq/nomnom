@@ -1,7 +1,12 @@
 #define _POSIX_C_SOURCE 200809L
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <pthread.h>
 #include <time.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/stat.h>
 #include "nomnom/nomnom.h"
 
 static double now_s(void) {
@@ -64,12 +69,116 @@ static int cmd_index(const char *path) {
     return 0;
 }
 
+/* iobench: SUSTAINED random large-block read bandwidth at queue depth >= 4.
+ * Single-stream dd numbers lie about NVMe; this is the doctor's probe. */
+#define IOBENCH_THREADS 4
+#define IOBENCH_BLOCK (1u << 20)
+#define IOBENCH_REPS_PER_THREAD 64
+
+typedef struct {
+    int fd;
+    uint64_t file_bytes;
+    unsigned long long seed;
+    unsigned char *buf;
+    double elapsed;
+    long io_errors;
+} iobench_arg_t;
+
+static void *iobench_worker(void *argp) {
+    iobench_arg_t *a = argp;
+    uint32_t s = (uint32_t)a->seed;
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    for (int i = 0; i < IOBENCH_REPS_PER_THREAD; i++) {
+        s = s * 1664525u + 1013904223u;
+        const uint64_t span = a->file_bytes > IOBENCH_BLOCK
+                            ? a->file_bytes - IOBENCH_BLOCK : 0;
+        const off_t off = span ? (off_t)((uint64_t)s % span) : 0;
+        size_t done = 0;
+        while (done < IOBENCH_BLOCK) {
+            const ssize_t r = pread(a->fd, a->buf + done, IOBENCH_BLOCK - done,
+                                    off + (off_t)done);
+            if (r <= 0) { a->io_errors++; break; }
+            done += (size_t)r;
+        }
+    }
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    a->elapsed = (double)(t1.tv_sec - t0.tv_sec)
+               + 1e-9 * (double)(t1.tv_nsec - t0.tv_nsec);
+    return NULL;
+}
+
+static int cmd_iobench(const char *path) {
+    pthread_t th[IOBENCH_THREADS];
+    iobench_arg_t args[IOBENCH_THREADS];
+    struct stat sb;
+    int fd, rc = 0;
+
+    fd = open(path, O_RDONLY);
+    if (fd < 0) { fprintf(stderr, "iobench: cannot open '%s'\n", path); return 1; }
+    if (fstat(fd, &sb) != 0 || sb.st_size < IOBENCH_BLOCK) {
+        fprintf(stderr, "iobench: '%s' too small (need >= %d bytes)\n",
+                path, IOBENCH_BLOCK);
+        close(fd);
+        return 1;
+    }
+
+    /* >=3 repetitions -> publish noise floor; claims must exceed 2x floor */
+    {
+        double medians[8];
+        const int runs = 3;
+        for (int run = 0; run < runs; run++) {
+            for (int ti = 0; ti < IOBENCH_THREADS; ti++) {
+                args[ti].fd = fd;
+                args[ti].file_bytes = (uint64_t)sb.st_size;
+                args[ti].seed = 1234ull + (unsigned long long)run * 7919ull
+                              + (unsigned long long)ti * 104729ull;
+                args[ti].buf = malloc(IOBENCH_BLOCK);
+                args[ti].elapsed = 0.0;
+                args[ti].io_errors = 0;
+            }
+            const double w0 = now_s();
+            double slowest = 0.0;
+            long errs = 0;
+            for (int ti = 0; ti < IOBENCH_THREADS; ti++)
+                pthread_create(&th[ti], NULL, iobench_worker, &args[ti]);
+            for (int ti = 0; ti < IOBENCH_THREADS; ti++) {
+                pthread_join(th[ti], NULL);
+                if (args[ti].elapsed > slowest) slowest = args[ti].elapsed;
+                errs += args[ti].io_errors;
+                free(args[ti].buf);
+            }
+            const double wall = now_s() - w0;
+            const double gb = (double)IOBENCH_THREADS * IOBENCH_REPS_PER_THREAD
+                            * IOBENCH_BLOCK / 1e9;
+            medians[run] = gb / (wall > slowest ? wall : slowest);
+            if (errs) { fprintf(stderr, "iobench: %ld short reads\n", errs); rc = 1; }
+        }
+        for (int i = 1; i < runs; i++) {   /* insertion sort, n=3 */
+            const double keyv = medians[i];
+            int j = i - 1;
+            while (j >= 0 && medians[j] > keyv) { medians[j + 1] = medians[j]; j--; }
+            medians[j + 1] = keyv;
+        }
+        const double med = medians[runs / 2];
+        const double floor_pct = (medians[runs - 1] - medians[0]) / med * 100.0;
+        printf("iobench %s: sustained %.2f GB/s (median of %d runs, "
+               "noise floor %.1f%%, qdepth=%d, block=%d KiB)\n",
+               path, med, runs, floor_pct, IOBENCH_THREADS, IOBENCH_BLOCK / 1024);
+        printf("claims on this device are trustworthy only above %.2f GB/s "
+               "(2x floor)\n", med * (floor_pct * 2.0 / 100.0));
+    }
+    close(fd);
+    return rc;
+}
+
 int main(int argc, char **argv) {
     if (argc >= 2 && strcmp(argv[1], "selftest") == 0) return cmd_selftest();
     if (argc >= 2 && strcmp(argv[1], "bench") == 0)    return cmd_bench();
     if (argc >= 3 && strcmp(argv[1], "index") == 0)    return cmd_index(argv[2]);
+    if (argc >= 3 && strcmp(argv[1], "iobench") == 0)  return cmd_iobench(argv[2]);
     printf("nomnom %s - om nom nom, disk-first LLM inference (PinkLabs HQ)\n", NOMNOM_VERSION);
-    printf("usage: nomnom selftest | bench | index <model.safetensors>\nbackend: %s\n",
+    printf("usage: nomnom selftest | bench | index <model.safetensors> | iobench <file>\nbackend: %s\n",
            nn_backend());
     return 0;
 }
