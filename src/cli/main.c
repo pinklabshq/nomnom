@@ -8,6 +8,7 @@
 #include <unistd.h>
 #include <sys/stat.h>
 #include "nomnom/nomnom.h"
+#include "model.h"
 
 static double now_s(void) {
     struct timespec ts;
@@ -172,13 +173,40 @@ static int cmd_iobench(const char *path) {
     return rc;
 }
 
+static int cmd_generate(const char *dir, const char *prompt_s, int n_gen) {
+    char path[4096], cpath[4096], err[512];
+    oracle_t m;
+    snprintf(path, sizeof path, "%s/oracle.safetensors", dir);
+    snprintf(cpath, sizeof cpath, "%s/oracle_cfg.json", dir);
+    err[0] = 0;
+    if (oracle_load_streamed(&m, path, cpath, 256, err, sizeof err) != 0) {
+        fprintf(stderr, "generate: load failed: %s\n", err);
+        return 1;
+    }
+    const int plen = (int)strlen(prompt_s);
+    int pos = 0;
+    for (int i = 0; i < plen; i++)
+        oracle_step(&m, (int32_t)(unsigned char)prompt_s[i], pos++);
+    fwrite(prompt_s, 1, plen, stdout);
+    for (int gi = 0; gi < n_gen; gi++) {
+        const int32_t nxt = nn_argmax(m.logits, m.vocab);
+        fputc((char)nxt, stdout);
+        oracle_step(&m, nxt, pos++);
+    }
+    fputc('\n', stdout);
+    oracle_free(&m);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc >= 2 && strcmp(argv[1], "selftest") == 0) return cmd_selftest();
     if (argc >= 2 && strcmp(argv[1], "bench") == 0)    return cmd_bench();
     if (argc >= 3 && strcmp(argv[1], "index") == 0)    return cmd_index(argv[2]);
+    if (argc >= 4 && strcmp(argv[1], "generate") == 0)
+        return cmd_generate(argv[2], argv[3], atoi(argv[4]));
     if (argc >= 3 && strcmp(argv[1], "iobench") == 0)  return cmd_iobench(argv[2]);
     printf("nomnom %s - om nom nom, disk-first LLM inference (PinkLabs HQ)\n", NOMNOM_VERSION);
-    printf("usage: nomnom selftest | bench | index <model.safetensors> | iobench <file>\nbackend: %s\n",
+    printf("usage: nomnom selftest | bench | index <st> | iobench <f> | generate <dir> <prompt> <n>\nbackend: %s\n",
            nn_backend());
     return 0;
 }
