@@ -6,7 +6,7 @@
 token streams only what it needs. Built at **PinkLabs HQ**, inspired by Fareed
 Khan's *"Building Kimi K3 in C"* engineering writeup.
 
-## Status: M1 — checkpoint ingestion
+## Status: M2 — packed trunk + streaming
 
 - [x] Bit-exact kernel core (rmsnorm, dot4, bf16 matmul): scalar + NEON paths
 - [x] Weightless gate suite (runs in milliseconds, no model required)
@@ -26,7 +26,21 @@ Khan's *"Building Kimi K3 in C"* engineering writeup.
     pre-tokenizer is fixture-supplied data for now — not yet implemented in C.
   - Caveat: green gates prove the ingestion code sound, nothing about any
     real checkpoint until one is indexed.
-- [ ] M2 packed-trunk layout + streaming ring (macOS `F_NOCACHE` backend)
+- [x] M2 packed-trunk layout + streaming ring
+  - `tools/pack_trunk.py`: per-shard sha256 receipts (one total hash can hide
+    compensating errors across shards), refuses any layer not contiguous in a
+    single shard, head+tail page-aligned runs, binary offset table plus JSON
+    receipts sidecar.
+  - IO vtable behind ifdefs: macOS `F_NOCACHE` pread and mmap+`posix_madvise`
+    WILLNEED, Linux `O_DIRECT` with aligned-window fixups, buffered baseline.
+  - Streaming ring: pinned prefix + rotating slots, prefetch(L+1) worker,
+    blocked-on-I/O tracked explicitly (20.5 ms -> 18.0 ms on the 95 MiB A/B).
+    Matmul through the ring is BIT-IDENTICAL to resident weights — the
+    contract survives streaming.
+  - Planner refuses impossible budgets loudly; measured peak RSS printed as
+    the quotable number (forecast vs truth, contract #10).
+  - Honest null result: with a warm page cache the overlap speedup is inside
+    the noise floor, so the gate publishes numbers instead of claiming wins.
 - [ ] M3 expert LRU cache + trace-replay simulator
 - [ ] M4 mixed-precision packer ("compression with receipts")
 - [ ] M5 end-to-end decode of a real open MoE model
