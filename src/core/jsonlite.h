@@ -10,6 +10,7 @@
 #define NN_JSONLITE_H
 
 #include <stddef.h>
+#include <stdint.h>
 
 typedef struct { const char *p, *end; } jl_cursor;
 

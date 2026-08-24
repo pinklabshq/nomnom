@@ -1,5 +1,7 @@
 CC      ?= cc
-CFLAGS  ?= -O2 -std=c99 -Wall -Wextra -Wshadow -Wvla -ffp-contract=off
+# _POSIX_C_SOURCE must be visible before any system header on strict
+# glibc+C99: pread/off_t/sysconf/strdup all hide without it.
+CFLAGS  ?= -O2 -std=c99 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Wshadow -Wvla -ffp-contract=off
 LDLIBS  ?= -lm
 BUILD   := build
 FIX     := $(BUILD)/fixtures
