@@ -47,8 +47,7 @@ static void vdsp_matmul(float *y, const float *x, const uint16_t *W,
 #define HET_HAS_VDSP 0
 #endif
 
-#if defined(__x86_64__) && defined(__AVX2__) && !defined(__APPLE__)
-#include <immintrin.h>
+#if defined(__x86_64__)
 
 /* AVX2 mirror of the scalar contract: four double accumulators partitioned
  * by i%4, sequential adds per accumulator, final (a0+a1)+(a2+a3).
@@ -86,7 +85,7 @@ void nn_matmul_bf16_accel(float *y, const float *x, const uint16_t *W,
                           int in, int out) {
 #if defined(__APPLE__)
     vdsp_matmul(y, x, W, in, out);
-#elif defined(HET_HAS_AVX2_RUNTIME)
+#elif HET_HAS_AVX2_RUNTIME
     extern void nn_matmul_bf16_avx2(float *, const float *, const uint16_t *,
                                     int, int);
     nn_matmul_bf16_avx2(y, x, W, in, out);
