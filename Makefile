@@ -21,34 +21,34 @@ $(BUILD):
 	@mkdir -p $(BUILD)
 
 $(BUILD)/nomnom: $(CORE) $(IOSRC) src/cli/main.c | $(BUILD)
-	$(CC) $(CFLAGS) -Iinclude -Isrc/core -o $@ $^ $(LDLIBS) $(ACCEL_LIBS)
+	$(CC) $(CFLAGS) -Iinclude -Isrc/core -o $@ $^ $(LDLIBS) $(ACCEL_LIBS) $(ACCEL_LIBS)
 
 $(BUILD)/gates: tests/test_gates.c $(CORE) $(IOSRC) | $(BUILD)
-	$(CC) $(CFLAGS) -Iinclude -Isrc/core -o $@ $^ $(LDLIBS) $(ACCEL_LIBS)
+	$(CC) $(CFLAGS) -Iinclude -Isrc/core -o $@ $^ $(LDLIBS) $(ACCEL_LIBS) $(ACCEL_LIBS)
 
 $(BUILD)/test_m1: tests/test_m1.c $(CORE) $(IOSRC) | $(BUILD)
-	$(CC) $(CFLAGS) -Iinclude -Isrc/core -o $@ $^ $(LDLIBS) $(ACCEL_LIBS)
+	$(CC) $(CFLAGS) -Iinclude -Isrc/core -o $@ $^ $(LDLIBS) $(ACCEL_LIBS) $(ACCEL_LIBS)
 
 $(BUILD)/test_tok: tests/test_tok.c $(CORE) $(IOSRC) | $(BUILD)
-	$(CC) $(CFLAGS) -Iinclude -Isrc/core -o $@ $^ $(LDLIBS) $(ACCEL_LIBS)
+	$(CC) $(CFLAGS) -Iinclude -Isrc/core -o $@ $^ $(LDLIBS) $(ACCEL_LIBS) $(ACCEL_LIBS)
 
 $(BUILD)/test_m2: tests/test_m2.c $(CORE) $(IOSRC) | $(BUILD)
-	$(CC) $(CFLAGS) -Iinclude -Isrc/core -o $@ $^ $(LDLIBS) $(ACCEL_LIBS)
+	$(CC) $(CFLAGS) -Iinclude -Isrc/core -o $@ $^ $(LDLIBS) $(ACCEL_LIBS) $(ACCEL_LIBS)
 
 $(BUILD)/test_m3: tests/test_m3.c $(CORE) $(IOSRC) | $(BUILD)
-	$(CC) $(CFLAGS) -Iinclude -Isrc/core -o $@ $^ $(LDLIBS) $(ACCEL_LIBS)
+	$(CC) $(CFLAGS) -Iinclude -Isrc/core -o $@ $^ $(LDLIBS) $(ACCEL_LIBS) $(ACCEL_LIBS)
 
 $(BUILD)/test_m4: tests/test_m4.c $(CORE) $(IOSRC) | $(BUILD)
-	$(CC) $(CFLAGS) -Iinclude -Isrc/core -o $@ $^ $(LDLIBS) $(ACCEL_LIBS)
+	$(CC) $(CFLAGS) -Iinclude -Isrc/core -o $@ $^ $(LDLIBS) $(ACCEL_LIBS) $(ACCEL_LIBS)
 
 $(BUILD)/test_m5: tests/test_m5.c $(CORE) $(IOSRC) | $(BUILD)
-	$(CC) $(CFLAGS) -Iinclude -Isrc/core -o $@ $^ $(LDLIBS)
+	$(CC) $(CFLAGS) -Iinclude -Isrc/core -o $@ $^ $(LDLIBS) $(ACCEL_LIBS)
 
 $(BUILD)/test_m7: tests/test_m7.c $(CORE) $(IOSRC) | $(BUILD)
-	$(CC) $(CFLAGS) -Iinclude -Isrc/core -o $@ $^ $(LDLIBS) $(ACCEL_LIBS)
+	$(CC) $(CFLAGS) -Iinclude -Isrc/core -o $@ $^ $(LDLIBS) $(ACCEL_LIBS) $(ACCEL_LIBS)
 
 $(BUILD)/test_m6: tests/test_m6.c $(CORE) $(IOSRC) | $(BUILD)
-	$(CC) $(CFLAGS) -Iinclude -Isrc/core -o $@ $^ $(LDLIBS) $(ACCEL_LIBS)
+	$(CC) $(CFLAGS) -Iinclude -Isrc/core -o $@ $^ $(LDLIBS) $(ACCEL_LIBS) $(ACCEL_LIBS)
 
 # Fixtures are generated, deterministic, and stdlib-only for CI. The real
 # tiktoken set is added when the package is available (acceptance evidence).

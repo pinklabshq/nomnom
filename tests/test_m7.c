@@ -92,7 +92,6 @@ int main(int argc, char **argv) {
             oracle_step(&target, b, pos_t++);
             oracle_step(&draft, b, pos_d++);
         }
-        const double t0 = now_s();
         while (produced < GEN) {
             /* draft proposes up to K=4 from its own state */
             const int K = 4;
