@@ -61,7 +61,15 @@ Khan's *"Building Kimi K3 in C"* engineering writeup.
   - Gates prove receipts REPRODUCE independently: C recomputes every
     error from packed payloads vs original weights and must match the
     manifest to 1e-9; tampered payloads fail sha256. ("compression with receipts")
-- [ ] M5 end-to-end decode of a real open MoE model
+- [x] M5 end-to-end decode (synthetic oracle)
+  - 13-layer MoE oracle (hidden 128, vocab 256, top-2 of 8 experts) with
+    every dimension read from config - no defaults.
+  - The trio holds BIT-EXACTLY: teacher-forcing argmax == greedy decode
+    == incremental KV path; logits memcmp identical between paths.
+  - Budget ladder: ring-streamed experts vs resident experts produce
+    byte-identical tokens.
+    Plain-text generation via byte vocabulary: nomnom generate.
+    Real checkpoints (Qwen3-30B-A3B class) remain future work.
 - [ ] M6 speculative decoding + batching (amortize the trunk sweep)
 
 ## The contract
