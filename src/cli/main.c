@@ -44,10 +44,32 @@ static int cmd_bench(void) {
     return 0;
 }
 
+static int cmd_index(const char *path) {
+    nn_st_index_t ix;
+    char err[4096];
+    double t0, dt;
+
+    err[0] = '\0';
+    t0 = now_s();
+    if (nn_st_open(&ix, path, err, sizeof err) != 0) {
+        fprintf(stderr, "index FAILED: %s\n", err);
+        return 1;
+    }
+    dt = now_s() - t0;
+    printf("indexed %zu tensors from %s in %.1f ms\n", ix.n_tensors, path, dt * 1e3);
+    printf("header bytes read: %llu of %llu-byte file (weights untouched)\n",
+           (unsigned long long)nn_st_bytes_read(&ix),
+           (unsigned long long)ix.file_size);
+    nn_st_close(&ix);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc >= 2 && strcmp(argv[1], "selftest") == 0) return cmd_selftest();
     if (argc >= 2 && strcmp(argv[1], "bench") == 0)    return cmd_bench();
+    if (argc >= 3 && strcmp(argv[1], "index") == 0)    return cmd_index(argv[2]);
     printf("nomnom %s - om nom nom, disk-first LLM inference (PinkLabs HQ)\n", NOMNOM_VERSION);
-    printf("usage: nomnom selftest | bench\nbackend: %s\n", nn_backend());
+    printf("usage: nomnom selftest | bench | index <model.safetensors>\nbackend: %s\n",
+           nn_backend());
     return 0;
 }
