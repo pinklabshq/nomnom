@@ -49,7 +49,18 @@ Khan's *"Building Kimi K3 in C"* engineering writeup.
   - Findings reproduced in-repo: cyclic scans give LRU exactly 0% retention
     (Belady ceiling 22.4%, pin+LRU 12.6%); flattened usage stays at zero,
     stated plainly.
-- [ ] M4 mixed-precision packer ("compression with receipts")
+- [x] M4 mixed-precision packer
+  - Quantizers in C (int8 / int4 per-row symmetric; MXFP4 with E8M0 shared
+    power-of-two scales + e2m1 codes) and a profiler reporting MEAN and
+    WORST sampled-row relative error - receipts that justify per-tensor
+    policies instead of blanket decisions.
+  - tools/pack_model.py: policy-driven packing with fragile classes
+    (norm/embed/lm_head/bias) LOCKED at verbatim bf16; .pack binary layout
+    + manifest.json carrying dtype, offsets, payload sha256, provenance
+    and measured errors.
+  - Gates prove receipts REPRODUCE independently: C recomputes every
+    error from packed payloads vs original weights and must match the
+    manifest to 1e-9; tampered payloads fail sha256. ("compression with receipts")
 - [ ] M5 end-to-end decode of a real open MoE model
 - [ ] M6 speculative decoding + batching (amortize the trunk sweep)
 

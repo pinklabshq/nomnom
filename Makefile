@@ -8,10 +8,10 @@ FIX     := $(BUILD)/fixtures
 CORE    := src/core/scalar.c src/core/backend.c src/core/neon.c src/core/gates.c \
            src/core/jsonlite.c src/core/st.c src/core/iofile.c src/core/config.c \
            src/core/bpe.c src/core/io.c src/core/trunk.c src/core/ring.c \
-           src/core/ecache.c
+           src/core/ecache.c src/core/quant.c
 IOSRC   := src/core/io_mac.c src/core/io_linux.c src/core/io_mmap.c
 
-all: $(BUILD)/nomnom $(BUILD)/gates $(BUILD)/test_m1 $(BUILD)/test_tok $(BUILD)/test_m2 $(BUILD)/test_m3
+all: $(BUILD)/nomnom $(BUILD)/gates $(BUILD)/test_m1 $(BUILD)/test_tok $(BUILD)/test_m2 $(BUILD)/test_m3 $(BUILD)/test_m4
 
 $(BUILD):
 	@mkdir -p $(BUILD)
@@ -34,9 +34,12 @@ $(BUILD)/test_m2: tests/test_m2.c $(CORE) $(IOSRC) | $(BUILD)
 $(BUILD)/test_m3: tests/test_m3.c $(CORE) $(IOSRC) | $(BUILD)
 	$(CC) $(CFLAGS) -Iinclude -Isrc/core -o $@ $^ $(LDLIBS)
 
+$(BUILD)/test_m4: tests/test_m4.c $(CORE) $(IOSRC) | $(BUILD)
+	$(CC) $(CFLAGS) -Iinclude -Isrc/core -o $@ $^ $(LDLIBS)
+
 # Fixtures are generated, deterministic, and stdlib-only for CI. The real
 # tiktoken set is added when the package is available (acceptance evidence).
-fixtures: $(FIX)/m1 $(FIX)/cfg $(FIX)/tok $(FIX)/m2 $(FIX)/m3
+fixtures: $(FIX)/m1 $(FIX)/cfg $(FIX)/tok $(FIX)/m2 $(FIX)/m3 $(FIX)/m4
 
 $(FIX)/m1: tools/gen_st_fixture.py
 	python3 $< $@
@@ -52,6 +55,11 @@ $(FIX)/m2: tools/gen_m2_fixture.py tools/pack_trunk.py
 	@python3 tools/pack_trunk.py --out-prefix $@/negg.trunk $@/neg_gap.safetensors >/dev/null 2>&1 && { echo "FATAL: neg_gap was NOT refused"; exit 1; } || true
 $(FIX)/m3: tools/gen_m3_fixture.py
 	python3 tools/gen_m3_fixture.py $@
+$(FIX)/m4: tools/gen_m4_fixture.py tools/pack_model.py
+	python3 tools/gen_m4_fixture.py $(FIX)/m4
+	python3 tools/pack_model.py --checkpoint $(FIX)/m4/oracle_src.safetensors --policy $(FIX)/m4/policy.json --out-prefix $(FIX)/m4/oracle >/dev/null
+	@python3 tools/pack_model.py --verify $(FIX)/m4/oracle.pack $(FIX)/m4/oracle.manifest.json $(FIX)/m4/oracle_src.safetensors | grep -q REPRODUCE || { echo "FATAL: receipts do not reproduce"; exit 1; }
+	@cp $(FIX)/m4/oracle.pack $(FIX)/m4/tampered.pack && python3 -c "import json;m=json.load(open('$(FIX)/m4/oracle.manifest.json'));f=open('$(FIX)/m4/tampered.pack','r+b');off=m['payload_base']+m['tensors'][0]['data_off']+7;f.seek(off);b=f.read(1)[0]^0xFF;f.seek(off);f.write(bytes([b]));f.close()" && python3 tools/pack_model.py --verify $(FIX)/m4/tampered.pack $(FIX)/m4/oracle.manifest.json $(FIX)/m4/oracle_src.safetensors >/dev/null 2>&1 && { echo "FATAL: tamper NOT detected"; exit 1; } || true
 
 # Local-only: big trunk for the overlap A/B gate (CI skips it gracefully).
 bigfix:
@@ -66,9 +74,10 @@ test: all fixtures
 	./$(BUILD)/test_m2 $(FIX)/m2
 	./$(BUILD)/test_m3 $(FIX)/m3
 	python3 tools/trace_replay.py --dir $(FIX)/m3 --capacity 8 --pin 4 --check
+	./$(BUILD)/test_m4 $(FIX)/m4
 
 check-python:
-	python3 -m py_compile tools/gen_st_fixture.py tools/gen_cfg_fixture.py tools/gen_tok_fixtures.py tools/gen_m2_fixture.py tools/pack_trunk.py tools/gen_m3_fixture.py tools/trace_replay.py
+	python3 -m py_compile tools/gen_st_fixture.py tools/gen_cfg_fixture.py tools/gen_tok_fixtures.py tools/gen_m2_fixture.py tools/pack_trunk.py tools/gen_m3_fixture.py tools/trace_replay.py tools/gen_m4_fixture.py tools/pack_model.py
 
 bench: $(BUILD)/nomnom
 	./$(BUILD)/nomnom bench
