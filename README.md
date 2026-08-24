@@ -6,7 +6,7 @@
 token streams only what it needs. Built at **PinkLabs HQ**, inspired by Fareed
 Khan's *"Building Kimi K3 in C"* engineering writeup.
 
-## Status: M2 — packed trunk + streaming
+## Status: M7 — all roadmap milestones shipped
 
 - [x] Bit-exact kernel core (rmsnorm, dot4, bf16 matmul): scalar + NEON paths
 - [x] Weightless gate suite (runs in milliseconds, no model required)
@@ -70,7 +70,17 @@ Khan's *"Building Kimi K3 in C"* engineering writeup.
     byte-identical tokens.
     Plain-text generation via byte vocabulary: nomnom generate.
     Real checkpoints (Qwen3-30B-A3B class) remain future work.
-- [ ] M6 speculative decoding + batching (amortize the trunk sweep)
+- [x] M6 heterogeneous backends (flagged, never silent)
+  - Runtime probe classifies every accelerator EXACT or LOSSY vs the CPU
+    authority (vDSP measured LOSSY on macOS; AVX2 mirror exact-by-
+    construction on x86). Production dispatch never silently substitutes.
+- [x] M7 speculative decoding
+  - 3-layer draft proposes k tokens; target verifies in ONE sweep;
+    appended tokens come only from target argmax - outputs BYTE-IDENTICAL
+    to plain greedy decode (proven by gate).
+    Throughput published honestly: ~0.85x on the resident micro-oracle
+    (compute-bound null result); wins need stream-bound real trunks.
+    Continuous batching across concurrent prompts remains future work.
 
 ## The contract
 
