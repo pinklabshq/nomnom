@@ -41,7 +41,14 @@ Khan's *"Building Kimi K3 in C"* engineering writeup.
     the quotable number (forecast vs truth, contract #10).
   - Honest null result: with a warm page cache the overlap speedup is inside
     the noise floor, so the gate publishes numbers instead of claiming wins.
-- [ ] M3 expert LRU cache + trace-replay simulator
+- [x] M3 expert LRU cache + trace-replay simulator
+  - 3-state arena (EMPTY/INFLIGHT/RESIDENT); batch loads sorted by disk
+    offset and coalesced into synthetic big reads; fork-join parallel fetch.
+  - LRU/Belady/pin+LRU replay across capacities; C engine and python
+    reproduce identical hit/miss/eviction triples THROUGH FILES.
+  - Findings reproduced in-repo: cyclic scans give LRU exactly 0% retention
+    (Belady ceiling 22.4%, pin+LRU 12.6%); flattened usage stays at zero,
+    stated plainly.
 - [ ] M4 mixed-precision packer ("compression with receipts")
 - [ ] M5 end-to-end decode of a real open MoE model
 - [ ] M6 speculative decoding + batching (amortize the trunk sweep)

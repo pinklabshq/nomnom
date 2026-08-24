@@ -7,10 +7,11 @@ BUILD   := build
 FIX     := $(BUILD)/fixtures
 CORE    := src/core/scalar.c src/core/backend.c src/core/neon.c src/core/gates.c \
            src/core/jsonlite.c src/core/st.c src/core/iofile.c src/core/config.c \
-           src/core/bpe.c src/core/io.c src/core/trunk.c src/core/ring.c
+           src/core/bpe.c src/core/io.c src/core/trunk.c src/core/ring.c \
+           src/core/ecache.c
 IOSRC   := src/core/io_mac.c src/core/io_linux.c src/core/io_mmap.c
 
-all: $(BUILD)/nomnom $(BUILD)/gates $(BUILD)/test_m1 $(BUILD)/test_tok $(BUILD)/test_m2
+all: $(BUILD)/nomnom $(BUILD)/gates $(BUILD)/test_m1 $(BUILD)/test_tok $(BUILD)/test_m2 $(BUILD)/test_m3
 
 $(BUILD):
 	@mkdir -p $(BUILD)
@@ -30,9 +31,12 @@ $(BUILD)/test_tok: tests/test_tok.c $(CORE) $(IOSRC) | $(BUILD)
 $(BUILD)/test_m2: tests/test_m2.c $(CORE) $(IOSRC) | $(BUILD)
 	$(CC) $(CFLAGS) -Iinclude -Isrc/core -o $@ $^ $(LDLIBS)
 
+$(BUILD)/test_m3: tests/test_m3.c $(CORE) $(IOSRC) | $(BUILD)
+	$(CC) $(CFLAGS) -Iinclude -Isrc/core -o $@ $^ $(LDLIBS)
+
 # Fixtures are generated, deterministic, and stdlib-only for CI. The real
 # tiktoken set is added when the package is available (acceptance evidence).
-fixtures: $(FIX)/m1 $(FIX)/cfg $(FIX)/tok $(FIX)/m2
+fixtures: $(FIX)/m1 $(FIX)/cfg $(FIX)/tok $(FIX)/m2 $(FIX)/m3
 
 $(FIX)/m1: tools/gen_st_fixture.py
 	python3 $< $@
@@ -46,6 +50,8 @@ $(FIX)/m2: tools/gen_m2_fixture.py tools/pack_trunk.py
 	python3 tools/pack_trunk.py --out-prefix $@/trunk $@/shard_a.safetensors $@/shard_b.safetensors >/dev/null
 	@python3 tools/pack_trunk.py --out-prefix $@/negc.trunk $@/neg_cross_a.safetensors $@/neg_cross_b.safetensors >/dev/null 2>&1 && { echo "FATAL: neg_cross was NOT refused"; exit 1; } || true
 	@python3 tools/pack_trunk.py --out-prefix $@/negg.trunk $@/neg_gap.safetensors >/dev/null 2>&1 && { echo "FATAL: neg_gap was NOT refused"; exit 1; } || true
+$(FIX)/m3: tools/gen_m3_fixture.py
+	python3 tools/gen_m3_fixture.py $@
 
 # Local-only: big trunk for the overlap A/B gate (CI skips it gracefully).
 bigfix:
@@ -58,9 +64,11 @@ test: all fixtures
 	./$(BUILD)/test_m1 $(FIX)/m1 $(FIX)/cfg
 	./$(BUILD)/test_tok $(FIX)/tok README.md
 	./$(BUILD)/test_m2 $(FIX)/m2
+	./$(BUILD)/test_m3 $(FIX)/m3
+	python3 tools/trace_replay.py --dir $(FIX)/m3 --capacity 8 --pin 4 --check
 
 check-python:
-	python3 -m py_compile tools/gen_st_fixture.py tools/gen_cfg_fixture.py tools/gen_tok_fixtures.py tools/gen_m2_fixture.py tools/pack_trunk.py
+	python3 -m py_compile tools/gen_st_fixture.py tools/gen_cfg_fixture.py tools/gen_tok_fixtures.py tools/gen_m2_fixture.py tools/pack_trunk.py tools/gen_m3_fixture.py tools/trace_replay.py
 
 bench: $(BUILD)/nomnom
 	./$(BUILD)/nomnom bench
