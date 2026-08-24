@@ -1,6 +1,7 @@
 build/
 *.o
 .DS_Store
+__pycache__/
 
 # local-only planning / agent material
 docs/
