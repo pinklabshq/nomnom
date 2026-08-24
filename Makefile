@@ -3,46 +3,56 @@ CC      ?= cc
 # glibc+C99: pread/off_t/sysconf/strdup all hide without it.
 CFLAGS  ?= -O2 -std=c99 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Wshadow -Wvla -ffp-contract=off
 LDLIBS  ?= -lm
+# Accelerate (vDSP) is linked only where it exists
+ifeq ($(shell uname -s),Darwin)
+ACCEL_LIBS := -framework Accelerate
+endif
 BUILD   := build
 FIX     := $(BUILD)/fixtures
 CORE    := src/core/scalar.c src/core/backend.c src/core/neon.c src/core/gates.c \
            src/core/jsonlite.c src/core/st.c src/core/iofile.c src/core/config.c \
            src/core/bpe.c src/core/io.c src/core/trunk.c src/core/ring.c \
-           src/core/ecache.c src/core/quant.c src/core/model.c
+           src/core/ecache.c src/core/quant.c src/core/model.c src/core/backend_het.c
 IOSRC   := src/core/io_mac.c src/core/io_linux.c src/core/io_mmap.c
 
-all: $(BUILD)/nomnom $(BUILD)/gates $(BUILD)/test_m1 $(BUILD)/test_tok $(BUILD)/test_m2 $(BUILD)/test_m3 $(BUILD)/test_m4 $(BUILD)/test_m5
+all: $(BUILD)/nomnom $(BUILD)/gates $(BUILD)/test_m1 $(BUILD)/test_tok $(BUILD)/test_m2 $(BUILD)/test_m3 $(BUILD)/test_m4 $(BUILD)/test_m5 $(BUILD)/test_m6 $(BUILD)/test_m7
 
 $(BUILD):
 	@mkdir -p $(BUILD)
 
 $(BUILD)/nomnom: $(CORE) $(IOSRC) src/cli/main.c | $(BUILD)
-	$(CC) $(CFLAGS) -Iinclude -Isrc/core -o $@ $^ $(LDLIBS)
+	$(CC) $(CFLAGS) -Iinclude -Isrc/core -o $@ $^ $(LDLIBS) $(ACCEL_LIBS)
 
 $(BUILD)/gates: tests/test_gates.c $(CORE) $(IOSRC) | $(BUILD)
-	$(CC) $(CFLAGS) -Iinclude -Isrc/core -o $@ $^ $(LDLIBS)
+	$(CC) $(CFLAGS) -Iinclude -Isrc/core -o $@ $^ $(LDLIBS) $(ACCEL_LIBS)
 
 $(BUILD)/test_m1: tests/test_m1.c $(CORE) $(IOSRC) | $(BUILD)
-	$(CC) $(CFLAGS) -Iinclude -Isrc/core -o $@ $^ $(LDLIBS)
+	$(CC) $(CFLAGS) -Iinclude -Isrc/core -o $@ $^ $(LDLIBS) $(ACCEL_LIBS)
 
 $(BUILD)/test_tok: tests/test_tok.c $(CORE) $(IOSRC) | $(BUILD)
-	$(CC) $(CFLAGS) -Iinclude -Isrc/core -o $@ $^ $(LDLIBS)
+	$(CC) $(CFLAGS) -Iinclude -Isrc/core -o $@ $^ $(LDLIBS) $(ACCEL_LIBS)
 
 $(BUILD)/test_m2: tests/test_m2.c $(CORE) $(IOSRC) | $(BUILD)
-	$(CC) $(CFLAGS) -Iinclude -Isrc/core -o $@ $^ $(LDLIBS)
+	$(CC) $(CFLAGS) -Iinclude -Isrc/core -o $@ $^ $(LDLIBS) $(ACCEL_LIBS)
 
 $(BUILD)/test_m3: tests/test_m3.c $(CORE) $(IOSRC) | $(BUILD)
-	$(CC) $(CFLAGS) -Iinclude -Isrc/core -o $@ $^ $(LDLIBS)
+	$(CC) $(CFLAGS) -Iinclude -Isrc/core -o $@ $^ $(LDLIBS) $(ACCEL_LIBS)
 
 $(BUILD)/test_m4: tests/test_m4.c $(CORE) $(IOSRC) | $(BUILD)
-	$(CC) $(CFLAGS) -Iinclude -Isrc/core -o $@ $^ $(LDLIBS)
+	$(CC) $(CFLAGS) -Iinclude -Isrc/core -o $@ $^ $(LDLIBS) $(ACCEL_LIBS)
 
 $(BUILD)/test_m5: tests/test_m5.c $(CORE) $(IOSRC) | $(BUILD)
 	$(CC) $(CFLAGS) -Iinclude -Isrc/core -o $@ $^ $(LDLIBS)
 
+$(BUILD)/test_m7: tests/test_m7.c $(CORE) $(IOSRC) | $(BUILD)
+	$(CC) $(CFLAGS) -Iinclude -Isrc/core -o $@ $^ $(LDLIBS) $(ACCEL_LIBS)
+
+$(BUILD)/test_m6: tests/test_m6.c $(CORE) $(IOSRC) | $(BUILD)
+	$(CC) $(CFLAGS) -Iinclude -Isrc/core -o $@ $^ $(LDLIBS) $(ACCEL_LIBS)
+
 # Fixtures are generated, deterministic, and stdlib-only for CI. The real
 # tiktoken set is added when the package is available (acceptance evidence).
-fixtures: $(FIX)/m1 $(FIX)/cfg $(FIX)/tok $(FIX)/m2 $(FIX)/m3 $(FIX)/m4 $(FIX)/m5
+fixtures: $(FIX)/m1 $(FIX)/cfg $(FIX)/tok $(FIX)/m2 $(FIX)/m3 $(FIX)/m4 $(FIX)/m5 $(FIX)/m7/draft/oracle_cfg.json
 
 $(FIX)/m1: tools/gen_st_fixture.py
 	python3 $< $@
@@ -60,6 +70,8 @@ $(FIX)/m3: tools/gen_m3_fixture.py
 	python3 tools/gen_m3_fixture.py $@
 $(FIX)/m5: tools/gen_oracle.py
 	python3 tools/gen_oracle.py $(FIX)/m5
+$(FIX)/m7/draft/oracle_cfg.json: tools/gen_oracle.py
+	python3 tools/gen_oracle.py --layers 3 $(FIX)/m7/draft
 $(FIX)/m4: tools/gen_m4_fixture.py tools/pack_model.py tools/gen_oracle.py
 	python3 tools/gen_m4_fixture.py $(FIX)/m4
 	python3 tools/pack_model.py --checkpoint $(FIX)/m4/oracle_src.safetensors --policy $(FIX)/m4/policy.json --out-prefix $(FIX)/m4/oracle >/dev/null
@@ -81,6 +93,8 @@ test: all fixtures
 	python3 tools/trace_replay.py --dir $(FIX)/m3 --capacity 8 --pin 4 --check
 	./$(BUILD)/test_m4 $(FIX)/m4
 	./$(BUILD)/test_m5 $(FIX)/m5
+	./$(BUILD)/test_m6
+	./$(BUILD)/test_m7 $(FIX)/m5 $(FIX)/m7/draft
 
 check-python:
 	python3 -m py_compile tools/gen_st_fixture.py tools/gen_cfg_fixture.py tools/gen_tok_fixtures.py tools/gen_m2_fixture.py tools/pack_trunk.py tools/gen_m3_fixture.py tools/trace_replay.py tools/gen_m4_fixture.py tools/pack_model.py tools/gen_oracle.py
