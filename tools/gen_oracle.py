@@ -120,12 +120,18 @@ def main(outdir, layers=None):
 
 
 if __name__ == "__main__":
-    args = [a for a in sys.argv[1:] if not a.startswith("--")]
+    argv = sys.argv[1:]
     layers = None
-    for i, a in enumerate(sys.argv[1:]):
-        if a == "--layers" and i + 2 < len(sys.argv) + 1:
-            layers = int(sys.argv[i + 2])
-    if not args:
+    pos = []
+    i = 0
+    while i < len(argv):
+        if argv[i] == "--layers" and i + 1 < len(argv):
+            layers = int(argv[i + 1])
+            i += 2
+        else:
+            pos.append(argv[i])
+            i += 1
+    if not pos:
         print(__doc__)
         sys.exit(2)
-    sys.exit(main(args[0], layers))
+    sys.exit(main(pos[0], layers))
