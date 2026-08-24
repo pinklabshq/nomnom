@@ -1,0 +1,365 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/stat.h>
+
+#include "nomnom/nomnom.h"
+#include "ring.h"
+#include "model.h"
+
+static uint16_t *find_w(nn_st_index_t *ix, const unsigned char *blob,
+                        const char *name, char *err, size_t errsz) {
+    const nn_tensor_info_t *ti = nn_st_find(ix, name, strlen(name));
+    if (!ti) {
+        snprintf(err, errsz, "oracle: missing weight '%s'", name);
+        return NULL;
+    }
+    return (uint16_t *)(blob + ti->abs_off);
+}
+
+static float b2f(uint16_t h) {
+    union { uint32_t u; float f; } v;
+    v.u = (uint32_t)h << 16;
+    return v.f;
+}
+
+static void lin_bf16(float *out, const uint16_t *W, const float *x,
+                     int in, int out_n) {
+    nn_matmul_bf16(out, x, W, in, out_n);
+}
+
+static void rms(float *out, const float *x, int n, float eps) {
+    nn_rmsnorm(out, x, NULL, n, eps);
+}
+
+static void softmax_prefix(float *s, int n) {
+    float mx = s[0];
+    for (int i = 1; i < n; i++) if (s[i] > mx) mx = s[i];
+    double sum = 0.0;
+    for (int i = 0; i < n; i++) { s[i] = expf(s[i] - mx); sum += s[i]; }
+    for (int i = 0; i < n; i++) s[i] = (float)(s[i] / sum);
+}
+
+static void moe_block(oracle_t *m, const oracle_layer_t *ly, size_t layer_i,
+                      const float *xn, float *out_add) {
+    const int H = m->hidden, FF = m->ff;
+    float rlog[64];
+    lin_bf16(rlog, ly->router, xn, H, m->n_experts);
+
+    /* deterministic top-k: max first; ties -> lowest index */
+    int sel[64];
+    float selw[64];
+    for (int kk = 0; kk < m->top_k; kk++) {
+        int best = -1;
+        float bv = -1e30f;
+        for (int e2 = 0; e2 < m->n_experts; e2++) {
+            int taken = 0;
+            for (int t2 = 0; t2 < kk; t2++) if (sel[t2] == e2) taken = 1;
+            if (!taken && rlog[e2] > bv) { bv = rlog[e2]; best = e2; }
+        }
+        sel[kk] = best;
+        selw[kk] = bv;
+    }
+    softmax_prefix(selw, m->top_k);
+
+    for (int i = 0; i < H; i++) out_add[i] = 0.0f;
+    const size_t layer_base = layer_i * (size_t)m->n_experts;
+    for (int kk = 0; kk < m->top_k; kk++) {
+        const int e2 = sel[kk];
+        const size_t iL = layer_base + (size_t)e2;
+        const uint16_t *W1;
+        const uint16_t *W2;
+        if (m->streamed) {
+            /* expert bytes stream off disk through the ring: same BYTES,
+             * therefore bit-identical outputs (the contract, enforced by
+             * test_m5's budget-ladder gate). */
+            char jerr[192];
+            const void *p1 = nn_ring_get(m->ring, m->w1_off[iL], m->w1_span,
+                                         jerr, sizeof jerr);
+            if (!p1) { fprintf(stderr, "stream w1: %s\n", jerr); continue; }
+            lin_bf16(m->hb, (const uint16_t *)p1, xn, H, FF);
+            for (int i = 0; i < FF; i++)
+                m->hb[i] = m->hb[i] > 0 ? m->hb[i] : 0.0f;
+            const void *p2 = nn_ring_get(m->ring, m->w2_off[iL], m->w2_span,
+                                         jerr, sizeof jerr);
+            if (!p2) { fprintf(stderr, "stream w2: %s\n", jerr); continue; }
+            W2 = (const uint16_t *)p2;
+            lin_bf16(m->hb2, W2, m->hb, FF, H);
+        } else {
+            W1 = ly->w1 + (size_t)e2 * FF * H;
+            W2 = ly->w2 + (size_t)e2 * H * FF;
+            lin_bf16(m->hb, W1, xn, H, FF);
+            for (int i = 0; i < FF; i++)
+                m->hb[i] = m->hb[i] > 0 ? m->hb[i] : 0.0f;
+            lin_bf16(m->hb2, W2, m->hb, FF, H);
+        }
+        for (int i = 0; i < H; i++) out_add[i] += selw[kk] * m->hb2[i];
+    }
+}
+
+/* one token through all layers at sequence position pos (writes KV) */
+static void forward_token(oracle_t *m, int32_t token, int pos) {
+    const int H = m->hidden;
+    static float att[2048], attn_out[2048], moe_out[2048], scores[4096];
+
+    for (int i = 0; i < H; i++)
+        m->x[i] = b2f(m->embed[(size_t)token * H + i]);
+
+    for (int L = 0; L < m->n_layers; L++) {
+        const oracle_layer_t *ly = &m->layers[L];
+        rms(m->xn, m->x, H, m->eps);
+        lin_bf16(m->q, ly->q, m->xn, H, H);
+        float *kr = m->k_cache + ((size_t)L * m->max_ctx + pos) * H;
+        float *vr = m->v_cache + ((size_t)L * m->max_ctx + pos) * H;
+        lin_bf16(kr, ly->k, m->xn, H, H);
+        lin_bf16(vr, ly->v, m->xn, H, H);
+
+        const float inv = 1.0f / sqrtf((float)H);
+        for (int j = 0; j <= pos && j < m->max_ctx; j++) {
+            const float *kj = m->k_cache + ((size_t)L * m->max_ctx + j) * H;
+            scores[j] = nn_dot4(m->q, kj, H) * inv;
+        }
+        softmax_prefix(scores, pos + 1);
+        memset(att, 0, H * sizeof(float));
+        for (int j = 0; j <= pos && j < m->max_ctx; j++) {
+            const float wgt = scores[j];
+            const float *vj = m->v_cache + ((size_t)L * m->max_ctx + j) * H;
+            for (int i = 0; i < H; i++) att[i] += wgt * vj[i];
+        }
+        lin_bf16(attn_out, ly->o, att, H, H);
+        for (int i = 0; i < H; i++) m->x[i] += attn_out[i];
+
+        rms(m->xn, m->x, H, m->eps);
+        moe_block(m, ly, (size_t)L, m->xn, moe_out);
+        for (int i = 0; i < H; i++) m->x[i] += moe_out[i];
+    }
+
+    /* final norm WITH learned weights, then lm_head */
+    {
+        double ss = 0.0;
+        for (int i = 0; i < H; i++) ss += (double)m->x[i] * (double)m->x[i];
+        const float inv = (float)(1.0 / sqrt(ss / (double)H + (double)m->eps));
+        for (int i = 0; i < H; i++)
+            m->xn[i] = m->x[i] * inv * b2f(m->final_norm[i]);
+        nn_matmul_bf16(m->logits, m->xn, m->lm_head, H, m->vocab);
+    }
+}
+
+void oracle_step(oracle_t *m, int32_t token, int pos) {
+    forward_token(m, token, pos);
+}
+
+void oracle_reset(oracle_t *m) {
+    memset(m->k_cache, 0,
+           (size_t)m->n_layers * m->max_ctx * m->hidden * sizeof(float));
+    memset(m->v_cache, 0,
+           (size_t)m->n_layers * m->max_ctx * m->hidden * sizeof(float));
+}
+
+void oracle_teacher_logits(oracle_t *m, const int32_t *tokens, size_t T) {
+    for (size_t t = 0; t < T; t++) {
+        oracle_reset(m);          /* wipe KV: full recompute per position */
+        for (size_t j = 0; j <= t; j++)
+            forward_token(m, tokens[j], (int)j);
+        memcpy(m->teacher_out + t * (size_t)m->vocab, m->logits,
+               (size_t)m->vocab * sizeof(float));
+    }
+}
+
+int32_t nn_argmax(const float *logits, int vocab) {
+    int best = 0;
+    float bv = logits[0];
+    for (int i = 1; i < vocab; i++)
+        if (logits[i] > bv) { bv = logits[i]; best = i; }
+    return (int32_t)best;   /* strict > keeps lowest index on ties */
+}
+
+static int load_impl(oracle_t *m, const char *safetensors_path,
+                     const char *cfg_path, int max_ctx, int streamed,
+                     char *err, size_t errsz) {
+    memset(m, 0, sizeof *m);
+    if (errsz) err[0] = '\0';
+    m->streamed = streamed;
+
+    {
+        nn_cfg_t *cfg = NULL;
+        nn_cfg_req_t reqs[] = {
+            { "model.hidden_size", 'i', 1, 1 << 20 },
+            { "model.n_layers",    'i', 1, 4096 },
+            { "model.vocab_size",  'i', 1, 1 << 24 },
+            { "model.eps",         'f', 0, 1 },
+            { "model.moe.n_experts", 'i', 1, 1024 },
+            { "model.moe.top_k",     'i', 1, 64 },
+            { "model.moe.expert_hidden", 'i', 1, 1 << 20 },
+        };
+        if (nn_cfg_load(&cfg, cfg_path, err, errsz) != 0 ||
+            nn_cfg_validate(cfg, reqs,
+                            sizeof reqs / sizeof reqs[0],
+                            err, errsz) != 0)
+            return -1;
+        int64_t v;
+        nn_cfg_int(cfg, "model.hidden_size", 1, 1 << 20, &v, err, errsz);
+        m->hidden = (int)v;
+        nn_cfg_int(cfg, "model.vocab_size", 1, 1 << 24, &v, err, errsz);
+        m->vocab = (int)v;
+        nn_cfg_int(cfg, "model.n_layers", 1, 4096, &v, err, errsz);
+        m->n_layers = (int)v;
+        nn_cfg_int(cfg, "model.moe.n_experts", 1, 1024, &v, err, errsz);
+        m->n_experts = (int)v;
+        nn_cfg_int(cfg, "model.moe.top_k", 1, 64, &v, err, errsz);
+        m->top_k = (int)v;
+        nn_cfg_int(cfg, "model.moe.expert_hidden", 1, 1 << 20, &v, err, errsz);
+        m->ff = (int)v;
+        {
+            const nn_jval_t *eps = nn_cfg_path(cfg, "model.eps");
+            m->eps = eps ? (eps->t == NN_J_DBL ? (float)eps->u.d
+                                               : (float)eps->u.i) : 1e-5f;
+        }
+        nn_cfg_free(cfg);
+    }
+
+    nn_st_index_t ix;
+    if (nn_st_open(&ix, safetensors_path, err, errsz) != 0) return -1;
+
+    int fd = open(safetensors_path, O_RDONLY);
+    struct stat sb;
+    if (fd < 0 || fstat(fd, &sb) != 0) {
+        snprintf(err, errsz, "oracle: open/fstat %s", safetensors_path);
+        return -1;
+    }
+    m->blob_len = (size_t)sb.st_size;
+    m->blob = malloc(m->blob_len);
+    if (!m->blob || read(fd, m->blob, m->blob_len) != (ssize_t)m->blob_len) {
+        snprintf(err, errsz, "oracle: read %s", safetensors_path);
+        close(fd);
+        return -1;
+    }
+    close(fd);
+
+    const size_t ne = (size_t)m->n_layers * (size_t)m->n_experts;
+    if (streamed) {
+        m->w1_off = calloc(ne ? ne : 1, sizeof(uint64_t));
+        m->w2_off = calloc(ne ? ne : 1, sizeof(uint64_t));
+        m->w1_span = (size_t)m->ff * m->hidden * sizeof(uint16_t);
+        m->w2_span = (size_t)m->hidden * m->ff * sizeof(uint16_t);
+        if (!m->w1_off || !m->w2_off) { snprintf(err, errsz, "oom offsets"); return -1; }
+    }
+
+    m->embed      = find_w(&ix, m->blob, "model.embed_tokens.weight", err, errsz);
+    m->final_norm = find_w(&ix, m->blob, "model.final_norm.weight", err, errsz);
+    m->lm_head    = find_w(&ix, m->blob, "model.lm_head.weight", err, errsz);
+    if (!m->embed || !m->final_norm || !m->lm_head) return -1;
+
+    m->layers = calloc((size_t)m->n_layers, sizeof(oracle_layer_t));
+    if (!m->layers) { snprintf(err, errsz, "oom layers"); return -1; }
+
+    for (int L = 0; L < m->n_layers; L++) {
+        char nm[256];
+        oracle_layer_t *ly = &m->layers[L];
+        static const char *parts[4] = { "q_proj", "k_proj", "v_proj", "o_proj" };
+        uint16_t **dst[4] = { &ly->q, &ly->k, &ly->v, &ly->o };
+        for (int pi = 0; pi < 4; pi++) {
+            snprintf(nm, sizeof nm, "model.layers.%d.attn.%s.weight",
+                     L, parts[pi]);
+            if ((*dst[pi] = find_w(&ix, m->blob, nm, err, errsz)) == NULL)
+                return -1;
+        }
+        snprintf(nm, sizeof nm, "model.layers.%d.router.weight", L);
+        if ((ly->router = find_w(&ix, m->blob, nm, err, errsz)) == NULL)
+            return -1;
+
+        if (!streamed) {
+            ly->w1 = malloc((size_t)m->n_experts * m->ff * m->hidden
+                            * sizeof(uint16_t));
+            ly->w2 = malloc((size_t)m->n_experts * m->hidden * m->ff
+                            * sizeof(uint16_t));
+            if (!ly->w1 || !ly->w2) { snprintf(err, errsz, "oom experts"); return -1; }
+        }
+        for (int e = 0; e < m->n_experts; e++) {
+            snprintf(nm, sizeof nm, "model.layers.%d.experts.%d.w1", L, e);
+            const nn_tensor_info_t *t1 = nn_st_find(&ix, nm, strlen(nm));
+            snprintf(nm, sizeof nm, "model.layers.%d.experts.%d.w2", L, e);
+            const nn_tensor_info_t *t2 = nn_st_find(&ix, nm, strlen(nm));
+            if (!t1 || !t2) {
+                snprintf(err, errsz, "oracle: missing expert L%d E%d", L, e);
+                return -1;
+            }
+            if (!streamed) {
+                memcpy(ly->w1 + (size_t)e * m->ff * m->hidden,
+                       m->blob + t1->abs_off,
+                       (size_t)m->ff * m->hidden * sizeof(uint16_t));
+                memcpy(ly->w2 + (size_t)e * m->hidden * m->ff,
+                       m->blob + t2->abs_off,
+                       (size_t)m->hidden * m->ff * sizeof(uint16_t));
+            } else {
+                const size_t iL = (size_t)L * m->n_experts + (size_t)e;
+                m->w1_off[iL] = t1->abs_off;
+                m->w2_off[iL] = t2->abs_off;
+            }
+        }
+    }
+    nn_st_close(&ix);
+
+    m->max_ctx = max_ctx > 0 && max_ctx <= 2048 ? max_ctx : 512;
+    const size_t H = (size_t)m->hidden;
+    m->k_cache = calloc((size_t)m->n_layers * m->max_ctx, H * sizeof(float));
+    m->v_cache = calloc((size_t)m->n_layers * m->max_ctx, H * sizeof(float));
+    m->x   = malloc(H * sizeof(float));
+    m->xn  = malloc(H * sizeof(float));
+    m->q   = malloc(H * sizeof(float));
+    m->att = malloc(H * sizeof(float));
+    m->hb  = malloc((size_t)m->ff * sizeof(float));
+    m->hb2 = malloc(H * sizeof(float));
+    m->logits = malloc((size_t)m->vocab * sizeof(float));
+    m->teacher_out = malloc((size_t)m->max_ctx * m->vocab * sizeof(float));
+    if (!m->k_cache || !m->v_cache || !m->x || !m->xn || !m->q || !m->att ||
+        !m->hb || !m->hb2 || !m->logits || !m->teacher_out) {
+        snprintf(err, errsz, "oracle: oom scratch");
+        return -1;
+    }
+
+    if (streamed) {
+        m->ring = calloc(1, sizeof(nn_ring_t));
+        nn_io_t *io = nn_io_buffered_open(safetensors_path, err, errsz);
+        if (!io) return -1;
+        const size_t span = m->w1_span > m->w2_span ? m->w1_span : m->w2_span;
+        if (nn_ring_init(m->ring, io, 2, span, err, errsz) != 0) return -1;
+    }
+
+    oracle_reset(m);
+    return 0;
+}
+
+int oracle_load(oracle_t *m, const char *sp, const char *cp, int mc,
+                char *err, size_t esz) {
+    return load_impl(m, sp, cp, mc, 0, err, esz);
+}
+
+int oracle_load_streamed(oracle_t *m, const char *sp, const char *cp, int mc,
+                         char *err, size_t esz) {
+    return load_impl(m, sp, cp, mc, 1, err, esz);
+}
+
+void oracle_free(oracle_t *m) {
+    if (!m) return;
+    for (int L = 0; L < m->n_layers; L++) {
+        free(m->layers[L].w1);
+        free(m->layers[L].w2);
+    }
+    free(m->layers);
+    free(m->blob);
+    free(m->k_cache); free(m->v_cache);
+    free(m->x); free(m->xn); free(m->q); free(m->att);
+    free(m->hb); free(m->hb2); free(m->logits); free(m->teacher_out);
+    if (m->ring) {
+        if (m->ring->io) m->ring->io->close(m->ring->io);
+        nn_ring_free(m->ring);
+        free(m->ring);
+    }
+    free(m->w1_off); free(m->w2_off);
+    memset(m, 0, sizeof *m);
+}

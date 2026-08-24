@@ -1,0 +1,67 @@
+/* Oracle model runtime - M5 end-to-end decode.
+ *
+ * Synthetic decoder-only MoE transformer (see tools/gen_oracle.py):
+ *   embedding -> L x (rmsnorm->causal attn->res, rmsnorm->top2 MoE->res)
+ *   -> final rmsnorm -> lm_head -> GREEDY argmax only.
+ *
+ * Greedy argmax makes identical-output-across-budgets load-bearing: teacher
+ * forcing, stepwise full recompute and incremental KV decoding MUST agree
+ * bit-for-bit (argmax has no tolerance concept).
+ */
+#ifndef NN_MODEL_H
+#define NN_MODEL_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "ring.h"
+
+typedef struct {
+    uint16_t *q, *k, *v, *o;   /* [hidden*hidden] row-major */
+    uint16_t *router;          /* [n_experts*hidden] */
+    uint16_t *w1;              /* [n_experts*ff*hidden] */
+    uint16_t *w2;              /* [n_experts*hidden*ff] */
+} oracle_layer_t;
+
+typedef struct {
+    int vocab, hidden, n_layers, n_experts, top_k, ff;
+    float eps;
+
+    unsigned char *blob;      /* whole safetensors file in memory */
+    size_t blob_len;
+
+    uint16_t *embed;          /* [vocab][hidden] */
+    uint16_t *final_norm;     /* [hidden] */
+    uint16_t *lm_head;        /* [vocab][hidden] */
+
+    oracle_layer_t *layers;   /* [n_layers] */
+
+    int max_ctx;
+    float *k_cache;           /* [n_layers][max_ctx][hidden] */
+    float *v_cache;
+    float *x, *xn, *q, *att, *hb, *hb2, *logits;
+    float *teacher_out;       /* [max_ctx][vocab] teacher-forcing logits */
+
+    /* Streaming mode: experts are NOT resident; their bytes come off disk
+     * through a ring at step time. Outputs MUST be bit-identical to the
+     * resident mode - that is the whole point of the engine. */
+    int            streamed;
+    nn_ring_t     *ring;
+    uint64_t      *w1_off;     /* [n_layers*n_experts] */
+    uint64_t      *w2_off;
+    size_t         w1_span;    /* bytes per expert w1 / w2 */
+    size_t         w2_span;
+} oracle_t;
+
+int oracle_load(oracle_t *m, const char *safetensors_path,
+                const char *cfg_path, int max_ctx, char *err, size_t errsz);
+int oracle_load_streamed(oracle_t *m, const char *safetensors_path,
+                         const char *cfg_path, int max_ctx,
+                         char *err, size_t errsz);
+void oracle_free(oracle_t *m);
+void oracle_reset(oracle_t *m);
+void oracle_step(oracle_t *m, int32_t token, int pos);
+void oracle_teacher_logits(oracle_t *m, const int32_t *tokens, size_t T);
+int32_t nn_argmax(const float *logits, int vocab);
+
+#endif /* NN_MODEL_H */
