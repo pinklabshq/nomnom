@@ -10,6 +10,24 @@
 #include "nomnom/nomnom.h"
 #include "ring.h"
 #include "model.h"
+#include <time.h>
+
+/* Phase profiler (opt-in via NN_PROFILE env): exact per-section wall time,
+ * accumulated across steps, printed by oracle_free. Better data than
+ * sampling for a deterministic pipeline. */
+static double pf_now(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + 1e-9 * (double)ts.tv_nsec;
+}
+static int     pf_on  = -1;
+static void pf_maybe_init(void) {
+    if (pf_on < 0) pf_on = getenv("NN_PROFILE") != NULL;
+}
+static double  pf_embed, pf_attn_scores, pf_attn_mix, pf_moe, pf_final;
+static long    pf_steps;
+#define PF_START(name) const double pf_t_##name = pf_now()
+#define PF_STOP(name) do { if (pf_on) pf_##name += pf_now() - pf_t_##name; } while (0)
 
 static uint16_t *find_w(nn_st_index_t *ix, const unsigned char *blob,
                         const char *name, char *err, size_t errsz) {
@@ -97,7 +115,10 @@ static void moe_block(oracle_t *m, const oracle_layer_t *ly, size_t layer_i,
                 m->hb[i] = m->hb[i] > 0 ? m->hb[i] : 0.0f;
             lin_bf16(m->hb2, W2, m->hb, FF, H);
         }
-        for (int i = 0; i < H; i++) out_add[i] += selw[kk] * m->hb2[i];
+        float *restrict OA = out_add;
+        const float *restrict HB = m->hb2;
+        const float wk = selw[kk];
+        for (int i = 0; i < H; i++) OA[i] += wk * HB[i];
     }
 }
 
@@ -105,9 +126,24 @@ static void moe_block(oracle_t *m, const oracle_layer_t *ly, size_t layer_i,
 static void forward_token(oracle_t *m, int32_t token, int pos) {
     const int H = m->hidden;
     static float att[2048], attn_out[2048], moe_out[2048], scores[4096];
+    if (pos < 0 || pos >= m->max_ctx) {
+        /* fail loudly (contract #7): silent wraparound here would corrupt
+         * the KV cache of every other position */
+        fprintf(stderr, "oracle: position %d outside context window %d\n",
+                pos, m->max_ctx);
+        exit(70);
+    }
+    pf_maybe_init();
+    pf_steps++;
 
-    for (int i = 0; i < H; i++)
-        m->x[i] = b2f(m->embed[(size_t)token * H + i]);
+    PF_START(embed);
+    {
+        const uint16_t *restrict E = m->embed + (size_t)token * H;
+        float *restrict X = m->x;
+        for (int i = 0; i < H; i++) X[i] = b2f(E[i]);
+    }
+
+    PF_STOP(embed);
 
     for (int L = 0; L < m->n_layers; L++) {
         const oracle_layer_t *ly = &m->layers[L];
@@ -119,26 +155,35 @@ static void forward_token(oracle_t *m, int32_t token, int pos) {
         lin_bf16(vr, ly->v, m->xn, H, H);
 
         const float inv = 1.0f / sqrtf((float)H);
+        PF_START(attn_scores);
         for (int j = 0; j <= pos && j < m->max_ctx; j++) {
             const float *kj = m->k_cache + ((size_t)L * m->max_ctx + j) * H;
             scores[j] = nn_dot4(m->q, kj, H) * inv;
         }
         softmax_prefix(scores, pos + 1);
-        memset(att, 0, H * sizeof(float));
+        PF_STOP(attn_scores);
+
+        PF_START(attn_mix);
+        float *restrict A = att;
+        memset(A, 0, H * sizeof(float));
         for (int j = 0; j <= pos && j < m->max_ctx; j++) {
             const float wgt = scores[j];
-            const float *vj = m->v_cache + ((size_t)L * m->max_ctx + j) * H;
-            for (int i = 0; i < H; i++) att[i] += wgt * vj[i];
+            const float *restrict vj = m->v_cache + ((size_t)L * m->max_ctx + j) * H;
+            for (int i = 0; i < H; i++) A[i] += wgt * vj[i];
         }
         lin_bf16(attn_out, ly->o, att, H, H);
         for (int i = 0; i < H; i++) m->x[i] += attn_out[i];
+        PF_STOP(attn_mix);
 
         rms(m->xn, m->x, H, m->eps);
+        PF_START(moe);
         moe_block(m, ly, (size_t)L, m->xn, moe_out);
+        PF_STOP(moe);
         for (int i = 0; i < H; i++) m->x[i] += moe_out[i];
     }
 
     /* final norm WITH learned weights, then lm_head */
+    PF_START(final);
     {
         double ss = 0.0;
         for (int i = 0; i < H; i++) ss += (double)m->x[i] * (double)m->x[i];
@@ -147,6 +192,7 @@ static void forward_token(oracle_t *m, int32_t token, int pos) {
             m->xn[i] = m->x[i] * inv * b2f(m->final_norm[i]);
         nn_matmul_bf16(m->logits, m->xn, m->lm_head, H, m->vocab);
     }
+    PF_STOP(final);
 }
 
 void oracle_step(oracle_t *m, int32_t token, int pos) {
@@ -324,7 +370,11 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
 
     if (streamed) {
         m->ring = calloc(1, sizeof(nn_ring_t));
-        nn_io_t *io = nn_io_buffered_open(safetensors_path, err, errsz);
+        /* mmap mover: zero syscalls per expert fetch once mapped; bytes are
+         * identical, so outputs stay bit-exact (proven by test_m5 ladder).
+         * Falls back to buffered where mmap is unavailable. */
+        nn_io_t *io = nn_io_mmap_open(safetensors_path, err, errsz);
+        if (!io) io = nn_io_buffered_open(safetensors_path, err, errsz);
         if (!io) return -1;
         const size_t span = m->w1_span > m->w2_span ? m->w1_span : m->w2_span;
         if (nn_ring_init(m->ring, io, 2, span, err, errsz) != 0) return -1;
@@ -346,6 +396,17 @@ int oracle_load_streamed(oracle_t *m, const char *sp, const char *cp, int mc,
 
 void oracle_free(oracle_t *m) {
     if (!m) return;
+    if (pf_on == 1 && pf_steps > 0) {
+        const double tot = pf_embed + pf_attn_scores + pf_attn_mix +
+                           pf_moe + pf_final;
+        fprintf(stderr,
+                "[NN_PROFILE] steps=%ld total=%.3fs | embed %.1f%% "
+                "attn_scores %.1f%% attn_mix %.1f%% moe %.1f%% final %.1f%%\n",
+                pf_steps, tot,
+                100.0 * pf_embed / tot, 100.0 * pf_attn_scores / tot,
+                100.0 * pf_attn_mix / tot, 100.0 * pf_moe / tot,
+                100.0 * pf_final / tot);
+    }
     for (int L = 0; L < m->n_layers; L++) {
         free(m->layers[L].w1);
         free(m->layers[L].w2);

@@ -18,7 +18,7 @@ void nn_rmsnorm(float *out, const float *x, const float *w, int n, float eps) {
 /* Four accumulators partitioned by i % 4 pin the summation order so any
  * vector rewrite can reproduce it lane-for-lane. The parentheses in the
  * reduction are part of the contract. */
-float nn_dot4(const float *x, const float *w, int n) {
+float nn_dot4_scalar(const float *x, const float *w, int n) {
     double a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
     int i = 0;
     for (; i + 3 < n; i += 4) {
@@ -29,6 +29,18 @@ float nn_dot4(const float *x, const float *w, int n) {
     }
     for (; i < n; i++) a0 += (double)x[i] * (double)w[i];
     return (float)((a0 + a1) + (a2 + a3));
+}
+
+#if defined(__aarch64__) || defined(_M_ARM64)
+float nn_dot4_neon(const float *x, const float *w, int n);
+#endif
+
+float nn_dot4(const float *x, const float *w, int n) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    return nn_dot4_neon(x, w, n);
+#else
+    return nn_dot4_scalar(x, w, n);
+#endif
 }
 
 void nn_matmul_bf16_scalar(float *y, const float *x, const uint16_t *W,

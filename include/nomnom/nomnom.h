@@ -14,6 +14,7 @@
 /* ---- kernels -------------------------------------------------------- */
 void  nn_rmsnorm(float *out, const float *x, const float *w, int n, float eps);
 float nn_dot4(const float *x, const float *w, int n);
+float nn_dot4_scalar(const float *x, const float *w, int n);
 
 /* y[out] = W[out x in] . x, weights stored as bfloat16 bit patterns */
 void nn_matmul_bf16(float *y, const float *x, const uint16_t *W, int in, int out);
