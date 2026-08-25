@@ -198,12 +198,58 @@ static int cmd_generate(const char *dir, const char *prompt_s, int n_gen) {
     return 0;
 }
 
+/* modelbench: sustained decode throughput for the oracle runtime.
+ * Streams experts (the honest mode), runs `tokens` greedy steps, prints
+ * tok/s. Used with sample(1) for profile-guided optimization. */
+static int cmd_modelbench(const char *dir, int tokens) {
+    char path[4096], cpath[4096], err[512];
+    oracle_t m;
+    snprintf(path, sizeof path, "%s/oracle.safetensors", dir);
+    snprintf(cpath, sizeof cpath, "%s/oracle_cfg.json", dir);
+    err[0] = 0;
+    const int mctx = tokens <= 200 ? 256 : 2048;
+    if (oracle_load_streamed(&m, path, cpath, mctx, err, sizeof err) != 0) {
+        fprintf(stderr, "modelbench: load failed: %s\n", err);
+        return 1;
+    }
+    const int passes = getenv("NN_MB_PASSES") ? atoi(getenv("NN_MB_PASSES")) : 1;
+    if (passes > 1)
+        fprintf(stderr, "modelbench: %d passes\n", passes);
+    double total_dt = 0.0;
+    long total_steps = 0;
+    unsigned long long chk = 0;
+    for (int pass = 0; pass < passes; pass++) {
+        oracle_reset(&m);
+        int pos = 0;
+        const char *warm = "warm";
+        for (int i = 0; i < 4; i++)
+            oracle_step(&m, (int32_t)(unsigned char)warm[i], pos++);
+        const double t0 = now_s();
+        for (int gi = 0; gi < tokens; gi++) {
+            const int32_t nxt = nn_argmax(m.logits, m.vocab);
+            chk = chk * 1099511628211ull + (unsigned long long)(uint32_t)nxt;
+            oracle_step(&m, nxt, pos++);
+        }
+        total_dt += now_s() - t0;
+        total_steps += tokens;
+    }
+    const double dt = total_dt;
+    printf("modelbench %s: %ld steps in %.3fs -> %.1f tok/s | fnv=%llx\n",
+           dir, total_steps, dt, total_steps / dt,
+           (unsigned long long)chk);
+    printf("(fnv over argmax ids must be identical across builds - contract #8)\n");
+    oracle_free(&m);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc >= 2 && strcmp(argv[1], "selftest") == 0) return cmd_selftest();
     if (argc >= 2 && strcmp(argv[1], "bench") == 0)    return cmd_bench();
     if (argc >= 3 && strcmp(argv[1], "index") == 0)    return cmd_index(argv[2]);
     if (argc >= 4 && strcmp(argv[1], "generate") == 0)
         return cmd_generate(argv[2], argv[3], atoi(argv[4]));
+    if (argc >= 3 && strcmp(argv[1], "modelbench") == 0)
+        return cmd_modelbench(argv[2], atoi(argv[3]));
     if (argc >= 3 && strcmp(argv[1], "iobench") == 0)  return cmd_iobench(argv[2]);
     printf("nomnom %s - om nom nom, disk-first LLM inference (PinkLabs HQ)\n", NOMNOM_VERSION);
     printf("usage: nomnom selftest | bench | index <st> | iobench <f> | generate <dir> <prompt> <n>\nbackend: %s\n",
