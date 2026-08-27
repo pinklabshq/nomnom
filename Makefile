@@ -55,7 +55,10 @@ $(BUILD)/test_m8: tests/test_m8.c $(CORE) $(IOSRC) | $(BUILD)
 
 # Fixtures are generated, deterministic, and stdlib-only for CI. The real
 # tiktoken set is added when the package is available (acceptance evidence).
-fixtures: $(FIX)/m1 $(FIX)/cfg $(FIX)/tok $(FIX)/m2 $(FIX)/m3 $(FIX)/m4 $(FIX)/m5 $(FIX)/m7/draft/oracle_cfg.json $(FIX)/m8
+fixtures: $(FIX)/m1 $(FIX)/cfg $(FIX)/tok $(FIX)/m2 $(FIX)/m3 $(FIX)/m4 $(FIX)/m5 $(FIX)/m7/draft/oracle_cfg.json $(FIX)/m8 $(FIX)/real
+
+$(FIX)/real: tools/gen_real_fixture.py
+	python3 tools/gen_real_fixture.py $(FIX)/real
 
 $(FIX)/m1: tools/gen_st_fixture.py
 	python3 $< $@
@@ -101,9 +104,10 @@ test: all fixtures
 	./$(BUILD)/test_m6
 	./$(BUILD)/test_m7 $(FIX)/m5 $(FIX)/m7/draft
 	./$(BUILD)/test_m8 $(FIX)/m8
+	python3 tools/test_real_to_oracle.py $(FIX)/real
 
 check-python:
-	python3 -m py_compile tools/gen_st_fixture.py tools/gen_cfg_fixture.py tools/gen_tok_fixtures.py tools/gen_m2_fixture.py tools/pack_trunk.py tools/gen_m3_fixture.py tools/trace_replay.py tools/gen_m4_fixture.py tools/pack_model.py tools/gen_oracle.py
+	python3 -m py_compile tools/gen_st_fixture.py tools/gen_cfg_fixture.py tools/gen_tok_fixtures.py tools/gen_m2_fixture.py tools/pack_trunk.py tools/gen_m3_fixture.py tools/trace_replay.py tools/gen_m4_fixture.py tools/pack_model.py tools/gen_oracle.py tools/real_to_oracle.py tools/gen_real_fixture.py tools/test_real_to_oracle.py
 
 bench: $(BUILD)/nomnom
 	./$(BUILD)/nomnom bench
