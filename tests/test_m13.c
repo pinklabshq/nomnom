@@ -96,11 +96,11 @@ int main(int argc, char **argv) {
                 gate("m13 MoE reload", 0, err);
             } else {
                 oracle_prefill_dense(&mb2, mids, 6);
-                const float *brow = mb2.logits_batch
-                                  + 5 * (size_t)mb2.vocab;
+                const float *moe_row = mb2.logits_batch
+                                      + 5 * (size_t)mb2.vocab;
                 double me = 0.0;
                 for (int v = 0; v < mb2.vocab; v++) {
-                    double d = fabs((double)brow[v] - (double)moe_inc[v]);
+                    double d = fabs((double)moe_row[v] - (double)moe_inc[v]);
                     if (d > me) me = d;
                 }
                 snprintf(extra, sizeof extra,
