@@ -145,9 +145,9 @@ typedef struct {
     oracle_t *m;
     const float *Q;
     float *ATT;
-    int L, nh, hd, kvh, H, nth;
+    int L, nh, hd, kvh, H, nth, start;
     float inv;
-    size_t T;
+    size_t T, S;   /* S = start + T: scores row stride (chunked prefill) */
 } pfa_t;
 
 static void prefill_attn_row_job(size_t p, void *arg) {
@@ -160,17 +160,18 @@ static void prefill_attn_row_job(size_t p, void *arg) {
         const size_t i = kk % a->T;
         const size_t hoff = (size_t)h * a->hd;
         const int g = (h * a->kvh) / a->nh;
-        float *si = m->scores + ((size_t)h * a->T + i) * a->T;
+        float *si = m->scores + ((size_t)h * a->T + i) * a->S;
         const float *qi = a->Q + i * (size_t)a->H + hoff;
-        for (size_t j = 0; j <= i; j++) {
+        const size_t upto = a->S - a->T + i;      /* start + i */
+        for (size_t j = 0; j <= upto; j++) {
             const float *kj = m->k_cache
                               + ((size_t)a->L * m->max_ctx + j) * a->H
                               + hoff;
             si[j] = nn_dot4(qi, kj, a->hd) * a->inv;
         }
-        softmax_prefix(si, (int)i + 1);
+        softmax_prefix(si, (int)upto + 1);
         float *Ai = a->ATT + i * (size_t)a->H + hoff;
-        for (size_t j = 0; j <= i; j++) {
+        for (size_t j = 0; j <= upto; j++) {
             const float wgt = si[j];
             const float *vj = m->v_cache
                               + ((size_t)a->L * m->max_ctx + j) * a->H
@@ -361,7 +362,10 @@ static void forward_token(oracle_t *m, int32_t token, int pos) {
         const float inv = (float)(1.0 / sqrt(ss / (double)H + (double)m->eps));
         for (int i = 0; i < H; i++)
             m->xn[i] = m->x[i] * inv * b2f(m->final_norm[i]);
-        if (m->lm_head_f && g_use_cached)
+        if (m->lm_head_q8)
+            nn_gemv_q8_pooled(m->logits, m->xn, m->lm_head_q8,
+                              m->lm_head_ws, H, m->vocab, m->tp);
+        else if (m->lm_head_f && g_use_cached)
             nn_matmul_bf16_mac_cached(m->logits, m->xn, m->lm_head_f,
                                       H, m->vocab);
         else
@@ -428,7 +432,8 @@ static int fetch_expert_fp(oracle_t *m, const oracle_layer_t *ly,
     return 1;
 }
 
-void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T) {
+void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T,
+                        int start_pos) {
     if (T == 0) return;
     /* ffn 2 or 3 required; streamed experts are FETCHED ONCE per batch via
      * the ring (the per-token fetch+widen disappears). Anything else falls
@@ -446,7 +451,7 @@ void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T) {
     const size_t GRPMAX = T * (size_t)m->top_k;
     float *XB = malloc(TH * sizeof(float) * 5 + TFF * 2 * sizeof(float) +
                        T * KVROWS * 2 * sizeof(float) +
-                       (size_t)nh * T * T * sizeof(float) +
+                       (size_t)nh * T * (T + (size_t)start_pos) * sizeof(float) +
                        T * NL * sizeof(float) +
                        GRPMAX * (sizeof(float) + sizeof(int32_t)) +
                        GRPMAX * (H + 2 * FF + 2) * sizeof(float) +
@@ -497,13 +502,14 @@ void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T) {
             }
         }
         for (size_t t = 0; t < T; t++) {
-            float *kr = m->k_cache + ((size_t)L * m->max_ctx + t) * H;
-            float *vr = m->v_cache + ((size_t)L * m->max_ctx + t) * H;
+            const int p = start_pos + (int)t;
+            float *kr = m->k_cache + ((size_t)L * m->max_ctx + p) * H;
+            float *vr = m->v_cache + ((size_t)L * m->max_ctx + p) * H;
             memcpy(kr, K + t * KVROWS, KVROWS * sizeof(float));
             memcpy(vr, VB + t * KVROWS, KVROWS * sizeof(float));
             if (m->rope_on) {
-                rope_apply(Q + t * H, (int)t, hd, nh, m->rope_theta);
-                rope_apply(kr, (int)t, hd, kvh, m->rope_theta);
+                rope_apply(Q + t * H, p, hd, nh, m->rope_theta);
+                rope_apply(kr, p, hd, kvh, m->rope_theta);
             }
         }
         /* per-head causal attention over the batch: row parcels via the
@@ -511,33 +517,37 @@ void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T) {
         memset(ATT, 0, TH * sizeof(float));
         {
             const float inv = 1.0f / sqrtf((float)hd);
-            pfa_t pa = { m, Q, ATT, L, nh, hd, kvh, H, m->tp_n, inv, T };
+            pfa_t pa = { m, Q, ATT, L, nh, hd, kvh, H, m->tp_n,
+                         start_pos, inv, T, T + (size_t)start_pos };
             if (m->tp && (size_t)nh * T >= 4u * m->tp_n) {
                 nn_tp_run(m->tp, (size_t)m->tp_n, prefill_attn_row_job, &pa);
             } else {
+                const size_t SG = T + (size_t)start_pos;
                 for (int h = 0; h < nh; h++) {
                     const size_t hoff = (size_t)h * hd;
-                    float *sh = scores + (size_t)h * T * T;
+                    float *sh = scores + (size_t)h * SG * T;
                     for (size_t i = 0; i < T; i++) {
                         const float *qi = Q + i * H + hoff;
-                        float *si = sh + i * T;
-                        for (size_t j = 0; j <= i; j++) {
+                        float *si = sh + i * SG;
+                        const size_t upto = start_pos + i;
+                        for (size_t j = 0; j <= upto; j++) {
                             const float *kj = m->k_cache
                                               + ((size_t)L * m->max_ctx + j) * H
                                               + hoff;
                             si[j] = nn_dot4(qi, kj, hd) * inv;
                         }
-                        softmax_prefix(si, (int)i + 1);
+                        softmax_prefix(si, (int)upto + 1);
                     }
                 }
                 for (int h = 0; h < nh; h++) {
                     const size_t hoff = (size_t)h * hd;
-                    const float *sh = scores + (size_t)h * T * T;
+                    const float *sh = scores + (size_t)h * SG * T;
                     for (size_t i = 0; i < T; i++) {
                         float *Ai = ATT + i * H + hoff;
                         const int g = (int)((h * kvh) / nh);
-                        for (size_t j = 0; j <= i; j++) {
-                            const float wgt = sh[i * T + j];
+                        const size_t upto = start_pos + i;
+                        for (size_t j = 0; j <= upto; j++) {
+                            const float wgt = sh[i * SG + j];
                             const float *vj = m->v_cache
                                               + ((size_t)L * m->max_ctx + j) * H
                                               + (size_t)g * hd;
@@ -1034,6 +1044,18 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
     m->lm_head_f = widen_w(m->lm_head,
                            (size_t)m->vocab * (size_t)m->hidden);
     if (!m->lm_head_f) { snprintf(err, errsz, "oracle: oom lm_head widen"); return -1; }
+    /* NN_Q8 opt-in: Q8_0 lm_head (bandwidth lever; tolerance-correct) */
+    if (getenv("NN_Q8")) {
+        m->lm_head_q8 = malloc((size_t)m->vocab * m->hidden * 33 / 32);
+        m->lm_head_ws = malloc((size_t)m->vocab * ((size_t)m->hidden / 32)
+                               * sizeof(float));
+        if (!m->lm_head_q8 || !m->lm_head_ws ||
+            nn_quant_q8_0(m->lm_head, m->hidden, m->vocab,
+                          m->lm_head_q8, m->lm_head_ws) != 0) {
+            free(m->lm_head_q8); free(m->lm_head_ws);
+            m->lm_head_q8 = NULL; m->lm_head_ws = NULL;
+        }
+    }
 
     if (streamed) {
         m->ring = calloc(1, sizeof(nn_ring_t));
@@ -1155,6 +1177,8 @@ void oracle_free(oracle_t *m) {
     free(m->layers);
     free(m->blob);
     free(m->lm_head_f);
+    free(m->lm_head_q8);
+    free(m->lm_head_ws);
     free(m->logits_batch);
     free(m->k_cache); free(m->v_cache);
     free(m->x); free(m->xn); free(m->q); free(m->att);

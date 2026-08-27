@@ -333,7 +333,7 @@ static int cmd_prefill(const char *dir, int n) {
         }
     }
     if (n < 1) n = 1;
-    if (n > 512) n = 512;
+    if (n > 4096) n = 4096;   /* chunked: 512 per GEMM pass */
     int32_t *ids = malloc((size_t)n * sizeof(int32_t));
     if (!ids) { oracle_free(&m); return 1; }
     for (int i = 0; i < n; i++)
@@ -345,10 +345,16 @@ static int cmd_prefill(const char *dir, int n) {
     if (!batched)
         fprintf(stderr, "prefill: streamed/MoE ring - per-token fallback (no batch)\n");
     const double t0 = now_s();
-    if (batched)
-        oracle_prefill_dense(&m, ids, (size_t)n);
-    else
+    if (batched) {
+        int start = 0;
+        while (start < n) {
+            const int chunk = n - start < 512 ? n - start : 512;
+            oracle_prefill_dense(&m, ids + start, (size_t)chunk, start);
+            start += chunk;
+        }
+    } else {
         for (int i = 0; i < n; i++) oracle_step(&m, ids[i], i);
+    }
     const double dt = now_s() - t0;
     printf("prefill %s: %d tokens in %.3fs -> %.1f tok/s (%s)\n", dir, n, dt,
            (double)n / dt, batched ? "GEMM batch" : "per-token fallback");

@@ -53,6 +53,8 @@ typedef struct {
     uint16_t *lm_head;        /* [vocab][hidden] */
     float    *lm_head_f;      /* [vocab][hidden] T1 widen (resident only) */
     int       use_cached;     /* 1 when auto-tune picked Accelerate + Wf usable */
+    int8_t   *lm_head_q8;     /* NN_Q8 opt-in: Q8_0 lm_head (int8 + f32 scale) */
+    float    *lm_head_ws;
     float    *logits_batch;   /* [T][vocab] prefill output (lazy, <= 512 T) */
     size_t    logits_batch_cap;
 
@@ -106,7 +108,8 @@ void oracle_teacher_logits(oracle_t *m, const int32_t *tokens, size_t T);
  * measured as prefill tok/s. Requires a dense-clamp model (n_experts=1 &&
  * top_k=1, no router) - MoE models fall back to per-token steps (the
  * fallback stays selectable). */
-void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T);
+void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T,
+                        int start_pos);
 int32_t nn_argmax(const float *logits, int vocab);
 
 #endif /* NN_MODEL_H */

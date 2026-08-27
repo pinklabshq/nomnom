@@ -3,9 +3,12 @@
 
 #if defined(__APPLE__)
 #include <stdlib.h>
+#include <math.h>
+#include <arm_neon.h>
 #define ACCELERATE_NEW_LAPACK 1       /* ILP64 CBLAS interface */
 #define ACCELERATE_LAPACK_ILP64 1
 #include "Accelerate/Accelerate.h"
+#include "threadpool.h"
 
 /* cached widened weight buffer, grown on demand */
 static float  *g_wf = NULL;
@@ -46,6 +49,15 @@ int nn_matmul_bf16_mac_cached(float *y, const float *x, const float *Wf,
     return 0;
 }
 
+int nn_matmul_bf16_mac_cached_rows(float *y, const float *x,
+                                   const float *Wf, int in,
+                                   int out_start, int out_n) {
+    cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans,
+                out_n, 1, in, 1.0f, Wf + (size_t)out_start * in, in,
+                x, 1, 0.0f, y + out_start, 1);
+    return 0;
+}
+
 /* Y[T x out] = X[T x in] . Wf^T (Wf row-major [out x in], reused as-is):
  * RowMajor sgemm with B transposed. */
 int nn_matmul_bf16_mac_cached_T(float *Y, const float *X, const float *Wf,
@@ -54,6 +66,154 @@ int nn_matmul_bf16_mac_cached_T(float *Y, const float *X, const float *Wf,
                 T, out, in, 1.0f, X, in, Wf, in, 0.0f, Y, out);
     return 0;
 }
+
+/* ---- NN_Q8: Q8_0 quant + pooled sdot gemv (opt-in decoder bandwidth
+ * lever; contiguous row slices; handshake amortized at out>=~8k rows).
+ * Tolerance-correct like the Accelerate backend; NOT bit-identity. ----- */
+
+struct q8_slice_arg {
+    const float *x; const int8_t *wq; const float *ws;
+    int in, out, nth; int8_t *xq_buf; float *xs_buf; float *y;
+};
+
+static void q8_row_slice(size_t p, void *arg) {
+    struct q8_slice_arg *a = arg;
+    const int nb = a->in / 32;
+    const size_t sz = ((size_t)a->out + (size_t)a->nth - 1) / (size_t)a->nth;
+    const size_t r0 = p * sz,
+                   r1 = r0 + sz < (size_t)a->out ? r0 + sz : (size_t)a->out;
+    for (size_t r = r0; r < r1; r++) {
+        const int8_t *wr = a->wq + r * (size_t)nb * 32;
+        const float  *sc = a->ws + r * (size_t)nb;
+        float acc = 0.0f;
+        for (int b = 0; b < nb; b++) {
+            int32x4_t s = vdupq_n_s32(0);
+            s = vdotq_s32(s, vld1q_s8(wr + b * 32),
+                          vld1q_s8(a->xq_buf + b * 32));
+            s = vdotq_s32(s, vld1q_s8(wr + b * 32 + 16),
+                          vld1q_s8(a->xq_buf + b * 32 + 16));
+            acc += sc[b] * a->xs_buf[b] * (float)(s[0] + s[1] + s[2] + s[3]);
+        }
+        a->y[r] = acc;
+    }
+}
+
+int nn_quant_q8_0(const uint16_t *Wbf16, int in, int out, int8_t *wq,
+                  float *ws) {
+    if (in % 32) return -1;   /* block grid requires K%%32==0 (all dims) */
+    const int nb = in / 32;
+    for (int r = 0; r < out; r++)
+        for (int b = 0; b < nb; b++) {
+            float amax = 0.0f;
+            const uint16_t *row = Wbf16 + (size_t)r * in;
+            for (int i = 0; i < 32; i++) {
+                float f = fabsf(b2f(row[b * 32 + i]));
+                if (f > amax) amax = f;
+            }
+            float d = amax / 127.0f;
+            if (d == 0) d = 1e-9f;
+            ws[r * (size_t)nb + b] = d;
+            for (int i = 0; i < 32; i++)
+                wq[(size_t)r * nb * 32 + b * 32 + i] =
+                    (int8_t)lrintf(b2f(row[b * 32 + i]) / d);
+        }
+    return 0;
+}
+
+int nn_gemv_q8_pooled(float *y, const float *x, const int8_t *wq,
+                      const float *ws, int in, int out, void *tp) {
+    const int nb = in / 32;
+    int8_t xq[2048];
+    float  xs[64];
+    if (in > 2048 || in % 32) return -1;
+    for (int b = 0; b < nb; b++) {
+        float amax = 0.0f;
+        for (int i = 0; i < 32; i++) {
+            float f = fabsf(x[b * 32 + i]);
+            if (f > amax) amax = f;
+        }
+        float d = amax / 127.0f;
+        if (d == 0) d = 1e-9f;
+        xs[b] = d;
+        for (int i = 0; i < 32; i++)
+            xq[b * 32 + i] = (int8_t)lrintf(x[b * 32 + i] / d);
+    }
+    struct q8_slice_arg arg = { x, wq, ws, in, out, 1, xq, xs, y };
+    if (tp) {
+        arg.nth = nn_tp_threads((nn_tp_t *)tp);
+        if (arg.nth > 1 && (size_t)out >= 2u * arg.nth) {
+            nn_tp_run((nn_tp_t *)tp, (size_t)arg.nth, q8_row_slice, &arg);
+            return 0;
+        }
+    }
+    q8_row_slice(0, &arg);
+    return 0;
+}
+
+struct q8g_arg {
+    const float *X; const int8_t *wq; const float *ws;
+    int in, out, T, nth; int8_t *xq; float *xs; float *Y;
+};
+
+static void q8_gemm_slice(size_t p, void *arg) {
+    struct q8g_arg *a = arg;
+    const int nb = a->in / 32;
+    const size_t sz = ((size_t)a->out + (size_t)a->nth - 1) / (size_t)a->nth;
+    const size_t r0 = p * sz,
+                   r1 = r0 + sz < (size_t)a->out ? r0 + sz : (size_t)a->out;
+    for (size_t r = r0; r < r1; r++) {
+        const int8_t *wr = a->wq + r * (size_t)nb * 32;
+        const float  *sc = a->ws + r * (size_t)nb;
+        float *yr = a->Y + r * (size_t)a->T;
+        for (int t = 0; t < a->T; t++) {
+            const int8_t *xr = a->xq + (size_t)t * 2048;
+            const float  *xsr = a->xs + (size_t)t * 64;
+            float acc = 0.0f;
+            for (int b = 0; b < nb; b++) {
+                int32x4_t s = vdupq_n_s32(0);
+                s = vdotq_s32(s, vld1q_s8(wr + b * 32),
+                              vld1q_s8(xr + b * 32));
+                s = vdotq_s32(s, vld1q_s8(wr + b * 32 + 16),
+                              vld1q_s8(xr + b * 32 + 16));
+                acc += sc[b] * xsr[b] * (float)(s[0]+s[1]+s[2]+s[3]);
+            }
+            yr[t] = acc;
+        }
+    }
+}
+
+int nn_gemm_q8_pooled(float *Y, const float *X, const int8_t *wq,
+                      const float *ws, int in, int out, int T, void *tp) {
+    const int nb = in / 32;
+    if (in > 2048 || in % 32 || T > 512) return -1;
+    int8_t xq[512][2048] __attribute__((aligned(16)));
+    float  xs[512][64];
+    for (int t = 0; t < T; t++)
+        for (int b = 0; b < nb; b++) {
+            float amax = 0.0f;
+            const float *xt = X + (size_t)t * in;
+            for (int i = 0; i < 32; i++) {
+                float f = fabsf(xt[b * 32 + i]);
+                if (f > amax) amax = f;
+            }
+            float d = amax / 127.0f;
+            if (d == 0) d = 1e-9f;
+            xs[t][b] = d;
+            for (int i = 0; i < 32; i++)
+                xq[t][b * 32 + i] = (int8_t)lrintf(xt[b * 32 + i] / d);
+        }
+    struct q8g_arg arg = { X, wq, ws, in, out, T, 1, &xq[0][0], &xs[0][0], Y };
+    if (tp) {
+        arg.nth = nn_tp_threads((nn_tp_t *)tp);
+        if (arg.nth > 1 && (size_t)out >= 2u * arg.nth) {
+            nn_tp_run((nn_tp_t *)tp, (size_t)arg.nth, q8_gemm_slice, &arg);
+            return 0;
+        }
+    }
+    q8_gemm_slice(0, &arg);
+    return 0;
+}
+
 #else
 /* portable stub: must never be called on non-Apple builds */
 int nn_matmul_bf16_mac(float *y, const float *x, const uint16_t *W,
