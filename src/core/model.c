@@ -376,12 +376,64 @@ static void forward_token(oracle_t *m, int32_t token, int pos) {
  * tolerance-class vs stepwise (GEMM accumulation order differs); streamed
  * expert bytes are untouched because a dense model has no ring experts
  * (w1/w2/w3 resident, T1 caches active when the tuner picked Accelerate). */
+/* fetch expert e2 of layer layer_i for the BATCH (gap D streamed support):
+ * resident -> ly->wXf slice pointers; streamed -> ONE ring fetch of the
+ * w1(+w3)+w2 span, widened into EF1/EF3/EF2 (per-batch, not per-token).
+ * Also returns the bf16 pointers for the non-cached fallback. */
+static int fetch_expert_fp(oracle_t *m, const oracle_layer_t *ly,
+                           size_t layer_i, int e2, int f3,
+                           const uint16_t *RB, float *EF1, float *EF3,
+                           float *EF2,
+                           const float **W1e, const float **W3e,
+                           const float **W2e,
+                           const uint16_t **W1b, const uint16_t **W3b,
+                           const uint16_t **W2b) {
+    (void)RB;   /* the ring get returns mapped bytes directly; no temp */
+    const size_t ffh = (size_t)m->ff * m->hidden;
+    if (!m->streamed) {
+        *W1e = ly->w1f + (size_t)e2 * ffh;
+        *W2e = ly->w2f + (size_t)e2 * ffh;
+        *W3e = f3 ? ly->w3f + (size_t)e2 * ffh : NULL;
+        *W1b = ly->w1 + (size_t)e2 * ffh;
+        *W2b = ly->w2 + (size_t)e2 * ffh;
+        *W3b = f3 ? ly->w3 + (size_t)e2 * ffh : NULL;
+        return 1;
+    }
+    const size_t iL = layer_i * (size_t)m->n_experts + (size_t)e2;
+    char jerr[192];
+    uint64_t lo = m->w1_off[iL], hi1 = lo + m->w1_span;
+    const uint64_t h2 = m->w2_off[iL] + m->w2_span;
+    if (m->w2_off[iL] < lo) lo = m->w2_off[iL];
+    if (h2 > hi1) hi1 = h2;
+    if (f3) {
+        const uint64_t lo3 = m->w3_off[iL];
+        const uint64_t hi3 = lo3 + m->w3_span;
+        if (lo3 < lo) lo = lo3;
+        if (hi3 > hi1) hi1 = hi3;
+    }
+    const void *p = nn_ring_get(m->ring, lo, (size_t)(hi1 - lo),
+                                jerr, sizeof jerr);
+    if (!p) { fprintf(stderr, "prefill stream: %s\n", jerr); return 0; }
+    const uint16_t *base = (const uint16_t *)p;
+    const uint16_t *b1 = base + (size_t)(m->w1_off[iL] - lo) / 2;
+    const uint16_t *b2 = base + (size_t)(m->w2_off[iL] - lo) / 2;
+    for (size_t i = 0; i < ffh; i++) EF1[i] = b2f(b1[i]);
+    for (size_t i = 0; i < ffh; i++) EF2[i] = b2f(b2[i]);
+    *W1e = EF1; *W2e = EF2; *W1b = b1; *W2b = b2;
+    if (f3) {
+        const uint16_t *b3 = base + (size_t)(m->w3_off[iL] - lo) / 2;
+        for (size_t i = 0; i < ffh; i++) EF3[i] = b2f(b3[i]);
+        *W3e = EF3; *W3b = b3;
+    } else { *W3e = NULL; *W3b = NULL; }
+    return 1;
+}
+
 void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T) {
     if (T == 0) return;
-    /* require RESIDENT experts + ffn 2 or 3; streamed ring models fall back
-     * to per-token steps (the fallback stays selectable) */
-    if (m->streamed || !m->layers[0].w1f ||
-        (m->ffn_matrices != 2 && m->ffn_matrices != 3)) {
+    /* ffn 2 or 3 required; streamed experts are FETCHED ONCE per batch via
+     * the ring (the per-token fetch+widen disappears). Anything else falls
+     * back to per-token steps (the fallback stays selectable). */
+    if (m->ffn_matrices != 2 && m->ffn_matrices != 3) {
         for (size_t t = 0; t < T; t++) oracle_step(m, tokens[t], (int)t);
         return;
     }
@@ -397,7 +449,8 @@ void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T) {
                        (size_t)nh * T * T * sizeof(float) +
                        T * NL * sizeof(float) +
                        GRPMAX * (sizeof(float) + sizeof(int32_t)) +
-                       GRPMAX * (H + 2 * FF + 2) * sizeof(float) + 64);
+                       GRPMAX * (H + 2 * FF + 2) * sizeof(float) +
+                       (size_t)FF * H * 3 * (sizeof(float) + sizeof(uint16_t)) + 64);
     if (!XB) { fprintf(stderr, "prefill: oom scratch\n"); exit(70); }
     float *X = XB, *XN = X + TH, *Q = XN + TH, *ATT = Q + TH;
     float *MOE = ATT + TH, *HB = MOE + TH, *HB3 = HB + TFF;
@@ -411,6 +464,14 @@ void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T) {
     float *GB3 = GB2 + GRPMAX * FF;         /* w3 out [GRPMAX][FF] */
     float *SWg = GB3 + GRPMAX * FF;         /* per-group weights */
     int32_t *TG = (int32_t *)(SWg + GRPMAX); /* source token per group row */
+    /* streamed-expert scratch: bf16 fetch buffer + 3 f32 widen targets.
+     * FF*H is even for all supported models (gram: even product of ints? not
+     * guaranteed - align EF1 explicitly). */
+    uint16_t *RB = (uint16_t *)(TG + GRPMAX);
+    float *EF1 = (float *)(((uintptr_t)(RB + (size_t)3 * FF * H) + 3u)
+                           & ~(uintptr_t)3u);
+    float *EF3 = EF1 + (size_t)FF * H;
+    float *EF2 = EF3 + (size_t)FF * H;
 
     /* embed all T tokens */
     for (size_t t = 0; t < T; t++) {
@@ -501,16 +562,18 @@ void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T) {
             rms_g(XN + t * H, X + t * H, ly->post_norm, H, m->eps);
         if (ly->router == NULL && m->n_experts == 1 && m->top_k == 1) {
             const int f3 = m->ffn_matrices == 3;
+            const float *W1e, *W3e, *W2e; const uint16_t *W1b, *W3b, *W2b;
+            if (!fetch_expert_fp(m, ly, (size_t)L, 0, f3, RB, EF1, EF3, EF2,
+                                 &W1e, &W3e, &W2e, &W1b, &W3b, &W2b)) continue;
             if (g_use_cached) {
-                nn_matmul_bf16_mac_cached_T(HB, XN, ly->w1f, H, FF, (int)T);
+                nn_matmul_bf16_mac_cached_T(HB, XN, W1e, H, FF, (int)T);
                 if (f3)
-                    nn_matmul_bf16_mac_cached_T(HB3, XN, ly->w3f, H, FF, (int)T);
+                    nn_matmul_bf16_mac_cached_T(HB3, XN, W3e, H, FF, (int)T);
             } else {
                 for (size_t t = 0; t < T; t++) {
-                    lin_bf16(HB + t * FF, ly->w1, ly->w1f, XN + t * H, H, FF);
+                    lin_bf16(HB + t * FF, W1b, W1e, XN + t * H, H, FF);
                     if (f3)
-                        lin_bf16(HB3 + t * FF, ly->w3, ly->w3f, XN + t * H,
-                                 H, FF);
+                        lin_bf16(HB3 + t * FF, W3b, W3e, XN + t * H, H, FF);
                 }
             }
             for (size_t t = 0; t < T; t++)
@@ -521,10 +584,10 @@ void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T) {
                     else
                         HB[t * FF + i] = m->act_fn(HB[t * FF + i]);
             if (g_use_cached)
-                nn_matmul_bf16_mac_cached_T(MOE, HB, ly->w2f, FF, H, (int)T);
+                nn_matmul_bf16_mac_cached_T(MOE, HB, W2e, FF, H, (int)T);
             else
-                for (size_t t = 0; t < T; t++) lin_bf16(MOE + t * H, ly->w2,
-                                                        ly->w2f, HB + t * FF,
+                for (size_t t = 0; t < T; t++) lin_bf16(MOE + t * H, W2b,
+                                                        W2e, HB + t * FF,
                                                         FF, H);
             for (size_t t = 0; t < T; t++)
                 for (int i = 0; i < H; i++) X[t * H + i] += MOE[t * H + i];
@@ -571,10 +634,13 @@ void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T) {
                         TG[g2] = (int)t;
                         g2++;
                     }
-                const float *W1e = ly->w1f + (size_t)e2 * FF * H;
-                const float *W3e = ly->w3f + (size_t)e2 * FF * H;
-                const float *W2e = ly->w2f + (size_t)e2 * H * FF;
                 const int f3 = m->ffn_matrices == 3;
+                const float *W1e, *W3e, *W2e;
+                const uint16_t *W1b, *W3b, *W2b;
+                if (!fetch_expert_fp(m, ly, (size_t)L, e2, f3, RB,
+                                     EF1, EF3, EF2,
+                                     &W1e, &W3e, &W2e,
+                                     &W1b, &W3b, &W2b)) continue;
                 if (g_use_cached) {
                     nn_matmul_bf16_mac_cached_T(GB2, GB1, W1e, H, FF,
                                                 (int)cnt);
@@ -583,13 +649,11 @@ void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T) {
                                                     (int)cnt);
                 } else {
                     for (size_t g3 = 0; g3 < cnt; g3++) {
-                        lin_bf16(GB2 + g3 * FF,
-                                 ly->w1 + (size_t)e2 * FF * H, W1e,
-                                 GB1 + g3 * H, H, FF);
+                        lin_bf16(GB2 + g3 * FF, W1b, W1e, GB1 + g3 * H,
+                                 H, FF);
                         if (f3)
-                            lin_bf16(GB3 + g3 * FF,
-                                     ly->w3 + (size_t)e2 * FF * H, W3e,
-                                     GB1 + g3 * H, H, FF);
+                            lin_bf16(GB3 + g3 * FF, W3b, W3e, GB1 + g3 * H,
+                                     H, FF);
                     }
                 }
                 for (size_t g3 = 0; g3 < cnt; g3++)
@@ -604,8 +668,7 @@ void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T) {
                                                 (int)cnt);
                 else
                     for (size_t g3 = 0; g3 < cnt; g3++)
-                        lin_bf16(GB1 + g3 * H,
-                                 ly->w2 + (size_t)e2 * H * FF, W2e,
+                        lin_bf16(GB1 + g3 * H, W2b, W2e,
                                  GB2 + g3 * FF, FF, H);
                 for (size_t g3 = 0; g3 < cnt; g3++) {
                     float *dst = MOE + (size_t)TG[g3] * H;
