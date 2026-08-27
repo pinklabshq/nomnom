@@ -283,6 +283,17 @@ static int cmd_generate(const char *dir, const char *prompt_s, int n_gen) {
     }
 
     /* ---- byte path: oracle vocab 256 (unchanged semantics) ---- */
+    if (m.vocab > 256) {
+        /* a model with no usable tokenizer cannot be printed as bytes:
+         * ids above 255 would be silently truncated (contract #7) */
+        fprintf(stderr,
+                "generate: vocab %d > 256 and no byte-level BPE tokenizer "
+                "available (tokenizer not dumped: byte_fallback/non-byte "
+                "vocab); refusing to guess\n",
+                m.vocab);
+        oracle_free(&m);
+        return 1;
+    }
     for (int i = 0; i < plen; i++)
         oracle_step(&m, (int32_t)(unsigned char)prompt_s[i], pos++);
     fwrite(prompt_s, 1, (size_t)plen, stdout);

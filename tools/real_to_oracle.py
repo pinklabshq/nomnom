@@ -143,6 +143,7 @@ def dump_byte_bpe_ranks(src_dir, out_dir, vocab_size, probs):
         return 'byte'
     lines = []
     max_id = -1
+    seen_bytes = set()
     for piece, tid in vocab.items():
         if not isinstance(tid, int):
             return 'byte'
@@ -152,6 +153,12 @@ def dump_byte_bpe_ranks(src_dir, out_dir, vocab_size, probs):
         if tid >= vocab_size:
             probs.add('tokenizer id %d >= model vocab %d', tid, vocab_size)
             return 'byte'
+        # Duplicate byte strings (Llama-3 byte_fallback "<0x..>"/byte pieces
+        # both mapping to the same bytes) are NOT a well-defined byte-level
+        # BPE: refuse rather than guess which token the encoder should emit.
+        if b in seen_bytes:
+            return 'byte'
+        seen_bytes.add(b)
         lines.append((tid, b))
         if tid > max_id:
             max_id = tid
