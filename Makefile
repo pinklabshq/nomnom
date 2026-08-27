@@ -15,7 +15,7 @@ CORE    := src/core/scalar.c src/core/backend.c src/core/neon.c src/core/gates.c
            src/core/ecache.c src/core/quant.c src/core/model.c src/core/backend_het.c src/core/mac_accel.c
 IOSRC   := src/core/io_mac.c src/core/io_linux.c src/core/io_mmap.c
 
-all: $(BUILD)/nomnom $(BUILD)/gates $(BUILD)/test_m1 $(BUILD)/test_tok $(BUILD)/test_m2 $(BUILD)/test_m3 $(BUILD)/test_m4 $(BUILD)/test_m5 $(BUILD)/test_m6 $(BUILD)/test_m7 $(BUILD)/test_m8
+all: $(BUILD)/nomnom $(BUILD)/gates $(BUILD)/test_m1 $(BUILD)/test_tok $(BUILD)/test_m2 $(BUILD)/test_m3 $(BUILD)/test_m4 $(BUILD)/test_m5 $(BUILD)/test_m6 $(BUILD)/test_m7 $(BUILD)/test_m8 $(BUILD)/test_m9
 
 $(BUILD):
 	@mkdir -p $(BUILD)
@@ -53,9 +53,14 @@ $(BUILD)/test_m6: tests/test_m6.c $(CORE) $(IOSRC) | $(BUILD)
 $(BUILD)/test_m8: tests/test_m8.c $(CORE) $(IOSRC) | $(BUILD)
 	$(CC) $(CFLAGS) -Iinclude -Isrc/core -o $@ $^ $(LDLIBS) $(ACCEL_LIBS) $(ACCEL_LIBS)
 
+$(BUILD)/test_m9: tests/test_m9.c $(CORE) $(IOSRC) | $(BUILD)
+	$(CC) $(CFLAGS) -Iinclude -Isrc/core -o $@ $^ $(LDLIBS) $(ACCEL_LIBS) $(ACCEL_LIBS)
+
 # Fixtures are generated, deterministic, and stdlib-only for CI. The real
 # tiktoken set is added when the package is available (acceptance evidence).
-fixtures: $(FIX)/m1 $(FIX)/cfg $(FIX)/tok $(FIX)/m2 $(FIX)/m3 $(FIX)/m4 $(FIX)/m5 $(FIX)/m7/draft/oracle_cfg.json $(FIX)/m8 $(FIX)/real
+fixtures: $(FIX)/m1 $(FIX)/cfg $(FIX)/tok $(FIX)/m2 $(FIX)/m3 $(FIX)/m4 $(FIX)/m5 $(FIX)/m7/draft/oracle_cfg.json $(FIX)/m8 $(FIX)/real $(FIX)/m9
+$(FIX)/m9: tools/gen_m9_fixture.py
+	python3 tools/gen_m9_fixture.py $(FIX)/m9
 
 $(FIX)/real: tools/gen_real_fixture.py
 	python3 tools/gen_real_fixture.py $(FIX)/real
@@ -104,10 +109,11 @@ test: all fixtures
 	./$(BUILD)/test_m6
 	./$(BUILD)/test_m7 $(FIX)/m5 $(FIX)/m7/draft
 	./$(BUILD)/test_m8 $(FIX)/m8
+	./$(BUILD)/test_m9 $(FIX)/m9
 	python3 tools/test_real_to_oracle.py $(FIX)/real
 
 check-python:
-	python3 -m py_compile tools/gen_st_fixture.py tools/gen_cfg_fixture.py tools/gen_tok_fixtures.py tools/gen_m2_fixture.py tools/pack_trunk.py tools/gen_m3_fixture.py tools/trace_replay.py tools/gen_m4_fixture.py tools/pack_model.py tools/gen_oracle.py tools/real_to_oracle.py tools/gen_real_fixture.py tools/test_real_to_oracle.py
+	python3 -m py_compile tools/gen_st_fixture.py tools/gen_cfg_fixture.py tools/gen_tok_fixtures.py tools/gen_m2_fixture.py tools/pack_trunk.py tools/gen_m3_fixture.py tools/trace_replay.py tools/gen_m4_fixture.py tools/pack_model.py tools/gen_oracle.py tools/real_to_oracle.py tools/gen_real_fixture.py tools/test_real_to_oracle.py tools/gen_m9_fixture.py
 
 bench: $(BUILD)/nomnom
 	./$(BUILD)/nomnom bench
