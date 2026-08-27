@@ -31,7 +31,11 @@ static void pw_worker(nn_pw_t *w, int id) {
             e = atomic_load_explicit(&w->epoch, memory_order_acquire);
             if (e != atomic_load_explicit(myseen, memory_order_relaxed)) break;
             for (int b = 0; b < 32; b++)
+#if defined(__aarch64__)
                 __asm__ __volatile__("yield" ::: "memory");
+#elif defined(__x86_64__) || defined(__i386__)
+                __asm__ __volatile__("pause" ::: "memory");
+#endif
         } while (1);
         atomic_store_explicit(myseen, e, memory_order_relaxed);
         for (;;) {
@@ -112,6 +116,10 @@ void nn_pw_wait(nn_pw_t *w) {
                 >= w->n_jobs)   /* plain read: set before the epoch store */
             return;
         for (int b = 0; b < 32; b++)
+#if defined(__aarch64__)
             __asm__ __volatile__("yield" ::: "memory");
+#elif defined(__x86_64__) || defined(__i386__)
+            __asm__ __volatile__("pause" ::: "memory");
+#endif
     }
 }
