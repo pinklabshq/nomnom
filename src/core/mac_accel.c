@@ -1,10 +1,11 @@
 /* macOS Accelerate-backed fast matmul. See mac_accel.h. */
+#include "mac_accel.h"
+
 #if defined(__APPLE__)
 #include <stdlib.h>
 #define ACCELERATE_NEW_LAPACK 1       /* ILP64 CBLAS interface */
 #define ACCELERATE_LAPACK_ILP64 1
 #include "Accelerate/Accelerate.h"
-#include "mac_accel.h"
 
 /* cached widened weight buffer, grown on demand */
 static float  *g_wf = NULL;
