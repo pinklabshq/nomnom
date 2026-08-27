@@ -84,7 +84,14 @@ def main(outdir, layers=None):
     meta_hdr = {}
     g = lcg(0x4E4F4D35)
     for name, n, _unused in tensors:
-        seed = abs(hash(name)) & 0xFFFFFFFF
+        # deterministic FNV-1a over the name: python's hash() is salted per
+        # process (PYTHONHASHSEED), so fixtures MUST NOT depend on it or the
+        # same command regenerates different weights every run (broke the
+        # modelbench fnv fingerprint across builds).
+        seed = 2166136261
+        for ch in name.encode('utf-8'):
+            seed ^= ch
+            seed = (seed * 16777619) & 0xFFFFFFFF
         raw = bf16_stream(n, seed ^ 0x5EED)
         meta_hdr[name] = {"dtype": "BF16", "shape": [n],
                           "data_offsets": [off, off + len(raw)]}
