@@ -19,12 +19,24 @@
 typedef struct {
     uint16_t *q, *k, *v, *o;   /* [hidden*hidden] row-major */
     uint16_t *router;          /* [n_experts*hidden] */
-    uint16_t *w1;              /* [n_experts*ff*hidden] */
+    uint16_t *w1;              /* [n_experts*ff*hidden] gate/SWiGLU-w1 */
+    uint16_t *w3;              /* [n_experts*ff*hidden] SWiGLU up (ffn=3) or NULL */
     uint16_t *w2;              /* [n_experts*hidden*ff] */
+    uint16_t *in_norm;         /* [hidden] learned RMS gamma or NULL */
+    uint16_t *post_norm;       /* [hidden] learned RMS gamma or NULL */
 } oracle_layer_t;
 
 typedef struct {
     int vocab, hidden, n_layers, n_experts, top_k, ff;
+    /* real-model generalization (M2): identity defaults keep the oracle
+     * exact (heads=1, head_dim=hidden, kv_heads=heads, rope off, relu,
+     * 2-matrix FFN); real checkpoints MUST set these (adapter always does) */
+    int n_heads, head_dim, kv_heads;
+    int ffn_matrices;          /* 2 = ReLU w1/w2, 3 = SWiGLU w1/w3/w2 */
+    int activation;            /* 0 relu, 1 silu, 2 gelu */
+    float (*act_fn)(float);    /* per-model activation (never global) */
+    int rope_on;               /* 1 when rope_theta > 0 */
+    float rope_theta;
     float eps;
 
     unsigned char *blob;      /* whole safetensors file in memory */
@@ -54,6 +66,7 @@ typedef struct {
     float   *rlog;            /* [n_experts] router logits */
     float   *selw;            /* [top_k] selected-expert weights */
     int32_t *sel;             /* [top_k] selected-expert ids */
+    float   *hb3;             /* [ff] SWiGLU up-activation scratch */
 
     /* Streaming mode: experts are NOT resident; their bytes come off disk
      * through a ring at step time. Outputs MUST be bit-identical to the
@@ -62,8 +75,10 @@ typedef struct {
     nn_ring_t     *ring;
     uint64_t      *w1_off;     /* [n_layers*n_experts] */
     uint64_t      *w2_off;
-    size_t         w1_span;    /* bytes per expert w1 / w2 */
+    uint64_t      *w3_off;     /* [n_layers*n_experts] (ffn=3) */
+    size_t         w1_span;    /* bytes per expert w1 / w3 / w2 */
     size_t         w2_span;
+    size_t         w3_span;
 } oracle_t;
 
 int oracle_load(oracle_t *m, const char *safetensors_path,
