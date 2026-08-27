@@ -10,6 +10,7 @@
 #include "nomnom/nomnom.h"
 #include "ring.h"
 #include "model.h"
+#include "mac_accel.h"
 #include <time.h>
 
 /* Phase profiler (opt-in via NN_PROFILE env): exact per-section wall time,
@@ -45,9 +46,13 @@ static float b2f(uint16_t h) {
     return v.f;
 }
 
+static int matmul_cpu(float *y, const float *x, const uint16_t *W,
+                          int in, int out) { nn_matmul_bf16(y, x, W, in, out); return 0; }
+static int (*g_model_matmul)(float *, const float *, const uint16_t *,
+                            int, int) = matmul_cpu;
 static void lin_bf16(float *out, const uint16_t *W, const float *x,
                      int in, int out_n) {
-    nn_matmul_bf16(out, x, W, in, out_n);
+    g_model_matmul(out, x, W, in, out_n);
 }
 
 static void rms(float *out, const float *x, int n, float eps) {
@@ -389,6 +394,50 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
         if (nn_ring_init(m->ring, io, 2, span, err, errsz) != 0) return -1;
     }
 
+    /* ---- automatic highest-throughput matmul selection ---- */
+    /* Benchmark Accelerate (AMX/threaded) vs the CPU kernel on THIS model's
+     * dims with warmup + best-of-3 (single-shot reads after model load are
+     * dominated by cold-cache / BLAS thread spin-up and mislead). Verified by
+     * tools/size-bench: Accelerate wins on Apple Silicon down to small sizes. */
+    {
+        const int ITERS = 200;             /* warmup+timed reps */
+        const int k1 = m->hidden, k2 = m->ff > 0 ? m->ff : m->hidden;
+        static float xin[16384], ya_cpu[16384], ya_mac[16384];
+        static uint16_t Wb[1 << 22];
+        static int seeded = 0;
+        double best_cpu = 1e30, best_mac = 1e30;
+        struct timespec ta, tb;
+
+        if (!seeded) {
+            for (int i = 0; i < k1; i++) xin[i] = (float)(i % 7) / 7.0f - 0.5f;
+            for (int i = 0; i < k1 * k2; i++) {
+                uint16_t h = (uint16_t)((i * 2654435761u) >> 16);
+                if ((h & 0x7F80) == 0x7F80) h ^= 0x4000;
+                Wb[i] = h;
+            }
+            seeded = 1;
+        }
+        /* warm both backends, then take best of 3 timed samples each */
+        for (int r = 0; r < 50; r++) { nn_matmul_bf16(ya_cpu, xin, Wb, k1, k2); }
+        for (int r = 0; r < 50; r++) { nn_matmul_bf16_mac(ya_mac, xin, Wb, k1, k2); }
+        for (int s = 0; s < 3; s++) {
+            clock_gettime(CLOCK_MONOTONIC, &ta);
+            for (int r = 0; r < ITERS; r++) nn_matmul_bf16(ya_cpu, xin, Wb, k1, k2);
+            clock_gettime(CLOCK_MONOTONIC, &tb);
+            { double d = (double)(tb.tv_sec - ta.tv_sec) + 1e-9*(tb.tv_nsec-ta.tv_nsec); if (d < best_cpu) best_cpu = d; }
+            clock_gettime(CLOCK_MONOTONIC, &ta);
+            int rc = 0;
+            for (int r = 0; r < ITERS; r++) rc |= nn_matmul_bf16_mac(ya_mac, xin, Wb, k1, k2);
+            clock_gettime(CLOCK_MONOTONIC, &tb);
+            { double d = (double)(tb.tv_sec-ta.tv_sec)+1e-9*(tb.tv_nsec-ta.tv_nsec); if (rc==0 && d < best_mac) best_mac = d; }
+        }
+        if (best_mac < best_cpu)
+            g_model_matmul = nn_matmul_bf16_mac;
+        fprintf(stderr,
+                "[auto-tune] matmul backend: %s (best cpu %.3fms mac %.3fms per %d, dims %dx%d)\n",
+                g_model_matmul == nn_matmul_bf16_mac ? "accelerate-cblas" : "cpu-kernel",
+                best_cpu * 1e3, best_mac * 1e3, ITERS, k1, k2);
+    }
     oracle_reset(m);
     return 0;
 }
