@@ -81,6 +81,21 @@ Khan's *"Building Kimi K3 in C"* engineering writeup.
     Throughput published honestly: ~0.85x on the resident micro-oracle
     (compute-bound null result); wins need stream-bound real trunks.
     Continuous batching across concurrent prompts remains future work.
+- [x] Real-model runtime (2026 run: REAL checkpoints end-to-end)
+  - tools/real_to_oracle.py: converts a REAL HuggingFace checkpoint into
+    the runtime layout (Mixtral MoE w1/w2/w3 + Llama dense clamp, F32/F16 ->
+    bf16 rne, tied lm_head offsets-alias, byte-level-BPE tokenizer dump
+    gated on a CLEAN byte vocab - never guesses; llama.cpp-verified).
+  - Runtime generalization: per-head attention (heads/head_dim/kv_heads),
+    RoPE (HF half-split, arch-aware rope_theta), learned RMS gammas, silu
+    SWiGLU ffn_matrices 2|3, GQA group-shared KV.
+  - Verified against llama.cpp on the same checkpoint: argmax preserved and
+    logits match to ~1e-6 (synthetic) / ~1e-3 (real). CLI: nomnom generate
+    (tokenized or byte), modelbench (NN_RESIDENT=1), prefill <dir> <n>.
+  - T1 pre-widened f32 caches (tuner-gated): SmolLM2-135M decode 66 -> ~103
+    tok/s (+55%). GEMM-batch prefill (dense + routed MoE): ~980 tok/s on
+    SmolLM2-135M (llama.cpp f16: 1094 prefill / ~92 decode). RSS: nomnom
+    434 vs llama.cpp 474 MB. vLLM: no macOS wheels - 2-way documented.
 
 ## The contract
 
@@ -89,6 +104,13 @@ outputs for identical inputs. `-ffp-contract=off`, fixed i%4 accumulator
 partitioning, explicit `(a0+a1)+(a2+a3)` reductions, and a cross-backend
 bit-identity gate enforce this in CI. A performance change may never become an
 accuracy change.
+
+## The throughput path (direction change, 2026)
+
+Bit-identity is DROPPED for the accelerated path: the auto-tuned Accelerate
+backend (and prefill GEMM batches) are **correctness-within-tolerance** and
+fail loudly on gross error; the CPU kernels remain the bit-exact authority and
+the fallback is always selectable.
 
 ## Quickstart
 
