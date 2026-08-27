@@ -362,7 +362,10 @@ static void forward_token(oracle_t *m, int32_t token, int pos) {
         const float inv = (float)(1.0 / sqrt(ss / (double)H + (double)m->eps));
         for (int i = 0; i < H; i++)
             m->xn[i] = m->x[i] * inv * b2f(m->final_norm[i]);
-        if (m->lm_head_q8)
+        if (m->lm_head_q8 && m->pw)
+            nn_gemv_q8_spin(m->logits, m->xn, m->lm_head_q8,
+                            m->lm_head_ws, H, m->vocab, m->pw);
+        else if (m->lm_head_q8)
             nn_gemv_q8_pooled(m->logits, m->xn, m->lm_head_q8,
                               m->lm_head_ws, H, m->vocab, m->tp);
         else if (m->lm_head_f && g_use_cached)
@@ -1044,7 +1047,8 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
     m->lm_head_f = widen_w(m->lm_head,
                            (size_t)m->vocab * (size_t)m->hidden);
     if (!m->lm_head_f) { snprintf(err, errsz, "oracle: oom lm_head widen"); return -1; }
-    /* NN_Q8 opt-in: Q8_0 lm_head (bandwidth lever; tolerance-correct) */
+    /* NN_Q8 opt-in: Q8_0 weights (lm_head + resident experts) + spin pool.
+     * Tolerance-correct backend; deterministic; NOT the default path. */
     if (getenv("NN_Q8")) {
         m->lm_head_q8 = malloc((size_t)m->vocab * m->hidden * 33 / 32);
         m->lm_head_ws = malloc((size_t)m->vocab * ((size_t)m->hidden / 32)
@@ -1055,6 +1059,44 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
             free(m->lm_head_q8); free(m->lm_head_ws);
             m->lm_head_q8 = NULL; m->lm_head_ws = NULL;
         }
+        if (!m->streamed) {
+            int qok = 1;
+            for (int L = 0; L < m->n_layers; L++) {
+                oracle_layer_t *ly = &m->layers[L];
+                const size_t ffe = (size_t)m->ff * m->hidden;
+                ly->w1q = malloc(ffe * 33 / 32);
+                ly->w1s = malloc(ffe / 32 * sizeof(float));
+                ly->w2q = malloc(ffe * 33 / 32);
+                ly->w2s = malloc(ffe / 32 * sizeof(float));
+                if (m->ffn_matrices == 3) {
+                    ly->w3q = malloc(ffe * 33 / 32);
+                    ly->w3s = malloc(ffe / 32 * sizeof(float));
+                }
+                if (!ly->w1q || !ly->w1s || !ly->w2q || !ly->w2s ||
+                    (m->ffn_matrices == 3 &&
+                     (!ly->w3q || !ly->w3s))) {
+                    qok = 0; break;
+                }
+                /* dense clamp: single expert at offset 0 (n_experts==1) */
+                nn_quant_q8_0(ly->w1, m->hidden, m->ff, ly->w1q, ly->w1s);
+                nn_quant_q8_0(ly->w2, m->ff, m->hidden, ly->w2q, ly->w2s);
+                if (m->ffn_matrices == 3)
+                    nn_quant_q8_0(ly->w3, m->hidden, m->ff,
+                                  ly->w3q, ly->w3s);
+            }
+            if (!qok) {
+                for (int L = 0; L < m->n_layers; L++) {
+                    oracle_layer_t *ly = &m->layers[L];
+                    free(ly->w1q); free(ly->w1s);
+                    free(ly->w2q); free(ly->w2s);
+                    free(ly->w3q); free(ly->w3s);
+                    ly->w1q = ly->w2q = ly->w3q = NULL;
+                    ly->w1s = ly->w2s = ly->w3s = NULL;
+                }
+            }
+        }
+        if (nn_pw_init(&m->pw, m->tp_n > 1 ? m->tp_n : 8) != 0)
+            m->pw = NULL;
     }
 
     if (streamed) {
@@ -1173,6 +1215,9 @@ void oracle_free(oracle_t *m) {
         free(m->layers[L].router_f);
         free(m->layers[L].w1f); free(m->layers[L].w3f);
         free(m->layers[L].w2f);
+        free(m->layers[L].w1q); free(m->layers[L].w1s);
+        free(m->layers[L].w3q); free(m->layers[L].w3s);
+        free(m->layers[L].w2q); free(m->layers[L].w2s);
     }
     free(m->layers);
     free(m->blob);
@@ -1193,5 +1238,6 @@ void oracle_free(oracle_t *m) {
     }
     free(m->w1_off); free(m->w2_off); free(m->w3_off);
     nn_tp_free(m->tp);
+    nn_pw_free(m->pw);
     memset(m, 0, sizeof *m);
 }

@@ -16,6 +16,7 @@
 
 #include "ring.h"
 #include "threadpool.h"
+#include "pipeline.h"
 
 typedef struct {
     uint16_t *q, *k, *v, *o;   /* [hidden*hidden] row-major */
@@ -30,6 +31,9 @@ typedef struct {
      * re-widens per token (4-10x per microbench). NULL in streamed mode. */
     float *qf, *kf, *vf, *of, *router_f;
     float *w1f, *w3f, *w2f;
+    /* NN_Q8: q8_0 int8 + per-block scales (resident; spin-pool decoded) */
+    int8_t *w1q, *w3q, *w2q;
+    float  *w1s, *w3s, *w2s;
 } oracle_layer_t;
 
 typedef struct {
@@ -93,6 +97,7 @@ typedef struct {
     size_t         w3_span;
     nn_tp_t       *tp;           /* gap B: forward-pass thread pool (NULL=off) */
     int            tp_n;         /* worker count for parcel strides */
+    nn_pw_t       *pw;           /* NN_Q8: spin pool for decoded q8 gemvs */
 } oracle_t;
 
 int oracle_load(oracle_t *m, const char *safetensors_path,

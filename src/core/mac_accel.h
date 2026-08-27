@@ -41,6 +41,8 @@ int nn_quant_q8_0(const uint16_t *Wbf16, int in, int out, int8_t *wq,
                   float *ws);
 int nn_gemv_q8_pooled(float *y, const float *x, const int8_t *wq,
                       const float *ws, int in, int out, void *tp);
+int nn_gemv_q8_spin(float *y, const float *x, const int8_t *wq,
+                    const float *ws, int in, int out, void *pw);
 int nn_gemm_q8_pooled(float *Y, const float *X, const int8_t *wq,
                       const float *ws, int in, int out, int T, void *tp);
 

@@ -9,6 +9,7 @@
 #define ACCELERATE_LAPACK_ILP64 1
 #include "Accelerate/Accelerate.h"
 #include "threadpool.h"
+#include "pipeline.h"
 
 /* cached widened weight buffer, grown on demand */
 static float  *g_wf = NULL;
@@ -120,12 +121,15 @@ int nn_quant_q8_0(const uint16_t *Wbf16, int in, int out, int8_t *wq,
     return 0;
 }
 
-int nn_gemv_q8_pooled(float *y, const float *x, const int8_t *wq,
-                      const float *ws, int in, int out, void *tp) {
+/* shared body: quantize x, then row-slice it over (tp condvar | pw spin |
+ * serial). */
+static void q8_gemv_common(float *y, const float *x, const int8_t *wq,
+                           const float *ws, int in, int out,
+                           void *tp, void *pw) {
     const int nb = in / 32;
     int8_t xq[2048];
     float  xs[64];
-    if (in > 2048 || in % 32) return -1;
+    if (in > 2048 || in % 32) return;
     for (int b = 0; b < nb; b++) {
         float amax = 0.0f;
         for (int i = 0; i < 32; i++) {
@@ -139,14 +143,34 @@ int nn_gemv_q8_pooled(float *y, const float *x, const int8_t *wq,
             xq[b * 32 + i] = (int8_t)lrintf(x[b * 32 + i] / d);
     }
     struct q8_slice_arg arg = { x, wq, ws, in, out, 1, xq, xs, y };
+    if (pw) {
+        nn_pw_t *p = (nn_pw_t *)pw;
+        arg.nth = nn_pw_threads(p);
+        if (arg.nth > 1 && (size_t)out >= 2u * arg.nth) {
+            nn_pw_begin(p, (size_t)arg.nth, q8_row_slice, &arg);
+            nn_pw_wait(p);
+            return;
+        }
+    }
     if (tp) {
         arg.nth = nn_tp_threads((nn_tp_t *)tp);
         if (arg.nth > 1 && (size_t)out >= 2u * arg.nth) {
             nn_tp_run((nn_tp_t *)tp, (size_t)arg.nth, q8_row_slice, &arg);
-            return 0;
+            return;
         }
     }
     q8_row_slice(0, &arg);
+}
+
+int nn_gemv_q8_pooled(float *y, const float *x, const int8_t *wq,
+                      const float *ws, int in, int out, void *tp) {
+    q8_gemv_common(y, x, wq, ws, in, out, tp, NULL);
+    return 0;
+}
+
+int nn_gemv_q8_spin(float *y, const float *x, const int8_t *wq,
+                    const float *ws, int in, int out, void *pw) {
+    q8_gemv_common(y, x, wq, ws, in, out, NULL, pw);
     return 0;
 }
 
