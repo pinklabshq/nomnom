@@ -167,7 +167,10 @@ def write_model(outdir, name, shapes, cfg):
     print('%s: %d tensors' % (name, len(shapes)))
 
 
-def main(outdir):
+def main(outdir, llama_vocab=None):
+    global VOCAB
+    if llama_vocab is not None:
+        VOCAB = llama_vocab
     # Mixtral-arch (matches real tiny-random-Mixtral dims) - F32
     mix_cfg = {'model_type': 'mixtral', 'architectures': ['MixtralForCausalLM'],
                'hidden_size': HIDDEN,
@@ -184,6 +187,12 @@ def main(outdir):
     write_model(os.path.join(outdir, 'src_mix_bf16'),
                 'mix_bf16', mixtral_shapes(HIDDEN, FF, N_EXPERTS, HEADS,
                                            HEAD_DIM, KV_HEADS, 'BF16'), mix_cfg)
+    # GQA variant: 2 heads share 1 KV head (kv_rows < hidden) - M5 support
+    gqa_cfg = dict(mix_cfg)
+    gqa_cfg['num_key_value_heads'] = 1
+    write_model(os.path.join(outdir, 'src_mix_gqa'),
+                'mix_gqa', mixtral_shapes(HIDDEN, FF, N_EXPERTS, HEADS,
+                                          HEAD_DIM, 1), gqa_cfg)
     # Dense Llama, F16 weights, tied embeddings (alias path)
     lla_cfg = {'model_type': 'llama', 'architectures': ['LlamaForCausalLM'],
                'hidden_size': HIDDEN,
@@ -198,7 +207,9 @@ def main(outdir):
 
 
 if __name__ == '__main__':
-    if len(sys.argv) < 2:
+    argv = [a for a in sys.argv[1:] if not a.startswith('--')]
+    if not argv:
         print(__doc__)
         sys.exit(2)
-    sys.exit(main(sys.argv[1]))
+    lv = int(argv[1]) if len(argv) > 1 else None
+    sys.exit(main(argv[0], lv))

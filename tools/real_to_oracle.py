@@ -25,6 +25,7 @@ import json
 import os
 import struct
 import sys
+from base64 import b64encode as base64_b64encode
 
 # ---------------------------------------------------------------- helpers
 
@@ -106,6 +107,68 @@ def load_to_bf16(path, abs_off, nbytes, dtype):
             out += struct.pack('<H', f32_to_bf16_bits(u))
         return bytes(out)
     return None  # unsupported
+
+
+def piece_to_bytes(piece):
+    """gpt2-style byte-BPE piece (str of chars) -> raw bytes. Every char is
+    either ASCII (ord<256 -> byte=ord) or the extended byte char
+    chr(256+b) -> byte=b. Returns None if any char violates this."""
+    out = bytearray()
+    for ch in piece:
+        o = ord(ch)
+        if o < 256:
+            out.append(o)
+        elif o < 512:
+            out.append(o - 256)
+        else:
+            return None
+    return bytes(out)
+
+
+def dump_byte_bpe_ranks(src_dir, out_dir, vocab_size, probs):
+    """If src has a CLEAN byte-level BPE tokenizer.json (every piece a
+    byte-string, gpt2-style), dump out_dir/tokenizer.tiktoken ranks for the
+    C tokenizer (bpe.c). Returns 'bpe' or 'byte'. Refuses to GUESS for
+    non-byte tokenizers (sentencepiece/regex BPE): those get vocab_kind=byte
+    so the CLI takes the honest byte path (Card E: regex pre-tokenization is
+    not implemented)."""
+    tj = os.path.join(src_dir, 'tokenizer.json')
+    if not os.path.exists(tj):
+        return 'byte'
+    with open(tj) as f:
+        t = json.load(f)
+    model = t.get('model', {})
+    vocab = model.get('vocab', {})
+    if not isinstance(vocab, dict):
+        return 'byte'
+    lines = []
+    max_id = -1
+    seen_bytes = set()
+    for piece, tid in vocab.items():
+        if not isinstance(tid, int):
+            return 'byte'
+        b = piece_to_bytes(piece)
+        if b is None:
+            return 'byte'          # not a clean byte-level vocabulary
+        if tid >= vocab_size:
+            probs.add('tokenizer id %d >= model vocab %d', tid, vocab_size)
+            return 'byte'
+        # Duplicate byte strings (Llama-3 byte_fallback "<0x..>"/byte pieces
+        # both mapping to the same bytes) are NOT a well-defined byte-level
+        # BPE: refuse rather than guess which token the encoder should emit.
+        if b in seen_bytes:
+            return 'byte'
+        seen_bytes.add(b)
+        lines.append((tid, b))
+        if tid > max_id:
+            max_id = tid
+    if max_id < 0:
+        return 'byte'
+    lines.sort(key=lambda x: x[0])
+    with open(os.path.join(out_dir, 'tokenizer.tiktoken'), 'w') as f:
+        for tid, b in lines:
+            f.write(base64_b64encode(b).decode('ascii') + ' %d\n' % tid)
+    return 'bpe'
 
 
 def build_contract(cfg, names):
@@ -296,12 +359,18 @@ def convert(src_dir, out_dir, probs):
                     'expert_hidden': n_ff},
         }
     }
+    vk = dump_byte_bpe_ranks(src_dir, out_dir, V, probs)
+    moon['model']['vocab_kind'] = vk
+    if vk == 'bpe':
+        moon['model']['tokenizer_path'] = 'tokenizer.tiktoken'
+
     with open(os.path.join(out_dir, 'oracle_cfg.json'), 'w') as f:
         json.dump(moon, f, indent=1)
 
     return {'src': src_dir, 'out': out_dir, 'arch': 'moe' if is_moe
             else 'dense', 'tensors': len(hdr), 'bytes': len(body),
-            'dims': (H, L, V, heads, kv_heads, n_exp, top_k, n_ff)}
+            'dims': (H, L, V, heads, kv_heads, n_exp, top_k, n_ff),
+            'vocab_kind': vk}
 
 
 def do_check(src_dir, out_dir):

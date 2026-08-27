@@ -17,4 +17,11 @@
 int nn_matmul_bf16_mac(float *y, const float *x, const uint16_t *W,
                        int in, int out);
 
+/* T1: sgemm on a PRE-WIDENED f32 copy of W (the widen is the dominant
+ * decode cost - 4-10x per microbench at nomnom's dims). The caller owns Wf
+ * (typically widened once at model load, resident mode only); passing NULL
+ * routes to nn_matmul_bf16_mac (the fallback keeps working unchanged). */
+int nn_matmul_bf16_mac_cached(float *y, const float *x, const float *Wf,
+                              int in, int out);
+
 #endif /* NN_MAC_ACCEL_H */
