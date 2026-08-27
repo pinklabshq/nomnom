@@ -95,8 +95,12 @@ Khan's *"Building Kimi K3 in C"* engineering writeup.
   - T1 pre-widened f32 caches (tuner-gated): SmolLM2-135M decode 66 -> ~103
     tok/s (+55%). GEMM-batch prefill (dense + routed MoE, thread-pooled
     attention rows): ~1.4-1.7k tok/s on SmolLM2-135M (threaded 2.3x vs
-    serial at T=512), STREAMED experts now batch too (fetch-once per
-    expert; oracle 31.7k tok/s, fnv identical to resident). llama.cpp f16:
+    serial at T=512), STREAMED experts batch too (fetch-once; oracle 31.7k
+    tok/s, fnv identical to resident), chunked long prompts (nomnom prefill
+    handles thousands of tokens in 512-token GEMM passes; oracle 1.3k
+    tokens at 18.3k tok/s). Kernel review (measured nulls, logged): T2
+    bf16mla, Q8_0 gemv/gemm/spin all lose to AMX-cblas at these dims - the
+    decode wall is f32 DRAM bandwidth (477MB/token ~51GB/s). llama.cpp f16:
     1094 prefill / ~92 decode. RSS: nomnom 434 vs llama.cpp 474 MB. vLLM:
     no macOS wheels - 2-way documented.
 
