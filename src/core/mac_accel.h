@@ -23,10 +23,27 @@ int nn_matmul_bf16_mac(float *y, const float *x, const uint16_t *W,
  * routes to nn_matmul_bf16_mac (the fallback keeps working unchanged). */
 int nn_matmul_bf16_mac_cached(float *y, const float *x, const float *Wf,
                               int in, int out);
+int nn_matmul_bf16_mac_cached_rows(float *y, const float *x,
+                                   const float *Wf, int in,
+                                   int out_start, int out_n);
 
 /* Gap D: batched - Y[T x out] = X[T x in] . Wf[out x in]^T as ONE GEMM
  * (ColMajor: Y^T = X^T * W^T reusing the same row-major [out x in] Wf). */
 int nn_matmul_bf16_mac_cached_T(float *Y, const float *X, const float *Wf,
                                 int in, int out, int T);
+
+/* NN_Q8 opt-in: Q8_0 (block-32 int8 + f32 scale) throughput path - a
+ * bandwidth lever, tolerance-correct like the Accelerate backend, NOT
+ * bit-identity. wq rows are blocks of 32 int8 (row-major over out); ws is
+ * one f32 scale per (row, block). tp is an nn_tp_t* (row slices; NULL
+ * serializes). */
+int nn_quant_q8_0(const uint16_t *Wbf16, int in, int out, int8_t *wq,
+                  float *ws);
+int nn_gemv_q8_pooled(float *y, const float *x, const int8_t *wq,
+                      const float *ws, int in, int out, void *tp);
+int nn_gemv_q8_spin(float *y, const float *x, const int8_t *wq,
+                    const float *ws, int in, int out, void *pw);
+int nn_gemm_q8_pooled(float *Y, const float *X, const int8_t *wq,
+                      const float *ws, int in, int out, int T, void *tp);
 
 #endif /* NN_MAC_ACCEL_H */
