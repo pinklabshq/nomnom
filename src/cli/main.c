@@ -183,9 +183,15 @@ static int cmd_generate(const char *dir, const char *prompt_s, int n_gen) {
     snprintf(path, sizeof path, "%s/oracle.safetensors", dir);
     snprintf(cpath, sizeof cpath, "%s/oracle_cfg.json", dir);
     err[0] = 0;
-    if (oracle_load_streamed(&m, path, cpath, 256, err, sizeof err) != 0) {
-        fprintf(stderr, "generate: load failed: %s\n", err);
-        return 1;
+    {
+        const int resident = getenv("NN_RESIDENT") != NULL;
+        const int lrc = resident
+            ? oracle_load(&m, path, cpath, 256, err, sizeof err)
+            : oracle_load_streamed(&m, path, cpath, 256, err, sizeof err);
+        if (lrc != 0) {
+            fprintf(stderr, "generate: load failed: %s\n", err);
+            return 1;
+        }
     }
     if (n_gen < 0) n_gen = 0;
     if (n_gen > (1 << 20)) n_gen = (1 << 20);
