@@ -251,6 +251,8 @@ int nn_matmul_bf16_mac_cached_rows(float *y, const float *x, const float *Wf,
 int nn_quant_q8_0(const uint16_t *W, int in, int out, int8_t *wq, float *ws) { (void)W; (void)in; (void)out; (void)wq; (void)ws; return -1; }
 int nn_gemv_q8_pooled(float *y, const float *x, const int8_t *wq, const float *ws,
                       int in, int out, void *tp) { (void)y; (void)x; (void)wq; (void)ws; (void)in; (void)out; (void)tp; return -1; }
+int nn_gemv_q8_spin(float *y, const float *x, const int8_t *wq, const float *ws,
+                    int in, int out, void *pw) { (void)y; (void)x; (void)wq; (void)ws; (void)in; (void)out; (void)pw; return -1; }
 int nn_gemm_q8_pooled(float *Y, const float *X, const int8_t *wq, const float *ws,
                       int in, int out, int T, void *tp) { (void)Y; (void)X; (void)wq; (void)ws; (void)in; (void)out; (void)T; (void)tp; return -1; }
 #endif
