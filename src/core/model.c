@@ -522,11 +522,13 @@ void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T) {
                                                     (int)cnt);
                 } else {
                     for (size_t g3 = 0; g3 < cnt; g3++) {
-                        lin_bf16(GB2 + g3 * FF, NULL, W1e, GB1 + g3 * H,
-                                 H, FF);
+                        lin_bf16(GB2 + g3 * FF,
+                                 ly->w1 + (size_t)e2 * FF * H, W1e,
+                                 GB1 + g3 * H, H, FF);
                         if (f3)
-                            lin_bf16(GB3 + g3 * FF, NULL, W3e, GB1 + g3 * H,
-                                     H, FF);
+                            lin_bf16(GB3 + g3 * FF,
+                                     ly->w3 + (size_t)e2 * FF * H, W3e,
+                                     GB1 + g3 * H, H, FF);
                     }
                 }
                 for (size_t g3 = 0; g3 < cnt; g3++)
@@ -541,8 +543,9 @@ void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T) {
                                                 (int)cnt);
                 else
                     for (size_t g3 = 0; g3 < cnt; g3++)
-                        lin_bf16(GB1 + g3 * H, NULL, W2e, GB2 + g3 * FF,
-                                 FF, H);
+                        lin_bf16(GB1 + g3 * H,
+                                 ly->w2 + (size_t)e2 * H * FF, W2e,
+                                 GB2 + g3 * FF, FF, H);
                 for (size_t g3 = 0; g3 < cnt; g3++) {
                     float *dst = MOE + (size_t)TG[g3] * H;
                     const float *src = GB1 + g3 * H;
