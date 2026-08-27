@@ -11,7 +11,15 @@
 #include "ring.h"
 #include "model.h"
 #include "mac_accel.h"
+#include "threadpool.h"
 #include <time.h>
+#if defined(__APPLE__)
+#define NN_SC_NPROC 58      /* macOS: _SC_NPROCESSORS_ONLN */
+#elif !defined(_SC_NPROCESSORS_ONLN)
+#define NN_SC_NPROC 84      /* POSIX fallback */
+#else
+#define NN_SC_NPROC _SC_NPROCESSORS_ONLN
+#endif
 
 /* Phase profiler (opt-in via NN_PROFILE env): exact per-section wall time,
  * accumulated across steps, printed by oracle_free. Better data than
@@ -126,6 +134,50 @@ static void softmax_prefix(float *s, int n) {
     double sum = 0.0;
     for (int i = 0; i < n; i++) { s[i] = expf(s[i] - mx); sum += s[i]; }
     for (int i = 0; i < n; i++) s[i] = (float)(s[i] / sum);
+}
+
+/* ---- gap B (prefill): thread-pooled attention ROWS. Each (head, row)
+ * parcel computes its scores + softmax + mix self-contained (disjoint
+ * writes; same per-element op order -> bit-identical to the serial path,
+ * so the prefill fnv contract holds). Contiguous slices keep the hardware
+ * prefetcher happy (strided parcels measured 4x slower on M4). ---- */
+typedef struct {
+    oracle_t *m;
+    const float *Q;
+    float *ATT;
+    int L, nh, hd, kvh, H, nth;
+    float inv;
+    size_t T;
+} pfa_t;
+
+static void prefill_attn_row_job(size_t p, void *arg) {
+    const pfa_t *a = arg;
+    oracle_t *m = a->m;
+    const size_t total = (size_t)a->nh * a->T;
+    const size_t sz = (total + (size_t)a->nth - 1) / (size_t)a->nth;
+    for (size_t kk = p * sz; kk < total && kk < (p + 1) * sz; kk++) {
+        const int h = (int)(kk / a->T);
+        const size_t i = kk % a->T;
+        const size_t hoff = (size_t)h * a->hd;
+        const int g = (h * a->kvh) / a->nh;
+        float *si = m->scores + ((size_t)h * a->T + i) * a->T;
+        const float *qi = a->Q + i * (size_t)a->H + hoff;
+        for (size_t j = 0; j <= i; j++) {
+            const float *kj = m->k_cache
+                              + ((size_t)a->L * m->max_ctx + j) * a->H
+                              + hoff;
+            si[j] = nn_dot4(qi, kj, a->hd) * a->inv;
+        }
+        softmax_prefix(si, (int)i + 1);
+        float *Ai = a->ATT + i * (size_t)a->H + hoff;
+        for (size_t j = 0; j <= i; j++) {
+            const float wgt = si[j];
+            const float *vj = m->v_cache
+                              + ((size_t)a->L * m->max_ctx + j) * a->H
+                              + (size_t)g * a->hd;
+            for (int d = 0; d < a->hd; d++) Ai[d] += wgt * vj[d];
+        }
+    }
 }
 
 static void moe_block(oracle_t *m, const oracle_layer_t *ly, size_t layer_i,
@@ -257,6 +309,9 @@ static void forward_token(oracle_t *m, int32_t token, int pos) {
         lin_bf16(vr, ly->v, ly->vf, m->xn, H, kvh * hd);
 
         const float inv = 1.0f / sqrtf((float)hd);
+        /* decode attention stays SERIAL: measured, the pool handshake per
+         * layer-step exceeded the work here (pool is used in prefill where
+         * parcels are per-row and large - see oracle_prefill_dense). */
         PF_START(attn_scores);
         for (int h = 0; h < nh; h++) {
             const int g = (h * kvh) / nh;   /* GQA: shared KV group */
@@ -390,37 +445,43 @@ void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T) {
                 rope_apply(kr, (int)t, hd, kvh, m->rope_theta);
             }
         }
-        /* per-head causal attention over the batch */
+        /* per-head causal attention over the batch: row parcels via the
+         * thread pool (big self-contained rows -> handshake amortized). */
         memset(ATT, 0, TH * sizeof(float));
         {
             const float inv = 1.0f / sqrtf((float)hd);
-            for (int h = 0; h < nh; h++) {
-                const size_t hoff = (size_t)h * hd;
-                float *sh = scores + (size_t)h * T * T;
-                for (size_t i = 0; i < T; i++) {
-                    const float *qi = Q + i * H + hoff;
-                    float *si = sh + i * T;
-                    for (size_t j = 0; j <= i; j++) {
-                        const float *kj = m->k_cache
-                                          + ((size_t)L * m->max_ctx + j) * H
-                                          + hoff;
-                        si[j] = nn_dot4(qi, kj, hd) * inv;
+            pfa_t pa = { m, Q, ATT, L, nh, hd, kvh, H, m->tp_n, inv, T };
+            if (m->tp && (size_t)nh * T >= 4u * m->tp_n) {
+                nn_tp_run(m->tp, (size_t)m->tp_n, prefill_attn_row_job, &pa);
+            } else {
+                for (int h = 0; h < nh; h++) {
+                    const size_t hoff = (size_t)h * hd;
+                    float *sh = scores + (size_t)h * T * T;
+                    for (size_t i = 0; i < T; i++) {
+                        const float *qi = Q + i * H + hoff;
+                        float *si = sh + i * T;
+                        for (size_t j = 0; j <= i; j++) {
+                            const float *kj = m->k_cache
+                                              + ((size_t)L * m->max_ctx + j) * H
+                                              + hoff;
+                            si[j] = nn_dot4(qi, kj, hd) * inv;
+                        }
+                        softmax_prefix(si, (int)i + 1);
                     }
-                    softmax_prefix(si, (int)i + 1);
                 }
-            }
-            for (int h = 0; h < nh; h++) {
-                const size_t hoff = (size_t)h * hd;
-                const float *sh = scores + (size_t)h * T * T;
-                for (size_t i = 0; i < T; i++) {
-                    float *Ai = ATT + i * H + hoff;
-                    const int g = (int)((h * kvh) / nh);
-                    for (size_t j = 0; j <= i; j++) {
-                        const float wgt = sh[i * T + j];
-                        const float *vj = m->v_cache
-                                          + ((size_t)L * m->max_ctx + j) * H
-                                          + (size_t)g * hd;
-                        for (int d = 0; d < hd; d++) Ai[d] += wgt * vj[d];
+                for (int h = 0; h < nh; h++) {
+                    const size_t hoff = (size_t)h * hd;
+                    const float *sh = scores + (size_t)h * T * T;
+                    for (size_t i = 0; i < T; i++) {
+                        float *Ai = ATT + i * H + hoff;
+                        const int g = (int)((h * kvh) / nh);
+                        for (size_t j = 0; j <= i; j++) {
+                            const float wgt = sh[i * T + j];
+                            const float *vj = m->v_cache
+                                              + ((size_t)L * m->max_ctx + j) * H
+                                              + (size_t)g * hd;
+                            for (int d = 0; d < hd; d++) Ai[d] += wgt * vj[d];
+                        }
                     }
                 }
             }
@@ -973,6 +1034,24 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
                 g_model_matmul == nn_matmul_bf16_mac ? "accelerate-cblas" : "cpu-kernel",
                 best_cpu * 1e3, best_mac * 1e3, ITERS, k1, k2);
     }
+    /* gap B: forward-pass thread pool (default: all cores, capped 12;
+     * NN_THREADS=N overrides, NN_THREADS=0 keeps the serial fallback). */
+    {
+        const char *nt = getenv("NN_THREADS");
+        int nthreads;
+        if (nt && atoi(nt) == 0) nthreads = 0;
+        else {
+            long np = sysconf(NN_SC_NPROC);
+            nthreads = nt ? atoi(nt) : (int)(np > 1 ? np : 8);
+        }
+        if (nthreads > 12) nthreads = 12;
+        if (nthreads >= 2 && nn_tp_init(&m->tp, nthreads) == 0)
+            m->tp_n = nn_tp_threads(m->tp);
+        else
+            m->tp_n = 1;
+    }
+    if (getenv("NN_DEBUG"))
+        fprintf(stderr, "[tp] workers=%d\n", m->tp_n);
     oracle_reset(m);
     return 0;
 }
@@ -1026,5 +1105,6 @@ void oracle_free(oracle_t *m) {
         free(m->ring);
     }
     free(m->w1_off); free(m->w2_off); free(m->w3_off);
+    nn_tp_free(m->tp);
     memset(m, 0, sizeof *m);
 }

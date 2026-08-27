@@ -15,6 +15,7 @@
 #include <stdint.h>
 
 #include "ring.h"
+#include "threadpool.h"
 
 typedef struct {
     uint16_t *q, *k, *v, *o;   /* [hidden*hidden] row-major */
@@ -88,6 +89,8 @@ typedef struct {
     size_t         w1_span;    /* bytes per expert w1 / w3 / w2 */
     size_t         w2_span;
     size_t         w3_span;
+    nn_tp_t       *tp;           /* gap B: forward-pass thread pool (NULL=off) */
+    int            tp_n;         /* worker count for parcel strides */
 } oracle_t;
 
 int oracle_load(oracle_t *m, const char *safetensors_path,
