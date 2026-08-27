@@ -61,9 +61,11 @@ $(BUILD)/test_m10: tests/test_m10.c $(CORE) $(IOSRC) | $(BUILD)
 
 # Fixtures are generated, deterministic, and stdlib-only for CI. The real
 # tiktoken set is added when the package is available (acceptance evidence).
-fixtures: $(FIX)/m1 $(FIX)/cfg $(FIX)/tok $(FIX)/m2 $(FIX)/m3 $(FIX)/m4 $(FIX)/m5 $(FIX)/m7/draft/oracle_cfg.json $(FIX)/m8 $(FIX)/real $(FIX)/m9
+fixtures: $(FIX)/m1 $(FIX)/cfg $(FIX)/tok $(FIX)/m2 $(FIX)/m3 $(FIX)/m4 $(FIX)/m5 $(FIX)/m7/draft/oracle_cfg.json $(FIX)/m8 $(FIX)/real $(FIX)/m9 $(FIX)/m11
 $(FIX)/m9: tools/gen_m9_fixture.py
 	python3 tools/gen_m9_fixture.py $(FIX)/m9
+$(FIX)/m11: tools/gen_m11_fixture.py tools/gen_real_fixture.py
+	python3 tools/gen_m11_fixture.py $(FIX)/m11
 
 $(FIX)/real: tools/gen_real_fixture.py
 	python3 tools/gen_real_fixture.py $(FIX)/real
@@ -113,7 +115,7 @@ test: all fixtures
 	./$(BUILD)/test_m7 $(FIX)/m5 $(FIX)/m7/draft
 	./$(BUILD)/test_m8 $(FIX)/m8
 	./$(BUILD)/test_m9 $(FIX)/m9
-	python3 tools/test_real_to_oracle.py $(FIX)/real
+	python3 tools/test_real_to_oracle.py $(FIX)/real $(FIX)/m11
 	./$(BUILD)/test_m10 $(FIX)/real/out_mix_f32 tests/fixtures/llama_src_mix_f32.bin
 
 check-python:

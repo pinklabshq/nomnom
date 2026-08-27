@@ -115,11 +115,17 @@ static void moe_block(oracle_t *m, const oracle_layer_t *ly, size_t layer_i,
                       const float *xn, float *out_add) {
     const int H = m->hidden, FF = m->ff;
     float *const rlog = m->rlog;
+    int *const sel = m->sel;
+    float *const selw = m->selw;
+    if (ly->router == NULL && m->n_experts == 1 && m->top_k == 1) {
+        /* dense clamp (real dense Llama models have no router tensor):
+         * the single expert is always selected with weight 1.0 */
+        sel[0] = 0;
+        selw[0] = 1.0f;
+    } else {
     lin_bf16(rlog, ly->router, xn, H, m->n_experts);
 
     /* deterministic top-k: max first; ties -> lowest index */
-    int *const sel = m->sel;
-    float *const selw = m->selw;
     for (int kk = 0; kk < m->top_k; kk++) {
         int best = -1;
         float bv = -1e30f;
@@ -132,6 +138,7 @@ static void moe_block(oracle_t *m, const oracle_layer_t *ly, size_t layer_i,
         selw[kk] = bv;
     }
     softmax_prefix(selw, m->top_k);
+    }
 
     for (int i = 0; i < H; i++) out_add[i] = 0.0f;
     const size_t layer_base = layer_i * (size_t)m->n_experts;
@@ -480,8 +487,13 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
                 return -1;
         }
         snprintf(nm, sizeof nm, "model.layers.%d.router.weight", L);
-        if ((ly->router = find_w(&ix, m->blob, nm, err, errsz)) == NULL)
+        ly->router = find_w_opt(&ix, m->blob, nm);
+        if (!ly->router && !(m->n_experts == 1 && m->top_k == 1)) {
+            snprintf(err, errsz,
+                     "oracle: missing router L%d (dense models need "
+                     "n_experts=top_k=1 clamp)", L);
             return -1;
+        }
         snprintf(nm, sizeof nm, "model.layers.%d.input_norm.weight", L);
         ly->in_norm = find_w_opt(&ix, m->blob, nm);
         snprintf(nm, sizeof nm, "model.layers.%d.post_norm.weight", L);

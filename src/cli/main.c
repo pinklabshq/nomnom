@@ -173,6 +173,10 @@ static int cmd_iobench(const char *path) {
     return rc;
 }
 
+/* generate: tokenized when the config points at a byte-level BPE ranks
+ * file (model.vocab_kind=bpe + model.tokenizer_path), byte text otherwise
+ * (oracle vocab 256 = bytes). ids out of vocab / tokenizer failure FAIL
+ * LOUDLY - no silent byte truncation of model ids (contract #7). */
 static int cmd_generate(const char *dir, const char *prompt_s, int n_gen) {
     char path[4096], cpath[4096], err[512];
     oracle_t m;
@@ -183,11 +187,105 @@ static int cmd_generate(const char *dir, const char *prompt_s, int n_gen) {
         fprintf(stderr, "generate: load failed: %s\n", err);
         return 1;
     }
+    if (n_gen < 0) n_gen = 0;
+    if (n_gen > (1 << 20)) n_gen = (1 << 20);
+
+    /* ---- optional byte-level BPE tokenizer from config ---- */
+    nn_tok_t *tok = NULL;
+    {
+        nn_cfg_t *cfg = NULL;
+        char terr[512]; terr[0] = 0;
+        if (nn_cfg_load(&cfg, cpath, terr, sizeof terr) == 0) {
+            const nn_jval_t *tp = nn_cfg_path(cfg, "model.tokenizer_path");
+            const nn_jval_t *vk = nn_cfg_path(cfg, "model.vocab_kind");
+            const int wants_bpe = vk && vk->t == NN_J_STR &&
+                                  vk->u.s.len == 3 &&
+                                  memcmp(vk->u.s.ptr, "bpe", 3) == 0;
+            if (tp && tp->t == NN_J_STR && wants_bpe) {
+                char rel[512], tokpath[4096];
+                if (tp->u.s.len >= sizeof rel) {
+                    fprintf(stderr, "generate: tokenizer_path too long\n");
+                    nn_cfg_free(cfg);
+                    oracle_free(&m);
+                    return 1;
+                }
+                memcpy(rel, tp->u.s.ptr, tp->u.s.len);
+                rel[tp->u.s.len] = '\0';
+                snprintf(tokpath, sizeof tokpath, "%s/%s", dir, rel);
+                if (nn_tok_load(&tok, tokpath, err, sizeof err) != 0) {
+                    fprintf(stderr, "generate: tokenizer load failed: %s\n",
+                            err);
+                    nn_cfg_free(cfg);
+                    oracle_free(&m);
+                    return 1;
+                }
+            }
+        }
+        nn_cfg_free(cfg);
+    }
+
     const int plen = (int)strlen(prompt_s);
     int pos = 0;
+    int32_t *seq = NULL;
+    size_t n_seq = 0, cap = 0;
+
+    if (tok) {
+        /* encode prompt -> ids (byte-level BPE; byte roundtrip is exact) */
+        int32_t *ids = NULL;
+        size_t n_ids = 0;
+        if (nn_tok_encode(tok, (const unsigned char *)prompt_s,
+                          (size_t)plen, &ids, &n_ids, err, sizeof err) != 0) {
+            fprintf(stderr, "generate: encode failed: %s\n", err);
+            nn_tok_free(tok);
+            oracle_free(&m);
+            return 1;
+        }
+        cap = n_ids + (size_t)n_gen;
+        seq = malloc(cap * sizeof(int32_t));
+        if (!seq) { fprintf(stderr, "generate: oom\n"); free(ids);
+                    nn_tok_free(tok); oracle_free(&m); return 1; }
+        for (size_t i = 0; i < n_ids; i++) {
+            if (ids[i] < 0 || ids[i] >= m.vocab) {
+                fprintf(stderr, "generate: prompt id %d out of vocab %d\n",
+                        ids[i], m.vocab);
+                free(ids); free(seq); nn_tok_free(tok); oracle_free(&m);
+                return 1;
+            }
+            seq[n_seq++] = ids[i];
+        }
+        free(ids);
+        for (int32_t gi = 0; gi < n_gen; gi++) {
+            const int32_t nxt = nn_argmax(m.logits, m.vocab);
+            if (nxt < 0 || nxt >= m.vocab) {
+                fprintf(stderr, "generate: model id %d out of vocab\n",
+                        nxt);
+                free(seq); nn_tok_free(tok); oracle_free(&m);
+                return 1;
+            }
+            seq[n_seq++] = nxt;
+            oracle_step(&m, nxt, pos++);
+        }
+        unsigned char *dec = NULL;
+        size_t dec_len = 0;
+        if (nn_tok_decode(tok, seq, n_seq, &dec, &dec_len,
+                          err, sizeof err) != 0) {
+            fprintf(stderr, "generate: decode failed: %s\n", err);
+            free(seq); nn_tok_free(tok); oracle_free(&m);
+            return 1;
+        }
+        fwrite(dec, 1, dec_len, stdout);
+        free(dec);
+        free(seq);
+        nn_tok_free(tok);
+        fputc('\n', stdout);
+        oracle_free(&m);
+        return 0;
+    }
+
+    /* ---- byte path: oracle vocab 256 (unchanged semantics) ---- */
     for (int i = 0; i < plen; i++)
         oracle_step(&m, (int32_t)(unsigned char)prompt_s[i], pos++);
-    fwrite(prompt_s, 1, plen, stdout);
+    fwrite(prompt_s, 1, (size_t)plen, stdout);
     for (int gi = 0; gi < n_gen; gi++) {
         const int32_t nxt = nn_argmax(m.logits, m.vocab);
         fputc((char)nxt, stdout);
