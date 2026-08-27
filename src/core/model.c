@@ -70,12 +70,12 @@ static void softmax_prefix(float *s, int n) {
 static void moe_block(oracle_t *m, const oracle_layer_t *ly, size_t layer_i,
                       const float *xn, float *out_add) {
     const int H = m->hidden, FF = m->ff;
-    float rlog[64];
+    float *const rlog = m->rlog;
     lin_bf16(rlog, ly->router, xn, H, m->n_experts);
 
     /* deterministic top-k: max first; ties -> lowest index */
-    int sel[64];
-    float selw[64];
+    int *const sel = m->sel;
+    float *const selw = m->selw;
     for (int kk = 0; kk < m->top_k; kk++) {
         int best = -1;
         float bv = -1e30f;
@@ -137,7 +137,8 @@ static void moe_block(oracle_t *m, const oracle_layer_t *ly, size_t layer_i,
 /* one token through all layers at sequence position pos (writes KV) */
 static void forward_token(oracle_t *m, int32_t token, int pos) {
     const int H = m->hidden;
-    static float att[2048], attn_out[2048], moe_out[2048], scores[4096];
+    float *const att = m->att, *const attn_out = m->attn_out;
+    float *const moe_out = m->moe_out, *const scores = m->scores;
     if (pos < 0 || pos >= m->max_ctx) {
         /* fail loudly (contract #7): silent wraparound here would corrupt
          * the KV cache of every other position */
@@ -221,6 +222,18 @@ void oracle_reset(oracle_t *m) {
 }
 
 void oracle_teacher_logits(oracle_t *m, const int32_t *tokens, size_t T) {
+    if (T > (size_t)m->max_ctx) {
+        fprintf(stderr, "oracle: teacher T=%zu exceeds context %d\n",
+                T, m->max_ctx);
+        exit(70);
+    }
+    const size_t need = T * (size_t)m->vocab;
+    if (need > m->teacher_cap) {
+        float *nt = realloc(m->teacher_out, need * sizeof(float));
+        if (!nt) { fprintf(stderr, "oracle: oom teacher_out\n"); exit(70); }
+        m->teacher_out = nt;
+        m->teacher_cap = need;
+    }
     for (size_t t = 0; t < T; t++) {
         oracle_reset(m);          /* wipe KV: full recompute per position */
         for (size_t j = 0; j <= t; j++)
@@ -372,12 +385,24 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
     m->xn  = malloc(H * sizeof(float));
     m->q   = malloc(H * sizeof(float));
     m->att = malloc(H * sizeof(float));
+    m->attn_out = malloc(H * sizeof(float));
+    m->moe_out  = malloc(H * sizeof(float));
+    m->scores   = malloc((size_t)m->max_ctx * sizeof(float));
     m->hb  = malloc((size_t)m->ff * sizeof(float));
     m->hb2 = malloc(H * sizeof(float));
+    m->rlog = malloc((size_t)m->n_experts * sizeof(float));
+    m->sel  = malloc((size_t)m->top_k * sizeof(int32_t));
+    m->selw = malloc((size_t)m->top_k * sizeof(float));
     m->logits = malloc((size_t)m->vocab * sizeof(float));
-    m->teacher_out = malloc((size_t)m->max_ctx * m->vocab * sizeof(float));
+    /* teacher_out is LAZY (allocated on first oracle_teacher_logits): an
+     * eager max_ctx*vocab*4B alloc is pure waste for decode-only runs and
+     * is 1.2GB+ for big-vocab real models (e.g. 151936 vocab @ 2048 ctx). */
+    m->teacher_out = NULL;
+    m->teacher_cap = 0;
     if (!m->k_cache || !m->v_cache || !m->x || !m->xn || !m->q || !m->att ||
-        !m->hb || !m->hb2 || !m->logits || !m->teacher_out) {
+        !m->attn_out || !m->moe_out || !m->scores ||
+        !m->hb || !m->hb2 || !m->rlog || !m->sel || !m->selw ||
+        !m->logits) {
         snprintf(err, errsz, "oracle: oom scratch");
         return -1;
     }
@@ -473,6 +498,8 @@ void oracle_free(oracle_t *m) {
     free(m->blob);
     free(m->k_cache); free(m->v_cache);
     free(m->x); free(m->xn); free(m->q); free(m->att);
+    free(m->attn_out); free(m->moe_out); free(m->scores);
+    free(m->rlog); free(m->sel); free(m->selw);
     free(m->hb); free(m->hb2); free(m->logits); free(m->teacher_out);
     if (m->ring) {
         if (m->ring->io) m->ring->io->close(m->ring->io);
