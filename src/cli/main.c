@@ -332,10 +332,12 @@ static int cmd_prefill(const char *dir, int n) {
     if (!ids) { oracle_free(&m); return 1; }
     for (int i = 0; i < n; i++)
         ids[i] = (int32_t)(((uint32_t)(i * 2654435761u) >> 12) % (uint32_t)m.vocab);
-    const int batched = m.n_experts == 1 && m.top_k == 1 &&
-                        m.layers[0].router == NULL && m.ffn_matrices == 3;
+    const int batched = !m.streamed &&
+                        (m.ffn_matrices == 2 || m.ffn_matrices == 3) &&
+                        ((m.n_experts == 1 && m.top_k == 1) ||
+                         (m.layers[0].router != NULL));
     if (!batched)
-        fprintf(stderr, "prefill: MoE model - per-token fallback (no batch)\n");
+        fprintf(stderr, "prefill: streamed/MoE ring - per-token fallback (no batch)\n");
     const double t0 = now_s();
     if (batched)
         oracle_prefill_dense(&m, ids, (size_t)n);

@@ -70,8 +70,47 @@ int main(int argc, char **argv) {
     char extra[128];
     snprintf(extra, sizeof extra,
              "  (last-row max-abs %.4f over %d logits)", maxerr, m.vocab);
-    gate("m13 batch == incremental within 1e-2", maxerr < 1e-2, extra);
+    gate("m13 dense batch == incremental within 1e-2", maxerr < 1e-2, extra);
     oracle_free(&m);
+
+    /* ---------- routed MoE batch (oracle fixture: top-2 of 8) ---------- */
+    {
+        const char *moe_dir = argc >= 3 ? argv[2] : "build/fixtures/m5";
+        char mpath[4096], mcpath[4096];
+        snprintf(mpath, sizeof mpath, "%s/oracle.safetensors", moe_dir);
+        snprintf(mcpath, sizeof mcpath, "%s/oracle_cfg.json", moe_dir);
+        err[0] = 0;
+        oracle_t mm;
+        if (oracle_load(&mm, mpath, mcpath, 64, err, sizeof err) != 0) {
+            gate("m13 MoE oracle loads", 0, err);
+        } else {
+            static const int32_t mids[6] = { 1, 5, 2, 9, 3, 8 };
+            float moe_inc[512];
+            for (int t = 0; t < 6; t++) oracle_step(&mm, mids[t], t);
+            memcpy(moe_inc, mm.logits, (size_t)mm.vocab * sizeof(float));
+            oracle_free(&mm);
+
+            err[0] = 0;
+            oracle_t mb2;
+            if (oracle_load(&mb2, mpath, mcpath, 64, err, sizeof err) != 0) {
+                gate("m13 MoE reload", 0, err);
+            } else {
+                oracle_prefill_dense(&mb2, mids, 6);
+                const float *brow = mb2.logits_batch
+                                  + 5 * (size_t)mb2.vocab;
+                double me = 0.0;
+                for (int v = 0; v < mb2.vocab; v++) {
+                    double d = fabs((double)brow[v] - (double)moe_inc[v]);
+                    if (d > me) me = d;
+                }
+                snprintf(extra, sizeof extra,
+                         "  (MoE last-row max-abs %.4f)", me);
+                gate("m13 MoE batch == incremental within 1e-2",
+                     me < 1e-2, extra);
+                oracle_free(&mb2);
+            }
+        }
+    }
 
     printf("%d passed, %d failed\n", g_pass, g_fail);
     if (g_fail == 0)
