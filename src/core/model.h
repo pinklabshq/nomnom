@@ -40,7 +40,20 @@ typedef struct {
     float *k_cache;           /* [n_layers][max_ctx][hidden] */
     float *v_cache;
     float *x, *xn, *q, *att, *hb, *hb2, *logits;
-    float *teacher_out;       /* [max_ctx][vocab] teacher-forcing logits */
+    float *teacher_out;       /* [<=teacher_cap][vocab] teacher-forcing logits,
+                                 allocated lazily: big-vocab models must not pay
+                                 max_ctx*vocab*4 bytes unless teacher mode is
+                                 actually used (real-model generality) */
+    size_t  teacher_cap;      /* allocated elems in teacher_out */
+
+    /* per-model scratch (never shared statics: threading-safe + arbitrary
+     * dims; the oracle used fixed buffers that capped hidden<=2048) */
+    float   *attn_out;        /* [hidden] o_proj output */
+    float   *moe_out;         /* [hidden] moe-block output */
+    float   *scores;          /* [max_ctx] attention scores */
+    float   *rlog;            /* [n_experts] router logits */
+    float   *selw;            /* [top_k] selected-expert weights */
+    int32_t *sel;             /* [top_k] selected-expert ids */
 
     /* Streaming mode: experts are NOT resident; their bytes come off disk
      * through a ring at step time. Outputs MUST be bit-identical to the

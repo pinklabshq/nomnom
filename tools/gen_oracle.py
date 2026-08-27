@@ -55,10 +55,15 @@ def bf16_stream(n, seed):
     return bytes(out)
 
 
-def main(outdir, layers=None):
-    global LAYERS
-    if layers is not None:
-        LAYERS = layers
+def main(outdir, layers=None, hidden=None, vocab=None, experts=None,
+          topk=None, ff=None):
+    global LAYERS, HIDDEN, VOCAB, EXPERTS, TOP_K, FF
+    if layers  is not None: LAYERS  = layers
+    if hidden  is not None: HIDDEN  = hidden
+    if vocab   is not None: VOCAB   = vocab
+    if experts is not None: EXPERTS = experts
+    if topk    is not None: TOP_K   = topk
+    if ff      is not None: FF      = ff
     os.makedirs(outdir, exist_ok=True)
     hdr = {}
     body = bytearray()
@@ -128,17 +133,26 @@ def main(outdir, layers=None):
 
 if __name__ == "__main__":
     argv = sys.argv[1:]
-    layers = None
+    layers = hidden = vocab = experts = topk = ff = None
     pos = []
     i = 0
     while i < len(argv):
         if argv[i] == "--layers" and i + 1 < len(argv):
-            layers = int(argv[i + 1])
-            i += 2
+            layers = int(argv[i + 1]); i += 2
+        elif argv[i] == "--hidden" and i + 1 < len(argv):
+            hidden = int(argv[i + 1]); i += 2
+        elif argv[i] == "--vocab" and i + 1 < len(argv):
+            vocab = int(argv[i + 1]); i += 2
+        elif argv[i] == "--experts" and i + 1 < len(argv):
+            experts = int(argv[i + 1]); i += 2
+        elif argv[i] == "--topk" and i + 1 < len(argv):
+            topk = int(argv[i + 1]); i += 2
+        elif argv[i] == "--ff" and i + 1 < len(argv):
+            ff = int(argv[i + 1]); i += 2
         else:
             pos.append(argv[i])
             i += 1
     if not pos:
         print(__doc__)
         sys.exit(2)
-    sys.exit(main(pos[0], layers))
+    sys.exit(main(pos[0], layers, hidden, vocab, experts, topk, ff))
