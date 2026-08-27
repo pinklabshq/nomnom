@@ -12,10 +12,10 @@ FIX     := $(BUILD)/fixtures
 CORE    := src/core/scalar.c src/core/backend.c src/core/neon.c src/core/gates.c \
            src/core/jsonlite.c src/core/st.c src/core/iofile.c src/core/config.c \
            src/core/bpe.c src/core/io.c src/core/trunk.c src/core/ring.c \
-           src/core/ecache.c src/core/quant.c src/core/model.c src/core/backend_het.c src/core/mac_accel.c
+           src/core/ecache.c src/core/quant.c src/core/model.c src/core/backend_het.c src/core/mac_accel.c src/core/threadpool.c
 IOSRC   := src/core/io_mac.c src/core/io_linux.c src/core/io_mmap.c
 
-all: $(BUILD)/nomnom $(BUILD)/gates $(BUILD)/test_m1 $(BUILD)/test_tok $(BUILD)/test_m2 $(BUILD)/test_m3 $(BUILD)/test_m4 $(BUILD)/test_m5 $(BUILD)/test_m6 $(BUILD)/test_m7 $(BUILD)/test_m8 $(BUILD)/test_m9 $(BUILD)/test_m10 $(BUILD)/test_m12
+all: $(BUILD)/nomnom $(BUILD)/gates $(BUILD)/test_m1 $(BUILD)/test_tok $(BUILD)/test_m2 $(BUILD)/test_m3 $(BUILD)/test_m4 $(BUILD)/test_m5 $(BUILD)/test_m6 $(BUILD)/test_m7 $(BUILD)/test_m8 $(BUILD)/test_m9 $(BUILD)/test_m10 $(BUILD)/test_m12 $(BUILD)/test_m13
 
 $(BUILD):
 	@mkdir -p $(BUILD)
@@ -60,6 +60,9 @@ $(BUILD)/test_m10: tests/test_m10.c $(CORE) $(IOSRC) | $(BUILD)
 	$(CC) $(CFLAGS) -Iinclude -Isrc/core -o $@ $^ $(LDLIBS) $(ACCEL_LIBS) $(ACCEL_LIBS)
 
 $(BUILD)/test_m12: tests/test_m12.c $(CORE) $(IOSRC) | $(BUILD)
+	$(CC) $(CFLAGS) -Iinclude -Isrc/core -o $@ $^ $(LDLIBS) $(ACCEL_LIBS) $(ACCEL_LIBS)
+
+$(BUILD)/test_m13: tests/test_m13.c $(CORE) $(IOSRC) | $(BUILD)
 	$(CC) $(CFLAGS) -Iinclude -Isrc/core -o $@ $^ $(LDLIBS) $(ACCEL_LIBS) $(ACCEL_LIBS)
 
 # Fixtures are generated, deterministic, and stdlib-only for CI. The real
@@ -121,6 +124,7 @@ test: all fixtures
 	python3 tools/test_real_to_oracle.py $(FIX)/real $(FIX)/m11
 	./$(BUILD)/test_m10 $(FIX)/real/out_mix_f32 tests/fixtures/llama_src_mix_f32.bin
 	./$(BUILD)/test_m12 $(FIX)/real/out_mix_gqa tests/fixtures/llama_src_mix_gqa.bin
+	./$(BUILD)/test_m13 $(FIX)/m11/out_llama_bpe $(FIX)/m5
 
 check-python:
 	python3 -m py_compile tools/gen_st_fixture.py tools/gen_cfg_fixture.py tools/gen_tok_fixtures.py tools/gen_m2_fixture.py tools/pack_trunk.py tools/gen_m3_fixture.py tools/trace_replay.py tools/gen_m4_fixture.py tools/pack_model.py tools/gen_oracle.py tools/real_to_oracle.py tools/gen_real_fixture.py tools/test_real_to_oracle.py tools/gen_m9_fixture.py

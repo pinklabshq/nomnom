@@ -313,6 +313,55 @@ static int cmd_generate(const char *dir, const char *prompt_s, int n_gen) {
     return 0;
 }
 
+/* prefill: batched dense forward of `n` tokens in ONE GEMM pass (gap D).
+ * Prints prefill tok/s; the batch path requires a dense-clamp model and
+ * falls back to per-token steps for MoE (with a note). Deterministic ids. */
+static int cmd_prefill(const char *dir, int n) {
+    char path[4096], cpath[4096], err[512];
+    oracle_t m;
+    snprintf(path, sizeof path, "%s/oracle.safetensors", dir);
+    snprintf(cpath, sizeof cpath, "%s/oracle_cfg.json", dir);
+    err[0] = 0;
+    if (oracle_load(&m, path, cpath, 2048, err, sizeof err) != 0) {
+        fprintf(stderr, "prefill: load failed: %s\n", err);
+        return 1;
+    }
+    if (n < 1) n = 1;
+    if (n > 512) n = 512;
+    int32_t *ids = malloc((size_t)n * sizeof(int32_t));
+    if (!ids) { oracle_free(&m); return 1; }
+    for (int i = 0; i < n; i++)
+        ids[i] = (int32_t)(((uint32_t)(i * 2654435761u) >> 12) % (uint32_t)m.vocab);
+    const int batched = !m.streamed &&
+                        (m.ffn_matrices == 2 || m.ffn_matrices == 3) &&
+                        ((m.n_experts == 1 && m.top_k == 1) ||
+                         (m.layers[0].router != NULL));
+    if (!batched)
+        fprintf(stderr, "prefill: streamed/MoE ring - per-token fallback (no batch)\n");
+    const double t0 = now_s();
+    if (batched)
+        oracle_prefill_dense(&m, ids, (size_t)n);
+    else
+        for (int i = 0; i < n; i++) oracle_step(&m, ids[i], i);
+    const double dt = now_s() - t0;
+    printf("prefill %s: %d tokens in %.3fs -> %.1f tok/s (%s)\n", dir, n, dt,
+           (double)n / dt, batched ? "GEMM batch" : "per-token fallback");
+    if (batched) {
+        unsigned long long chk = 0;
+        for (int i = 0; i < n; i++) {
+            const float *row = m.logits_batch + (size_t)i * m.vocab;
+            int best = 0;
+            for (int v = 1; v < m.vocab; v++) if (row[v] > row[best]) best = v;
+            chk = chk * 1099511628211ull + (unsigned long long)(uint32_t)best;
+        }
+        printf("(batch argmax fnv=%llx - deterministic contract for this path)\n",
+               (unsigned long long)chk);
+    }
+    free(ids);
+    oracle_free(&m);
+    return 0;
+}
+
 /* modelbench: sustained decode throughput for the oracle runtime.
  * Streams experts (the honest mode), runs `tokens` greedy steps, prints
  * tok/s. Used with sample(1) for profile-guided optimization. */
@@ -365,9 +414,11 @@ int main(int argc, char **argv) {
         return cmd_generate(argv[2], argv[3], atoi(argv[4]));
     if (argc >= 3 && strcmp(argv[1], "modelbench") == 0)
         return cmd_modelbench(argv[2], atoi(argv[3]));
+    if (argc >= 3 && strcmp(argv[1], "prefill") == 0)
+        return cmd_prefill(argv[2], atoi(argv[3]));
     if (argc >= 3 && strcmp(argv[1], "iobench") == 0)  return cmd_iobench(argv[2]);
     printf("nomnom %s - om nom nom, disk-first LLM inference (PinkLabs HQ)\n", NOMNOM_VERSION);
-    printf("usage: nomnom selftest | bench | index <st> | iobench <f> | generate <dir> <prompt> <n>\nbackend: %s\n",
+    printf("usage: nomnom selftest | bench | index <st> | iobench <f> | generate <dir> <prompt> <n> | prefill <dir> <n>\nbackend: %s\n",
            nn_backend());
     return 0;
 }

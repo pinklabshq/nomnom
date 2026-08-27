@@ -11,7 +11,15 @@
 #include "ring.h"
 #include "model.h"
 #include "mac_accel.h"
+#include "threadpool.h"
 #include <time.h>
+#if defined(__APPLE__)
+#define NN_SC_NPROC 58      /* macOS: _SC_NPROCESSORS_ONLN */
+#elif !defined(_SC_NPROCESSORS_ONLN)
+#define NN_SC_NPROC 84      /* POSIX fallback */
+#else
+#define NN_SC_NPROC _SC_NPROCESSORS_ONLN
+#endif
 
 /* Phase profiler (opt-in via NN_PROFILE env): exact per-section wall time,
  * accumulated across steps, printed by oracle_free. Better data than
@@ -126,6 +134,50 @@ static void softmax_prefix(float *s, int n) {
     double sum = 0.0;
     for (int i = 0; i < n; i++) { s[i] = expf(s[i] - mx); sum += s[i]; }
     for (int i = 0; i < n; i++) s[i] = (float)(s[i] / sum);
+}
+
+/* ---- gap B (prefill): thread-pooled attention ROWS. Each (head, row)
+ * parcel computes its scores + softmax + mix self-contained (disjoint
+ * writes; same per-element op order -> bit-identical to the serial path,
+ * so the prefill fnv contract holds). Contiguous slices keep the hardware
+ * prefetcher happy (strided parcels measured 4x slower on M4). ---- */
+typedef struct {
+    oracle_t *m;
+    const float *Q;
+    float *ATT;
+    int L, nh, hd, kvh, H, nth;
+    float inv;
+    size_t T;
+} pfa_t;
+
+static void prefill_attn_row_job(size_t p, void *arg) {
+    const pfa_t *a = arg;
+    oracle_t *m = a->m;
+    const size_t total = (size_t)a->nh * a->T;
+    const size_t sz = (total + (size_t)a->nth - 1) / (size_t)a->nth;
+    for (size_t kk = p * sz; kk < total && kk < (p + 1) * sz; kk++) {
+        const int h = (int)(kk / a->T);
+        const size_t i = kk % a->T;
+        const size_t hoff = (size_t)h * a->hd;
+        const int g = (h * a->kvh) / a->nh;
+        float *si = m->scores + ((size_t)h * a->T + i) * a->T;
+        const float *qi = a->Q + i * (size_t)a->H + hoff;
+        for (size_t j = 0; j <= i; j++) {
+            const float *kj = m->k_cache
+                              + ((size_t)a->L * m->max_ctx + j) * a->H
+                              + hoff;
+            si[j] = nn_dot4(qi, kj, a->hd) * a->inv;
+        }
+        softmax_prefix(si, (int)i + 1);
+        float *Ai = a->ATT + i * (size_t)a->H + hoff;
+        for (size_t j = 0; j <= i; j++) {
+            const float wgt = si[j];
+            const float *vj = m->v_cache
+                              + ((size_t)a->L * m->max_ctx + j) * a->H
+                              + (size_t)g * a->hd;
+            for (int d = 0; d < a->hd; d++) Ai[d] += wgt * vj[d];
+        }
+    }
 }
 
 static void moe_block(oracle_t *m, const oracle_layer_t *ly, size_t layer_i,
@@ -257,6 +309,9 @@ static void forward_token(oracle_t *m, int32_t token, int pos) {
         lin_bf16(vr, ly->v, ly->vf, m->xn, H, kvh * hd);
 
         const float inv = 1.0f / sqrtf((float)hd);
+        /* decode attention stays SERIAL: measured, the pool handshake per
+         * layer-step exceeded the work here (pool is used in prefill where
+         * parcels are per-row and large - see oracle_prefill_dense). */
         PF_START(attn_scores);
         for (int h = 0; h < nh; h++) {
             const int g = (h * kvh) / nh;   /* GQA: shared KV group */
@@ -313,6 +368,280 @@ static void forward_token(oracle_t *m, int32_t token, int pos) {
             nn_matmul_bf16(m->logits, m->xn, m->lm_head, H, m->vocab);
     }
     PF_STOP(final);
+}
+
+/* Gap D: batched dense prefill - one GEMM pass over T tokens. Requires the
+ * dense clamp (n_experts=1, top_k=1, no router); MoE models fall back to
+ * per-token oracle_step (the fallback stays selectable). Numerics are
+ * tolerance-class vs stepwise (GEMM accumulation order differs); streamed
+ * expert bytes are untouched because a dense model has no ring experts
+ * (w1/w2/w3 resident, T1 caches active when the tuner picked Accelerate). */
+void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T) {
+    if (T == 0) return;
+    /* require RESIDENT experts + ffn 2 or 3; streamed ring models fall back
+     * to per-token steps (the fallback stays selectable) */
+    if (m->streamed || !m->layers[0].w1f ||
+        (m->ffn_matrices != 2 && m->ffn_matrices != 3)) {
+        for (size_t t = 0; t < T; t++) oracle_step(m, tokens[t], (int)t);
+        return;
+    }
+    const int H = m->hidden, FF = m->ff, V = m->vocab;
+    const int nh = m->n_heads, hd = m->head_dim, kvh = m->kv_heads;
+    if (T > 512) T = 512;                 /* scratch cap; CLI chunks larger */
+    const size_t TH = T * (size_t)H, TFF = T * (size_t)FF;
+    const size_t KVROWS = (size_t)kvh * hd;
+    const size_t NL = (size_t)m->n_experts;
+    const size_t GRPMAX = T * (size_t)m->top_k;
+    float *XB = malloc(TH * sizeof(float) * 5 + TFF * 2 * sizeof(float) +
+                       T * KVROWS * 2 * sizeof(float) +
+                       (size_t)nh * T * T * sizeof(float) +
+                       T * NL * sizeof(float) +
+                       GRPMAX * (sizeof(float) + sizeof(int32_t)) +
+                       GRPMAX * (H + 2 * FF + 2) * sizeof(float) + 64);
+    if (!XB) { fprintf(stderr, "prefill: oom scratch\n"); exit(70); }
+    float *X = XB, *XN = X + TH, *Q = XN + TH, *ATT = Q + TH;
+    float *MOE = ATT + TH, *HB = MOE + TH, *HB3 = HB + TFF;
+    float *K = HB3 + TFF, *VB = K + T * KVROWS;
+    float *scores = VB + T * KVROWS;
+    float *rlog = scores + (size_t)nh * T * T;
+    float *SW = rlog + T * NL;
+    int32_t *SEL = (int32_t *)(SW + GRPMAX);
+    float *GB1 = (float *)(SEL + GRPMAX);   /* gathered x [GRPMAX][H] */
+    float *GB2 = GB1 + GRPMAX * H;          /* w1 out [GRPMAX][FF] */
+    float *GB3 = GB2 + GRPMAX * FF;         /* w3 out [GRPMAX][FF] */
+    float *SWg = GB3 + GRPMAX * FF;         /* per-group weights */
+    int32_t *TG = (int32_t *)(SWg + GRPMAX); /* source token per group row */
+
+    /* embed all T tokens */
+    for (size_t t = 0; t < T; t++) {
+        const uint16_t *E = m->embed + (size_t)tokens[t] * H;
+        for (int i = 0; i < H; i++) X[t * H + i] = b2f(E[i]);
+    }
+
+    for (int L = 0; L < m->n_layers; L++) {
+        const oracle_layer_t *ly = &m->layers[L];
+        for (size_t t = 0; t < T; t++)
+            rms_g(XN + t * H, X + t * H, ly->in_norm, H, m->eps);
+        if (g_use_cached) {
+            nn_matmul_bf16_mac_cached_T(Q, XN, ly->qf, H, H, (int)T);
+            nn_matmul_bf16_mac_cached_T(K, XN, ly->kf, H, (int)KVROWS, (int)T);
+            nn_matmul_bf16_mac_cached_T(VB, XN, ly->vf, H, (int)KVROWS, (int)T);
+        } else {
+            for (size_t t = 0; t < T; t++) {
+                lin_bf16(Q + t * H, ly->q, ly->qf, XN + t * H, H, H);
+                lin_bf16(K + t * KVROWS, ly->k, ly->kf, XN + t * H, H,
+                         (int)KVROWS);
+                lin_bf16(VB + t * KVROWS, ly->v, ly->vf, XN + t * H, H,
+                         (int)KVROWS);
+            }
+        }
+        for (size_t t = 0; t < T; t++) {
+            float *kr = m->k_cache + ((size_t)L * m->max_ctx + t) * H;
+            float *vr = m->v_cache + ((size_t)L * m->max_ctx + t) * H;
+            memcpy(kr, K + t * KVROWS, KVROWS * sizeof(float));
+            memcpy(vr, VB + t * KVROWS, KVROWS * sizeof(float));
+            if (m->rope_on) {
+                rope_apply(Q + t * H, (int)t, hd, nh, m->rope_theta);
+                rope_apply(kr, (int)t, hd, kvh, m->rope_theta);
+            }
+        }
+        /* per-head causal attention over the batch: row parcels via the
+         * thread pool (big self-contained rows -> handshake amortized). */
+        memset(ATT, 0, TH * sizeof(float));
+        {
+            const float inv = 1.0f / sqrtf((float)hd);
+            pfa_t pa = { m, Q, ATT, L, nh, hd, kvh, H, m->tp_n, inv, T };
+            if (m->tp && (size_t)nh * T >= 4u * m->tp_n) {
+                nn_tp_run(m->tp, (size_t)m->tp_n, prefill_attn_row_job, &pa);
+            } else {
+                for (int h = 0; h < nh; h++) {
+                    const size_t hoff = (size_t)h * hd;
+                    float *sh = scores + (size_t)h * T * T;
+                    for (size_t i = 0; i < T; i++) {
+                        const float *qi = Q + i * H + hoff;
+                        float *si = sh + i * T;
+                        for (size_t j = 0; j <= i; j++) {
+                            const float *kj = m->k_cache
+                                              + ((size_t)L * m->max_ctx + j) * H
+                                              + hoff;
+                            si[j] = nn_dot4(qi, kj, hd) * inv;
+                        }
+                        softmax_prefix(si, (int)i + 1);
+                    }
+                }
+                for (int h = 0; h < nh; h++) {
+                    const size_t hoff = (size_t)h * hd;
+                    const float *sh = scores + (size_t)h * T * T;
+                    for (size_t i = 0; i < T; i++) {
+                        float *Ai = ATT + i * H + hoff;
+                        const int g = (int)((h * kvh) / nh);
+                        for (size_t j = 0; j <= i; j++) {
+                            const float wgt = sh[i * T + j];
+                            const float *vj = m->v_cache
+                                              + ((size_t)L * m->max_ctx + j) * H
+                                              + (size_t)g * hd;
+                            for (int d = 0; d < hd; d++) Ai[d] += wgt * vj[d];
+                        }
+                    }
+                }
+            }
+        }
+        if (g_use_cached)
+            nn_matmul_bf16_mac_cached_T(MOE, ATT, ly->of, H, H, (int)T);
+        else
+            for (size_t t = 0; t < T; t++) lin_bf16(MOE + t * H, ly->o, ly->of,
+                                                    ATT + t * H, H, H);
+        for (size_t t = 0; t < T; t++)
+            for (int i = 0; i < H; i++) X[t * H + i] += MOE[t * H + i];
+
+        /* MoE: dense clamp (single expert, no router) OR routed top-k with
+         * per-expert grouped GEMMs over the batch (resident experts only;
+         * the streamed ring path falls back to per-token steps). */
+        for (size_t t = 0; t < T; t++)
+            rms_g(XN + t * H, X + t * H, ly->post_norm, H, m->eps);
+        if (ly->router == NULL && m->n_experts == 1 && m->top_k == 1) {
+            const int f3 = m->ffn_matrices == 3;
+            if (g_use_cached) {
+                nn_matmul_bf16_mac_cached_T(HB, XN, ly->w1f, H, FF, (int)T);
+                if (f3)
+                    nn_matmul_bf16_mac_cached_T(HB3, XN, ly->w3f, H, FF, (int)T);
+            } else {
+                for (size_t t = 0; t < T; t++) {
+                    lin_bf16(HB + t * FF, ly->w1, ly->w1f, XN + t * H, H, FF);
+                    if (f3)
+                        lin_bf16(HB3 + t * FF, ly->w3, ly->w3f, XN + t * H,
+                                 H, FF);
+                }
+            }
+            for (size_t t = 0; t < T; t++)
+                for (int i = 0; i < FF; i++)
+                    if (f3)
+                        HB[t * FF + i] = m->act_fn(HB[t * FF + i])
+                                         * HB3[t * FF + i];
+                    else
+                        HB[t * FF + i] = m->act_fn(HB[t * FF + i]);
+            if (g_use_cached)
+                nn_matmul_bf16_mac_cached_T(MOE, HB, ly->w2f, FF, H, (int)T);
+            else
+                for (size_t t = 0; t < T; t++) lin_bf16(MOE + t * H, ly->w2,
+                                                        ly->w2f, HB + t * FF,
+                                                        FF, H);
+            for (size_t t = 0; t < T; t++)
+                for (int i = 0; i < H; i++) X[t * H + i] += MOE[t * H + i];
+        } else {
+            /* routed MoE: router GEMM over the batch, per-token top-k */
+            if (g_use_cached)
+                nn_matmul_bf16_mac_cached_T(rlog, XN, ly->router_f,
+                                            H, (int)NL, (int)T);
+            else
+                for (size_t t = 0; t < T; t++)
+                    lin_bf16(rlog + t * NL, ly->router, ly->router_f,
+                             XN + t * H, H, (int)NL);
+            for (size_t t = 0; t < T; t++)
+                for (int kk = 0; kk < m->top_k; kk++) {
+                    int best = -1;
+                    float bv = -1e30f;
+                    for (int e2 = 0; e2 < m->n_experts; e2++) {
+                        int taken = 0;
+                        for (int t2 = 0; t2 < kk; t2++)
+                            if (SEL[t * (size_t)m->top_k + t2] == e2) taken = 1;
+                        if (!taken && rlog[t * NL + e2] > bv) {
+                            bv = rlog[t * NL + e2]; best = e2;
+                        }
+                    }
+                    SEL[t * (size_t)m->top_k + kk] = best;
+                    SW[t * (size_t)m->top_k + kk] = bv;
+                }
+            if (m->top_k > 1)
+                for (size_t t = 0; t < T; t++)
+                    softmax_prefix(SW + t * (size_t)m->top_k, m->top_k);
+            memset(MOE, 0, TH * sizeof(float));
+            for (int e2 = 0; e2 < m->n_experts; e2++) {
+                size_t cnt = 0;
+                for (size_t t = 0; t < T; t++)
+                    for (int kk = 0; kk < m->top_k; kk++)
+                        if (SEL[t * (size_t)m->top_k + kk] == e2) cnt++;
+                if (cnt == 0) continue;
+                size_t g2 = 0;
+                for (size_t t = 0; t < T; t++)
+                    for (int kk = 0; kk < m->top_k; kk++) {
+                        if (SEL[t * (size_t)m->top_k + kk] != e2) continue;
+                        memcpy(GB1 + g2 * H, XN + t * H, H * sizeof(float));
+                        SWg[g2] = SW[t * (size_t)m->top_k + kk];
+                        TG[g2] = (int)t;
+                        g2++;
+                    }
+                const float *W1e = ly->w1f + (size_t)e2 * FF * H;
+                const float *W3e = ly->w3f + (size_t)e2 * FF * H;
+                const float *W2e = ly->w2f + (size_t)e2 * H * FF;
+                const int f3 = m->ffn_matrices == 3;
+                if (g_use_cached) {
+                    nn_matmul_bf16_mac_cached_T(GB2, GB1, W1e, H, FF,
+                                                (int)cnt);
+                    if (f3)
+                        nn_matmul_bf16_mac_cached_T(GB3, GB1, W3e, H, FF,
+                                                    (int)cnt);
+                } else {
+                    for (size_t g3 = 0; g3 < cnt; g3++) {
+                        lin_bf16(GB2 + g3 * FF,
+                                 ly->w1 + (size_t)e2 * FF * H, W1e,
+                                 GB1 + g3 * H, H, FF);
+                        if (f3)
+                            lin_bf16(GB3 + g3 * FF,
+                                     ly->w3 + (size_t)e2 * FF * H, W3e,
+                                     GB1 + g3 * H, H, FF);
+                    }
+                }
+                for (size_t g3 = 0; g3 < cnt; g3++)
+                    for (int i = 0; i < FF; i++)
+                        if (f3)
+                            GB2[g3 * FF + i] = m->act_fn(GB2[g3 * FF + i])
+                                               * GB3[g3 * FF + i];
+                        else
+                            GB2[g3 * FF + i] = m->act_fn(GB2[g3 * FF + i]);
+                if (g_use_cached)
+                    nn_matmul_bf16_mac_cached_T(GB1, GB2, W2e, FF, H,
+                                                (int)cnt);
+                else
+                    for (size_t g3 = 0; g3 < cnt; g3++)
+                        lin_bf16(GB1 + g3 * H,
+                                 ly->w2 + (size_t)e2 * H * FF, W2e,
+                                 GB2 + g3 * FF, FF, H);
+                for (size_t g3 = 0; g3 < cnt; g3++) {
+                    float *dst = MOE + (size_t)TG[g3] * H;
+                    const float *src = GB1 + g3 * H;
+                    const float wk = SWg[g3];
+                    for (int i = 0; i < H; i++) dst[i] += wk * src[i];
+                }
+            }
+            for (size_t t = 0; t < T; t++)
+                for (int i = 0; i < H; i++) X[t * H + i] += MOE[t * H + i];
+        }
+    }
+
+    /* final norm + lm_head (GEMM over T) - last row's logits in place */
+    for (size_t t = 0; t < T; t++) {
+        double ss = 0.0;
+        for (int i = 0; i < H; i++) ss += (double)X[t * H + i] * (double)X[t * H + i];
+        const float inv = (float)(1.0 / sqrt(ss / (double)H + (double)m->eps));
+        for (int i = 0; i < H; i++)
+            XN[t * H + i] = X[t * H + i] * inv * b2f(m->final_norm[i]);
+    }
+    const size_t need_l = T * (size_t)V;
+    if (need_l > m->logits_batch_cap) {
+        float *nl = realloc(m->logits_batch, need_l * sizeof(float));
+        if (!nl) { fprintf(stderr, "prefill: oom logits\n"); free(XB); exit(70); }
+        m->logits_batch = nl;
+        m->logits_batch_cap = need_l;
+    }
+    if (g_use_cached)
+        nn_matmul_bf16_mac_cached_T(m->logits_batch, XN, m->lm_head_f,
+                                    H, V, (int)T);
+    else
+        for (size_t t = 0; t < T; t++)
+            nn_matmul_bf16(m->logits_batch + t * (size_t)V, XN + t * H,
+                           m->lm_head, H, V);
+    free(XB);
 }
 
 void oracle_step(oracle_t *m, int32_t token, int pos) {
@@ -705,6 +1034,24 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
                 g_model_matmul == nn_matmul_bf16_mac ? "accelerate-cblas" : "cpu-kernel",
                 best_cpu * 1e3, best_mac * 1e3, ITERS, k1, k2);
     }
+    /* gap B: forward-pass thread pool (default: all cores, capped 12;
+     * NN_THREADS=N overrides, NN_THREADS=0 keeps the serial fallback). */
+    {
+        const char *nt = getenv("NN_THREADS");
+        int nthreads;
+        if (nt && atoi(nt) == 0) nthreads = 0;
+        else {
+            long np = sysconf(NN_SC_NPROC);
+            nthreads = nt ? atoi(nt) : (int)(np > 1 ? np : 8);
+        }
+        if (nthreads > 12) nthreads = 12;
+        if (nthreads >= 2 && nn_tp_init(&m->tp, nthreads) == 0)
+            m->tp_n = nn_tp_threads(m->tp);
+        else
+            m->tp_n = 1;
+    }
+    if (getenv("NN_DEBUG"))
+        fprintf(stderr, "[tp] workers=%d\n", m->tp_n);
     oracle_reset(m);
     return 0;
 }
@@ -745,6 +1092,7 @@ void oracle_free(oracle_t *m) {
     free(m->layers);
     free(m->blob);
     free(m->lm_head_f);
+    free(m->logits_batch);
     free(m->k_cache); free(m->v_cache);
     free(m->x); free(m->xn); free(m->q); free(m->att);
     free(m->attn_out); free(m->moe_out); free(m->scores);
@@ -757,5 +1105,6 @@ void oracle_free(oracle_t *m) {
         free(m->ring);
     }
     free(m->w1_off); free(m->w2_off); free(m->w3_off);
+    nn_tp_free(m->tp);
     memset(m, 0, sizeof *m);
 }

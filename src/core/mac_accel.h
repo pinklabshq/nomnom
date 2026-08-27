@@ -24,4 +24,9 @@ int nn_matmul_bf16_mac(float *y, const float *x, const uint16_t *W,
 int nn_matmul_bf16_mac_cached(float *y, const float *x, const float *Wf,
                               int in, int out);
 
+/* Gap D: batched - Y[T x out] = X[T x in] . Wf[out x in]^T as ONE GEMM
+ * (ColMajor: Y^T = X^T * W^T reusing the same row-major [out x in] Wf). */
+int nn_matmul_bf16_mac_cached_T(float *Y, const float *X, const float *Wf,
+                                int in, int out, int T);
+
 #endif /* NN_MAC_ACCEL_H */
