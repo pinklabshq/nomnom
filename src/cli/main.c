@@ -418,7 +418,7 @@ int main(int argc, char **argv) {
         return cmd_prefill(argv[2], atoi(argv[3]));
     if (argc >= 3 && strcmp(argv[1], "iobench") == 0)  return cmd_iobench(argv[2]);
     printf("nomnom %s - om nom nom, disk-first LLM inference (PinkLabs HQ)\n", NOMNOM_VERSION);
-    printf("usage: nomnom selftest | bench | index <st> | iobench <f> | generate <dir> <prompt> <n>\nbackend: %s\n",
+    printf("usage: nomnom selftest | bench | index <st> | iobench <f> | generate <dir> <prompt> <n> | prefill <dir> <n>\nbackend: %s\n",
            nn_backend());
     return 0;
 }
