@@ -193,7 +193,23 @@ def main(argv):
     # ---------------- G7: nomnom index accepts every output ----------
     index_ok = True
     detail = ''
-    for sub in ('out_mix_f32', 'out_llama_tie_f16', 'out_mix_bf16'):
+    # GQA variant conversion (feeds test_m12) - same deterministic source
+    src_gqa = os.path.join(fix, 'src_mix_gqa')
+    out_gqa = os.path.join(fix, 'out_mix_gqa')
+    if os.path.exists(out_gqa):
+        shutil.rmtree(out_gqa)
+    r = convert(src_gqa, out_gqa)
+    cfg_gqa = None
+    if r.returncode == 0 and os.path.exists(
+            os.path.join(out_gqa, 'oracle_cfg.json')):
+        cfg_gqa = json.load(open(os.path.join(out_gqa,
+                                              'oracle_cfg.json')))['model']
+    gate('G7b GQA variant converts (kv1 of heads2)',
+         r.returncode == 0 and cfg_gqa is not None and
+         cfg_gqa['kv_heads'] == 1 and cfg_gqa['heads'] == 2)
+
+    for sub in ('out_mix_f32', 'out_llama_tie_f16', 'out_mix_bf16',
+                'out_mix_gqa'):
         p = os.path.join(fix, sub, 'oracle.safetensors')
         r = subprocess.run(['./build/nomnom', 'index', p],
                            capture_output=True, text=True, cwd=REPO)
