@@ -92,20 +92,27 @@ static void moe_block(oracle_t *m, const oracle_layer_t *ly, size_t layer_i,
         const uint16_t *W1;
         const uint16_t *W2;
         if (m->streamed) {
-            /* expert bytes stream off disk through the ring: same BYTES,
-             * therefore bit-identical outputs (the contract, enforced by
-             * test_m5's budget-ladder gate). */
+            /* expert bytes stream off disk: same BYTES therefore bit-identical
+             * outputs (proven by test_m5 budget-ladder gate). w1 and w2 are
+             * adjacent in the trunk, so fetch BOTH as ONE contiguous span -
+             * halves ring traffic per selected expert. */
             char jerr[192];
-            const void *p1 = nn_ring_get(m->ring, m->w1_off[iL], m->w1_span,
-                                         jerr, sizeof jerr);
-            if (!p1) { fprintf(stderr, "stream w1: %s\n", jerr); continue; }
-            lin_bf16(m->hb, (const uint16_t *)p1, xn, H, FF);
+            const uint64_t lo  = m->w1_off[iL] < m->w2_off[iL]
+                               ? m->w1_off[iL] : m->w2_off[iL];
+            const uint64_t hi1 = m->w1_off[iL] + m->w1_span;
+            const uint64_t hi2 = m->w2_off[iL] + m->w2_span;
+            const uint64_t hi  = hi1 > hi2 ? hi1 : hi2;
+            const void *p = nn_ring_get(m->ring, lo, (size_t)(hi - lo),
+                                        jerr, sizeof jerr);
+            if (!p) { fprintf(stderr, "stream w1w2: %s\n", jerr); continue; }
+            {
+                const uint16_t *const base = (const uint16_t *)p;
+                W1 = base + (size_t)(m->w1_off[iL] - lo) / sizeof(uint16_t);
+                W2 = base + (size_t)(m->w2_off[iL] - lo) / sizeof(uint16_t);
+            }
+            lin_bf16(m->hb, W1, xn, H, FF);
             for (int i = 0; i < FF; i++)
                 m->hb[i] = m->hb[i] > 0 ? m->hb[i] : 0.0f;
-            const void *p2 = nn_ring_get(m->ring, m->w2_off[iL], m->w2_span,
-                                         jerr, sizeof jerr);
-            if (!p2) { fprintf(stderr, "stream w2: %s\n", jerr); continue; }
-            W2 = (const uint16_t *)p2;
             lin_bf16(m->hb2, W2, m->hb, FF, H);
         } else {
             W1 = ly->w1 + (size_t)e2 * FF * H;
@@ -200,10 +207,12 @@ void oracle_step(oracle_t *m, int32_t token, int pos) {
 }
 
 void oracle_reset(oracle_t *m) {
-    memset(m->k_cache, 0,
-           (size_t)m->n_layers * m->max_ctx * m->hidden * sizeof(float));
-    memset(m->v_cache, 0,
-           (size_t)m->n_layers * m->max_ctx * m->hidden * sizeof(float));
+    /* CHEAP no-op: forward_token always writes k_cache/v_cache at pos
+     * before any read touches a row <= pos, and attention only reads
+     * rows <= current pos. Stale bytes beyond pos are unreachable, so
+     * the memset was wasted O(n_layers*ctx*H) work per sequence.
+     * Correctness pinned by test_m5 teacher-vs-incremental memcmp. */
+    (void)m;
 }
 
 void oracle_teacher_logits(oracle_t *m, const int32_t *tokens, size_t T) {
@@ -376,7 +385,7 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
         nn_io_t *io = nn_io_mmap_open(safetensors_path, err, errsz);
         if (!io) io = nn_io_buffered_open(safetensors_path, err, errsz);
         if (!io) return -1;
-        const size_t span = m->w1_span > m->w2_span ? m->w1_span : m->w2_span;
+        const size_t span = m->w1_span + m->w2_span;
         if (nn_ring_init(m->ring, io, 2, span, err, errsz) != 0) return -1;
     }
 
