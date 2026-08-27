@@ -40,8 +40,13 @@ def fnv1a32(s):
     return h
 
 
-def f32_stream(n, seed):
-    """Full-mantissa finite f32 patterns (so f32->bf16 rounding is real)."""
+def f32_stream(n, seed, scale=0.01):
+    """Full-mantissa finite f32 patterns in [-2*scale, 2*scale].
+
+    scale=0.01 keeps |w| <= 0.02, matching transformers fan-in init
+    (initializer_range 0.02) so bf16 quantization stays negligible and the
+    llama.cpp parity test measures ENGINE agreement, not weight-scale
+    amplification."""
     g = lcg(seed)
     out = bytearray()
     for _ in range(n):
@@ -52,7 +57,9 @@ def f32_stream(n, seed):
         elif exp < 0x70:
             exp = 0x70
         u = (u & 0x80000000) | (exp << 23) | (u & 0x7FFFFF)
-        out += struct.pack('<I', u)
+        u = (u & 0x80000000) | (0x7E << 23) | (u & 0x7FFFFF)  # ~0.5 mag
+        fv = struct.unpack('<f', struct.pack('<I', u))[0] * scale
+        out += struct.pack('<f', fv)
     return bytes(out)
 
 
@@ -61,7 +68,9 @@ def emit_safetensors(path, hdr_names, shapes):
     meta = {}
     body = bytearray()
     for name, dtype, shape in shapes:
-        n = shape[0] * shape[1]
+        n = 1
+        for d in shape:
+            n *= d
         seed = fnv1a32(name) ^ 0x5EED
         if dtype == 'F32':
             raw = f32_stream(n, seed)
@@ -113,8 +122,8 @@ def mixtral_shapes(hid, ff, n_exp, heads, head_dim, kv_heads,
             (p + '.self_attn.k_proj.weight', dtype, [krows, hid]),
             (p + '.self_attn.v_proj.weight', dtype, [krows, hid]),
             (p + '.self_attn.o_proj.weight', dtype, [hid, rows]),
-            (p + '.input_layernorm.weight', dtype, [hid, 1]),
-            (p + '.post_attention_layernorm.weight', dtype, [hid, 1]),
+            (p + '.input_layernorm.weight', dtype, [hid]),
+            (p + '.post_attention_layernorm.weight', dtype, [hid]),
             (p + '.block_sparse_moe.gate.weight', dtype, [n_exp, hid]),
         ]
         for Ex in range(n_exp):
@@ -124,7 +133,7 @@ def mixtral_shapes(hid, ff, n_exp, heads, head_dim, kv_heads,
                 (ep + '.w3.weight', dtype, [ff, hid]),
                 (ep + '.w2.weight', dtype, [hid, ff]),
             ]
-    s += [('model.norm.weight', dtype, [hid, 1]),
+    s += [('model.norm.weight', dtype, [hid]),
           ('lm_head.weight', dtype, [VOCAB, hid])]
     return s
 
@@ -138,13 +147,13 @@ def llama_shapes(hid, ff, tie, dtype):
             (p + '.self_attn.k_proj.weight', dtype, [hid, hid]),
             (p + '.self_attn.v_proj.weight', dtype, [hid, hid]),
             (p + '.self_attn.o_proj.weight', dtype, [hid, hid]),
-            (p + '.input_layernorm.weight', dtype, [hid, 1]),
-            (p + '.post_attention_layernorm.weight', dtype, [hid, 1]),
+            (p + '.input_layernorm.weight', dtype, [hid]),
+            (p + '.post_attention_layernorm.weight', dtype, [hid]),
             (p + '.mlp.gate_proj.weight', dtype, [ff, hid]),
             (p + '.mlp.up_proj.weight', dtype, [ff, hid]),
             (p + '.mlp.down_proj.weight', dtype, [hid, ff]),
         ]
-    s += [('model.norm.weight', dtype, [hid, 1])]
+    s += [('model.norm.weight', dtype, [hid])]
     if not tie:
         s.append(('lm_head.weight', dtype, [VOCAB - 2, hid]))
     return s
@@ -160,7 +169,8 @@ def write_model(outdir, name, shapes, cfg):
 
 def main(outdir):
     # Mixtral-arch (matches real tiny-random-Mixtral dims) - F32
-    mix_cfg = {'model_type': 'mixtral', 'hidden_size': HIDDEN,
+    mix_cfg = {'model_type': 'mixtral', 'architectures': ['MixtralForCausalLM'],
+               'hidden_size': HIDDEN,
                'num_hidden_layers': LAYERS, 'vocab_size': VOCAB,
                'num_attention_heads': HEADS,
                'num_key_value_heads': KV_HEADS, 'head_dim': HEAD_DIM,
@@ -175,7 +185,8 @@ def main(outdir):
                 'mix_bf16', mixtral_shapes(HIDDEN, FF, N_EXPERTS, HEADS,
                                            HEAD_DIM, KV_HEADS, 'BF16'), mix_cfg)
     # Dense Llama, F16 weights, tied embeddings (alias path)
-    lla_cfg = {'model_type': 'llama', 'hidden_size': HIDDEN,
+    lla_cfg = {'model_type': 'llama', 'architectures': ['LlamaForCausalLM'],
+               'hidden_size': HIDDEN,
                'num_hidden_layers': LAYERS, 'vocab_size': VOCAB - 2,
                'num_attention_heads': HEADS, 'head_dim': HEAD_DIM,
                'intermediate_size': FF, 'rms_norm_eps': 1e-5,
