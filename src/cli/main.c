@@ -322,9 +322,15 @@ static int cmd_prefill(const char *dir, int n) {
     snprintf(path, sizeof path, "%s/oracle.safetensors", dir);
     snprintf(cpath, sizeof cpath, "%s/oracle_cfg.json", dir);
     err[0] = 0;
-    if (oracle_load(&m, path, cpath, 2048, err, sizeof err) != 0) {
-        fprintf(stderr, "prefill: load failed: %s\n", err);
-        return 1;
+    {
+        const int stream = getenv("NN_STREAM") != NULL;
+        const int lrc = stream
+            ? oracle_load_streamed(&m, path, cpath, 2048, err, sizeof err)
+            : oracle_load(&m, path, cpath, 2048, err, sizeof err);
+        if (lrc != 0) {
+            fprintf(stderr, "prefill: load failed: %s\n", err);
+            return 1;
+        }
     }
     if (n < 1) n = 1;
     if (n > 512) n = 512;
@@ -332,10 +338,10 @@ static int cmd_prefill(const char *dir, int n) {
     if (!ids) { oracle_free(&m); return 1; }
     for (int i = 0; i < n; i++)
         ids[i] = (int32_t)(((uint32_t)(i * 2654435761u) >> 12) % (uint32_t)m.vocab);
-    const int batched = !m.streamed &&
-                        (m.ffn_matrices == 2 || m.ffn_matrices == 3) &&
-                        ((m.n_experts == 1 && m.top_k == 1) ||
-                         (m.layers[0].router != NULL));
+    const int batched =
+        (m.ffn_matrices == 2 || m.ffn_matrices == 3) &&
+        ((m.n_experts == 1 && m.top_k == 1) ||
+         (m.layers[0].router != NULL));
     if (!batched)
         fprintf(stderr, "prefill: streamed/MoE ring - per-token fallback (no batch)\n");
     const double t0 = now_s();
