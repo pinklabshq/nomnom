@@ -52,6 +52,8 @@ typedef struct {
     uint16_t *lm_head;        /* [vocab][hidden] */
     float    *lm_head_f;      /* [vocab][hidden] T1 widen (resident only) */
     int       use_cached;     /* 1 when auto-tune picked Accelerate + Wf usable */
+    float    *logits_batch;   /* [T][vocab] prefill output (lazy, <= 512 T) */
+    size_t    logits_batch_cap;
 
     oracle_layer_t *layers;   /* [n_layers] */
 
@@ -97,6 +99,11 @@ void oracle_free(oracle_t *m);
 void oracle_reset(oracle_t *m);
 void oracle_step(oracle_t *m, int32_t token, int pos);
 void oracle_teacher_logits(oracle_t *m, const int32_t *tokens, size_t T);
+/* Gap D: batched dense forward - `tokens` fed in ONE GEMM pass (T>1),
+ * measured as prefill tok/s. Requires a dense-clamp model (n_experts=1 &&
+ * top_k=1, no router) - MoE models fall back to per-token steps (the
+ * fallback stays selectable). */
+void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T);
 int32_t nn_argmax(const float *logits, int vocab);
 
 #endif /* NN_MODEL_H */
