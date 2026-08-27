@@ -24,6 +24,11 @@ typedef struct {
     uint16_t *w2;              /* [n_experts*hidden*ff] */
     uint16_t *in_norm;         /* [hidden] learned RMS gamma or NULL */
     uint16_t *post_norm;       /* [hidden] learned RMS gamma or NULL */
+
+    /* T1: pre-widened f32 copies (resident mode only) so decode never
+     * re-widens per token (4-10x per microbench). NULL in streamed mode. */
+    float *qf, *kf, *vf, *of, *router_f;
+    float *w1f, *w3f, *w2f;
 } oracle_layer_t;
 
 typedef struct {
@@ -45,6 +50,8 @@ typedef struct {
     uint16_t *embed;          /* [vocab][hidden] */
     uint16_t *final_norm;     /* [hidden] */
     uint16_t *lm_head;        /* [vocab][hidden] */
+    float    *lm_head_f;      /* [vocab][hidden] T1 widen (resident only) */
+    int       use_cached;     /* 1 when auto-tune picked Accelerate + Wf usable */
 
     oracle_layer_t *layers;   /* [n_layers] */
 
