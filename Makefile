@@ -15,7 +15,7 @@ CORE    := src/core/scalar.c src/core/backend.c src/core/neon.c src/core/gates.c
            src/core/ecache.c src/core/quant.c src/core/model.c src/core/backend_het.c src/core/mac_accel.c
 IOSRC   := src/core/io_mac.c src/core/io_linux.c src/core/io_mmap.c
 
-all: $(BUILD)/nomnom $(BUILD)/gates $(BUILD)/test_m1 $(BUILD)/test_tok $(BUILD)/test_m2 $(BUILD)/test_m3 $(BUILD)/test_m4 $(BUILD)/test_m5 $(BUILD)/test_m6 $(BUILD)/test_m7
+all: $(BUILD)/nomnom $(BUILD)/gates $(BUILD)/test_m1 $(BUILD)/test_tok $(BUILD)/test_m2 $(BUILD)/test_m3 $(BUILD)/test_m4 $(BUILD)/test_m5 $(BUILD)/test_m6 $(BUILD)/test_m7 $(BUILD)/test_m8
 
 $(BUILD):
 	@mkdir -p $(BUILD)
@@ -50,9 +50,12 @@ $(BUILD)/test_m7: tests/test_m7.c $(CORE) $(IOSRC) | $(BUILD)
 $(BUILD)/test_m6: tests/test_m6.c $(CORE) $(IOSRC) | $(BUILD)
 	$(CC) $(CFLAGS) -Iinclude -Isrc/core -o $@ $^ $(LDLIBS) $(ACCEL_LIBS) $(ACCEL_LIBS)
 
+$(BUILD)/test_m8: tests/test_m8.c $(CORE) $(IOSRC) | $(BUILD)
+	$(CC) $(CFLAGS) -Iinclude -Isrc/core -o $@ $^ $(LDLIBS) $(ACCEL_LIBS) $(ACCEL_LIBS)
+
 # Fixtures are generated, deterministic, and stdlib-only for CI. The real
 # tiktoken set is added when the package is available (acceptance evidence).
-fixtures: $(FIX)/m1 $(FIX)/cfg $(FIX)/tok $(FIX)/m2 $(FIX)/m3 $(FIX)/m4 $(FIX)/m5 $(FIX)/m7/draft/oracle_cfg.json $(FIX)/real
+fixtures: $(FIX)/m1 $(FIX)/cfg $(FIX)/tok $(FIX)/m2 $(FIX)/m3 $(FIX)/m4 $(FIX)/m5 $(FIX)/m7/draft/oracle_cfg.json $(FIX)/m8 $(FIX)/real
 
 $(FIX)/real: tools/gen_real_fixture.py
 	python3 tools/gen_real_fixture.py $(FIX)/real
@@ -75,6 +78,8 @@ $(FIX)/m5: tools/gen_oracle.py
 	python3 tools/gen_oracle.py $(FIX)/m5
 $(FIX)/m7/draft/oracle_cfg.json: tools/gen_oracle.py
 	python3 tools/gen_oracle.py --layers 3 $(FIX)/m7/draft
+$(FIX)/m8: tools/gen_oracle.py
+	python3 tools/gen_oracle.py --hidden 64 --ff 96 --experts 80 --topk 2 --vocab 4096 --layers 2 $(FIX)/m8
 $(FIX)/m4: tools/gen_m4_fixture.py tools/pack_model.py tools/gen_oracle.py
 	python3 tools/gen_m4_fixture.py $(FIX)/m4
 	python3 tools/pack_model.py --checkpoint $(FIX)/m4/oracle_src.safetensors --policy $(FIX)/m4/policy.json --out-prefix $(FIX)/m4/oracle >/dev/null
@@ -98,6 +103,7 @@ test: all fixtures
 	./$(BUILD)/test_m5 $(FIX)/m5
 	./$(BUILD)/test_m6
 	./$(BUILD)/test_m7 $(FIX)/m5 $(FIX)/m7/draft
+	./$(BUILD)/test_m8 $(FIX)/m8
 	python3 tools/test_real_to_oracle.py $(FIX)/real
 
 check-python:
