@@ -119,10 +119,19 @@ def build_contract(cfg, names):
     head_dim = int(cfg.get('head_dim', 0)) or (H // heads if heads else 0)
     n_ff = int(cfg.get('intermediate_size', 0))
     eps = float(cfg.get('rms_norm_eps', 1e-5))
-    rope_theta = float(cfg.get('rope_theta', 10000.0) or 10000.0)
-    tie = bool(cfg.get('tie_word_embeddings', False))
     is_moe = any('block_sparse_moe' in k for k in names)
     is_dense = any('mlp.gate_proj' in k for k in names)
+    # arch-aware rope default when the key is absent/null: mixtral=1e6,
+    # llama/qwen=1e4 (matches HF + llama.cpp conversion defaults)
+    rope_default = 1000000.0 if is_moe else 10000.0
+    # accept top-level rope_theta OR the newer nested rope_parameters
+    rt = cfg.get('rope_theta')
+    if rt is None:
+        rp = cfg.get('rope_parameters')
+        if isinstance(rp, dict):
+            rt = rp.get('rope_theta')
+    rope_theta = float(rt) if rt is not None else rope_default
+    tie = bool(cfg.get('tie_word_embeddings', False))
     if is_moe:
         n_exp = int(cfg.get('num_local_experts',
                             cfg.get('n_routed_experts', 0)))

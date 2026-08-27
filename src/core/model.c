@@ -55,8 +55,52 @@ static void lin_bf16(float *out, const uint16_t *W, const float *x,
     g_model_matmul(out, x, W, in, out_n);
 }
 
-static void rms(float *out, const float *x, int n, float eps) {
+/* Optional-weight lookup: NULL when the tensor is absent (identity default).
+ * The oracle has no learned in/post norm tensors; real models do. */
+static uint16_t *find_w_opt(nn_st_index_t *ix, const unsigned char *blob,
+                            const char *name) {
+    const nn_tensor_info_t *ti = nn_st_find(ix, name, strlen(name));
+    return ti ? (uint16_t *)(blob + ti->abs_off) : NULL;
+}
+
+/* Learned RMS gamma: normalize then scale by the stored weight. gamma == NULL
+ * keeps the exact oracle path (identity). */
+static void rms_g(float *out, const float *x, const uint16_t *gamma,
+                  int n, float eps) {
     nn_rmsnorm(out, x, NULL, n, eps);
+    if (gamma)
+        for (int i = 0; i < n; i++) out[i] *= b2f(gamma[i]);
+}
+
+/* activations (default relu preserves the oracle). */
+static float act_relu(float x) { return x > 0 ? x : 0.0f; }
+static float act_silu(float x) { return x / (1.0f + expf(-x)); }
+static float act_gelu(float x) {
+    const float c = 0.7978845608028654f;   /* sqrt(2/pi) */
+    return 0.5f * x * (1.0f + tanhf(c * (x + 0.044715f * x * x * x)));
+}
+
+/* Rotary position embedding (HF/Llama half-split convention): per head,
+ * pairs (x[i], x[i+hd/2]) rotated by angle pos * theta^(-2i/hd), i<half.
+ * Applied in place to q (per token) and to the k cache row at store time
+ * (position p only ever compares against positions <= p). */
+static void rope_apply(float *v, int pos, int hd, int n_heads, float theta) {
+    const int half = hd / 2;
+    const double t = (double)theta;
+    for (int h = 0; h < n_heads; h++) {
+        float *x = v + (size_t)h * hd;
+        for (int i = 0; i < half; i++) {
+            const double ang = (double)pos / pow(t, (double)(2 * i) / hd);
+            const float c = (float)cos(ang), s = (float)sin(ang);
+            const float a = x[i], b = x[i + half];
+            x[i]        = a * c - b * s;
+            x[i + half] = b * c + a * s;
+        }
+    }
+}
+
+static void act_apply(float *h, int n, float (*fn)(float)) {
+    for (int i = 0; i < n; i++) h[i] = fn(h[i]);
 }
 
 static void softmax_prefix(float *s, int n) {
@@ -91,40 +135,52 @@ static void moe_block(oracle_t *m, const oracle_layer_t *ly, size_t layer_i,
 
     for (int i = 0; i < H; i++) out_add[i] = 0.0f;
     const size_t layer_base = layer_i * (size_t)m->n_experts;
+    const int has_w3 = m->ffn_matrices == 3;
     for (int kk = 0; kk < m->top_k; kk++) {
         const int e2 = sel[kk];
         const size_t iL = layer_base + (size_t)e2;
-        const uint16_t *W1;
-        const uint16_t *W2;
+        const uint16_t *W1, *W2, *W3 = NULL;
         if (m->streamed) {
             /* expert bytes stream off disk: same BYTES therefore bit-identical
-             * outputs (proven by test_m5 budget-ladder gate). w1 and w2 are
-             * adjacent in the trunk, so fetch BOTH as ONE contiguous span -
-             * halves ring traffic per selected expert. */
+             * outputs (proven by test_m5 budget-ladder gate). w1,w3,w2 are
+             * adjacent in the trunk, so fetch ALL as ONE contiguous span -
+             * cuts ring traffic per selected expert. */
             char jerr[192];
-            const uint64_t lo  = m->w1_off[iL] < m->w2_off[iL]
-                               ? m->w1_off[iL] : m->w2_off[iL];
-            const uint64_t hi1 = m->w1_off[iL] + m->w1_span;
-            const uint64_t hi2 = m->w2_off[iL] + m->w2_span;
-            const uint64_t hi  = hi1 > hi2 ? hi1 : hi2;
-            const void *p = nn_ring_get(m->ring, lo, (size_t)(hi - lo),
+            uint64_t lo = m->w1_off[iL], hi1 = lo + m->w1_span;
+            const uint64_t h2 = m->w2_off[iL] + m->w2_span;
+            if (m->w2_off[iL] < lo) lo = m->w2_off[iL];
+            if (h2 > hi1) hi1 = h2;
+            if (has_w3) {
+                const uint64_t lo3 = m->w3_off[iL];
+                const uint64_t hi3 = lo3 + m->w3_span;
+                if (lo3 < lo) lo = lo3;
+                if (hi3 > hi1) hi1 = hi3;
+            }
+            const void *p = nn_ring_get(m->ring, lo, (size_t)(hi1 - lo),
                                         jerr, sizeof jerr);
             if (!p) { fprintf(stderr, "stream w1w2: %s\n", jerr); continue; }
             {
                 const uint16_t *const base = (const uint16_t *)p;
                 W1 = base + (size_t)(m->w1_off[iL] - lo) / sizeof(uint16_t);
                 W2 = base + (size_t)(m->w2_off[iL] - lo) / sizeof(uint16_t);
+                if (has_w3)
+                    W3 = base + (size_t)(m->w3_off[iL] - lo) / sizeof(uint16_t);
             }
-            lin_bf16(m->hb, W1, xn, H, FF);
-            for (int i = 0; i < FF; i++)
-                m->hb[i] = m->hb[i] > 0 ? m->hb[i] : 0.0f;
-            lin_bf16(m->hb2, W2, m->hb, FF, H);
         } else {
             W1 = ly->w1 + (size_t)e2 * FF * H;
             W2 = ly->w2 + (size_t)e2 * H * FF;
-            lin_bf16(m->hb, W1, xn, H, FF);
+            if (has_w3) W3 = ly->w3 + (size_t)e2 * FF * H;
+        }
+        if (has_w3) {
+            /* SWiGLU: y = w2( act(w1 x) . (w3 x) ) */
+            lin_bf16(m->hb,  W1, xn, H, FF);
+            lin_bf16(m->hb3, W3, xn, H, FF);
             for (int i = 0; i < FF; i++)
-                m->hb[i] = m->hb[i] > 0 ? m->hb[i] : 0.0f;
+                m->hb[i] = m->act_fn(m->hb[i]) * m->hb3[i];
+            lin_bf16(m->hb2, W2, m->hb, FF, H);
+        } else {
+            lin_bf16(m->hb, W1, xn, H, FF);
+            act_apply(m->hb, FF, m->act_fn);
             lin_bf16(m->hb2, W2, m->hb, FF, H);
         }
         float *restrict OA = out_add;
@@ -158,37 +214,52 @@ static void forward_token(oracle_t *m, int32_t token, int pos) {
 
     PF_STOP(embed);
 
+    const int nh = m->n_heads, hd = m->head_dim;
     for (int L = 0; L < m->n_layers; L++) {
         const oracle_layer_t *ly = &m->layers[L];
-        rms(m->xn, m->x, H, m->eps);
+        rms_g(m->xn, m->x, ly->in_norm, H, m->eps);
         lin_bf16(m->q, ly->q, m->xn, H, H);
+        if (m->rope_on) rope_apply(m->q, pos, hd, nh, m->rope_theta);
         float *kr = m->k_cache + ((size_t)L * m->max_ctx + pos) * H;
         float *vr = m->v_cache + ((size_t)L * m->max_ctx + pos) * H;
         lin_bf16(kr, ly->k, m->xn, H, H);
+        if (m->rope_on) rope_apply(kr, pos, hd, nh, m->rope_theta);
         lin_bf16(vr, ly->v, m->xn, H, H);
 
-        const float inv = 1.0f / sqrtf((float)H);
+        const float inv = 1.0f / sqrtf((float)hd);
         PF_START(attn_scores);
-        for (int j = 0; j <= pos && j < m->max_ctx; j++) {
-            const float *kj = m->k_cache + ((size_t)L * m->max_ctx + j) * H;
-            scores[j] = nn_dot4(m->q, kj, H) * inv;
+        for (int h = 0; h < nh; h++) {
+            const float *qh = m->q + (size_t)h * hd;
+            float *sh = scores + (size_t)h * m->max_ctx;
+            for (int j = 0; j <= pos && j < m->max_ctx; j++) {
+                const float *kj = m->k_cache
+                                  + ((size_t)L * m->max_ctx + j) * H
+                                  + (size_t)h * hd;
+                sh[j] = nn_dot4(qh, kj, hd) * inv;
+            }
+            softmax_prefix(sh, pos + 1);
         }
-        softmax_prefix(scores, pos + 1);
         PF_STOP(attn_scores);
 
         PF_START(attn_mix);
         float *restrict A = att;
         memset(A, 0, H * sizeof(float));
-        for (int j = 0; j <= pos && j < m->max_ctx; j++) {
-            const float wgt = scores[j];
-            const float *restrict vj = m->v_cache + ((size_t)L * m->max_ctx + j) * H;
-            for (int i = 0; i < H; i++) A[i] += wgt * vj[i];
+        for (int h = 0; h < nh; h++) {
+            const float *sh = scores + (size_t)h * m->max_ctx;
+            float *Ah = A + (size_t)h * hd;
+            for (int j = 0; j <= pos && j < m->max_ctx; j++) {
+                const float wgt = sh[j];
+                const float *restrict vj = m->v_cache
+                                           + ((size_t)L * m->max_ctx + j) * H
+                                           + (size_t)h * hd;
+                for (int i = 0; i < hd; i++) Ah[i] += wgt * vj[i];
+            }
         }
         lin_bf16(attn_out, ly->o, att, H, H);
         for (int i = 0; i < H; i++) m->x[i] += attn_out[i];
         PF_STOP(attn_mix);
 
-        rms(m->xn, m->x, H, m->eps);
+        rms_g(m->xn, m->x, ly->post_norm, H, m->eps);
         PF_START(moe);
         moe_block(m, ly, (size_t)L, m->xn, moe_out);
         PF_STOP(moe);
@@ -292,7 +363,69 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
             m->eps = eps ? (eps->t == NN_J_DBL ? (float)eps->u.d
                                                : (float)eps->u.i) : 1e-5f;
         }
+        /* M2 optional keys: identity defaults keep the oracle exact; real
+         * checkpoints MUST set them (tools/real_to_oracle.py always does). */
+        {
+            int heads = 1, head_dim = 0, kv_heads = 0, ffn2 = 2, act = 0;
+            float theta = 0.0f;
+            const nn_jval_t *jv;
+            if ((jv = nn_cfg_path(cfg, "model.heads")) != NULL && jv->t != NN_J_STR)
+                heads = (int)(jv->t == NN_J_DBL ? jv->u.d : jv->u.i);
+            if ((jv = nn_cfg_path(cfg, "model.head_dim")) != NULL && jv->t != NN_J_STR)
+                head_dim = (int)(jv->t == NN_J_DBL ? jv->u.d : jv->u.i);
+            if ((jv = nn_cfg_path(cfg, "model.kv_heads")) != NULL && jv->t != NN_J_STR)
+                kv_heads = (int)(jv->t == NN_J_DBL ? jv->u.d : jv->u.i);
+            if ((jv = nn_cfg_path(cfg, "model.ffn_matrices")) != NULL && jv->t != NN_J_STR)
+                ffn2 = (int)(jv->t == NN_J_DBL ? jv->u.d : jv->u.i);
+            if ((jv = nn_cfg_path(cfg, "model.rope_theta")) != NULL &&
+                jv->t == NN_J_DBL)
+                theta = (float)jv->u.d;
+            if ((jv = nn_cfg_path(cfg, "model.activation")) != NULL &&
+                jv->t == NN_J_STR) {
+                const size_t l2 = jv->u.s.len;
+                if (l2 == 4 && memcmp(jv->u.s.ptr, "relu", 4) == 0) act = 0;
+                else if (l2 == 4 && memcmp(jv->u.s.ptr, "silu", 4) == 0) act = 1;
+                else if (l2 == 4 && memcmp(jv->u.s.ptr, "gelu", 4) == 0) act = 2;
+                else {
+                    snprintf(err, errsz, "oracle: unknown activation '%s'",
+                             jv->u.s.ptr);
+                    nn_cfg_free(cfg);
+                    return -1;
+                }
+            }
+            m->n_heads = heads;
+            m->head_dim = head_dim;
+            m->kv_heads = kv_heads;
+            m->ffn_matrices = ffn2;
+            m->activation = act;
+            m->rope_theta = theta;
+            m->rope_on = theta > 0.0f ? 1 : 0;
+        }
         nn_cfg_free(cfg);
+
+        /* derived dims + fail-loudly guards */
+        if (m->head_dim <= 0) m->head_dim = m->hidden / m->n_heads;
+        if (m->kv_heads <= 0) m->kv_heads = m->n_heads;
+        if ((size_t)m->n_heads * (size_t)m->head_dim != (size_t)m->hidden) {
+            snprintf(err, errsz,
+                     "oracle: heads*head_dim (%d*%d) != hidden %d",
+                     m->n_heads, m->head_dim, m->hidden);
+            return -1;
+        }
+        if (m->kv_heads != m->n_heads) {
+            snprintf(err, errsz,
+                     "oracle: GQA kv_heads %d != heads %d (supported in M5)",
+                     m->kv_heads, m->n_heads);
+            return -1;
+        }
+        if (m->ffn_matrices != 2 && m->ffn_matrices != 3) {
+            snprintf(err, errsz, "oracle: ffn_matrices %d (2|3 only)",
+                     m->ffn_matrices);
+            return -1;
+        }
+        if (m->activation == 1) m->act_fn = act_silu;
+        else if (m->activation == 2) m->act_fn = act_gelu;
+        else m->act_fn = act_relu;
     }
 
     nn_st_index_t ix;
@@ -319,6 +452,11 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
         m->w2_off = calloc(ne ? ne : 1, sizeof(uint64_t));
         m->w1_span = (size_t)m->ff * m->hidden * sizeof(uint16_t);
         m->w2_span = (size_t)m->hidden * m->ff * sizeof(uint16_t);
+        m->w3_span = (size_t)m->ff * m->hidden * sizeof(uint16_t);
+        if (m->ffn_matrices == 3) {
+            m->w3_off = calloc(ne ? ne : 1, sizeof(uint64_t));
+            if (!m->w3_off) { snprintf(err, errsz, "oom offsets"); return -1; }
+        }
         if (!m->w1_off || !m->w2_off) { snprintf(err, errsz, "oom offsets"); return -1; }
     }
 
@@ -344,19 +482,39 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
         snprintf(nm, sizeof nm, "model.layers.%d.router.weight", L);
         if ((ly->router = find_w(&ix, m->blob, nm, err, errsz)) == NULL)
             return -1;
+        snprintf(nm, sizeof nm, "model.layers.%d.input_norm.weight", L);
+        ly->in_norm = find_w_opt(&ix, m->blob, nm);
+        snprintf(nm, sizeof nm, "model.layers.%d.post_norm.weight", L);
+        ly->post_norm = find_w_opt(&ix, m->blob, nm);
 
         if (!streamed) {
             ly->w1 = malloc((size_t)m->n_experts * m->ff * m->hidden
                             * sizeof(uint16_t));
             ly->w2 = malloc((size_t)m->n_experts * m->hidden * m->ff
                             * sizeof(uint16_t));
-            if (!ly->w1 || !ly->w2) { snprintf(err, errsz, "oom experts"); return -1; }
+            if (m->ffn_matrices == 3)
+                ly->w3 = malloc((size_t)m->n_experts * m->ff * m->hidden
+                                * sizeof(uint16_t));
+            if (!ly->w1 || !ly->w2 ||
+                (m->ffn_matrices == 3 && !ly->w3)) {
+                snprintf(err, errsz, "oom experts"); return -1;
+            }
         }
         for (int e = 0; e < m->n_experts; e++) {
             snprintf(nm, sizeof nm, "model.layers.%d.experts.%d.w1", L, e);
             const nn_tensor_info_t *t1 = nn_st_find(&ix, nm, strlen(nm));
             snprintf(nm, sizeof nm, "model.layers.%d.experts.%d.w2", L, e);
             const nn_tensor_info_t *t2 = nn_st_find(&ix, nm, strlen(nm));
+            const nn_tensor_info_t *t3 = NULL;
+            if (m->ffn_matrices == 3) {
+                snprintf(nm, sizeof nm, "model.layers.%d.experts.%d.w3", L, e);
+                t3 = nn_st_find(&ix, nm, strlen(nm));
+                if (!t3) {
+                    snprintf(err, errsz,
+                             "oracle: missing expert w3 L%d E%d (ffn=3)", L, e);
+                    return -1;
+                }
+            }
             if (!t1 || !t2) {
                 snprintf(err, errsz, "oracle: missing expert L%d E%d", L, e);
                 return -1;
@@ -368,10 +526,15 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
                 memcpy(ly->w2 + (size_t)e * m->hidden * m->ff,
                        m->blob + t2->abs_off,
                        (size_t)m->hidden * m->ff * sizeof(uint16_t));
+                if (t3)
+                    memcpy(ly->w3 + (size_t)e * m->ff * m->hidden,
+                           m->blob + t3->abs_off,
+                           (size_t)m->ff * m->hidden * sizeof(uint16_t));
             } else {
                 const size_t iL = (size_t)L * m->n_experts + (size_t)e;
                 m->w1_off[iL] = t1->abs_off;
                 m->w2_off[iL] = t2->abs_off;
+                if (t3) m->w3_off[iL] = t3->abs_off;
             }
         }
     }
@@ -387,8 +550,10 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
     m->att = malloc(H * sizeof(float));
     m->attn_out = malloc(H * sizeof(float));
     m->moe_out  = malloc(H * sizeof(float));
-    m->scores   = malloc((size_t)m->max_ctx * sizeof(float));
+    m->scores   = malloc((size_t)m->max_ctx * (size_t)m->n_heads
+                          * sizeof(float));
     m->hb  = malloc((size_t)m->ff * sizeof(float));
+    m->hb3 = malloc((size_t)m->ff * sizeof(float));
     m->hb2 = malloc(H * sizeof(float));
     m->rlog = malloc((size_t)m->n_experts * sizeof(float));
     m->sel  = malloc((size_t)m->top_k * sizeof(int32_t));
@@ -401,7 +566,7 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
     m->teacher_cap = 0;
     if (!m->k_cache || !m->v_cache || !m->x || !m->xn || !m->q || !m->att ||
         !m->attn_out || !m->moe_out || !m->scores ||
-        !m->hb || !m->hb2 || !m->rlog || !m->sel || !m->selw ||
+        !m->hb || !m->hb3 || !m->hb2 || !m->rlog || !m->sel || !m->selw ||
         !m->logits) {
         snprintf(err, errsz, "oracle: oom scratch");
         return -1;
@@ -415,7 +580,9 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
         nn_io_t *io = nn_io_mmap_open(safetensors_path, err, errsz);
         if (!io) io = nn_io_buffered_open(safetensors_path, err, errsz);
         if (!io) return -1;
-        const size_t span = m->w1_span + m->w2_span;
+        const size_t span = m->w1_span
+                           + (m->ffn_matrices == 3 ? m->w3_span : 0)
+                           + m->w2_span;
         if (nn_ring_init(m->ring, io, 2, span, err, errsz) != 0) return -1;
     }
 
@@ -492,6 +659,7 @@ void oracle_free(oracle_t *m) {
     }
     for (int L = 0; L < m->n_layers; L++) {
         free(m->layers[L].w1);
+        free(m->layers[L].w3);
         free(m->layers[L].w2);
     }
     free(m->layers);
@@ -500,12 +668,13 @@ void oracle_free(oracle_t *m) {
     free(m->x); free(m->xn); free(m->q); free(m->att);
     free(m->attn_out); free(m->moe_out); free(m->scores);
     free(m->rlog); free(m->sel); free(m->selw);
-    free(m->hb); free(m->hb2); free(m->logits); free(m->teacher_out);
+    free(m->hb); free(m->hb3); free(m->hb2); free(m->logits);
+    free(m->teacher_out);
     if (m->ring) {
         if (m->ring->io) m->ring->io->close(m->ring->io);
         nn_ring_free(m->ring);
         free(m->ring);
     }
-    free(m->w1_off); free(m->w2_off);
+    free(m->w1_off); free(m->w2_off); free(m->w3_off);
     memset(m, 0, sizeof *m);
 }
