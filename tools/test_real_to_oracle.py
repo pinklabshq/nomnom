@@ -269,6 +269,29 @@ def main_bpe(bpe_dir):
     gate('M11 non-byte tokenizer NOT guessed (vocab_kind=byte)',
          r.returncode == 0 and cfg2.get('vocab_kind') == 'byte' and
          'tokenizer_path' not in cfg2)
+    # negative B: duplicate byte strings (byte_fallback style) NOT guessed
+    dupdir = os.path.join(bpe_dir, 'src_dup_tok')
+    if os.path.exists(dupdir):
+        shutil.rmtree(dupdir)
+    shutil.copytree(src, dupdir)
+    tj2 = json.load(open(os.path.join(dupdir, 'tokenizer.json')))
+    vocab2 = tj2['model']['vocab']
+    target = next((k for k, v in vocab2.items() if v < 256 and len(k) == 1),
+                  None)
+    b_byte = ord(target)
+    dup_piece = chr(256 + b_byte) if b_byte < 255 else chr(256 + 253)
+    vocab2[dup_piece] = 298
+    with open(os.path.join(dupdir, 'tokenizer.json'), 'w') as f:
+        json.dump(tj2, f)
+    out3 = os.path.join(bpe_dir, 'out_dup')
+    if os.path.exists(out3):
+        shutil.rmtree(out3)
+    r = convert(dupdir, out3)
+    cfg3 = json.load(open(os.path.join(out3, 'oracle_cfg.json')))['model']
+    gate('M11 duplicate-byte tokenizer NOT guessed (vocab_kind=byte)',
+         r.returncode == 0 and cfg3.get('vocab_kind') == 'byte' and
+         'tokenizer_path' not in cfg3,
+         ' (dup of byte %d)' % b_byte)
     print('M11 BPE GATES GREEN - byte-BPE dump + tokenized CLI work.')
 
 

@@ -221,7 +221,7 @@ static void forward_token(oracle_t *m, int32_t token, int pos) {
 
     PF_STOP(embed);
 
-    const int nh = m->n_heads, hd = m->head_dim;
+    const int nh = m->n_heads, hd = m->head_dim, kvh = m->kv_heads;
     for (int L = 0; L < m->n_layers; L++) {
         const oracle_layer_t *ly = &m->layers[L];
         rms_g(m->xn, m->x, ly->in_norm, H, m->eps);
@@ -229,19 +229,22 @@ static void forward_token(oracle_t *m, int32_t token, int pos) {
         if (m->rope_on) rope_apply(m->q, pos, hd, nh, m->rope_theta);
         float *kr = m->k_cache + ((size_t)L * m->max_ctx + pos) * H;
         float *vr = m->v_cache + ((size_t)L * m->max_ctx + pos) * H;
-        lin_bf16(kr, ly->k, m->xn, H, H);
-        if (m->rope_on) rope_apply(kr, pos, hd, nh, m->rope_theta);
-        lin_bf16(vr, ly->v, m->xn, H, H);
+        /* GQA: k/v project kv_heads*head_dim dims only (rows are H wide;
+         * stale tail bytes are never read). RoPE rotates kv_heads groups. */
+        lin_bf16(kr, ly->k, m->xn, H, kvh * hd);
+        if (m->rope_on) rope_apply(kr, pos, hd, kvh, m->rope_theta);
+        lin_bf16(vr, ly->v, m->xn, H, kvh * hd);
 
         const float inv = 1.0f / sqrtf((float)hd);
         PF_START(attn_scores);
         for (int h = 0; h < nh; h++) {
+            const int g = (h * kvh) / nh;   /* GQA: shared KV group */
             const float *qh = m->q + (size_t)h * hd;
             float *sh = scores + (size_t)h * m->max_ctx;
             for (int j = 0; j <= pos && j < m->max_ctx; j++) {
                 const float *kj = m->k_cache
                                   + ((size_t)L * m->max_ctx + j) * H
-                                  + (size_t)h * hd;
+                                  + (size_t)g * hd;
                 sh[j] = nn_dot4(qh, kj, hd) * inv;
             }
             softmax_prefix(sh, pos + 1);
@@ -252,13 +255,14 @@ static void forward_token(oracle_t *m, int32_t token, int pos) {
         float *restrict A = att;
         memset(A, 0, H * sizeof(float));
         for (int h = 0; h < nh; h++) {
+            const int g = (h * kvh) / nh;   /* GQA: shared KV group */
             const float *sh = scores + (size_t)h * m->max_ctx;
             float *Ah = A + (size_t)h * hd;
             for (int j = 0; j <= pos && j < m->max_ctx; j++) {
                 const float wgt = sh[j];
                 const float *restrict vj = m->v_cache
                                            + ((size_t)L * m->max_ctx + j) * H
-                                           + (size_t)h * hd;
+                                           + (size_t)g * hd;
                 for (int i = 0; i < hd; i++) Ah[i] += wgt * vj[i];
             }
         }
@@ -419,9 +423,9 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
                      m->n_heads, m->head_dim, m->hidden);
             return -1;
         }
-        if (m->kv_heads != m->n_heads) {
+        if (m->kv_heads > m->n_heads || m->n_heads % m->kv_heads != 0) {
             snprintf(err, errsz,
-                     "oracle: GQA kv_heads %d != heads %d (supported in M5)",
+                     "oracle: GQA kv_heads %d must divide heads %d",
                      m->kv_heads, m->n_heads);
             return -1;
         }
