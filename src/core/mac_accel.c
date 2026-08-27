@@ -45,10 +45,21 @@ int nn_matmul_bf16_mac_cached(float *y, const float *x, const float *Wf,
                 out, 1, in, 1.0f, Wf, in, x, 1, 0.0f, y, 1);
     return 0;
 }
+
+/* Y[T x out] = X[T x in] . Wf^T (Wf row-major [out x in], reused as-is):
+ * RowMajor sgemm with B transposed. */
+int nn_matmul_bf16_mac_cached_T(float *Y, const float *X, const float *Wf,
+                                int in, int out, int T) {
+    cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
+                T, out, in, 1.0f, X, in, Wf, in, 0.0f, Y, out);
+    return 0;
+}
 #else
 /* portable stub: must never be called on non-Apple builds */
 int nn_matmul_bf16_mac(float *y, const float *x, const uint16_t *W,
                        int in, int out) { (void)y; (void)x; (void)W; (void)in; (void)out; return -1; }
 int nn_matmul_bf16_mac_cached(float *y, const float *x, const float *Wf,
                               int in, int out) { (void)y; (void)x; (void)Wf; (void)in; (void)out; return -1; }
+int nn_matmul_bf16_mac_cached_T(float *Y, const float *X, const float *Wf,
+                                int in, int out, int T) { (void)Y; (void)X; (void)Wf; (void)in; (void)out; (void)T; return -1; }
 #endif

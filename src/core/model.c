@@ -315,6 +315,159 @@ static void forward_token(oracle_t *m, int32_t token, int pos) {
     PF_STOP(final);
 }
 
+/* Gap D: batched dense prefill - one GEMM pass over T tokens. Requires the
+ * dense clamp (n_experts=1, top_k=1, no router); MoE models fall back to
+ * per-token oracle_step (the fallback stays selectable). Numerics are
+ * tolerance-class vs stepwise (GEMM accumulation order differs); streamed
+ * expert bytes are untouched because a dense model has no ring experts
+ * (w1/w2/w3 resident, T1 caches active when the tuner picked Accelerate). */
+void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T) {
+    if (T == 0) return;
+    if (!(m->n_experts == 1 && m->top_k == 1 &&
+          m->ffn_matrices == 3 && m->layers[0].router == NULL)) {
+        for (size_t t = 0; t < T; t++) oracle_step(m, tokens[t], (int)t);
+        return;
+    }
+    const int H = m->hidden, FF = m->ff, V = m->vocab;
+    const int nh = m->n_heads, hd = m->head_dim, kvh = m->kv_heads;
+    if (T > 512) T = 512;                 /* scratch cap; CLI chunks larger */
+    const size_t TH = T * (size_t)H, TFF = T * (size_t)FF;
+    const size_t KVROWS = (size_t)kvh * hd;
+    float *XB = malloc(TH * sizeof(float) * 5 + TFF * 2 * sizeof(float) +
+                       T * KVROWS * 2 * sizeof(float) +
+                       (size_t)nh * T * T * sizeof(float) + 64);
+    if (!XB) { fprintf(stderr, "prefill: oom scratch\n"); exit(70); }
+    float *X = XB, *XN = X + TH, *Q = XN + TH, *ATT = Q + TH;
+    float *MOE = ATT + TH, *HB = MOE + TH, *HB3 = HB + TFF;
+    float *K = HB3 + TFF, *VB = K + T * KVROWS;
+    float *scores = VB + T * KVROWS;
+
+    /* embed all T tokens */
+    for (size_t t = 0; t < T; t++) {
+        const uint16_t *E = m->embed + (size_t)tokens[t] * H;
+        for (int i = 0; i < H; i++) X[t * H + i] = b2f(E[i]);
+    }
+
+    for (int L = 0; L < m->n_layers; L++) {
+        const oracle_layer_t *ly = &m->layers[L];
+        for (size_t t = 0; t < T; t++)
+            rms_g(XN + t * H, X + t * H, ly->in_norm, H, m->eps);
+        if (g_use_cached) {
+            nn_matmul_bf16_mac_cached_T(Q, XN, ly->qf, H, H, (int)T);
+            nn_matmul_bf16_mac_cached_T(K, XN, ly->kf, H, (int)KVROWS, (int)T);
+            nn_matmul_bf16_mac_cached_T(VB, XN, ly->vf, H, (int)KVROWS, (int)T);
+        } else {
+            for (size_t t = 0; t < T; t++) {
+                lin_bf16(Q + t * H, ly->q, ly->qf, XN + t * H, H, H);
+                lin_bf16(K + t * KVROWS, ly->k, ly->kf, XN + t * H, H,
+                         (int)KVROWS);
+                lin_bf16(VB + t * KVROWS, ly->v, ly->vf, XN + t * H, H,
+                         (int)KVROWS);
+            }
+        }
+        for (size_t t = 0; t < T; t++) {
+            float *kr = m->k_cache + ((size_t)L * m->max_ctx + t) * H;
+            float *vr = m->v_cache + ((size_t)L * m->max_ctx + t) * H;
+            memcpy(kr, K + t * KVROWS, KVROWS * sizeof(float));
+            memcpy(vr, VB + t * KVROWS, KVROWS * sizeof(float));
+            if (m->rope_on) {
+                rope_apply(Q + t * H, (int)t, hd, nh, m->rope_theta);
+                rope_apply(kr, (int)t, hd, kvh, m->rope_theta);
+            }
+        }
+        /* per-head causal attention over the batch */
+        memset(ATT, 0, TH * sizeof(float));
+        {
+            const float inv = 1.0f / sqrtf((float)hd);
+            for (int h = 0; h < nh; h++) {
+                const size_t hoff = (size_t)h * hd;
+                float *sh = scores + (size_t)h * T * T;
+                for (size_t i = 0; i < T; i++) {
+                    const float *qi = Q + i * H + hoff;
+                    float *si = sh + i * T;
+                    for (size_t j = 0; j <= i; j++) {
+                        const float *kj = m->k_cache
+                                          + ((size_t)L * m->max_ctx + j) * H
+                                          + hoff;
+                        si[j] = nn_dot4(qi, kj, hd) * inv;
+                    }
+                    softmax_prefix(si, (int)i + 1);
+                }
+            }
+            for (int h = 0; h < nh; h++) {
+                const size_t hoff = (size_t)h * hd;
+                const float *sh = scores + (size_t)h * T * T;
+                for (size_t i = 0; i < T; i++) {
+                    float *Ai = ATT + i * H + hoff;
+                    const int g = (int)((h * kvh) / nh);
+                    for (size_t j = 0; j <= i; j++) {
+                        const float wgt = sh[i * T + j];
+                        const float *vj = m->v_cache
+                                          + ((size_t)L * m->max_ctx + j) * H
+                                          + (size_t)g * hd;
+                        for (int d = 0; d < hd; d++) Ai[d] += wgt * vj[d];
+                    }
+                }
+            }
+        }
+        if (g_use_cached)
+            nn_matmul_bf16_mac_cached_T(MOE, ATT, ly->of, H, H, (int)T);
+        else
+            for (size_t t = 0; t < T; t++) lin_bf16(MOE + t * H, ly->o, ly->of,
+                                                    ATT + t * H, H, H);
+        for (size_t t = 0; t < T; t++)
+            for (int i = 0; i < H; i++) X[t * H + i] += MOE[t * H + i];
+
+        /* dense MoE clamp: single expert, SWiGLU */
+        for (size_t t = 0; t < T; t++)
+            rms_g(XN + t * H, X + t * H, ly->post_norm, H, m->eps);
+        if (g_use_cached) {
+            nn_matmul_bf16_mac_cached_T(HB, XN, ly->w1f, H, FF, (int)T);
+            nn_matmul_bf16_mac_cached_T(HB3, XN, ly->w3f, H, FF, (int)T);
+        } else {
+            for (size_t t = 0; t < T; t++) {
+                lin_bf16(HB + t * FF, ly->w1, ly->w1f, XN + t * H, H, FF);
+                lin_bf16(HB3 + t * FF, ly->w3, ly->w3f, XN + t * H, H, FF);
+            }
+        }
+        for (size_t t = 0; t < T; t++)
+            for (int i = 0; i < FF; i++)
+                HB[t * FF + i] = m->act_fn(HB[t * FF + i]) * HB3[t * FF + i];
+        if (g_use_cached)
+            nn_matmul_bf16_mac_cached_T(MOE, HB, ly->w2f, FF, H, (int)T);
+        else
+            for (size_t t = 0; t < T; t++) lin_bf16(MOE + t * H, ly->w2,
+                                                    ly->w2f, HB + t * FF,
+                                                    FF, H);
+        for (size_t t = 0; t < T; t++)
+            for (int i = 0; i < H; i++) X[t * H + i] += MOE[t * H + i];
+    }
+
+    /* final norm + lm_head (GEMM over T) - last row's logits in place */
+    for (size_t t = 0; t < T; t++) {
+        double ss = 0.0;
+        for (int i = 0; i < H; i++) ss += (double)X[t * H + i] * (double)X[t * H + i];
+        const float inv = (float)(1.0 / sqrt(ss / (double)H + (double)m->eps));
+        for (int i = 0; i < H; i++)
+            XN[t * H + i] = X[t * H + i] * inv * b2f(m->final_norm[i]);
+    }
+    const size_t need_l = T * (size_t)V;
+    if (need_l > m->logits_batch_cap) {
+        float *nl = realloc(m->logits_batch, need_l * sizeof(float));
+        if (!nl) { fprintf(stderr, "prefill: oom logits\n"); free(XB); exit(70); }
+        m->logits_batch = nl;
+        m->logits_batch_cap = need_l;
+    }
+    if (g_use_cached)
+        nn_matmul_bf16_mac_cached_T(m->logits_batch, XN, m->lm_head_f,
+                                    H, V, (int)T);
+    else
+        for (size_t t = 0; t < T; t++)
+            nn_matmul_bf16(m->logits_batch + t * (size_t)V, XN + t * H,
+                           m->lm_head, H, V);
+    free(XB);
+}
+
 void oracle_step(oracle_t *m, int32_t token, int pos) {
     forward_token(m, token, pos);
 }
@@ -745,6 +898,7 @@ void oracle_free(oracle_t *m) {
     free(m->layers);
     free(m->blob);
     free(m->lm_head_f);
+    free(m->logits_batch);
     free(m->k_cache); free(m->v_cache);
     free(m->x); free(m->xn); free(m->q); free(m->att);
     free(m->attn_out); free(m->moe_out); free(m->scores);
