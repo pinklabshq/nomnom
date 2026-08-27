@@ -35,8 +35,20 @@ int nn_matmul_bf16_mac(float *y, const float *x, const uint16_t *W,
                 out, 1, in, 1.0f, g_wf, in, x, 1, 0.0f, y, 1);
     return 0;
 }
+
+/* T1: caller pre-widened Wf (f32 row-major [out x in]) - no widen per call.
+ * Same numerics as nn_matmul_bf16_mac (the two paths differ only in when
+ * the widen happens; values identical -> within the same tolerance). */
+int nn_matmul_bf16_mac_cached(float *y, const float *x, const float *Wf,
+                              int in, int out) {
+    cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans,
+                out, 1, in, 1.0f, Wf, in, x, 1, 0.0f, y, 1);
+    return 0;
+}
 #else
 /* portable stub: must never be called on non-Apple builds */
 int nn_matmul_bf16_mac(float *y, const float *x, const uint16_t *W,
                        int in, int out) { (void)y; (void)x; (void)W; (void)in; (void)out; return -1; }
+int nn_matmul_bf16_mac_cached(float *y, const float *x, const float *Wf,
+                              int in, int out) { (void)y; (void)x; (void)Wf; (void)in; (void)out; return -1; }
 #endif

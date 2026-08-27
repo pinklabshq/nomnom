@@ -119,8 +119,9 @@ int main(int argc, char **argv) {
         } else {
             static float sgot[4 * MAXV];
             run_and_compare(&ms, ref, ms.vocab, sgot);
+            const size_t nb = (size_t)T * (size_t)ms.vocab * sizeof(float);
             gate("m10 streamed logits BIT-IDENTICAL to resident",
-                 memcmp(sgot, got, sizeof got) == 0, "");
+                 memcmp(sgot, got, nb) == 0, "");
             oracle_free(&ms);
         }
     }

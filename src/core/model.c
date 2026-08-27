@@ -50,9 +50,26 @@ static int matmul_cpu(float *y, const float *x, const uint16_t *W,
                           int in, int out) { nn_matmul_bf16(y, x, W, in, out); return 0; }
 static int (*g_model_matmul)(float *, const float *, const uint16_t *,
                             int, int) = matmul_cpu;
-static void lin_bf16(float *out, const uint16_t *W, const float *x,
-                     int in, int out_n) {
-    g_model_matmul(out, x, W, in, out_n);
+/* set by the load auto-tuner: 1 = Accelerate won AND its pre-widened f32
+ * copies are usable (resident weights) - resident and streamed then share
+ * the SAME backend, preserving streamed==resident bit-identity gate. */
+static int g_use_cached = 0;
+
+static void lin_bf16(float *out, const uint16_t *W, const float *Wf,
+                     const float *x, int in, int out_n) {
+    if (Wf && g_use_cached)   /* T1: pre-widened f32 copy; no per-token widen */
+        nn_matmul_bf16_mac_cached(out, x, Wf, in, out_n);
+    else                      /* per-call widen (ring bytes, or CPU pick) */
+        g_model_matmul(out, x, W, in, out_n);
+}
+
+/* T1: widen a bf16 row-major [rows][cols] weight to an f32 buffer
+ * (b2f is an exact shift; same values the per-call path would produce). */
+static float *widen_w(const uint16_t *W, size_t n) {
+    float *out = malloc(n * sizeof(float));
+    if (!out) return NULL;
+    for (size_t i = 0; i < n; i++) out[i] = b2f(W[i]);
+    return out;
 }
 
 /* Optional-weight lookup: NULL when the tensor is absent (identity default).
@@ -115,11 +132,17 @@ static void moe_block(oracle_t *m, const oracle_layer_t *ly, size_t layer_i,
                       const float *xn, float *out_add) {
     const int H = m->hidden, FF = m->ff;
     float *const rlog = m->rlog;
-    lin_bf16(rlog, ly->router, xn, H, m->n_experts);
-
-    /* deterministic top-k: max first; ties -> lowest index */
     int *const sel = m->sel;
     float *const selw = m->selw;
+    if (ly->router == NULL && m->n_experts == 1 && m->top_k == 1) {
+        /* dense clamp (real dense Llama models have no router tensor):
+         * the single expert is always selected with weight 1.0 */
+        sel[0] = 0;
+        selw[0] = 1.0f;
+    } else {
+    lin_bf16(rlog, ly->router, ly->router_f, xn, H, m->n_experts);
+
+    /* deterministic top-k: max first; ties -> lowest index */
     for (int kk = 0; kk < m->top_k; kk++) {
         int best = -1;
         float bv = -1e30f;
@@ -132,6 +155,7 @@ static void moe_block(oracle_t *m, const oracle_layer_t *ly, size_t layer_i,
         selw[kk] = bv;
     }
     softmax_prefix(selw, m->top_k);
+    }
 
     for (int i = 0; i < H; i++) out_add[i] = 0.0f;
     const size_t layer_base = layer_i * (size_t)m->n_experts;
@@ -140,6 +164,7 @@ static void moe_block(oracle_t *m, const oracle_layer_t *ly, size_t layer_i,
         const int e2 = sel[kk];
         const size_t iL = layer_base + (size_t)e2;
         const uint16_t *W1, *W2, *W3 = NULL;
+        const float *F1 = NULL, *F2 = NULL, *F3 = NULL;   /* T1 f32 caches */
         if (m->streamed) {
             /* expert bytes stream off disk: same BYTES therefore bit-identical
              * outputs (proven by test_m5 budget-ladder gate). w1,w3,w2 are
@@ -170,18 +195,21 @@ static void moe_block(oracle_t *m, const oracle_layer_t *ly, size_t layer_i,
             W1 = ly->w1 + (size_t)e2 * FF * H;
             W2 = ly->w2 + (size_t)e2 * H * FF;
             if (has_w3) W3 = ly->w3 + (size_t)e2 * FF * H;
+            F1 = ly->w1f + (size_t)e2 * FF * H;
+            F2 = ly->w2f + (size_t)e2 * H * FF;
+            if (has_w3) F3 = ly->w3f + (size_t)e2 * FF * H;
         }
         if (has_w3) {
             /* SWiGLU: y = w2( act(w1 x) . (w3 x) ) */
-            lin_bf16(m->hb,  W1, xn, H, FF);
-            lin_bf16(m->hb3, W3, xn, H, FF);
+            lin_bf16(m->hb,  W1, F1, xn, H, FF);
+            lin_bf16(m->hb3, W3, F3, xn, H, FF);
             for (int i = 0; i < FF; i++)
                 m->hb[i] = m->act_fn(m->hb[i]) * m->hb3[i];
-            lin_bf16(m->hb2, W2, m->hb, FF, H);
+            lin_bf16(m->hb2, W2, F2, m->hb, FF, H);
         } else {
-            lin_bf16(m->hb, W1, xn, H, FF);
+            lin_bf16(m->hb, W1, F1, xn, H, FF);
             act_apply(m->hb, FF, m->act_fn);
-            lin_bf16(m->hb2, W2, m->hb, FF, H);
+            lin_bf16(m->hb2, W2, F2, m->hb, FF, H);
         }
         float *restrict OA = out_add;
         const float *restrict HB = m->hb2;
@@ -214,27 +242,30 @@ static void forward_token(oracle_t *m, int32_t token, int pos) {
 
     PF_STOP(embed);
 
-    const int nh = m->n_heads, hd = m->head_dim;
+    const int nh = m->n_heads, hd = m->head_dim, kvh = m->kv_heads;
     for (int L = 0; L < m->n_layers; L++) {
         const oracle_layer_t *ly = &m->layers[L];
         rms_g(m->xn, m->x, ly->in_norm, H, m->eps);
-        lin_bf16(m->q, ly->q, m->xn, H, H);
+        lin_bf16(m->q, ly->q, ly->qf, m->xn, H, H);
         if (m->rope_on) rope_apply(m->q, pos, hd, nh, m->rope_theta);
         float *kr = m->k_cache + ((size_t)L * m->max_ctx + pos) * H;
         float *vr = m->v_cache + ((size_t)L * m->max_ctx + pos) * H;
-        lin_bf16(kr, ly->k, m->xn, H, H);
-        if (m->rope_on) rope_apply(kr, pos, hd, nh, m->rope_theta);
-        lin_bf16(vr, ly->v, m->xn, H, H);
+        /* GQA: k/v project kv_heads*head_dim dims only (rows are H wide;
+         * stale tail bytes are never read). RoPE rotates kv_heads groups. */
+        lin_bf16(kr, ly->k, ly->kf, m->xn, H, kvh * hd);
+        if (m->rope_on) rope_apply(kr, pos, hd, kvh, m->rope_theta);
+        lin_bf16(vr, ly->v, ly->vf, m->xn, H, kvh * hd);
 
         const float inv = 1.0f / sqrtf((float)hd);
         PF_START(attn_scores);
         for (int h = 0; h < nh; h++) {
+            const int g = (h * kvh) / nh;   /* GQA: shared KV group */
             const float *qh = m->q + (size_t)h * hd;
             float *sh = scores + (size_t)h * m->max_ctx;
             for (int j = 0; j <= pos && j < m->max_ctx; j++) {
                 const float *kj = m->k_cache
                                   + ((size_t)L * m->max_ctx + j) * H
-                                  + (size_t)h * hd;
+                                  + (size_t)g * hd;
                 sh[j] = nn_dot4(qh, kj, hd) * inv;
             }
             softmax_prefix(sh, pos + 1);
@@ -245,17 +276,18 @@ static void forward_token(oracle_t *m, int32_t token, int pos) {
         float *restrict A = att;
         memset(A, 0, H * sizeof(float));
         for (int h = 0; h < nh; h++) {
+            const int g = (h * kvh) / nh;   /* GQA: shared KV group */
             const float *sh = scores + (size_t)h * m->max_ctx;
             float *Ah = A + (size_t)h * hd;
             for (int j = 0; j <= pos && j < m->max_ctx; j++) {
                 const float wgt = sh[j];
                 const float *restrict vj = m->v_cache
                                            + ((size_t)L * m->max_ctx + j) * H
-                                           + (size_t)h * hd;
+                                           + (size_t)g * hd;
                 for (int i = 0; i < hd; i++) Ah[i] += wgt * vj[i];
             }
         }
-        lin_bf16(attn_out, ly->o, att, H, H);
+        lin_bf16(attn_out, ly->o, ly->of, att, H, H);
         for (int i = 0; i < H; i++) m->x[i] += attn_out[i];
         PF_STOP(attn_mix);
 
@@ -274,7 +306,11 @@ static void forward_token(oracle_t *m, int32_t token, int pos) {
         const float inv = (float)(1.0 / sqrt(ss / (double)H + (double)m->eps));
         for (int i = 0; i < H; i++)
             m->xn[i] = m->x[i] * inv * b2f(m->final_norm[i]);
-        nn_matmul_bf16(m->logits, m->xn, m->lm_head, H, m->vocab);
+        if (m->lm_head_f && g_use_cached)
+            nn_matmul_bf16_mac_cached(m->logits, m->xn, m->lm_head_f,
+                                      H, m->vocab);
+        else
+            nn_matmul_bf16(m->logits, m->xn, m->lm_head, H, m->vocab);
     }
     PF_STOP(final);
 }
@@ -412,9 +448,9 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
                      m->n_heads, m->head_dim, m->hidden);
             return -1;
         }
-        if (m->kv_heads != m->n_heads) {
+        if (m->kv_heads > m->n_heads || m->n_heads % m->kv_heads != 0) {
             snprintf(err, errsz,
-                     "oracle: GQA kv_heads %d != heads %d (supported in M5)",
+                     "oracle: GQA kv_heads %d must divide heads %d",
                      m->kv_heads, m->n_heads);
             return -1;
         }
@@ -480,8 +516,13 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
                 return -1;
         }
         snprintf(nm, sizeof nm, "model.layers.%d.router.weight", L);
-        if ((ly->router = find_w(&ix, m->blob, nm, err, errsz)) == NULL)
+        ly->router = find_w_opt(&ix, m->blob, nm);
+        if (!ly->router && !(m->n_experts == 1 && m->top_k == 1)) {
+            snprintf(err, errsz,
+                     "oracle: missing router L%d (dense models need "
+                     "n_experts=top_k=1 clamp)", L);
             return -1;
+        }
         snprintf(nm, sizeof nm, "model.layers.%d.input_norm.weight", L);
         ly->in_norm = find_w_opt(&ix, m->blob, nm);
         snprintf(nm, sizeof nm, "model.layers.%d.post_norm.weight", L);
@@ -537,6 +578,32 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
                 if (t3) m->w3_off[iL] = t3->abs_off;
             }
         }
+        /* T1: widen (the always-resident layer weights in EVERY mode; the
+         * streamed ring expert bytes stay bf16 - no f32 copies on disk-warm
+         * path). Same b2f values the per-call path would widen to; loads
+         * once at load time so decode never re-widens. */
+        ly->qf = widen_w(ly->q, (size_t)m->hidden * m->hidden);
+        ly->kf = widen_w(ly->k, (size_t)m->hidden * m->hidden);
+        ly->vf = widen_w(ly->v, (size_t)m->hidden * m->hidden);
+        ly->of = widen_w(ly->o, (size_t)m->hidden * m->hidden);
+        ly->router_f = ly->router
+                      ? widen_w(ly->router,
+                                (size_t)m->n_experts * m->hidden)
+                      : NULL;   /* dense clamp: no router tensor */
+        if (!streamed) {
+            const size_t ffe = (size_t)m->ff * m->hidden;
+            ly->w1f = widen_w(ly->w1, (size_t)m->n_experts * ffe);
+            ly->w2f = widen_w(ly->w2, (size_t)m->n_experts * ffe);
+            if (m->ffn_matrices == 3)
+                ly->w3f = widen_w(ly->w3, (size_t)m->n_experts * ffe);
+        }
+        if (!ly->qf || !ly->kf || !ly->vf || !ly->of ||
+            (ly->router && !ly->router_f) ||
+            (!streamed && (!ly->w1f || !ly->w2f ||
+                           (m->ffn_matrices == 3 && !ly->w3f)))) {
+            snprintf(err, errsz, "oracle: oom widen");
+            return -1;
+        }
     }
     nn_st_close(&ix);
 
@@ -571,6 +638,10 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
         snprintf(err, errsz, "oracle: oom scratch");
         return -1;
     }
+    /* T1: lm_head is always resident; widen once (never per token) */
+    m->lm_head_f = widen_w(m->lm_head,
+                           (size_t)m->vocab * (size_t)m->hidden);
+    if (!m->lm_head_f) { snprintf(err, errsz, "oracle: oom lm_head widen"); return -1; }
 
     if (streamed) {
         m->ring = calloc(1, sizeof(nn_ring_t));
@@ -623,8 +694,12 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
             clock_gettime(CLOCK_MONOTONIC, &tb);
             { double d = (double)(tb.tv_sec-ta.tv_sec)+1e-9*(tb.tv_nsec-ta.tv_nsec); if (rc==0 && d < best_mac) best_mac = d; }
         }
-        if (best_mac < best_cpu)
+        if (best_mac < best_cpu) {
             g_model_matmul = nn_matmul_bf16_mac;
+            g_use_cached = 1;   /* Accelerate won: use its pre-widened f32s */
+        } else {
+            g_use_cached = 0;   /* CPU kernel won: keep bf16 path everywhere */
+        }
         fprintf(stderr,
                 "[auto-tune] matmul backend: %s (best cpu %.3fms mac %.3fms per %d, dims %dx%d)\n",
                 g_model_matmul == nn_matmul_bf16_mac ? "accelerate-cblas" : "cpu-kernel",
@@ -661,9 +736,15 @@ void oracle_free(oracle_t *m) {
         free(m->layers[L].w1);
         free(m->layers[L].w3);
         free(m->layers[L].w2);
+        free(m->layers[L].qf); free(m->layers[L].kf);
+        free(m->layers[L].vf); free(m->layers[L].of);
+        free(m->layers[L].router_f);
+        free(m->layers[L].w1f); free(m->layers[L].w3f);
+        free(m->layers[L].w2f);
     }
     free(m->layers);
     free(m->blob);
+    free(m->lm_head_f);
     free(m->k_cache); free(m->v_cache);
     free(m->x); free(m->xn); free(m->q); free(m->att);
     free(m->attn_out); free(m->moe_out); free(m->scores);
