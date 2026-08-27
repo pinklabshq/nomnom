@@ -57,7 +57,7 @@ int main(int argc, char **argv) {
     }
     gate("m13 prefill runs (dense GEMM path)", 1, "");
     if (m.n_experts == 1 && m.top_k == 1 && m.layers[0].router == NULL) {
-        oracle_prefill_dense(&m, ids, T);
+        oracle_prefill_dense(&m, ids, T, 0);
     } else {
         for (int t = 0; t < T; t++) oracle_step(&m, ids[t], t);
     }
@@ -95,7 +95,7 @@ int main(int argc, char **argv) {
             if (oracle_load(&mb2, mpath, mcpath, 64, err, sizeof err) != 0) {
                 gate("m13 MoE reload", 0, err);
             } else {
-                oracle_prefill_dense(&mb2, mids, 6);
+                oracle_prefill_dense(&mb2, mids, 6, 0);
                 const float *moe_row = mb2.logits_batch
                                       + 5 * (size_t)mb2.vocab;
                 double me = 0.0;

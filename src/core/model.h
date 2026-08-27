@@ -16,6 +16,7 @@
 
 #include "ring.h"
 #include "threadpool.h"
+#include "pipeline.h"
 
 typedef struct {
     uint16_t *q, *k, *v, *o;   /* [hidden*hidden] row-major */
@@ -30,6 +31,9 @@ typedef struct {
      * re-widens per token (4-10x per microbench). NULL in streamed mode. */
     float *qf, *kf, *vf, *of, *router_f;
     float *w1f, *w3f, *w2f;
+    /* NN_Q8: q8_0 int8 + per-block scales (resident; spin-pool decoded) */
+    int8_t *w1q, *w3q, *w2q;
+    float  *w1s, *w3s, *w2s;
 } oracle_layer_t;
 
 typedef struct {
@@ -53,6 +57,8 @@ typedef struct {
     uint16_t *lm_head;        /* [vocab][hidden] */
     float    *lm_head_f;      /* [vocab][hidden] T1 widen (resident only) */
     int       use_cached;     /* 1 when auto-tune picked Accelerate + Wf usable */
+    int8_t   *lm_head_q8;     /* NN_Q8 opt-in: Q8_0 lm_head (int8 + f32 scale) */
+    float    *lm_head_ws;
     float    *logits_batch;   /* [T][vocab] prefill output (lazy, <= 512 T) */
     size_t    logits_batch_cap;
 
@@ -91,6 +97,7 @@ typedef struct {
     size_t         w3_span;
     nn_tp_t       *tp;           /* gap B: forward-pass thread pool (NULL=off) */
     int            tp_n;         /* worker count for parcel strides */
+    nn_pw_t       *pw;           /* NN_Q8: spin pool for decoded q8 gemvs */
 } oracle_t;
 
 int oracle_load(oracle_t *m, const char *safetensors_path,
@@ -106,7 +113,8 @@ void oracle_teacher_logits(oracle_t *m, const int32_t *tokens, size_t T);
  * measured as prefill tok/s. Requires a dense-clamp model (n_experts=1 &&
  * top_k=1, no router) - MoE models fall back to per-token steps (the
  * fallback stays selectable). */
-void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T);
+void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T,
+                        int start_pos);
 int32_t nn_argmax(const float *logits, int vocab);
 
 #endif /* NN_MODEL_H */
