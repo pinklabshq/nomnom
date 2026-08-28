@@ -386,7 +386,14 @@ static int cmd_modelbench(const char *dir, int tokens) {
     snprintf(cpath, sizeof cpath, "%s/oracle_cfg.json", dir);
     err[0] = 0;
     const int mctx = tokens <= 200 ? 256 : 2048;
-    if (oracle_load_streamed(&m, path, cpath, mctx, err, sizeof err) != 0) {
+    const int resident = getenv("NN_RESIDENT") != NULL;
+    /* modelbench honored NN_RESIDENT like generate: previously it loaded
+     * STREAMED unconditionally, so every resident/fp16 measurement through
+     * it silently measured the streamed re-widen path (iter 24 fix). */
+    const int lrc2 = resident
+        ? oracle_load(&m, path, cpath, mctx, err, sizeof err)
+        : oracle_load_streamed(&m, path, cpath, mctx, err, sizeof err);
+    if (lrc2 != 0) {
         fprintf(stderr, "modelbench: load failed: %s\n", err);
         return 1;
     }
