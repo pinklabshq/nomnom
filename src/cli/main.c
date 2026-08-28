@@ -359,8 +359,10 @@ static int cmd_prefill(const char *dir, int n) {
     printf("prefill %s: %d tokens in %.3fs -> %.1f tok/s (%s)\n", dir, n, dt,
            (double)n / dt, batched ? "GEMM batch" : "per-token fallback");
     if (batched) {
+        /* logits_batch holds only the LAST chunk's rows; checksum those */
+        const int last_chunk = n % 512 ? n % 512 : (n >= 512 ? 512 : n);
         unsigned long long chk = 0;
-        for (int i = 0; i < n; i++) {
+        for (int i = 0; i < last_chunk; i++) {
             const float *row = m.logits_batch + (size_t)i * m.vocab;
             int best = 0;
             for (int v = 1; v < m.vocab; v++) if (row[v] > row[best]) best = v;
