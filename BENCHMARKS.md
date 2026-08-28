@@ -76,6 +76,10 @@ Recorded honestly (AGENT_LOOP: measure, don't assume; claims need 2x floor):
 Conclusion: on M4 Pro at nomnom's dims, Accelerate's AMX-backed cblas beats
 hand-rolled NEON int8/bf16 kernels; the decode wall is f32-DRAM bandwidth
 (~477 MB weight traffic/token at ~51 GB/s) plus a serial critical path.
+Long-context decode measured at ctx 2000: ~56 t/s (vs ~103 short-ctx); a
+bf16 KV cache was implemented to test a KV-read-bound hypothesis - measured
+NULL (KV is ~2% of the wall; the token cost stays weight-DRAM-bound), the
+change was reverted.
 
 ## How to reproduce
 
