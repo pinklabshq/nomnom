@@ -31,6 +31,9 @@ typedef struct {
      * re-widens per token (4-10x per microbench). NULL in streamed mode. */
     float *qf, *kf, *vf, *of, *router_f;
     float *w1f, *w3f, *w2f;
+    /* NN_FP16: fp16-bit resident experts (halve the decode weight traffic
+     * - the 0.5B wall is 1.25GB/token f32 reads); f32 stays the default */
+    uint16_t *w1h, *w3h, *w2h;
     /* NN_Q8: q8_0 int8 + per-block scales (resident; spin-pool decoded) */
     int8_t *w1q, *w3q, *w2q;
     float  *w1s, *w3s, *w2s;
@@ -56,6 +59,8 @@ typedef struct {
     uint16_t *final_norm;     /* [hidden] */
     uint16_t *lm_head;        /* [vocab][hidden] */
     float    *lm_head_f;      /* [vocab][hidden] T1 widen (resident only) */
+    uint16_t *lm_head_h;      /* NN_FP16 resident lm_head (halved traffic) */
+    int       fp16_on;        /* NN_FP16 engaged (resident fp16 experts+lmhead) */
     int       use_cached;     /* 1 when auto-tune picked Accelerate + Wf usable */
     int8_t   *lm_head_q8;     /* NN_Q8 opt-in: Q8_0 lm_head (int8 + f32 scale) */
     float    *lm_head_ws;
