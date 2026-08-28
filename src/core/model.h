@@ -64,6 +64,7 @@ typedef struct {
     uint16_t *lm_head_h;      /* NN_FP16 resident lm_head (halved traffic) */
     int       fp16_on;        /* NN_FP16 engaged (resident fp16 experts+lmhead) */
     int       fp16_ok;        /* tiled fp16 path armed (NN_F16T, post race-fix) */
+    int       q8ok;           /* NN_Q8 resident q8 experts armed */
     int       use_cached;     /* 1 when auto-tune picked Accelerate + Wf usable */
     int8_t   *lm_head_q8;     /* NN_Q8 opt-in: Q8_0 lm_head (int8 + f32 scale) */
     float    *lm_head_ws;

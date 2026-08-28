@@ -253,7 +253,26 @@ static void moe_block(oracle_t *m, const oracle_layer_t *ly, size_t layer_i,
             if (has_w3) F3 = ly->w3f + (size_t)e2 * FF * H;
         }
         if (getenv("NN_DEBUG")) fprintf(stderr, "[fp16] fp16_on=%d pw=%p st=%d w1h=%p\n", m->fp16_on, (void *)m->pw, m->streamed, (void *)ly->w1h);
-        if (m->fp16_ok && m->pw && !m->streamed && ly->w1h) {
+        if (m->q8ok && m->pw && !m->streamed && ly->w1q) {
+            nn_gemv_q8_spin(m->hb, xn,
+                            ly->w1q + (size_t)e2 * FF * H * 33 / 32,
+                            ly->w1s + (size_t)e2 * FF * (H / 32),
+                            H, FF, m->pw);
+            if (has_w3) {
+                nn_gemv_q8_spin(m->hb3, xn,
+                                ly->w3q + (size_t)e2 * FF * H * 33 / 32,
+                                ly->w3s + (size_t)e2 * FF * (H / 32),
+                                H, FF, m->pw);
+                for (int i = 0; i < FF; i++)
+                    m->hb[i] = m->act_fn(m->hb[i]) * m->hb3[i];
+            } else {
+                act_apply(m->hb, FF, m->act_fn);
+            }
+            nn_gemv_q8_spin(m->hb2, m->hb,
+                            ly->w2q + (size_t)e2 * H * FF * 33 / 32,
+                            ly->w2s + (size_t)e2 * H * (FF / 32),
+                            FF, H, m->pw);
+        } else if (m->fp16_ok && m->pw && !m->streamed && ly->w1h) {
             if (has_w3) {
                 /* w1+w3 in ONE pool phase (independent outputs) */
                 nn_gemv_fp16_tiled_spin2(m->hb, m->hb3, xn,
@@ -1102,9 +1121,11 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
     m->lm_head_f = widen_w(m->lm_head,
                            (size_t)m->vocab * (size_t)m->hidden);
     if (!m->lm_head_f) { snprintf(err, errsz, "oracle: oom lm_head widen"); return -1; }
-    /* NN_FP16: resident fp16-bit weights (halve the decode weight traffic;
-     * the 0.5B wall is 1.25GB/token f32 reads). f32 stays the default. */
-    if (getenv("NN_FP16") && !m->streamed) {
+    /* TILED BF16 ENGINE (NN_TILED opt-in): the model's own bf16 bits,
+     * EXACT widening (shift) + f32 accumulate - runs the checkpoint at ITS
+     * PRECISION; only the reduction order differs (tolerance-class). The
+     * DEFAULT resident path stays the bit-identical cblas-widen authority. */
+    if (getenv("NN_TILED") && !m->streamed) {
         int fok = 1;
         for (int L = 0; L < m->n_layers; L++) {
             oracle_layer_t *ly = &m->layers[L];
@@ -1169,6 +1190,7 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
     /* NN_Q8 opt-in: Q8_0 weights (lm_head + resident experts) + spin pool.
      * Tolerance-correct backend; deterministic; NOT the default path. */
     if (getenv("NN_Q8")) {
+        m->q8ok = 1;
         m->lm_head_q8 = malloc((size_t)m->vocab * m->hidden * 33 / 32);
         m->lm_head_ws = malloc((size_t)m->vocab * ((size_t)m->hidden / 32)
                                * sizeof(float));
@@ -1217,7 +1239,7 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
         if (nn_pw_init(&m->pw, m->tp_n > 1 ? m->tp_n : 8) != 0)
             m->pw = NULL;
     }
-    if (m->fp16_on && getenv("NN_F16T")) {
+    if (m->fp16_on && getenv("NN_TILED")) {
         m->fp16_ok = 1;
         if (!m->pw)
             if (nn_pw_init(&m->pw, m->tp_n > 1 ? m->tp_n : 8) != 0)
