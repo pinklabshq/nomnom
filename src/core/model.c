@@ -53,6 +53,20 @@ static float b2f(uint16_t h) {
     v.u = (uint32_t)h << 16;
     return v.f;
 }
+/* bf16 bits -> fp16 bits (pure integer, portable). */
+static uint16_t bf16_to_f16(uint16_t b) {
+    uint32_t u = (uint32_t)b << 16;
+    uint32_t sign = (u >> 16) & 0x8000u;
+    int32_t ex = (int32_t)((u >> 23) & 0xFF) - 127 + 15;
+    uint32_t man = (u >> 13) & 0x3FFu;
+    if (ex >= 0x1F) return (uint16_t)(sign | 0x7C00u);
+    if (ex <= 0) {
+        if (ex < -10) return (uint16_t)sign;
+        man = (man | 0x400u) >> (1 - ex);
+        ex = 0;
+    }
+    return (uint16_t)(sign | ((uint32_t)ex << 10) | man);
+}
 
 static int matmul_cpu(float *y, const float *x, const uint16_t *W,
                           int in, int out) { nn_matmul_bf16(y, x, W, in, out); return 0; }
@@ -252,7 +266,23 @@ static void moe_block(oracle_t *m, const oracle_layer_t *ly, size_t layer_i,
             F2 = ly->w2f + (size_t)e2 * H * FF;
             if (has_w3) F3 = ly->w3f + (size_t)e2 * FF * H;
         }
-        if (has_w3) {
+        if (m->fp16_on && m->pw && !m->streamed && ly->w1h) {
+            nn_gemv_fp16_spin(m->hb, xn,
+                              (const uint16_t *)ly->w1h + (size_t)e2 * FF * H,
+                              H, FF, m->pw);
+            if (has_w3) {
+                nn_gemv_fp16_spin(m->hb3, xn,
+                                  (const uint16_t *)ly->w3h + (size_t)e2 * FF * H,
+                                  H, FF, m->pw);
+                for (int i = 0; i < FF; i++)
+                    m->hb[i] = m->act_fn(m->hb[i]) * m->hb3[i];
+            } else {
+                act_apply(m->hb, FF, m->act_fn);
+            }
+            nn_gemv_fp16_spin(m->hb2, m->hb,
+                              (const uint16_t *)ly->w2h + (size_t)e2 * H * FF,
+                              FF, H, m->pw);
+        } else if (has_w3) {
             /* SWiGLU: y = w2( act(w1 x) . (w3 x) ) */
             lin_bf16(m->hb,  W1, F1, xn, H, FF);
             lin_bf16(m->hb3, W3, F3, xn, H, FF);
@@ -362,7 +392,10 @@ static void forward_token(oracle_t *m, int32_t token, int pos) {
         const float inv = (float)(1.0 / sqrt(ss / (double)H + (double)m->eps));
         for (int i = 0; i < H; i++)
             m->xn[i] = m->x[i] * inv * b2f(m->final_norm[i]);
-        if (m->lm_head_q8 && m->pw)
+        if (m->fp16_on && m->pw && m->lm_head_h)
+            nn_gemv_fp16_spin(m->logits, m->xn, m->lm_head_h,
+                              H, m->vocab, m->pw);
+        else if (m->lm_head_q8 && m->pw)
             nn_gemv_q8_spin(m->logits, m->xn, m->lm_head_q8,
                             m->lm_head_ws, H, m->vocab, m->pw);
         else if (m->lm_head_q8)
@@ -1048,6 +1081,44 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
     m->lm_head_f = widen_w(m->lm_head,
                            (size_t)m->vocab * (size_t)m->hidden);
     if (!m->lm_head_f) { snprintf(err, errsz, "oracle: oom lm_head widen"); return -1; }
+    /* NN_FP16: resident fp16-bit weights (halve the decode weight traffic;
+     * the 0.5B wall is 1.25GB/token f32 reads). f32 stays the default. */
+    if (getenv("NN_FP16") && !m->streamed) {
+        int fok = 1;
+        for (int L = 0; L < m->n_layers; L++) {
+            oracle_layer_t *ly = &m->layers[L];
+            const size_t ffe = (size_t)m->ff * m->hidden;
+            ly->w1h = malloc(ffe * sizeof(uint16_t));
+            ly->w2h = malloc(ffe * sizeof(uint16_t));
+            if (m->ffn_matrices == 3)
+                ly->w3h = malloc(ffe * sizeof(uint16_t));
+            if (!ly->w1h || !ly->w2h ||
+                (m->ffn_matrices == 3 && !ly->w3h)) { fok = 0; break; }
+            for (size_t i = 0; i < ffe; i++) {
+                ly->w1h[i] = bf16_to_f16(ly->w1[i]);
+                ly->w2h[i] = bf16_to_f16(ly->w2[i]);
+                if (m->ffn_matrices == 3)
+                    ly->w3h[i] = bf16_to_f16(ly->w3[i]);
+            }
+        }
+        m->lm_head_h = malloc((size_t)m->vocab * (size_t)m->hidden
+                              * sizeof(uint16_t));
+        if (fok && m->lm_head_h) {
+            const size_t n = (size_t)m->vocab * (size_t)m->hidden;
+            for (size_t i = 0; i < n; i++)
+                m->lm_head_h[i] = bf16_to_f16(m->lm_head[i]);
+            m->fp16_on = 1;
+        } else {
+            for (int L = 0; L < m->n_layers; L++) {
+                free(m->layers[L].w1h); free(m->layers[L].w3h);
+                free(m->layers[L].w2h);
+                m->layers[L].w1h = m->layers[L].w3h = NULL;
+                m->layers[L].w2h = NULL;
+            }
+            free(m->lm_head_h);
+            m->lm_head_h = NULL;
+        }
+    }
     /* NN_Q8 opt-in: Q8_0 weights (lm_head + resident experts) + spin pool.
      * Tolerance-correct backend; deterministic; NOT the default path. */
     if (getenv("NN_Q8")) {
@@ -1099,6 +1170,9 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
         if (nn_pw_init(&m->pw, m->tp_n > 1 ? m->tp_n : 8) != 0)
             m->pw = NULL;
     }
+    if (m->fp16_on && !m->pw)
+        if (nn_pw_init(&m->pw, m->tp_n > 1 ? m->tp_n : 8) != 0)
+            m->pw = NULL;
 
     if (streamed) {
         m->ring = calloc(1, sizeof(nn_ring_t));
@@ -1236,6 +1310,8 @@ void oracle_free(oracle_t *m) {
         free(m->layers[L].w2);
         free(m->layers[L].qf); free(m->layers[L].kf);
         free(m->layers[L].vf); free(m->layers[L].of);
+        free(m->layers[L].w1h); free(m->layers[L].w3h);
+        free(m->layers[L].w2h);
         free(m->layers[L].router_f);
         free(m->layers[L].w1f); free(m->layers[L].w3f);
         free(m->layers[L].w2f);
@@ -1246,6 +1322,7 @@ void oracle_free(oracle_t *m) {
     free(m->layers);
     free(m->blob);
     free(m->lm_head_f);
+    free(m->lm_head_h);
     free(m->lm_head_q8);
     free(m->lm_head_ws);
     free(m->logits_batch);
