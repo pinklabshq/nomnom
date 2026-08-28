@@ -54,6 +54,20 @@ static float b2f(uint16_t h) {
     v.u = (uint32_t)h << 16;
     return v.f;
 }
+
+static uint16_t bf16_to_f16_bits2(uint16_t b) {
+    uint32_t u = (uint32_t)b << 16;
+    uint32_t sign = (u >> 16) & 0x8000u;
+    int32_t ex = (int32_t)((u >> 23) & 0xFF) - 127 + 15;
+    uint32_t man = (u >> 13) & 0x3FFu;
+    if (ex >= 0x1F) return (uint16_t)(sign | 0x7C00u);
+    if (ex <= 0) { if (ex < -10) return (uint16_t)sign; man = (man | 0x400u) >> (1 - ex); ex = 0; }
+    return (uint16_t)(sign | ((uint32_t)ex << 10) | man);
+}
+
+static void f2x16(const float *src, nn_f16_t *dst, int n) {
+    for (int i = 0; i < n; i++) dst[i] = (nn_f16_t)src[i];
+}
 static int matmul_cpu(float *y, const float *x, const uint16_t *W,
                           int in, int out) { nn_matmul_bf16(y, x, W, in, out); return 0; }
 static int (*g_model_matmul)(float *, const float *, const uint16_t *,
@@ -273,6 +287,20 @@ static void moe_block(oracle_t *m, const oracle_layer_t *ly, size_t layer_i,
                             ly->w2q + (size_t)e2 * H * FF * 33 / 32,
                             ly->w2s + (size_t)e2 * H * (FF / 32),
                             FF, H, m->pw);
+        } else if (m->f16mac && m->pw && !m->streamed && ly->w1h
+                   && ly->router == NULL && m->n_experts == 1
+                   && m->top_k == 1) {
+            f2x16(xn, m->x16, H);
+            nn_gemv_f16mac_spin(m->hb, m->x16, ly->w1h, H, FF, m->pw);
+            if (has_w3) {
+                nn_gemv_f16mac_spin(m->hb3, m->x16, ly->w3h, H, FF, m->pw);
+                for (int i = 0; i < FF; i++)
+                    m->hb[i] = m->act_fn(m->hb[i]) * m->hb3[i];
+            } else {
+                act_apply(m->hb, FF, m->act_fn);
+            }
+            f2x16(m->hb, m->x16, FF);
+            nn_gemv_f16mac_spin(m->hb2, m->x16, ly->w2h, FF, H, m->pw);
         } else if (m->fp16_ok && m->pw && !m->streamed && ly->w1h
                    && ly->router == NULL && m->n_experts == 1
                    && m->top_k == 1) {
@@ -415,7 +443,12 @@ static void forward_token(oracle_t *m, int32_t token, int pos) {
         const float inv = (float)(1.0 / sqrt(ss / (double)H + (double)m->eps));
         for (int i = 0; i < H; i++)
             m->xn[i] = m->x[i] * inv * b2f(m->final_norm[i]);
-        if (m->fp16_on && m->pw && m->lm_head_h && m->fp16_ok)
+        if (m->f16mac && m->pw && m->lm_head_h) {
+            f2x16(m->xn, m->x16, H);
+            nn_gemv_f16mac_spin(m->logits, m->x16, m->lm_head_h,
+                                H, m->vocab, m->pw);
+        }
+        else if (m->fp16_on && m->pw && m->lm_head_h && m->fp16_ok)
             nn_gemv_fp16_tiled_spin(m->logits, m->xn, m->lm_head_h,
                               H, m->vocab, m->pw);
         else if (m->lm_head_q8 && m->pw)
@@ -1402,6 +1435,27 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
     }
     if (m->fp16_on && getenv("NN_TILED")) {
         m->fp16_ok = 1;
+        if (getenv("NN_F16MAC")) {
+            /* explicit f16-accumulate mode: convert the tiles in place to
+             * fp16 bits + prep the fp16 activation buffer (opt-in only) */
+            for (int L = 0; L < m->n_layers; L++) {
+                oracle_layer_t *ly = &m->layers[L];
+                const size_t ffe = (size_t)m->ff * m->hidden;
+                for (size_t i = 0; i < ffe; i++) {
+                    ly->w1h[i] = bf16_to_f16_bits2(ly->w1h[i]);
+                    ly->w2h[i] = bf16_to_f16_bits2(ly->w2h[i]);
+                    if (m->ffn_matrices == 3)
+                        ly->w3h[i] = bf16_to_f16_bits2(ly->w3h[i]);
+                }
+            }
+            {
+                const size_t n = (size_t)m->vocab * (size_t)m->hidden;
+                for (size_t i = 0; i < n; i++)
+                    m->lm_head_h[i] = bf16_to_f16_bits2(m->lm_head_h[i]);
+            }
+            m->x16 = malloc((size_t)m->hidden * sizeof(nn_f16_t));
+            m->f16mac = 1;
+        }
         if (!m->pw) {
             /* decode worker count: measured on Qwen-1.5B (NN_TILED,
              * iter 30) - 1-2 workers beat 10 (fewer concurrent DRAM
