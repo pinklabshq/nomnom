@@ -915,10 +915,30 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
     }
     m->blob_len = (size_t)sb.st_size;
     m->blob = malloc(m->blob_len);
-    if (!m->blob || read(fd, m->blob, m->blob_len) != (ssize_t)m->blob_len) {
-        snprintf(err, errsz, "oracle: read %s", safetensors_path);
+    if (!m->blob) {
+        snprintf(err, errsz, "oracle: alloc %s (%zu bytes)", safetensors_path,
+                 (size_t)sb.st_size);
         close(fd);
         return -1;
+    }
+    /* read() may return SHORT transfers for multi-GB files (iter 28: the
+     * 3.08GB Qwen-1.5B failed with one read) - loop until fully read */
+    {
+        size_t got = 0;
+        while (got < m->blob_len) {
+            /* macOS read() rejects counts > INT_MAX (EINVAL) - chunk */
+            size_t want = m->blob_len - got;
+            if (want > (size_t)0x7FFFFFFF) want = (size_t)0x7FFFFFFF;
+            const ssize_t n = read(fd, (char *)m->blob + got, want);
+            if (n < 0 && errno == EINTR) continue;   /* retry signals */
+            if (n <= 0) {
+                snprintf(err, errsz, "oracle: read %s (%zu/%zu, errno=%d)",
+                         safetensors_path, got, (size_t)sb.st_size, errno);
+                close(fd);
+                return -1;
+            }
+            got += (size_t)n;
+        }
     }
     close(fd);
 
