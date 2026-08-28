@@ -59,6 +59,9 @@ int nn_gemv_fp16_tiled_spin(float *y, const float *x, const void *Tt,
 int nn_gemv_fp16_tiled_spin2(float *y1, float *y2, const float *x,
                              const void *T1, const void *T2,
                              int in, int out, void *pw);
+int nn_gemv_bf16_tiled_spin2x(float *y0, float *y1, const float *x0,
+                              const float *x1, const void *T,
+                              int in, int out, void *pw);
 int nn_gemm_q8_pooled(float *Y, const float *X, const int8_t *wq,
                       const float *ws, int in, int out, int T, void *tp);
 

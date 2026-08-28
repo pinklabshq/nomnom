@@ -316,6 +316,14 @@ static void f16t_rowblock(size_t p, void *arg) {
                     const uint16_t *n2 = a->T + (tbase + 2) * NN_F16_TILES * NN_F16_KB;
                     __builtin_prefetch(n2, 0, 3);
                 }
+                if (tbase + 3 < tmax) {
+                    const uint16_t *n3 = a->T + (tbase + 3) * NN_F16_TILES * NN_F16_KB;
+                    __builtin_prefetch(n3, 0, 3);
+                }
+                if (tbase + 4 < tmax) {
+                    const uint16_t *n4 = a->T + (tbase + 4) * NN_F16_TILES * NN_F16_KB;
+                    __builtin_prefetch(n4, 0, 3);
+                }
             }
             const uint16_t *tt = a->T + (((size_t)rbp * nkb + kb) * NN_F16_TILES) * NN_F16_KB;
             for (int r4 = 0; r4 < NN_F16_TILES; r4++) {
@@ -403,6 +411,65 @@ static void f16t2_rowblock(size_t p, void *arg) {
     }
 }
 
+/* two-column tiled gemv: one matrix, two token columns (weights read once -
+   the continuous-decode win). Exact per-row order kept for each column. */
+struct f16x_arg {
+    const uint16_t *T; const float *x0, *x1;
+    int in, out, nth; float *y0, *y1;
+};
+static void f16x_rowblock(size_t p, void *arg) {
+    struct f16x_arg *a = arg;
+    const int nkb = a->in / NN_F16_KB;
+    const int nrbs = (a->out + NN_F16_TILES - 1) / NN_F16_TILES;
+    const size_t sz = ((size_t)nrbs + (size_t)a->nth - 1) / (size_t)a->nth;
+    const size_t rb0 = p * sz, rb1 = rb0 + sz < (size_t)nrbs ? rb0 + sz : (size_t)nrbs;
+    for (size_t rbp = rb0; rbp < rb1; rbp++) {
+        float acc0[NN_F16_TILES] = { 0, 0, 0, 0 }, acc1[NN_F16_TILES] = { 0, 0, 0, 0 };
+        const int rbase = (int)rbp * NN_F16_TILES;
+        for (int kb = 0; kb < nkb; kb++) {
+            const size_t tbase = (size_t)rbp * nkb + kb;
+            const size_t tmax = (size_t)nrbs * nkb;
+            if (tbase + 1 < tmax) __builtin_prefetch(a->T + (tbase + 1) * NN_F16_TILES * NN_F16_KB, 0, 3);
+            if (tbase + 2 < tmax) __builtin_prefetch(a->T + (tbase + 2) * NN_F16_TILES * NN_F16_KB, 0, 3);
+            const uint16_t *t = a->T + tbase * NN_F16_TILES * NN_F16_KB;
+            const float *x0 = a->x0 + (size_t)kb * NN_F16_KB;
+            const float *x1 = a->x1 + (size_t)kb * NN_F16_KB;
+            for (int r4 = 0; r4 < NN_F16_TILES; r4++) {
+                if (rbase + r4 >= a->out) break;
+                const uint16_t *wr = t + (size_t)r4 * NN_F16_KB;
+                float32x4_t c0 = vdupq_n_f32(0.0f), c1 = vdupq_n_f32(0.0f);
+                for (int k = 0; k < NN_F16_KB; k += 4) {
+                    int16x4_t b = vreinterpret_s16_u16(vld1_u16(wr + k));
+                    float32x4_t wf = vreinterpretq_f32_s32(vshll_n_s16(b, 16));
+                    c0 = vmlaq_f32(c0, wf, vld1q_f32(x0 + k));
+                    c1 = vmlaq_f32(c1, wf, vld1q_f32(x1 + k));
+                }
+                acc0[r4] += vaddvq_f32(c0);
+                acc1[r4] += vaddvq_f32(c1);
+            }
+        }
+        for (int r4 = 0; r4 < NN_F16_TILES; r4++) {
+            const int r = rbase + r4;
+            if (r < a->out) { a->y0[r] = acc0[r4]; a->y1[r] = acc1[r4]; }
+        }
+    }
+}
+int nn_gemv_bf16_tiled_spin2x(float *y0, float *y1,
+                              const float *x0, const float *x1,
+                              const void *T, int in, int out, void *pw) {
+    struct f16x_arg arg = { T, x0, x1, in, out, 1, y0, y1 };
+    if (pw) {
+        nn_pw_t *p = (nn_pw_t *)pw;
+        arg.nth = nn_pw_threads(p);
+        if (arg.nth > 1 && (size_t)out >= NN_F16_TILES * 2u) {
+            nn_pw_begin(p, (size_t)arg.nth, f16x_rowblock, &arg);
+            nn_pw_wait(p);
+            return 0;
+        }
+    }
+    f16x_rowblock(0, &arg);
+    return 0;
+}
 int nn_gemv_fp16_tiled_spin2(float *y1, float *y2, const float *x,
                              const void *T1, const void *T2,
                              int in, int out, void *pw) {
@@ -458,6 +525,9 @@ int nn_gemv_fp16_tiled_spin(float *y, const float *x, const void *Tt,
 int nn_gemv_fp16_tiled_spin2(float *y1, float *y2, const float *x,
                              const void *T1, const void *T2,
                              int in, int out, void *pw) { (void)y1; (void)y2; (void)x; (void)T1; (void)T2; (void)in; (void)out; (void)pw; return -1; }
+int nn_gemv_bf16_tiled_spin2x(float *y0, float *y1, const float *x0,
+                              const float *x1, const void *T,
+                              int in, int out, void *pw) { (void)y0; (void)y1; (void)x0; (void)x1; (void)T; (void)in; (void)out; (void)pw; return -1; }
 int nn_gemm_q8_pooled(float *Y, const float *X, const int8_t *wq, const float *ws,
                       int in, int out, int T, void *tp) { (void)Y; (void)X; (void)wq; (void)ws; (void)in; (void)out; (void)T; (void)tp; return -1; }
 #endif
