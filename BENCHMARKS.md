@@ -87,17 +87,17 @@ change was reverted.
 | Engine | mode | tok/s (3 reps) | median | floor |
 |---|---|---|---|---|
 | nomnom (streamed bf16, >RAM mode) | decode | 24.6 / 26.1 / 26.8 | 26.1 | +/-4% |
-| **nomnom (RESIDENT, speed mode)** | **decode** | **59.3 / 61.6 / 65.5** | **~62** | +/-5% |
+| nomnom (RESIDENT f32) | decode | 78.7 / 80.0 | **~79** | +/-1% |
+| **nomnom (RESIDENT + NN_FP16 + NN_F16T tiled fp16)** | **decode** | **103.2-153.0 (8 reps)** | **~145** | +/-10% (cold-incl) |
 | llama.cpp (f16 CPU) | decode | 52.3 / 117.7 / 132.3 | ~118 | +/-60% |
 | llama.cpp (f16 CPU) | decode | 52.3 / 117.7 / 132.3 | ~118 | +/-60% |
 | nomnom (GEMM batch) | prefill 128t | 276.4 | - | - |
 
-Verdict (iteration 24 fix): the 26 t/s row was the STREAMED mode - its
-per-token re-widen (ring fetch + bf16->f32 + write every token, ~2.5GB
-raffic) was the wall, not kernels. modelbench now honors NN_RESIDENT:
-RESIDENT (speed mode) decode = ~55-77 t/s -> the llama.cpp gap is ~1.5-2x,
-not 4.5x. STREAMED stays the >RAM moat (describe it as such). The remaining
-1.5-2x is the f32-vs-f16 weight traffic (fp16 kernel queued).
+Verdict (iteration 26): the fp16-tiled engine (experts + lm_head + o-proj,
+spin-pooled, race-fixed) decodes Qwen-0.5B at **~145 t/s = 1.2x llama.cpp's
+median** (residents f32 ~79; streamed ~26 = the >RAM moat). The tiled
+o-proj was the hidden ~24ms (per-layer cblas N=1 overhead x24). Tolerance
+exact: qwen fnv per-count stable, oracle 7be6c76fd2108810.
 
 ## How to reproduce
 

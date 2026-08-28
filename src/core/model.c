@@ -13,6 +13,7 @@
 #include "mac_accel.h"
 #include "threadpool.h"
 #include <time.h>
+
 #if defined(__APPLE__)
 #define NN_SC_NPROC 58      /* macOS: _SC_NPROCESSORS_ONLN */
 #elif !defined(_SC_NPROCESSORS_ONLN)
@@ -252,9 +253,7 @@ static void moe_block(oracle_t *m, const oracle_layer_t *ly, size_t layer_i,
             if (has_w3) F3 = ly->w3f + (size_t)e2 * FF * H;
         }
         if (getenv("NN_DEBUG")) fprintf(stderr, "[fp16] fp16_on=%d pw=%p st=%d w1h=%p\n", m->fp16_on, (void *)m->pw, m->streamed, (void *)ly->w1h);
-        if (m->fp16_on && m->pw && !m->streamed && ly->w1h
-            && getenv("NN_F16T")) {
-            if (getenv("NN_DEBUG")) fprintf(stderr, "[fp16] fire\n");
+        if (m->fp16_ok && m->pw && !m->streamed && ly->w1h) {
             nn_gemv_fp16_tiled_spin(m->hb, xn,
                               (const uint16_t *)ly->w1h + (size_t)e2 * FF * H,
                               H, FF, m->pw);
@@ -361,7 +360,10 @@ static void forward_token(oracle_t *m, int32_t token, int pos) {
                 for (int i = 0; i < hd; i++) Ah[i] += wgt * vj[i];
             }
         }
-        lin_bf16(attn_out, ly->o, ly->of, att, H, H);
+        if (m->fp16_ok && m->pw && ly->oh)
+            nn_gemv_fp16_tiled_spin(attn_out, att, ly->oh, H, H, m->pw);
+        else
+            lin_bf16(attn_out, ly->o, ly->of, att, H, H);
         for (int i = 0; i < H; i++) m->x[i] += attn_out[i];
         PF_STOP(attn_mix);
 
@@ -380,7 +382,7 @@ static void forward_token(oracle_t *m, int32_t token, int pos) {
         const float inv = (float)(1.0 / sqrt(ss / (double)H + (double)m->eps));
         for (int i = 0; i < H; i++)
             m->xn[i] = m->x[i] * inv * b2f(m->final_norm[i]);
-        if (m->fp16_on && m->pw && m->lm_head_h && getenv("NN_F16LM"))
+        if (m->fp16_on && m->pw && m->lm_head_h && m->fp16_ok)
             nn_gemv_fp16_tiled_spin(m->logits, m->xn, m->lm_head_h,
                               H, m->vocab, m->pw);
         else if (m->lm_head_q8 && m->pw)
@@ -1092,6 +1094,13 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
                                      m->hidden, m->ff);
             nn_repack_fp16_tiles(ly->w2, ly->w2h,
                                  m->ff, m->hidden);
+            /* tiled o-proj: the attn_mix's cblas N=1 gemv was ~1ms/token */
+            ly->oh = malloc((size_t)m->hidden * m->hidden * sizeof(uint16_t));
+            if (ly->oh)
+                nn_repack_fp16_tiles(ly->o, ly->oh,
+                                     m->hidden, m->hidden);
+            else
+                fok = 0;
             (void)kb64; (void)nkb;
         }
         m->lm_head_h = malloc((size_t)m->vocab * (size_t)m->hidden
@@ -1103,9 +1112,9 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
         } else {
             for (int L = 0; L < m->n_layers; L++) {
                 free(m->layers[L].w1h); free(m->layers[L].w3h);
-                free(m->layers[L].w2h);
+                free(m->layers[L].w2h); free(m->layers[L].oh);
                 m->layers[L].w1h = m->layers[L].w3h = NULL;
-                m->layers[L].w2h = NULL;
+                m->layers[L].w2h = NULL; m->layers[L].oh = NULL;
             }
             free(m->lm_head_h);
             m->lm_head_h = NULL;
@@ -1162,9 +1171,12 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
         if (nn_pw_init(&m->pw, m->tp_n > 1 ? m->tp_n : 8) != 0)
             m->pw = NULL;
     }
-    if (m->fp16_on && getenv("NN_F16T") && !m->pw)
-        if (nn_pw_init(&m->pw, m->tp_n > 1 ? m->tp_n : 8) != 0)
-            m->pw = NULL;
+    if (m->fp16_on && getenv("NN_F16T")) {
+        m->fp16_ok = 1;
+        if (!m->pw)
+            if (nn_pw_init(&m->pw, m->tp_n > 1 ? m->tp_n : 8) != 0)
+                m->pw = NULL;
+    }
 
     if (streamed) {
         m->ring = calloc(1, sizeof(nn_ring_t));
@@ -1240,11 +1252,11 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
             clock_gettime(CLOCK_MONOTONIC, &tb);
             { double d = (double)(tb.tv_sec-ta.tv_sec)+1e-9*(tb.tv_nsec-ta.tv_nsec); if (rc==0 && d < best_mac) best_mac = d; }
         }
-        /* DETERMINISTIC pick: Accelerate beat CPU by >1.5x in every quiet
-         * M4 run at every dims; a timing-only pick could flip under load and
-         * silently change every decode (different reduction order) - the fnv
-         * contract needs one stable back end. */
-        if (best_mac <= best_cpu * 1.5) {
+        /* FULLY DETERMINISTIC: pick Accelerate when available, always.
+         * The timing was advisory only - under load the mac path could time
+         * worse and flip the pick, silently changing every decode (different
+         * reduction order) - the fnv contract needs ONE stable back end. */
+        if (best_mac < 1e29) {
             g_model_matmul = nn_matmul_bf16_mac;
             g_use_cached = 1;   /* Accelerate won: use its pre-widened f32s */
         } else {
@@ -1307,7 +1319,7 @@ void oracle_free(oracle_t *m) {
         free(m->layers[L].qf); free(m->layers[L].kf);
         free(m->layers[L].vf); free(m->layers[L].of);
         free(m->layers[L].w1h); free(m->layers[L].w3h);
-        free(m->layers[L].w2h);
+        free(m->layers[L].w2h); free(m->layers[L].oh);
         free(m->layers[L].router_f);
         free(m->layers[L].w1f); free(m->layers[L].w3f);
         free(m->layers[L].w2f);
