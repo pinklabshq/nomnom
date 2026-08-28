@@ -253,7 +253,8 @@ static void moe_block(oracle_t *m, const oracle_layer_t *ly, size_t layer_i,
             if (has_w3) F3 = ly->w3f + (size_t)e2 * FF * H;
         }
         if (getenv("NN_DEBUG")) fprintf(stderr, "[fp16] fp16_on=%d pw=%p st=%d w1h=%p\n", m->fp16_on, (void *)m->pw, m->streamed, (void *)ly->w1h);
-        if (m->q8ok && m->pw && !m->streamed && ly->w1q) {
+        if (m->q8ok && m->pw && !m->streamed && ly->w1q
+            && ly->router == NULL && m->n_experts == 1 && m->top_k == 1) {
             nn_gemv_q8_spin(m->hb, xn,
                             ly->w1q + (size_t)e2 * FF * H * 33 / 32,
                             ly->w1s + (size_t)e2 * FF * (H / 32),
@@ -272,7 +273,9 @@ static void moe_block(oracle_t *m, const oracle_layer_t *ly, size_t layer_i,
                             ly->w2q + (size_t)e2 * H * FF * 33 / 32,
                             ly->w2s + (size_t)e2 * H * (FF / 32),
                             FF, H, m->pw);
-        } else if (m->fp16_ok && m->pw && !m->streamed && ly->w1h) {
+        } else if (m->fp16_ok && m->pw && !m->streamed && ly->w1h
+                   && ly->router == NULL && m->n_experts == 1
+                   && m->top_k == 1) {
             if (has_w3) {
                 /* w1+w3 in ONE pool phase (independent outputs) */
                 nn_gemv_fp16_tiled_spin2(m->hb, m->hb3, xn,
@@ -774,10 +777,159 @@ void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T,
     free(XB);
 }
 
+/* shared attention+o helper for the DUAL decode (buffers parameterized) */
+static void decode_attn_serial_to(oracle_t *m, int L, int pos, float inv,
+                                 int nh, int hd, int kvh, int H,
+                                 const float *q, float *xout,
+                                 float *attbuf, float *attnout) {
+    const oracle_layer_t *ly = &m->layers[L];
+    for (int h = 0; h < nh; h++) {
+        const int g = (h * kvh) / nh;
+        const float *qh = q + (size_t)h * hd;
+        float *sh = m->scores + (size_t)h * m->max_ctx;
+        for (int j = 0; j <= pos && j < m->max_ctx; j++) {
+            const float *kj = m->k_cache + ((size_t)L * m->max_ctx + j) * H + (size_t)g * hd;
+            sh[j] = nn_dot4(qh, kj, hd) * inv;
+        }
+        softmax_prefix(sh, pos + 1);
+    }
+    float *restrict A = attbuf;
+    memset(A, 0, H * sizeof(float));
+    for (int h = 0; h < nh; h++) {
+        const int g = (h * kvh) / nh;
+        const float *sh = m->scores + (size_t)h * m->max_ctx;
+        float *Ah = A + (size_t)h * hd;
+        for (int j = 0; j <= pos && j < m->max_ctx; j++) {
+            const float wgt = sh[j];
+            const float *restrict vj = m->v_cache + ((size_t)L * m->max_ctx + j) * H + (size_t)g * hd;
+            for (int i = 0; i < hd; i++) Ah[i] += wgt * vj[i];
+        }
+    }
+    if (m->fp16_ok && m->pw && ly->oh)
+        nn_gemv_fp16_tiled_spin(attnout, A, ly->oh, H, H, m->pw);
+    else
+        lin_bf16(attnout, ly->o, ly->of, A, H, H);
+    for (int i = 0; i < H; i++) xout[i] += attnout[i];
+}
+
+static void final_norm_to(oracle_t *m, const float *src, float *dst) {
+    const int H = m->hidden;
+    double ss = 0.0;
+    for (int i = 0; i < H; i++) ss += (double)src[i] * (double)src[i];
+    const float inv = (float)(1.0 / sqrt(ss / (double)H + (double)m->eps));
+    for (int i = 0; i < H; i++) dst[i] = src[i] * inv * b2f(m->final_norm[i]);
+}
 void oracle_step(oracle_t *m, int32_t token, int pos) {
     forward_token(m, token, pos);
 }
 
+/* continuous decode (dual): two sequences per forward; the expert and
+   lm_head matrices are read ONCE for both tokens (the DRAM amortization).
+   Attention/stats stay serial per token. Dense-only: routed models fall
+   back to two oracle_step() calls. Exact per-row order per column. */
+void oracle_step_dual(oracle_t *m, int32_t ta, int posa,
+                      int32_t tb, int posb) {
+    const int H = m->hidden;
+    int dense_ok = 1;
+    for (int L0 = 0; L0 < m->n_layers; L0++)
+        if (m->layers[L0].router != NULL) { dense_ok = 0; break; }
+    if (!(m->fp16_ok && m->pw && !m->streamed && dense_ok)) {
+        oracle_step(m, ta, posa);
+        oracle_step(m, tb, posb);
+        return;
+    }
+    if (posa < 0 || posa >= m->max_ctx || posb < 0 || posb >= m->max_ctx) {
+        fprintf(stderr, "oracle: dual pos out of context\n");
+        exit(70);
+    }
+    pf_maybe_init();
+    pf_steps += 2;
+    {   /* embed both tokens */
+        const uint16_t *E0 = m->embed + (size_t)ta * H;
+        const uint16_t *E1 = m->embed + (size_t)tb * H;
+        for (int i = 0; i < H; i++) { m->x[i] = b2f(E0[i]); m->x2[i] = b2f(E1[i]); }
+    }
+    for (int L = 0; L < m->n_layers; L++) {
+        const oracle_layer_t *ly = &m->layers[L];
+        const int nh = m->n_heads, hd = m->head_dim, kvh = m->kv_heads;
+        const float inv = 1.0f / sqrtf((float)hd);
+        /* token A: in-norm, qkv, kv-write, rope, attention(+residual) */
+        {
+            rms_g(m->xn, m->x, ly->in_norm, H, m->eps);
+            if (ly->qh && m->pw) nn_gemv_fp16_tiled_spin(m->q, m->xn, ly->qh, H, H, m->pw);
+            else lin_bf16(m->q, ly->q, ly->qf, m->xn, H, H);
+            if (m->rope_on) rope_apply(m->q, posa, hd, nh, m->rope_theta);
+            float *kra = m->k_cache + ((size_t)L * m->max_ctx + posa) * H;
+            float *vra = m->v_cache + ((size_t)L * m->max_ctx + posa) * H;
+            if (ly->kh && m->pw) nn_gemv_fp16_tiled_spin(kra, m->xn, ly->kh, H, kvh * hd, m->pw);
+            else lin_bf16(kra, ly->k, ly->kf, m->xn, H, kvh * hd);
+            if (m->rope_on) rope_apply(kra, posa, hd, kvh, m->rope_theta);
+            if (ly->vh && m->pw) nn_gemv_fp16_tiled_spin(vra, m->xn, ly->vh, H, kvh * hd, m->pw);
+            else lin_bf16(vra, ly->v, ly->vf, m->xn, H, kvh * hd);
+            decode_attn_serial_to(m, L, posa, inv, nh, hd, kvh, H,
+                                  m->q, m->x, m->att, m->attn_out);
+        }
+        /* token B: same, into the second buffers */
+        {
+            rms_g(m->xn2, m->x2, ly->in_norm, H, m->eps);
+            if (ly->qh && m->pw) nn_gemv_fp16_tiled_spin(m->q2, m->xn2, ly->qh, H, H, m->pw);
+            else lin_bf16(m->q2, ly->q, ly->qf, m->xn2, H, H);
+            if (m->rope_on) rope_apply(m->q2, posb, hd, nh, m->rope_theta);
+            float *krb = m->k_cache + ((size_t)L * m->max_ctx + posb) * H;
+            float *vrb = m->v_cache + ((size_t)L * m->max_ctx + posb) * H;
+            if (ly->kh && m->pw) nn_gemv_fp16_tiled_spin(krb, m->xn2, ly->kh, H, kvh * hd, m->pw);
+            else lin_bf16(krb, ly->k, ly->kf, m->xn2, H, kvh * hd);
+            if (m->rope_on) rope_apply(krb, posb, hd, kvh, m->rope_theta);
+            if (ly->vh && m->pw) nn_gemv_fp16_tiled_spin(vrb, m->xn2, ly->vh, H, kvh * hd, m->pw);
+            else lin_bf16(vrb, ly->v, ly->vf, m->xn2, H, kvh * hd);
+            decode_attn_serial_to(m, L, posb, inv, nh, hd, kvh, H,
+                                  m->q2, m->x2, m->att2, m->attn_out2);
+        }
+        /* post-norm both; then SHARED moe (w1/w3/w2 read once) */
+        rms_g(m->xn, m->x, ly->post_norm, H, m->eps);
+        rms_g(m->xn2, m->x2, ly->post_norm, H, m->eps);
+        {
+            const int FF = m->ff, f3 = m->ffn_matrices == 3;
+            if (ly->router == NULL && m->n_experts == 1 && m->top_k == 1
+                && ly->w1h && m->pw) {
+                nn_gemv_bf16_tiled_spin2x(m->hb, m->hb2_2, m->xn, m->xn2,
+                                          ly->w1h, H, FF, m->pw);
+                if (f3) {
+                    nn_gemv_bf16_tiled_spin2x(m->hb3, m->hb3_2, m->xn, m->xn2,
+                                              ly->w3h, H, FF, m->pw);
+                    for (int i = 0; i < FF; i++) {
+                        m->hb[i] = m->act_fn(m->hb[i]) * m->hb3[i];
+                        m->hb2_2[i] = m->act_fn(m->hb2_2[i]) * m->hb3_2[i];
+                    }
+                } else {
+                    act_apply(m->hb, FF, m->act_fn);
+                    act_apply(m->hb2_2, FF, m->act_fn);
+                }
+                nn_gemv_bf16_tiled_spin2x(m->hb2, m->hb2x, m->hb, m->hb2_2,
+                                          ly->w2h, FF, H, m->pw);
+                for (int i = 0; i < H; i++) {
+                    m->x[i] += m->hb2[i];
+                    m->x2[i] += m->hb2x[i];
+                }
+            } else {
+                /* routed/untiled fallback: two serial steps then bail */
+                oracle_step(m, ta, posa);
+                oracle_step(m, tb, posb);
+                return;
+            }
+        }
+    }
+    /* final norm + lm_head SHARED */
+    final_norm_to(m, m->x, m->xn);
+    final_norm_to(m, m->x2, m->xn2);
+    if (m->fp16_ok && m->pw && m->lm_head_h) {
+        nn_gemv_bf16_tiled_spin2x(m->logits, m->logits2, m->xn, m->xn2,
+                                  m->lm_head_h, H, m->vocab, m->pw);
+    } else {
+        oracle_step(m, ta, posa);
+        oracle_step(m, tb, posb);
+    }
+}
 void oracle_reset(oracle_t *m) {
     /* CHEAP no-op: forward_token always writes k_cache/v_cache at pos
      * before any read touches a row <= pos, and attention only reads
@@ -1105,6 +1257,15 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
     m->sel  = malloc((size_t)m->top_k * sizeof(int32_t));
     m->selw = malloc((size_t)m->top_k * sizeof(float));
     m->logits = malloc((size_t)m->vocab * sizeof(float));
+    m->x2        = malloc(H * sizeof(float));
+    m->xn2       = malloc(H * sizeof(float));
+    m->q2        = malloc(H * sizeof(float));
+    m->att2      = malloc(H * sizeof(float));
+    m->attn_out2 = malloc(H * sizeof(float));
+    m->hb2_2     = malloc((size_t)m->ff * sizeof(float));
+    m->hb3_2     = malloc((size_t)m->ff * sizeof(float));
+    m->hb2x      = malloc(H * sizeof(float));
+    m->logits2   = malloc((size_t)m->vocab * sizeof(float));
     /* teacher_out is LAZY (allocated on first oracle_teacher_logits): an
      * eager max_ctx*vocab*4B alloc is pure waste for decode-only runs and
      * is 1.2GB+ for big-vocab real models (e.g. 151936 vocab @ 2048 ctx). */
@@ -1245,7 +1406,7 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
             /* decode worker count: measured on Qwen-1.5B (NN_TILED,
              * iter 30) - 1-2 workers beat 10 (fewer concurrent DRAM
              * streams, ~106->160+ GB/s effective); 8-10 regress */
-            const int pw_n = getenv("NN_PW") ? atoi(getenv("NN_PW")) : 4;
+            const int pw_n = getenv("NN_PW") ? atoi(getenv("NN_PW")) : 8;
             if (nn_pw_init(&m->pw, pw_n > 0 ? pw_n : 2) != 0)
                 m->pw = NULL;
         }
@@ -1413,6 +1574,9 @@ void oracle_free(oracle_t *m) {
     free(m->attn_out); free(m->moe_out); free(m->scores);
     free(m->rlog); free(m->sel); free(m->selw);
     free(m->hb); free(m->hb3); free(m->hb2); free(m->logits);
+    free(m->x2); free(m->xn2); free(m->q2);
+    free(m->att2); free(m->attn_out2);
+    free(m->hb2_2); free(m->hb3_2); free(m->hb2x); free(m->logits2);
     free(m->teacher_out);
     if (m->ring) {
         if (m->ring->io) m->ring->io->close(m->ring->io);
