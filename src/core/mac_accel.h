@@ -45,6 +45,17 @@ int nn_gemv_q8_spin(float *y, const float *x, const int8_t *wq,
                     const float *ws, int in, int out, void *pw);
 int nn_gemv_fp16_spin(float *y, const float *x, const void *Wh,
                       int in, int out, void *pw);
+/* tiled fp16 constants (shared with model.c load-time repack) */
+#ifndef NN_F16_TILES
+#define NN_F16_TILES 4
+#define NN_F16_KB 64
+#endif
+
+/* tiled fp16: repack into [row-block][k-block][4x64] contiguous tiles, then
+ * a perfectly-sequential per-worker stream (DRAM row-buffer friendly). */
+int nn_repack_fp16_tiles(const uint16_t *src, uint16_t *dst, int in, int out);
+int nn_gemv_fp16_tiled_spin(float *y, const float *x, const void *Tt,
+                            int in, int out, void *pw);
 int nn_gemm_q8_pooled(float *Y, const float *X, const int8_t *wq,
                       const float *ws, int in, int out, int T, void *tp);
 
