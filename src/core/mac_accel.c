@@ -238,6 +238,48 @@ int nn_gemm_q8_pooled(float *Y, const float *X, const int8_t *wq,
     return 0;
 }
 
+
+struct fp16_slice_arg {
+    const __fp16 *W; const float *x;
+    int in, out, nth; float *y;
+};
+
+static void fp16_row_slice(size_t p, void *arg) {
+    struct fp16_slice_arg *a = arg;
+    const size_t sz = ((size_t)a->out + (size_t)a->nth - 1) / (size_t)a->nth;
+    const size_t r0 = p * sz,
+                   r1 = r0 + sz < (size_t)a->out ? r0 + sz : (size_t)a->out;
+    for (size_t r = r0; r < r1; r++) {
+        const __fp16 *wr = a->W + (size_t)r * a->in;
+        float32x4_t acc = vdupq_n_f32(0.0f);
+        size_t i = 0;
+        for (; i + 4 <= (size_t)a->in; i += 4) {
+            float32x4_t wf = vcvt_f32_f16(vld1_f16((const float16_t *)(wr + i)));
+            float32x4_t xf = vld1q_f32(a->x + i);
+            acc = vmlaq_f32(acc, wf, xf);
+        }
+        float s = vaddvq_f32(acc);
+        for (; i < (size_t)a->in; i++) s += (float)wr[i] * a->x[i];
+        a->y[r] = s;
+    }
+}
+
+int nn_gemv_fp16_spin(float *y, const float *x, const void *Wh,
+                      int in, int out, void *pw) {
+    struct fp16_slice_arg arg = { (const __fp16 *)Wh, x, in, out, 1, y };
+    if (pw) {
+        nn_pw_t *p = (nn_pw_t *)pw;
+        arg.nth = nn_pw_threads(p);
+        if (arg.nth > 1 && (size_t)out >= 2u * arg.nth) {
+            nn_pw_begin(p, (size_t)arg.nth, fp16_row_slice, &arg);
+            nn_pw_wait(p);
+            return 0;
+        }
+    }
+    fp16_row_slice(0, &arg);
+    return 0;
+}
+
 #else
 /* portable stub: must never be called on non-Apple builds */
 int nn_matmul_bf16_mac(float *y, const float *x, const uint16_t *W,
