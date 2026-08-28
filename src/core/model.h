@@ -17,6 +17,14 @@
 #include "ring.h"
 #include "threadpool.h"
 #include "pipeline.h"
+#ifdef __ARM_NEON
+#include <arm_neon.h>
+#endif
+#ifndef NN_F16_T_DEFINED
+#define NN_F16_T_DEFINED
+typedef uint16_t nn_f16_t;
+#endif
+
 
 typedef struct {
     uint16_t *q, *k, *v, *o;   /* [hidden*hidden] row-major */
@@ -63,7 +71,9 @@ typedef struct {
     float    *lm_head_f;      /* [vocab][hidden] T1 widen (resident only) */
     uint16_t *lm_head_h;      /* NN_FP16 resident lm_head (halved traffic) */
     int       fp16_on;        /* NN_FP16 engaged (resident fp16 experts+lmhead) */
-    int       fp16_ok;        /* tiled fp16 path armed (NN_F16T, post race-fix) */
+    int       fp16_ok;        /* tiled bf16 path armed (NN_TILED) */
+    int       f16mac;         /* NN_F16MAC opt-in: fp16-accumulate kernels */
+    nn_f16_t *x16;            /* [hidden] fp16 activation (NN_F16MAC) */
     int       q8ok;           /* NN_Q8 resident q8 experts armed */
     int       use_cached;     /* 1 when auto-tune picked Accelerate + Wf usable */
     int8_t   *lm_head_q8;     /* NN_Q8 opt-in: Q8_0 lm_head (int8 + f32 scale) */
