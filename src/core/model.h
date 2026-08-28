@@ -77,6 +77,9 @@ typedef struct {
     float *k_cache;           /* [n_layers][max_ctx][hidden] */
     float *v_cache;
     float *x, *xn, *q, *att, *hb, *hb2, *logits;
+    /* continuous-decode (dual) second-sequence buffers */
+    float *x2, *xn2, *q2, *att2, *attn_out2;
+    float *hb2_2, *hb3_2, *hb2x, *logits2;
     float *teacher_out;       /* [<=teacher_cap][vocab] teacher-forcing logits,
                                  allocated lazily: big-vocab models must not pay
                                  max_ctx*vocab*4 bytes unless teacher mode is
@@ -117,6 +120,8 @@ int oracle_load_streamed(oracle_t *m, const char *safetensors_path,
 void oracle_free(oracle_t *m);
 void oracle_reset(oracle_t *m);
 void oracle_step(oracle_t *m, int32_t token, int pos);
+void oracle_step_dual(oracle_t *m, int32_t ta, int posa,
+                      int32_t tb, int posb);
 void oracle_teacher_logits(oracle_t *m, const int32_t *tokens, size_t T);
 /* Gap D: batched dense forward - `tokens` fed in ONE GEMM pass (T>1),
  * measured as prefill tok/s. Requires a dense-clamp model (n_experts=1 &&
