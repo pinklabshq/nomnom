@@ -410,10 +410,24 @@ static int cmd_modelbench(const char *dir, int tokens) {
         for (int i = 0; i < 4; i++)
             oracle_step(&m, (int32_t)(unsigned char)warm[i], pos++);
         const double t0 = now_s();
+        if (getenv("NN_DUAL")) {
+            int posa = pos, posb = pos;
+            long steps2 = 0;
+            for (int gi = 0; gi < tokens; gi++) {
+                const int32_t nxta = nn_argmax(m.logits, m.vocab);
+                const int32_t nxtb = nn_argmax(m.logits2, m.vocab);
+                chk = chk * 1099511628211ull
+                      + (unsigned long long)(uint32_t)nxta;
+                oracle_step_dual(&m, nxta, posa++, nxtb, posb++);
+                steps2 += 2;
+            }
+            total_steps += steps2;
+        } else {
         for (int gi = 0; gi < tokens; gi++) {
             const int32_t nxt = nn_argmax(m.logits, m.vocab);
             chk = chk * 1099511628211ull + (unsigned long long)(uint32_t)nxt;
             oracle_step(&m, nxt, pos++);
+        }
         }
         total_dt += now_s() - t0;
         total_steps += tokens;
