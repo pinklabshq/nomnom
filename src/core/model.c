@@ -13,9 +13,7 @@
 #include "mac_accel.h"
 #include "threadpool.h"
 #include <time.h>
-#ifdef __APPLE__
-extern size_t malloc_size(const void *);
-#endif
+
 #if defined(__APPLE__)
 #define NN_SC_NPROC 58      /* macOS: _SC_NPROCESSORS_ONLN */
 #elif !defined(_SC_NPROCESSORS_ONLN)
@@ -256,13 +254,6 @@ static void moe_block(oracle_t *m, const oracle_layer_t *ly, size_t layer_i,
         }
         if (getenv("NN_DEBUG")) fprintf(stderr, "[fp16] fp16_on=%d pw=%p st=%d w1h=%p\n", m->fp16_on, (void *)m->pw, m->streamed, (void *)ly->w1h);
         if (m->fp16_ok && m->pw && !m->streamed && ly->w1h) {
-            if (getenv("NN_DEBUG")) {
-                fprintf(stderr, "[fp16] fire hb=%zu hb3=%zu hb2=%zu xn=%zu logits=%zu\n",
-                        malloc_size(m->hb), malloc_size(m->hb3),
-                        malloc_size(m->hb2), malloc_size(m->xn),
-                        malloc_size(m->logits));
-                fprintf(stderr, "[fp16] wants: hb>=%d hb2>=%d xn>=%d\n", FF, H, H);
-            }
             nn_gemv_fp16_tiled_spin(m->hb, xn,
                               (const uint16_t *)ly->w1h + (size_t)e2 * FF * H,
                               H, FF, m->pw);
