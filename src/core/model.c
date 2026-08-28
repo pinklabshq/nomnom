@@ -136,51 +136,6 @@ static void softmax_prefix(float *s, int n) {
     for (int i = 0; i < n; i++) s[i] = (float)(s[i] / sum);
 }
 
-/* ---- gap B (prefill): thread-pooled attention ROWS. Each (head, row)
- * parcel computes its scores + softmax + mix self-contained (disjoint
- * writes; same per-element op order -> bit-identical to the serial path,
- * so the prefill fnv contract holds). Contiguous slices keep the hardware
- * prefetcher happy (strided parcels measured 4x slower on M4). ---- */
-typedef struct {
-    oracle_t *m;
-    const float *Q;
-    float *ATT;
-    int L, nh, hd, kvh, H, nth, start;
-    float inv;
-    size_t T, S;   /* S = start + T: scores row stride (chunked prefill) */
-} pfa_t;
-
-static void prefill_attn_row_job(size_t p, void *arg) {
-    const pfa_t *a = arg;
-    oracle_t *m = a->m;
-    const size_t total = (size_t)a->nh * a->T;
-    const size_t sz = (total + (size_t)a->nth - 1) / (size_t)a->nth;
-    for (size_t kk = p * sz; kk < total && kk < (p + 1) * sz; kk++) {
-        const int h = (int)(kk / a->T);
-        const size_t i = kk % a->T;
-        const size_t hoff = (size_t)h * a->hd;
-        const int g = (h * a->kvh) / a->nh;
-        float *si = m->scores + ((size_t)h * a->T + i) * a->S;
-        const float *qi = a->Q + i * (size_t)a->H + hoff;
-        const size_t upto = a->S - a->T + i;      /* start + i */
-        for (size_t j = 0; j <= upto; j++) {
-            const float *kj = m->k_cache
-                              + ((size_t)a->L * m->max_ctx + j) * a->H
-                              + hoff;
-            si[j] = nn_dot4(qi, kj, a->hd) * a->inv;
-        }
-        softmax_prefix(si, (int)upto + 1);
-        float *Ai = a->ATT + i * (size_t)a->H + hoff;
-        for (size_t j = 0; j <= upto; j++) {
-            const float wgt = si[j];
-            const float *vj = m->v_cache
-                              + ((size_t)a->L * m->max_ctx + j) * a->H
-                              + (size_t)g * a->hd;
-            for (int d = 0; d < a->hd; d++) Ai[d] += wgt * vj[d];
-        }
-    }
-}
-
 static void moe_block(oracle_t *m, const oracle_layer_t *ly, size_t layer_i,
                       const float *xn, float *out_add) {
     const int H = m->hidden, FF = m->ff;
@@ -520,11 +475,12 @@ void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T,
         memset(ATT, 0, TH * sizeof(float));
         {
             const float inv = 1.0f / sqrtf((float)hd);
-            pfa_t pa = { m, Q, ATT, L, nh, hd, kvh, H, m->tp_n,
-                         start_pos, inv, T, T + (size_t)start_pos };
-            if (m->tp && (size_t)nh * T >= 4u * m->tp_n) {
-                nn_tp_run(m->tp, (size_t)m->tp_n, prefill_attn_row_job, &pa);
-            } else {
+            /* PREFILL ATTENTION IS SERIAL for now: the pooled-row variant
+             * regressed 5x vs serial after the chunked-prefill refactor
+             * (measured; root-caused to the Scores pointer only partially -
+             * rework with a debug gate in a future round). Correctness and
+             * determinism are never traded for the pool. */
+            {
                 const size_t SG = T + (size_t)start_pos;
                 for (int h = 0; h < nh; h++) {
                     const size_t hoff = (size_t)h * hd;
