@@ -1245,7 +1245,7 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
             /* decode worker count: measured on Qwen-1.5B (NN_TILED,
              * iter 30) - 1-2 workers beat 10 (fewer concurrent DRAM
              * streams, ~106->160+ GB/s effective); 8-10 regress */
-            const int pw_n = getenv("NN_PW") ? atoi(getenv("NN_PW")) : 2;
+            const int pw_n = getenv("NN_PW") ? atoi(getenv("NN_PW")) : 4;
             if (nn_pw_init(&m->pw, pw_n > 0 ? pw_n : 2) != 0)
                 m->pw = NULL;
         }
