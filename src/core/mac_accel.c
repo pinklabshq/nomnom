@@ -264,6 +264,102 @@ static void fp16_row_slice(size_t p, void *arg) {
     }
 }
 
+/* ---- tiled fp16: contiguous 4x64 tiles (llama.cpp-style repack) ---- */
+
+static uint16_t bf16_to_f16_bits(uint16_t b) {
+    uint32_t u = (uint32_t)b << 16;
+    uint32_t sign = (u >> 16) & 0x8000u;
+    int32_t ex = (int32_t)((u >> 23) & 0xFF) - 127 + 15;
+    uint32_t man = (u >> 13) & 0x3FFu;
+    if (ex >= 0x1F) return (uint16_t)(sign | 0x7C00u);
+    if (ex <= 0) {
+        if (ex < -10) return (uint16_t)sign;
+        man = (man | 0x400u) >> (1 - ex);
+        ex = 0;
+    }
+    return (uint16_t)(sign | ((uint32_t)ex << 10) | man);
+}
+
+int nn_repack_fp16_tiles(const uint16_t *src, uint16_t *dst, int in, int out) {
+    if (in % NN_F16_KB) return -1;
+    const int nkb = in / NN_F16_KB;
+    const int nrbs = (out + NN_F16_TILES - 1) / NN_F16_TILES;
+    for (int rb = 0; rb < nrbs; rb++)
+        for (int kb = 0; kb < nkb; kb++)
+            for (int r4 = 0; r4 < NN_F16_TILES; r4++) {
+                const int r = rb * NN_F16_TILES + r4;
+                if (r >= out) continue;
+                const uint16_t *srow = src + (size_t)r * in + kb * NN_F16_KB;
+                uint16_t *dt = dst + (((size_t)rb * nkb + kb) * NN_F16_TILES + r4) * NN_F16_KB;
+                for (int k = 0; k < NN_F16_KB; k++) dt[k] = bf16_to_f16_bits(srow[k]);
+            }
+    return 0;
+}
+
+struct f16t_arg {
+    const uint16_t *T; const float *x;
+    int in, out, nth; float *y;
+};
+
+static void f16t_rowblock(size_t p, void *arg) {
+    struct f16t_arg *a = arg;
+    const int nkb = a->in / NN_F16_KB;
+    const int nrbs = (a->out + NN_F16_TILES - 1) / NN_F16_TILES;
+    const size_t sz = ((size_t)nrbs + (size_t)a->nth - 1) / (size_t)a->nth;
+    const size_t rb0 = p * sz, rb1 = rb0 + sz < (size_t)nrbs ? rb0 + sz : (size_t)nrbs;
+    for (size_t rbp = rb0; rbp < rb1; rbp++) {
+        float acc[NN_F16_TILES] = { 0, 0, 0, 0 };
+        const int rbase = (int)rbp * NN_F16_TILES;
+        for (int kb = 0; kb < nkb; kb++) {
+            /* memory-latency hiding: issue the next few tile addresses to
+             * the prefetcher NOW (the per-gemv latency, not bandwidth or
+             * compute, is the measured 0.5B wall) */
+            if (kb + 1 < nkb) {
+                const uint16_t *n1 = a->T + (((size_t)rbp * nkb + kb + 1) * NN_F16_TILES) * NN_F16_KB;
+                __builtin_prefetch(n1, 0, 3);
+            }
+            if (kb + 2 < nkb) {
+                const uint16_t *n2 = a->T + (((size_t)rbp * nkb + kb + 2) * NN_F16_TILES) * NN_F16_KB;
+                __builtin_prefetch(n2, 0, 3);
+            }
+            const uint16_t *tt = a->T + (((size_t)rbp * nkb + kb) * NN_F16_TILES) * NN_F16_KB;
+            for (int r4 = 0; r4 < NN_F16_TILES; r4++) {
+                const int r = rbase + r4;
+                if (r >= a->out) break;
+                const __fp16 *wr = (const __fp16 *)(tt + (size_t)r4 * NN_F16_KB);
+                const float *xs = a->x + (size_t)kb * NN_F16_KB;
+                float32x4_t acc4 = vdupq_n_f32(0.0f);
+                for (int k = 0; k < NN_F16_KB; k += 4) {
+                    float32x4_t wf = vcvt_f32_f16(vld1_f16((const float16_t *)(wr + k)));
+                    float32x4_t xf = vld1q_f32(xs + k);
+                    acc4 = vmlaq_f32(acc4, wf, xf);
+                }
+                acc[r4] += vaddvq_f32(acc4);
+            }
+        }
+        for (int r4 = 0; r4 < NN_F16_TILES; r4++) {
+            const int r = rbase + r4;
+            if (r < a->out) a->y[r] = acc[r4];
+        }
+    }
+}
+
+int nn_gemv_fp16_tiled_spin(float *y, const float *x, const void *Tt,
+                            int in, int out, void *pw) {
+    struct f16t_arg arg = { (const uint16_t *)Tt, x, in, out, 1, y };
+    if (pw) {
+        nn_pw_t *p = (nn_pw_t *)pw;
+        arg.nth = nn_pw_threads(p);
+        if (arg.nth > 1 && (size_t)out >= NN_F16_TILES * 2u) {
+            nn_pw_begin(p, (size_t)arg.nth, f16t_rowblock, &arg);
+            nn_pw_wait(p);
+            return 0;
+        }
+    }
+    f16t_rowblock(0, &arg);
+    return 0;
+}
+
 int nn_gemv_fp16_spin(float *y, const float *x, const void *Wh,
                       int in, int out, void *pw) {
     struct fp16_slice_arg arg = { (const __fp16 *)Wh, x, in, out, 1, y };
