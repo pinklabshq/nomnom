@@ -569,6 +569,55 @@ int nn_gemv_f16mac_spin2x(float *y0, float *y1,
     f16mx_rowblock(0, &arg);
     return 0;
 }
+/* F16MAC 2-ROW-UNROLL (llama vec_dot_f16_unroll structure): two weight rows
+   share the activation vector per k-chunk - independent per-row f16
+   accumulators (ILP) and the activation load reused; ORDER PRESERVED. */
+struct f16ur_arg { const nn_f16_t *T; const nn_f16_t *x;
+                   int in, out, nth; float *y; };
+static void f16ur_rowblock(size_t p, void *arg) {
+    struct f16ur_arg *a = arg;
+    const int nkb = a->in / NN_F16_KB;
+    const int nrbs = (a->out + 1) / 2;
+    const size_t sz = ((size_t)nrbs + (size_t)a->nth - 1) / (size_t)a->nth;
+    const size_t rb0 = p * sz, rb1 = rb0 + sz < (size_t)nrbs ? rb0 + sz : (size_t)nrbs;
+    for (size_t rbp = rb0; rbp < rb1; rbp++) {
+        const int r0 = (int)rbp * 2;
+        float16x8_t acc0 = vdupq_n_f16(0.0f), acc1 = vdupq_n_f16(0.0f);
+        const int nr = (r0 + 1 < a->out) ? 2 : 1;
+        for (int kb = 0; kb < nkb; kb++) {
+            const uint16_t *t = a->T + ((size_t)rbp * nkb + kb) * 2 * NN_F16_KB;
+            const uint16_t *xh = a->x + (size_t)kb * NN_F16_KB;
+            const uint16_t *wr0 = t;
+            const uint16_t *wr1 = t + NN_F16_KB;
+            for (int k = 0; k < NN_F16_KB; k += 8) {
+                float16x8_t xv = vld1q_f16((const float16_t *)(xh + k));
+                acc0 = vfmaq_f16(acc0, vld1q_f16((const float16_t *)(wr0 + k)), xv);
+                if (nr == 2)
+                    acc1 = vfmaq_f16(acc1, vld1q_f16((const float16_t *)(wr1 + k)), xv);
+            }
+        }
+        a->y[r0] = (float)vaddvq_f32(vaddq_f32(vcvt_f32_f16(vget_low_f16(acc0)),
+                                                vcvt_f32_f16(vget_high_f16(acc0))));
+        if (nr == 2)
+            a->y[r0 + 1] = (float)vaddvq_f32(vaddq_f32(vcvt_f32_f16(vget_low_f16(acc1)),
+                                                       vcvt_f32_f16(vget_high_f16(acc1))));
+    }
+}
+int nn_gemv_f16ur_spin(float *y, const nn_f16_t *x, const void *T,
+                       int in, int out, void *pw) {
+    struct f16ur_arg arg = { (const nn_f16_t *)T, x, in, out, 1, y };
+    if (pw) {
+        nn_pw_t *p = (nn_pw_t *)pw;
+        arg.nth = nn_pw_threads(p);
+        if (arg.nth > 1 && (size_t)out >= 4) {
+            nn_pw_begin(p, (size_t)arg.nth, f16ur_rowblock, &arg);
+            nn_pw_wait(p);
+            return 0;
+        }
+    }
+    f16ur_rowblock(0, &arg);
+    return 0;
+}
 int nn_gemv_f16mac_spin(float *y, const nn_f16_t *x, const void *T,
                         int in, int out, void *pw) {
     struct f16m_arg arg = { (const nn_f16_t *)T, x, in, out, 1, y };
@@ -644,6 +693,8 @@ int nn_gemv_bf16_tiled_spin2x(float *y0, float *y1, const float *x0,
                               int in, int out, void *pw) { (void)y0; (void)y1; (void)x0; (void)x1; (void)T; (void)in; (void)out; (void)pw; return -1; }
 int nn_gemv_f16mac_spin(float *y, const nn_f16_t *x, const void *T,
                         int in, int out, void *pw) { (void)y; (void)x; (void)T; (void)in; (void)out; (void)pw; return -1; }
+int nn_gemv_f16ur_spin(float *y, const nn_f16_t *x, const void *T,
+                       int in, int out, void *pw) { (void)y; (void)x; (void)T; (void)in; (void)out; (void)pw; return -1; }
 int nn_gemv_f16mac_spin2x(float *y0, float *y1, const nn_f16_t *x0,
                           const nn_f16_t *x1, const void *T,
                           int in, int out, void *pw) { (void)y0; (void)y1; (void)x0; (void)x1; (void)T; (void)in; (void)out; (void)pw; return -1; }
