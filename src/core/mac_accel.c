@@ -644,6 +644,9 @@ int nn_gemv_bf16_tiled_spin2x(float *y0, float *y1, const float *x0,
                               int in, int out, void *pw) { (void)y0; (void)y1; (void)x0; (void)x1; (void)T; (void)in; (void)out; (void)pw; return -1; }
 int nn_gemv_f16mac_spin(float *y, const nn_f16_t *x, const void *T,
                         int in, int out, void *pw) { (void)y; (void)x; (void)T; (void)in; (void)out; (void)pw; return -1; }
+int nn_gemv_f16mac_spin2x(float *y0, float *y1, const nn_f16_t *x0,
+                          const nn_f16_t *x1, const void *T,
+                          int in, int out, void *pw) { (void)y0; (void)y1; (void)x0; (void)x1; (void)T; (void)in; (void)out; (void)pw; return -1; }
 int nn_gemm_q8_pooled(float *Y, const float *X, const int8_t *wq, const float *ws,
                       int in, int out, int T, void *tp) { (void)Y; (void)X; (void)wq; (void)ws; (void)in; (void)out; (void)T; (void)tp; return -1; }
 #endif
