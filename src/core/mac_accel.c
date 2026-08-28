@@ -303,6 +303,8 @@ struct f16t_arg {
 
 static void f16t_rowblock(size_t p, void *arg) {
     struct f16t_arg *a = arg;
+    if (getenv("NN_DEBUG") && p == 0)
+        fprintf(stderr, "[f16t] y=%p out=%d in=%d\n", (void *)a->y, a->out, a->in);
     const int nkb = a->in / NN_F16_KB;
     const int nrbs = (a->out + NN_F16_TILES - 1) / NN_F16_TILES;
     const size_t sz = ((size_t)nrbs + (size_t)a->nth - 1) / (size_t)a->nth;
@@ -314,13 +316,17 @@ static void f16t_rowblock(size_t p, void *arg) {
             /* memory-latency hiding: issue the next few tile addresses to
              * the prefetcher NOW (the per-gemv latency, not bandwidth or
              * compute, is the measured 0.5B wall) */
-            if (kb + 1 < nkb) {
-                const uint16_t *n1 = a->T + (((size_t)rbp * nkb + kb + 1) * NN_F16_TILES) * NN_F16_KB;
-                __builtin_prefetch(n1, 0, 3);
-            }
-            if (kb + 2 < nkb) {
-                const uint16_t *n2 = a->T + (((size_t)rbp * nkb + kb + 2) * NN_F16_TILES) * NN_F16_KB;
-                __builtin_prefetch(n2, 0, 3);
+            {
+                const size_t tbase = (size_t)rbp * nkb + kb;
+                const size_t tmax = (size_t)nrbs * nkb;
+                if (tbase + 1 < tmax) {
+                    const uint16_t *n1 = a->T + (tbase + 1) * NN_F16_TILES * NN_F16_KB;
+                    __builtin_prefetch(n1, 0, 3);
+                }
+                if (tbase + 2 < tmax) {
+                    const uint16_t *n2 = a->T + (tbase + 2) * NN_F16_TILES * NN_F16_KB;
+                    __builtin_prefetch(n2, 0, 3);
+                }
             }
             const uint16_t *tt = a->T + (((size_t)rbp * nkb + kb) * NN_F16_TILES) * NN_F16_KB;
             for (int r4 = 0; r4 < NN_F16_TILES; r4++) {

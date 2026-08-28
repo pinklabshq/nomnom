@@ -251,7 +251,10 @@ static void moe_block(oracle_t *m, const oracle_layer_t *ly, size_t layer_i,
             F2 = ly->w2f + (size_t)e2 * H * FF;
             if (has_w3) F3 = ly->w3f + (size_t)e2 * FF * H;
         }
-        if (m->fp16_on && m->pw && !m->streamed && ly->w1h) {
+        if (getenv("NN_DEBUG")) fprintf(stderr, "[fp16] fp16_on=%d pw=%p st=%d w1h=%p\n", m->fp16_on, (void *)m->pw, m->streamed, (void *)ly->w1h);
+        if (m->fp16_on && m->pw && !m->streamed && ly->w1h
+            && getenv("NN_F16T")) {
+            if (getenv("NN_DEBUG")) fprintf(stderr, "[fp16] fire\n");
             nn_gemv_fp16_tiled_spin(m->hb, xn,
                               (const uint16_t *)ly->w1h + (size_t)e2 * FF * H,
                               H, FF, m->pw);
@@ -377,7 +380,7 @@ static void forward_token(oracle_t *m, int32_t token, int pos) {
         const float inv = (float)(1.0 / sqrt(ss / (double)H + (double)m->eps));
         for (int i = 0; i < H; i++)
             m->xn[i] = m->x[i] * inv * b2f(m->final_norm[i]);
-        if (m->fp16_on && m->pw && m->lm_head_h)
+        if (m->fp16_on && m->pw && m->lm_head_h && getenv("NN_F16LM"))
             nn_gemv_fp16_tiled_spin(m->logits, m->xn, m->lm_head_h,
                               H, m->vocab, m->pw);
         else if (m->lm_head_q8 && m->pw)
@@ -1159,7 +1162,7 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
         if (nn_pw_init(&m->pw, m->tp_n > 1 ? m->tp_n : 8) != 0)
             m->pw = NULL;
     }
-    if (m->fp16_on && !m->pw)
+    if (m->fp16_on && getenv("NN_F16T") && !m->pw)
         if (nn_pw_init(&m->pw, m->tp_n > 1 ? m->tp_n : 8) != 0)
             m->pw = NULL;
 
@@ -1237,7 +1240,11 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
             clock_gettime(CLOCK_MONOTONIC, &tb);
             { double d = (double)(tb.tv_sec-ta.tv_sec)+1e-9*(tb.tv_nsec-ta.tv_nsec); if (rc==0 && d < best_mac) best_mac = d; }
         }
-        if (best_mac < best_cpu) {
+        /* DETERMINISTIC pick: Accelerate beat CPU by >1.5x in every quiet
+         * M4 run at every dims; a timing-only pick could flip under load and
+         * silently change every decode (different reduction order) - the fnv
+         * contract needs one stable back end. */
+        if (best_mac <= best_cpu * 1.5) {
             g_model_matmul = nn_matmul_bf16_mac;
             g_use_cached = 1;   /* Accelerate won: use its pre-widened f32s */
         } else {

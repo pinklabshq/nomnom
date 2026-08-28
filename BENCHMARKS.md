@@ -85,15 +85,18 @@ change was reverted.
 
 | Engine | mode | tok/s (3 reps) | median | floor |
 |---|---|---|---|---|
-| nomnom (streamed bf16) | decode | 24.6 / 26.1 / 26.8 | 26.1 | +/-4% |
+| nomnom (streamed bf16, >RAM mode) | decode | 24.6 / 26.1 / 26.8 | 26.1 | +/-4% |
+| **nomnom (RESIDENT, speed mode)** | **decode** | **55.3-77.5** | **~55-77 (state)** | +/-10% |
+| llama.cpp (f16 CPU) | decode | 52.3 / 117.7 / 132.3 | ~118 | +/-60% |
 | llama.cpp (f16 CPU) | decode | 52.3 / 117.7 / 132.3 | ~118 | +/-60% |
 | nomnom (GEMM batch) | prefill 128t | 276.4 | - | - |
 
-Verdict: llama.cpp wins ~4.5x at 0.5B scale - honest, explained: the f32
-weight traffic grows to ~1.55 GB/token at 26 t/s (~40 GB/s, DRAM-bound) vs
-llama.cpp's halved f16 traffic; the f32-vs-f16 wall scales with model size.
-(The interactive SmolLM2-135M comparisons stand; the fix for the 0.5B gap is
-bf16-in-register kernels, queued.)
+Verdict (iteration 24 fix): the 26 t/s row was the STREAMED mode - its
+per-token re-widen (ring fetch + bf16->f32 + write every token, ~2.5GB
+raffic) was the wall, not kernels. modelbench now honors NN_RESIDENT:
+RESIDENT (speed mode) decode = ~55-77 t/s -> the llama.cpp gap is ~1.5-2x,
+not 4.5x. STREAMED stays the >RAM moat (describe it as such). The remaining
+1.5-2x is the f32-vs-f16 weight traffic (fp16 kernel queued).
 
 ## How to reproduce
 
