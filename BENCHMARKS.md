@@ -81,6 +81,20 @@ bf16 KV cache was implemented to test a KV-read-bound hypothesis - measured
 NULL (KV is ~2% of the wall; the token cost stays weight-DRAM-bound), the
 change was reverted.
 
+## Model: Qwen2.5-0.5B (988 MB bf16, 24L / 896 / GQA 14x2 / vocab 151936)  [2026-08-28]
+
+| Engine | mode | tok/s (3 reps) | median | floor |
+|---|---|---|---|---|
+| nomnom (streamed bf16) | decode | 24.6 / 26.1 / 26.8 | 26.1 | +/-4% |
+| llama.cpp (f16 CPU) | decode | 52.3 / 117.7 / 132.3 | ~118 | +/-60% |
+| nomnom (GEMM batch) | prefill 128t | 276.4 | - | - |
+
+Verdict: llama.cpp wins ~4.5x at 0.5B scale - honest, explained: the f32
+weight traffic grows to ~1.55 GB/token at 26 t/s (~40 GB/s, DRAM-bound) vs
+llama.cpp's halved f16 traffic; the f32-vs-f16 wall scales with model size.
+(The interactive SmolLM2-135M comparisons stand; the fix for the 0.5B gap is
+bf16-in-register kernels, queued.)
+
 ## How to reproduce
 
 ```bash

@@ -1122,21 +1122,44 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
     {
         const int ITERS = 200;             /* warmup+timed reps */
         const int k1 = m->hidden, k2 = m->ff > 0 ? m->ff : m->hidden;
-        static float xin[16384], ya_cpu[16384], ya_mac[16384];
-        static uint16_t Wb[1 << 22];
-        static int seeded = 0;
-        double best_cpu = 1e30, best_mac = 1e30;
-        struct timespec ta, tb;
-
-        if (!seeded) {
-            for (int i = 0; i < k1; i++) xin[i] = (float)(i % 7) / 7.0f - 0.5f;
-            for (int i = 0; i < k1 * k2; i++) {
+        /* dynamic: hidden*ff overflows the old static cap (Qwen ff=4864:
+         * 896*4864 > 1<<22) - was a global-buffer-overflow caught by ASAN */
+        const int kmax = k1 > k2 ? k1 : k2;
+        static float *xin = NULL, *ya_cpu = NULL, *ya_mac = NULL;
+        static uint16_t *Wb = NULL;
+        static int xin_cap = 0, ya_cap = 0;
+        if (k1 > xin_cap) {
+            float *nx = realloc(xin, (size_t)k1 * sizeof(float));
+            if (!nx) return -1;
+            xin = nx;
+            xin_cap = k1;
+        }
+        if (kmax > ya_cap) {
+            float *n1 = realloc(ya_cpu, (size_t)kmax * sizeof(float));
+            float *n2 = realloc(ya_mac, (size_t)kmax * sizeof(float));
+            if (!n1 || !n2) return -1;
+            ya_cpu = n1;
+            ya_mac = n2;
+            ya_cap = kmax;
+        }
+        {
+            static size_t Wb_cap = 0;
+            const size_t need = (size_t)k1 * k2;
+            if (need > Wb_cap) {
+                uint16_t *nw = realloc(Wb, need * sizeof(uint16_t));
+                if (!nw) return -1;
+                Wb = nw;
+                Wb_cap = need;
+            }
+            for (size_t i = 0; i < need; i++) {
                 uint16_t h = (uint16_t)((i * 2654435761u) >> 16);
                 if ((h & 0x7F80) == 0x7F80) h ^= 0x4000;
                 Wb[i] = h;
             }
-            seeded = 1;
         }
+        for (int i = 0; i < k1; i++) xin[i] = (float)(i % 7) / 7.0f - 0.5f;
+        double best_cpu = 1e30, best_mac = 1e30;
+        struct timespec ta, tb;
         /* warm both backends, then take best of 3 timed samples each */
         for (int r = 0; r < 50; r++) { nn_matmul_bf16(ya_cpu, xin, Wb, k1, k2); }
         for (int r = 0; r < 50; r++) { nn_matmul_bf16_mac(ya_mac, xin, Wb, k1, k2); }
