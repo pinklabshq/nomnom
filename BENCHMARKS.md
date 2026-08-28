@@ -21,14 +21,15 @@ tie_word_embeddings, rope_theta 1e5. Weights: 269 MB (bf16 / f16).
 
 | Engine | tok/s (3+ reps) | median | noise floor |
 |---|---|---|---|
-| nomnom (streamed mmap) | 101.8 / 102.3 / 104.0 | **~102.3** | +/-1.1% |
-| llama.cpp (f16, CPU, -n 64) | 53.5 / 89.9 / 137.2 | **~89.9** | +/-40% (!!) |
+| nomnom (STREAMED = >RAM moat) | 102.1 / 103.6 / 104.4 | ~103 | +/-1.1% |
+| **nomnom (RESIDENT = speed mode)** | **190.3 / 194.9 / 197.4** | **~194** | +/-2% |
+| llama.cpp (f16, CPU, -n 64) | 53.5 / 89.9 / 137.2 | ~89.9 | +/-40% (!!) |
 
-Verdict: nomnom decode ~1.1-1.9x faster than llama.cpp f16 on this Mac at this
-size; the llama.cpp spread is wider than its own mean gap, so the honest claim
-is "nomnom >= llama.cpp here, often clearly faster". Earlier (66 tok/s pre-T1)
-vs llama.cpp 92 t/s: the T1 widen-cache work (+55%) plus the mmap stream is
-what flipped the comparison.
+Verdict (iter 25): RESIDENT (speed mode) decode = **~194 t/s = 2.2x llama.cpp's**
+median (~90); even STREAMED (>RAM moat) keeps nomnom >= llama.cpp here. The
+streamed mode's per-token re-widen costs ~2x resident - the >RAM moat's price.
+Earlier (66 tok/s pre-T1) was the same false-floors story (measure the mode
+you claim).
 
 ## Prefill (one GEMM batch over T tokens)
 
@@ -86,7 +87,7 @@ change was reverted.
 | Engine | mode | tok/s (3 reps) | median | floor |
 |---|---|---|---|---|
 | nomnom (streamed bf16, >RAM mode) | decode | 24.6 / 26.1 / 26.8 | 26.1 | +/-4% |
-| **nomnom (RESIDENT, speed mode)** | **decode** | **55.3-77.5** | **~55-77 (state)** | +/-10% |
+| **nomnom (RESIDENT, speed mode)** | **decode** | **59.3 / 61.6 / 65.5** | **~62** | +/-5% |
 | llama.cpp (f16 CPU) | decode | 52.3 / 117.7 / 132.3 | ~118 | +/-60% |
 | llama.cpp (f16 CPU) | decode | 52.3 / 117.7 / 132.3 | ~118 | +/-60% |
 | nomnom (GEMM batch) | prefill 128t | 276.4 | - | - |
