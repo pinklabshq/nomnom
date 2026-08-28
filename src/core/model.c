@@ -1257,6 +1257,7 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
          * streamed ring expert bytes stay bf16 - no f32 copies on disk-warm
          * path). Same b2f values the per-call path would widen to; loads
          * once at load time so decode never re-widens. */
+        if (!getenv("NN_TILED")) {
         ly->qf = widen_w(ly->q, (size_t)m->hidden * m->hidden);
         ly->kf = widen_w(ly->k, (size_t)m->hidden * m->hidden);
         ly->vf = widen_w(ly->v, (size_t)m->hidden * m->hidden);
@@ -1265,17 +1266,19 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
                       ? widen_w(ly->router,
                                 (size_t)m->n_experts * m->hidden)
                       : NULL;   /* dense clamp: no router tensor */
-        if (!streamed) {
+        if (!streamed && !getenv("NN_TILED")) {
             const size_t ffe = (size_t)m->ff * m->hidden;
             ly->w1f = widen_w(ly->w1, (size_t)m->n_experts * ffe);
             ly->w2f = widen_w(ly->w2, (size_t)m->n_experts * ffe);
             if (m->ffn_matrices == 3)
                 ly->w3f = widen_w(ly->w3, (size_t)m->n_experts * ffe);
         }
-        if (!ly->qf || !ly->kf || !ly->vf || !ly->of ||
+        }
+        if (!getenv("NN_TILED") &&
+            (!ly->qf || !ly->kf || !ly->vf || !ly->of ||
             (ly->router && !ly->router_f) ||
-            (!streamed && (!ly->w1f || !ly->w2f ||
-                           (m->ffn_matrices == 3 && !ly->w3f)))) {
+             (!streamed && (!ly->w1f || !ly->w2f ||
+                            (m->ffn_matrices == 3 && !ly->w3f))))) {
             snprintf(err, errsz, "oracle: oom widen");
             return -1;
         }
