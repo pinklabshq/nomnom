@@ -811,11 +811,9 @@ void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T,
 }
 
 /* shared attention+o helper for the DUAL decode (buffers parameterized) */
-static void decode_attn_serial_to(oracle_t *m, int L, int pos, float inv,
-                                 int nh, int hd, int kvh, int H,
-                                 const float *q, float *xout,
-                                 float *attbuf, float *attnout) {
-    const oracle_layer_t *ly = &m->layers[L];
+static void decode_attn_sm_to(oracle_t *m, int L, int pos, float inv,
+                              int nh, int hd, int kvh, int H,
+                              const float *q, float *xout, float *attbuf) {
     for (int h = 0; h < nh; h++) {
         const int g = (h * kvh) / nh;
         const float *qh = q + (size_t)h * hd;
@@ -838,11 +836,7 @@ static void decode_attn_serial_to(oracle_t *m, int L, int pos, float inv,
             for (int i = 0; i < hd; i++) Ah[i] += wgt * vj[i];
         }
     }
-    if (m->fp16_ok && m->pw && ly->oh)
-        nn_gemv_fp16_tiled_spin(attnout, A, ly->oh, H, H, m->pw);
-    else
-        lin_bf16(attnout, ly->o, ly->of, A, H, H);
-    for (int i = 0; i < H; i++) xout[i] += attnout[i];
+    (void)xout;
 }
 
 static void final_norm_to(oracle_t *m, const float *src, float *dst) {
@@ -887,37 +881,45 @@ void oracle_step_dual(oracle_t *m, int32_t ta, int posa,
         const int nh = m->n_heads, hd = m->head_dim, kvh = m->kv_heads;
         const float inv = 1.0f / sqrtf((float)hd);
         /* token A: in-norm, qkv, kv-write, rope, attention(+residual) */
+        /* SHARED qkv (both tokens in ONE phase each; the measured dual
+         * overhead was these serial per-token projections - iter 35) */
+        rms_g(m->xn, m->x, ly->in_norm, H, m->eps);
+        rms_g(m->xn2, m->x2, ly->in_norm, H, m->eps);
         {
-            rms_g(m->xn, m->x, ly->in_norm, H, m->eps);
-            if (ly->qh && m->pw) nn_gemv_fp16_tiled_spin(m->q, m->xn, ly->qh, H, H, m->pw);
-            else lin_bf16(m->q, ly->q, ly->qf, m->xn, H, H);
-            if (m->rope_on) rope_apply(m->q, posa, hd, nh, m->rope_theta);
+
             float *kra = m->k_cache + ((size_t)L * m->max_ctx + posa) * H;
             float *vra = m->v_cache + ((size_t)L * m->max_ctx + posa) * H;
-            if (ly->kh && m->pw) nn_gemv_fp16_tiled_spin(kra, m->xn, ly->kh, H, kvh * hd, m->pw);
-            else lin_bf16(kra, ly->k, ly->kf, m->xn, H, kvh * hd);
-            if (m->rope_on) rope_apply(kra, posa, hd, kvh, m->rope_theta);
-            if (ly->vh && m->pw) nn_gemv_fp16_tiled_spin(vra, m->xn, ly->vh, H, kvh * hd, m->pw);
-            else lin_bf16(vra, ly->v, ly->vf, m->xn, H, kvh * hd);
-            decode_attn_serial_to(m, L, posa, inv, nh, hd, kvh, H,
-                                  m->q, m->x, m->att, m->attn_out);
-        }
-        /* token B: same, into the second buffers */
-        {
-            rms_g(m->xn2, m->x2, ly->in_norm, H, m->eps);
-            if (ly->qh && m->pw) nn_gemv_fp16_tiled_spin(m->q2, m->xn2, ly->qh, H, H, m->pw);
-            else lin_bf16(m->q2, ly->q, ly->qf, m->xn2, H, H);
-            if (m->rope_on) rope_apply(m->q2, posb, hd, nh, m->rope_theta);
             float *krb = m->k_cache + ((size_t)L * m->max_ctx + posb) * H;
             float *vrb = m->v_cache + ((size_t)L * m->max_ctx + posb) * H;
-            if (ly->kh && m->pw) nn_gemv_fp16_tiled_spin(krb, m->xn2, ly->kh, H, kvh * hd, m->pw);
-            else lin_bf16(krb, ly->k, ly->kf, m->xn2, H, kvh * hd);
-            if (m->rope_on) rope_apply(krb, posb, hd, kvh, m->rope_theta);
-            if (ly->vh && m->pw) nn_gemv_fp16_tiled_spin(vrb, m->xn2, ly->vh, H, kvh * hd, m->pw);
-            else lin_bf16(vrb, ly->v, ly->vf, m->xn2, H, kvh * hd);
-            decode_attn_serial_to(m, L, posb, inv, nh, hd, kvh, H,
-                                  m->q2, m->x2, m->att2, m->attn_out2);
+            if (ly->qh && m->pw) nn_gemv_bf16_tiled_spin2x(m->q, m->q2,
+                        m->xn, m->xn2, ly->qh, H, H, m->pw);
+            else { lin_bf16(m->q, ly->q, ly->qf, m->xn, H, H);
+                           lin_bf16(m->q2, ly->q, ly->qf, m->xn2, H, H); }
+            if (m->rope_on) { rope_apply(m->q, posa, hd, nh, m->rope_theta);
+                               rope_apply(m->q2, posb, hd, nh, m->rope_theta); }
+            if (ly->kh && m->pw) nn_gemv_bf16_tiled_spin2x(kra, krb,
+                        m->xn, m->xn2, ly->kh, H, kvh * hd, m->pw);
+            else { lin_bf16(kra, ly->k, ly->kf, m->xn, H, kvh * hd);
+                           lin_bf16(krb, ly->k, ly->kf, m->xn2, H, kvh * hd); }
+            if (m->rope_on) { rope_apply(kra, posa, hd, kvh, m->rope_theta);
+                               rope_apply(krb, posb, hd, kvh, m->rope_theta); }
+            if (ly->vh && m->pw) nn_gemv_bf16_tiled_spin2x(vra, vrb,
+                        m->xn, m->xn2, ly->vh, H, kvh * hd, m->pw);
+            else { lin_bf16(vra, ly->v, ly->vf, m->xn, H, kvh * hd);
+                           lin_bf16(vrb, ly->v, ly->vf, m->xn2, H, kvh * hd); }
         }
+        /* attention scores+mix per token (serial; small at decode ctx),
+         * o-projection SHARED (2x) */
+        decode_attn_sm_to(m, L, posa, inv, nh, hd, kvh, H,
+                          m->q, m->x, m->att);
+        decode_attn_sm_to(m, L, posb, inv, nh, hd, kvh, H,
+                          m->q2, m->x2, m->att2);
+        if (ly->oh && m->pw) nn_gemv_bf16_tiled_spin2x(m->attn_out,
+                    m->attn_out2, m->att, m->att2, ly->oh, H, H, m->pw);
+        else { lin_bf16(m->attn_out, ly->o, ly->of, m->att, H, H);
+                       lin_bf16(m->attn_out2, ly->o, ly->of, m->att2, H, H); }
+        for (int i = 0; i < H; i++) { m->x[i] += m->attn_out[i];
+                                      m->x2[i] += m->attn_out2[i]; }
         /* post-norm both; then SHARED moe (w1/w3/w2 read once) */
         rms_g(m->xn, m->x, ly->post_norm, H, m->eps);
         rms_g(m->xn2, m->x2, ly->post_norm, H, m->eps);
