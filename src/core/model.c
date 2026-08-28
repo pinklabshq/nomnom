@@ -53,21 +53,6 @@ static float b2f(uint16_t h) {
     v.u = (uint32_t)h << 16;
     return v.f;
 }
-/* bf16 bits -> fp16 bits (pure integer, portable). */
-static uint16_t bf16_to_f16(uint16_t b) {
-    uint32_t u = (uint32_t)b << 16;
-    uint32_t sign = (u >> 16) & 0x8000u;
-    int32_t ex = (int32_t)((u >> 23) & 0xFF) - 127 + 15;
-    uint32_t man = (u >> 13) & 0x3FFu;
-    if (ex >= 0x1F) return (uint16_t)(sign | 0x7C00u);
-    if (ex <= 0) {
-        if (ex < -10) return (uint16_t)sign;
-        man = (man | 0x400u) >> (1 - ex);
-        ex = 0;
-    }
-    return (uint16_t)(sign | ((uint32_t)ex << 10) | man);
-}
-
 static int matmul_cpu(float *y, const float *x, const uint16_t *W,
                           int in, int out) { nn_matmul_bf16(y, x, W, in, out); return 0; }
 static int (*g_model_matmul)(float *, const float *, const uint16_t *,
@@ -267,20 +252,20 @@ static void moe_block(oracle_t *m, const oracle_layer_t *ly, size_t layer_i,
             if (has_w3) F3 = ly->w3f + (size_t)e2 * FF * H;
         }
         if (m->fp16_on && m->pw && !m->streamed && ly->w1h) {
-            nn_gemv_fp16_spin(m->hb, xn,
+            nn_gemv_fp16_tiled_spin(m->hb, xn,
                               (const uint16_t *)ly->w1h + (size_t)e2 * FF * H,
                               H, FF, m->pw);
             if (has_w3) {
-                nn_gemv_fp16_spin(m->hb3, xn,
-                                  (const uint16_t *)ly->w3h + (size_t)e2 * FF * H,
+                nn_gemv_fp16_tiled_spin(m->hb3, xn,
+                                       (const uint16_t *)ly->w3h + (size_t)e2 * FF * H / NN_F16_TILES * 0,
                                   H, FF, m->pw);
                 for (int i = 0; i < FF; i++)
                     m->hb[i] = m->act_fn(m->hb[i]) * m->hb3[i];
             } else {
                 act_apply(m->hb, FF, m->act_fn);
             }
-            nn_gemv_fp16_spin(m->hb2, m->hb,
-                              (const uint16_t *)ly->w2h + (size_t)e2 * H * FF,
+            nn_gemv_fp16_tiled_spin(m->hb2, m->hb,
+                                   (const uint16_t *)ly->w2h + (size_t)e2 * H * FF,
                               FF, H, m->pw);
         } else if (has_w3) {
             /* SWiGLU: y = w2( act(w1 x) . (w3 x) ) */
@@ -393,7 +378,7 @@ static void forward_token(oracle_t *m, int32_t token, int pos) {
         for (int i = 0; i < H; i++)
             m->xn[i] = m->x[i] * inv * b2f(m->final_norm[i]);
         if (m->fp16_on && m->pw && m->lm_head_h)
-            nn_gemv_fp16_spin(m->logits, m->xn, m->lm_head_h,
+            nn_gemv_fp16_tiled_spin(m->logits, m->xn, m->lm_head_h,
                               H, m->vocab, m->pw);
         else if (m->lm_head_q8 && m->pw)
             nn_gemv_q8_spin(m->logits, m->xn, m->lm_head_q8,
@@ -1094,19 +1079,23 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
                 ly->w3h = malloc(ffe * sizeof(uint16_t));
             if (!ly->w1h || !ly->w2h ||
                 (m->ffn_matrices == 3 && !ly->w3h)) { fok = 0; break; }
-            for (size_t i = 0; i < ffe; i++) {
-                ly->w1h[i] = bf16_to_f16(ly->w1[i]);
-                ly->w2h[i] = bf16_to_f16(ly->w2[i]);
-                if (m->ffn_matrices == 3)
-                    ly->w3h[i] = bf16_to_f16(ly->w3[i]);
-            }
+            (void)ffe;
+            const int kb64 = NN_F16_KB;
+            const int nkb = (int)m->hidden / kb64;    /* w1/w3 K=hidden */
+            nn_repack_fp16_tiles(ly->w1, ly->w1h,
+                                 m->hidden, m->ff);
+            if (m->ffn_matrices == 3)
+                nn_repack_fp16_tiles(ly->w3, ly->w3h,
+                                     m->hidden, m->ff);
+            nn_repack_fp16_tiles(ly->w2, ly->w2h,
+                                 m->ff, m->hidden);
+            (void)kb64; (void)nkb;
         }
         m->lm_head_h = malloc((size_t)m->vocab * (size_t)m->hidden
                               * sizeof(uint16_t));
-        if (fok && m->lm_head_h) {
-            const size_t n = (size_t)m->vocab * (size_t)m->hidden;
-            for (size_t i = 0; i < n; i++)
-                m->lm_head_h[i] = bf16_to_f16(m->lm_head[i]);
+        if (fok && m->lm_head_h && !(m->hidden % NN_F16_KB)) {
+            nn_repack_fp16_tiles(m->lm_head, m->lm_head_h,
+                                 m->hidden, m->vocab);
             m->fp16_on = 1;
         } else {
             for (int L = 0; L < m->n_layers; L++) {
