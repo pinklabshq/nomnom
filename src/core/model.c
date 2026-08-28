@@ -1241,9 +1241,14 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
     }
     if (m->fp16_on && getenv("NN_TILED")) {
         m->fp16_ok = 1;
-        if (!m->pw)
-            if (nn_pw_init(&m->pw, m->tp_n > 1 ? m->tp_n : 8) != 0)
+        if (!m->pw) {
+            /* decode worker count: measured on Qwen-1.5B (NN_TILED,
+             * iter 30) - 1-2 workers beat 10 (fewer concurrent DRAM
+             * streams, ~106->160+ GB/s effective); 8-10 regress */
+            const int pw_n = getenv("NN_PW") ? atoi(getenv("NN_PW")) : 2;
+            if (nn_pw_init(&m->pw, pw_n > 0 ? pw_n : 2) != 0)
                 m->pw = NULL;
+        }
     }
 
     if (streamed) {
