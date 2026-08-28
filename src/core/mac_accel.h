@@ -68,6 +68,9 @@ typedef uint16_t nn_f16_t;
 #endif
 int nn_gemv_f16mac_spin(float *y, const nn_f16_t *x, const void *T,
                         int in, int out, void *pw);
+int nn_gemv_f16mac_spin2x(float *y0, float *y1, const nn_f16_t *x0,
+                          const nn_f16_t *x1, const void *T,
+                          int in, int out, void *pw);
 int nn_gemm_q8_pooled(float *Y, const float *X, const int8_t *wq,
                       const float *ws, int in, int out, int T, void *tp);
 
