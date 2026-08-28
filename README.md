@@ -98,7 +98,9 @@ Khan's *"Building Kimi K3 in C"* engineering writeup.
     serial at T=512), STREAMED experts batch too (fetch-once; oracle 31.7k
     tok/s, fnv identical to resident), chunked long prompts (nomnom prefill
     handles thousands of tokens in 512-token GEMM passes; oracle 1.3k
-    tokens at 18.3k tok/s). Kernel review (measured nulls, logged): T2
+    tokens at 18.3k tok/s). Prefill attention is SERIAL (pooled-row path
+    regressed after chunking; rework queued) - small-batch prefill ~0.8-1.2k
+    tok/s on SmolLM2-135M. Kernel review (measured nulls, logged): T2
     bf16mla, Q8_0 gemv/gemm/spin all lose to AMX-cblas at these dims - the
     decode wall is f32 DRAM bandwidth (477MB/token ~51GB/s). llama.cpp f16:
     1094 prefill / ~92 decode. RSS: nomnom 434 vs llama.cpp 474 MB. vLLM:
