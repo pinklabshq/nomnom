@@ -925,12 +925,14 @@ void oracle_step_dual(oracle_t *m, int32_t ta, int posa,
         rms_g(m->xn2, m->x2, ly->post_norm, H, m->eps);
         {
             const int FF = m->ff, f3 = m->ffn_matrices == 3;
-            if (ly->router == NULL && m->n_experts == 1 && m->top_k == 1
-                && ly->w1h && m->pw) {
-                nn_gemv_bf16_tiled_spin2x(m->hb, m->hb2_2, m->xn, m->xn2,
-                                          ly->w1h, H, FF, m->pw);
+            if (m->f16mac && ly->router == NULL && m->n_experts == 1
+                && m->top_k == 1 && ly->w1h && m->pw) {
+                f2x16(m->xn, m->x16, H);
+                f2x16(m->xn2, m->x162, H);
+                nn_gemv_f16mac_spin2x(m->hb, m->hb2_2, m->x16, m->x162,
+                                      ly->w1h, H, FF, m->pw);
                 if (f3) {
-                    nn_gemv_bf16_tiled_spin2x(m->hb3, m->hb3_2, m->xn, m->xn2,
+                    nn_gemv_f16mac_spin2x(m->hb3, m->hb3_2, m->x16, m->x162,
                                               ly->w3h, H, FF, m->pw);
                     for (int i = 0; i < FF; i++) {
                         m->hb[i] = m->act_fn(m->hb[i]) * m->hb3[i];
@@ -940,8 +942,10 @@ void oracle_step_dual(oracle_t *m, int32_t ta, int posa,
                     act_apply(m->hb, FF, m->act_fn);
                     act_apply(m->hb2_2, FF, m->act_fn);
                 }
-                nn_gemv_bf16_tiled_spin2x(m->hb2, m->hb2x, m->hb, m->hb2_2,
-                                          ly->w2h, FF, H, m->pw);
+                f2x16(m->hb, m->x16, FF);
+                f2x16(m->hb2_2, m->x162, FF);
+                nn_gemv_f16mac_spin2x(m->hb2, m->hb2x, m->x16, m->x162,
+                                      ly->w2h, FF, H, m->pw);
                 for (int i = 0; i < H; i++) {
                     m->x[i] += m->hb2[i];
                     m->x2[i] += m->hb2x[i];
@@ -957,7 +961,12 @@ void oracle_step_dual(oracle_t *m, int32_t ta, int posa,
     /* final norm + lm_head SHARED */
     final_norm_to(m, m->x, m->xn);
     final_norm_to(m, m->x2, m->xn2);
-    if (m->fp16_ok && m->pw && m->lm_head_h) {
+    if (m->f16mac && m->pw && m->lm_head_h) {
+        f2x16(m->xn, m->x16, H);
+        f2x16(m->xn2, m->x162, H);
+        nn_gemv_f16mac_spin2x(m->logits, m->logits2, m->x16, m->x162,
+                              m->lm_head_h, H, m->vocab, m->pw);
+    } else if (m->fp16_ok && m->pw && m->lm_head_h) {
         nn_gemv_bf16_tiled_spin2x(m->logits, m->logits2, m->xn, m->xn2,
                                   m->lm_head_h, H, m->vocab, m->pw);
     } else {
@@ -1455,7 +1464,13 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
                 for (size_t i = 0; i < n; i++)
                     m->lm_head_h[i] = bf16_to_f16_bits2(m->lm_head_h[i]);
             }
-            m->x16 = malloc((size_t)m->hidden * sizeof(nn_f16_t));
+            /* x16 must hold max(H, FF): the w2 conversion writes FF
+             * entries (iter 37: sized H only -> heap overflow, the 0.5B
+             * F16MAC crash) */
+            m->x16 = malloc((size_t)(m->hidden > m->ff ? m->hidden : m->ff)
+                            * sizeof(nn_f16_t));
+            m->x162 = malloc((size_t)(m->hidden > m->ff ? m->hidden : m->ff)
+                             * sizeof(nn_f16_t));
             m->f16mac = 1;
         }
         if (!m->pw) {
@@ -1630,6 +1645,7 @@ void oracle_free(oracle_t *m) {
     free(m->attn_out); free(m->moe_out); free(m->scores);
     free(m->rlog); free(m->sel); free(m->selw);
     free(m->hb); free(m->hb3); free(m->hb2); free(m->logits);
+    free(m->x16); free(m->x162);
     free(m->x2); free(m->xn2); free(m->q2);
     free(m->att2); free(m->attn_out2);
     free(m->hb2_2); free(m->hb3_2); free(m->hb2x); free(m->logits2);
