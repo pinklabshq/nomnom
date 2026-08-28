@@ -341,6 +341,43 @@ static void moe_block(oracle_t *m, const oracle_layer_t *ly, size_t layer_i,
 }
 
 /* one token through all layers at sequence position pos (writes KV) */
+/* pooled single-path attention (phase-overlap, iter 41): the serial
+   scores+mix per layer idles the DRAM between moe phases; a row-split
+   over nh*(pos+1) jobs on the spin pool keeps the workers busy. Same
+   per-row math as the serial path -> per-row outputs identical; rows
+   are independent (the residual/softmax are row-local) -> the write is
+   order-neutral vs the serial path. Used when a pool exists (NN_TILED);
+   the bit-identical default stays serial. */
+struct attn_job_arg { oracle_t *m; int L, pos, nh, hd, kvh, H; float inv;
+                      float *attbuf; const float *qbuf; };
+static void decode_attn_row_job(size_t p, void *arg) {
+    struct attn_job_arg *a = arg;
+    const oracle_t *m = a->m;
+    const size_t total = (size_t)a->nh * (size_t)(a->pos + 1);
+    const size_t sz = (total + 31ul) / 32ul;   /* slices: one h-pos per unit */
+    const size_t r0 = p * sz;
+    const size_t r1 = r0 + sz < 32ul * (total / 32ul + 1) ? 0 : 0;
+    (void)r1;
+    const size_t rmax = (p + 1) * sz < total ? (p + 1) * sz : total;
+    for (size_t kk = p * sz; kk < rmax; kk++) {
+        const int h = (int)(kk / (size_t)(a->pos + 1));
+        const int i = (int)(kk % (size_t)(a->pos + 1));
+        const int g = (h * a->kvh) / a->nh;
+        const float *qh = a->qbuf + (size_t)h * a->hd;
+        float *sh = m->scores + (size_t)h * m->max_ctx;
+        for (int j = 0; j <= i && j < m->max_ctx; j++) {
+            const float *kj = m->k_cache + ((size_t)a->L * m->max_ctx + j) * a->H + (size_t)g * a->hd;
+            sh[j] = nn_dot4(qh, kj, a->hd) * a->inv;
+        }
+        softmax_prefix(sh, i + 1);
+        float *Ah = a->attbuf + (size_t)h * a->hd;
+        for (int j = 0; j <= i && j < m->max_ctx; j++) {
+            const float wgt = sh[j];
+            const float *vj = m->v_cache + ((size_t)a->L * m->max_ctx + j) * a->H + (size_t)g * a->hd;
+            for (int d = 0; d < a->hd; d++) Ah[d] += wgt * vj[d];
+        }
+    }
+}
 static void forward_token(oracle_t *m, int32_t token, int pos) {
     const int H = m->hidden;
     float *const att = m->att, *const attn_out = m->attn_out;
@@ -392,6 +429,13 @@ static void forward_token(oracle_t *m, int32_t token, int pos) {
          * layer-step exceeded the work here (pool is used in prefill where
          * parcels are per-row and large - see oracle_prefill_dense). */
         PF_START(attn_scores);
+        if (m->pw && (size_t)nh * (size_t)(pos + 1) >= 8u * nn_pw_threads(m->pw)) {
+            /* phase-overlap: row-split the scores+mix over the spin pool */
+            struct attn_job_arg aj = { m, L, pos, nh, hd, kvh, H, inv, att, m->q };
+            memset(att, 0, H * sizeof(float));
+            nn_pw_begin(m->pw, (size_t)nn_pw_threads(m->pw), decode_attn_row_job, &aj);
+            nn_pw_wait(m->pw);
+        } else {
         for (int h = 0; h < nh; h++) {
             const int g = (h * kvh) / nh;   /* GQA: shared KV group */
             const float *qh = m->q + (size_t)h * hd;
@@ -403,6 +447,7 @@ static void forward_token(oracle_t *m, int32_t token, int pos) {
                 sh[j] = nn_dot4(qh, kj, hd) * inv;
             }
             softmax_prefix(sh, pos + 1);
+        }
         }
         PF_STOP(attn_scores);
 
