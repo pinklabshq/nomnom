@@ -470,6 +470,60 @@ int nn_gemv_bf16_tiled_spin2x(float *y0, float *y1,
     f16x_rowblock(0, &arg);
     return 0;
 }
+/* ---- NN_F16MAC: explicit fp16-accumulate kernels (opt-in; 8-wide fp16
+   FMLA ~2x the f32-fmla MAC rate - the compute-bound decode's lever).
+   f16-accumulate semantics (llama.cpp-f16-class drift, documented). ---- */
+struct f16m_arg { const nn_f16_t *T; const nn_f16_t *x; int in, out, nth; float *y; };
+static void f16m_rowblock(size_t p, void *arg) {
+    struct f16m_arg *a = arg;
+    const int nkb = a->in / NN_F16_KB;
+    const int nrbs = (a->out + NN_F16_TILES - 1) / NN_F16_TILES;
+    const size_t sz = ((size_t)nrbs + (size_t)a->nth - 1) / (size_t)a->nth;
+    const size_t rb0 = p * sz, rb1 = rb0 + sz < (size_t)nrbs ? rb0 + sz : (size_t)nrbs;
+    float16x8_t acc[NN_F16_TILES];
+    for (size_t rbp = rb0; rbp < rb1; rbp++) {
+        for (int r4 = 0; r4 < NN_F16_TILES; r4++) acc[r4] = vdupq_n_f16(0.0f);
+        const int rbase = (int)rbp * NN_F16_TILES;
+        for (int kb = 0; kb < nkb; kb++) {
+            const size_t tbase = (size_t)rbp * nkb + kb;
+            if (tbase + 1 < (size_t)nrbs * nkb)
+                __builtin_prefetch(a->T + (tbase + 1) * NN_F16_TILES * NN_F16_KB, 0, 3);
+            const nn_f16_t *t = a->T + tbase * NN_F16_TILES * NN_F16_KB;
+            const nn_f16_t *xh = a->x + (size_t)kb * NN_F16_KB;
+            for (int r4 = 0; r4 < NN_F16_TILES; r4++) {
+                if (rbase + r4 >= a->out) break;
+                const nn_f16_t *wr = t + (size_t)r4 * NN_F16_KB;
+                for (int k = 0; k < NN_F16_KB; k += 8)
+                    acc[r4] = vfmaq_f16(acc[r4],
+                        vld1q_f16((const float16_t *)(wr + k)),
+                        vld1q_f16((const float16_t *)(xh + k)));
+            }
+        }
+        for (int r4 = 0; r4 < NN_F16_TILES; r4++) {
+            const int r = rbase + r4;
+            if (r < a->out) {
+                float32x4_t f = vaddq_f32(vcvt_f32_f16(vget_low_f16(acc[r4])),
+                                          vcvt_f32_f16(vget_high_f16(acc[r4])));
+                a->y[r] = vaddvq_f32(f);
+            }
+        }
+    }
+}
+int nn_gemv_f16mac_spin(float *y, const nn_f16_t *x, const void *T,
+                        int in, int out, void *pw) {
+    struct f16m_arg arg = { (const nn_f16_t *)T, x, in, out, 1, y };
+    if (pw) {
+        nn_pw_t *p = (nn_pw_t *)pw;
+        arg.nth = nn_pw_threads(p);
+        if (arg.nth > 1 && (size_t)out >= NN_F16_TILES * 2u) {
+            nn_pw_begin(p, (size_t)arg.nth, f16m_rowblock, &arg);
+            nn_pw_wait(p);
+            return 0;
+        }
+    }
+    f16m_rowblock(0, &arg);
+    return 0;
+}
 int nn_gemv_fp16_tiled_spin2(float *y1, float *y2, const float *x,
                              const void *T1, const void *T2,
                              int in, int out, void *pw) {
@@ -528,6 +582,8 @@ int nn_gemv_fp16_tiled_spin2(float *y1, float *y2, const float *x,
 int nn_gemv_bf16_tiled_spin2x(float *y0, float *y1, const float *x0,
                               const float *x1, const void *T,
                               int in, int out, void *pw) { (void)y0; (void)y1; (void)x0; (void)x1; (void)T; (void)in; (void)out; (void)pw; return -1; }
+int nn_gemv_f16mac_spin(float *y, const nn_f16_t *x, const void *T,
+                        int in, int out, void *pw) { (void)y; (void)x; (void)T; (void)in; (void)out; (void)pw; return -1; }
 int nn_gemm_q8_pooled(float *Y, const float *X, const int8_t *wq, const float *ws,
                       int in, int out, int T, void *tp) { (void)Y; (void)X; (void)wq; (void)ws; (void)in; (void)out; (void)T; (void)tp; return -1; }
 #endif
