@@ -295,6 +295,8 @@ int nn_gemv_q8_pooled(float *y, const float *x, const int8_t *wq, const float *w
                       int in, int out, void *tp) { (void)y; (void)x; (void)wq; (void)ws; (void)in; (void)out; (void)tp; return -1; }
 int nn_gemv_q8_spin(float *y, const float *x, const int8_t *wq, const float *ws,
                     int in, int out, void *pw) { (void)y; (void)x; (void)wq; (void)ws; (void)in; (void)out; (void)pw; return -1; }
+int nn_gemv_fp16_spin(float *y, const float *x, const void *Wh,
+                      int in, int out, void *pw) { (void)y; (void)x; (void)Wh; (void)in; (void)out; (void)pw; return -1; }
 int nn_gemm_q8_pooled(float *Y, const float *X, const int8_t *wq, const float *ws,
                       int in, int out, int T, void *tp) { (void)Y; (void)X; (void)wq; (void)ws; (void)in; (void)out; (void)T; (void)tp; return -1; }
 #endif
