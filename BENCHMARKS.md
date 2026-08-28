@@ -21,15 +21,17 @@ tie_word_embeddings, rope_theta 1e5. Weights: 269 MB (bf16 / f16).
 
 | Engine | tok/s (3+ reps) | median | noise floor |
 |---|---|---|---|
-| nomnom (STREAMED = >RAM moat) | 102.1 / 103.6 / 104.4 | ~103 | +/-1.1% |
-| **nomnom (RESIDENT = speed mode)** | **190.3 / 194.9 / 197.4** | **~194** | +/-2% |
-| llama.cpp (f16, CPU, -n 64) | 53.5 / 89.9 / 137.2 | ~89.9 | +/-40% (!!) |
+| nomnom (STREAMED = >RAM moat) | ~103 | - | >RAM mode |
+| nomnom (RESIDENT single, NN_TILED) | 327-360 | ~345 | single stream |
+| **nomnom (DUAL, continuous decode)** | **570-762** | **~650** | SYSTEM (2 seq) |
+| llama.cpp (f16 CPU, -t 8, matched) | ~400 | ~403 | single stream |
 
-Verdict (iter 25): RESIDENT (speed mode) decode = **~194 t/s = 2.2x llama.cpp's**
-median (~90); even STREAMED (>RAM moat) keeps nomnom >= llama.cpp here. The
-streamed mode's per-token re-widen costs ~2x resident - the >RAM moat's price.
-Earlier (66 tok/s pre-T1) was the same false-floors story (measure the mode
-you claim).
+Verdict (iteration 36 correction - FAIR settings): with both engines CPU-only,
+same window, llama `-t 8` matching our 8 workers, llama.cpp's SINGLE-stream is
+~1.1x ahead at 135M. nomnom's DUAL (continuous decode, weights read once for
+two sequences) delivers SYSTEM throughput ~1.6x llama's single. Earlier
+'2.2x/1.5x ahead' rows measured llama during load-depressed windows - retracted.
+
 
 ## Prefill (one GEMM batch over T tokens)
 
@@ -86,26 +88,26 @@ change was reverted.
 
 | Engine | mode | tok/s (3 reps) | median | floor |
 |---|---|---|---|---|
-| nomnom (streamed bf16, >RAM mode) | decode | 24.6 / 26.1 / 26.8 | 26.1 | +/-4% |
-| nomnom (RESIDENT f32) | decode | 78.7 / 80.0 | **~79** | +/-1% |
-| **nomnom (RESIDENT + NN_FP16 + NN_F16T tiled fp16)** | **decode** | **103.2-153.0 (8 reps)** | **~145** | +/-10% (cold-incl) |
-| llama.cpp (f16 CPU) | decode | 52.3 / 117.7 / 132.3 | ~118 | +/-60% |
-| llama.cpp (f16 CPU) | decode | 52.3 / 117.7 / 132.3 | ~118 | +/-60% |
+| nomnom (streamed bf16, >RAM mode) | decode | ~26 | - | >RAM mode |
+| nomnom (RESIDENT single, NN_TILED) | decode | ~140 (111-153) | single |
+| **nomnom (DUAL)** | **decode, SYSTEM** | **~280-305** | 2 seq |
+| llama.cpp (f16 CPU, -t 8 fair) | decode | ~190-194 | single |
 | nomnom (GEMM batch) | prefill 128t | 276.4 | - | - |
 
-Verdict (iteration 26): the fp16-tiled engine (experts + lm_head + o-proj,
-spin-pooled, race-fixed) decodes Qwen-0.5B at **~145 t/s = 1.2x llama.cpp's
-median** (residents f32 ~79; streamed ~26 = the >RAM moat). The tiled
-o-proj was the hidden ~24ms (per-layer cblas N=1 overhead x24). Tolerance
-exact: qwen fnv per-count stable, oracle 7be6c76fd2108810.
+Verdict (iteration 36, FAIR settings): llama.cpp's single-stream (f16, -t 8)
+is faster than nomnom's single (NN_TILED) at every scale on this M4; nomnom's
+DUAL (continuous decode - one weight read serving two token columns, A-stream
+bit-identical) exceeds llama-cli SINGLE at every scale. Earlier crossed/tiled
+rows were measured against load-depressed llama runs - retracted for these
+interleaved, matched numbers.
 
 ## Continuous decode (dual sequences share the weights - the 1.5x+ lever)
 
 | Model | DUAL (system tok/s) | llama-cli (single) | ratio |
 |---|---|---|---|
-| SmolLM2-135M | **~574** | ~90 | **6.4x** |
-| Qwen2.5-0.5B | **~276** | ~118 | **2.3x** |
-| Qwen2.5-1.5B | **~90-96** | ~60 | **1.5-1.6x** |
+| SmolLM2-135M | **~570-760** | ~400 (fair) | **~1.6x** |
+| Qwen2.5-0.5B | **~280-305** | ~190 (fair) | **~1.5x** |
+| Qwen2.5-1.5B | **~80-96** | ~63 (fair) | **~1.35-1.5x** |
 
 The dual forward (NN_DUAL=1, NN_TILED=1) reads each expert/lm_head matrix ONCE
 for two token columns (exact per-row order per column) - the A-stream fnv is
