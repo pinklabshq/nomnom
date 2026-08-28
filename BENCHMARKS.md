@@ -99,6 +99,18 @@ median** (residents f32 ~79; streamed ~26 = the >RAM moat). The tiled
 o-proj was the hidden ~24ms (per-layer cblas N=1 overhead x24). Tolerance
 exact: qwen fnv per-count stable, oracle 7be6c76fd2108810.
 
+## Continuous decode (dual sequences share the weights - the 1.5x+ lever)
+
+| Model | DUAL (system tok/s) | llama-cli (single) | ratio |
+|---|---|---|---|
+| SmolLM2-135M | **~574** | ~90 | **6.4x** |
+| Qwen2.5-0.5B | **~276** | ~118 | **2.3x** |
+| Qwen2.5-1.5B | **~90-96** | ~60 | **1.5-1.6x** |
+
+The dual forward (NN_DUAL=1, NN_TILED=1) reads each expert/lm_head matrix ONCE
+for two token columns (exact per-row order per column) - the A-stream fnv is
+byte-identical to the single path. Per-user latency stays single-stream class.
+
 ## How to reproduce
 
 ```bash
