@@ -8,7 +8,7 @@ struct nn_pw {
     _Atomic uint64_t epoch;
     _Atomic uint64_t *seen;
     _Atomic size_t   next_job;
-    _Atomic uint32_t active;
+    _Atomic uint32_t done;   /* completions - only workers touch it */
     void (*fn)(size_t p, void *arg);
     void *arg;
     size_t n_jobs;
@@ -42,9 +42,8 @@ static void pw_worker(nn_pw_t *w, int id) {
             size_t j = atomic_fetch_add_explicit(&w->next_job, 1,
                                                  memory_order_relaxed);
             if (j >= w->n_jobs) break;
-            atomic_fetch_add_explicit(&w->active, 1, memory_order_relaxed);
             w->fn(j, w->arg);
-            atomic_fetch_sub_explicit(&w->active, 1, memory_order_release);
+            atomic_fetch_add_explicit(&w->done, 1, memory_order_release);
         }
     }
 }
@@ -103,17 +102,26 @@ void nn_pw_begin(nn_pw_t *w, size_t n_jobs,
     w->fn = fn;   /* plain store; ordered by the release fetch_add below */
     w->arg = arg;
     w->n_jobs = n_jobs;
+    /* Reset the claim/completion counters BEFORE publishing the epoch:
+     * a worker can only increment them after observing the NEW epoch, so
+     * a reset-after-bump could wipe a just-incremented counting store and
+     * let nn_pw_wait return while a worker still runs fn on the caller's
+     * now-popped stack frame (the intermittent tiled OOB). Progress is
+     * counted by `done` (workers-only), which guarantees every job ran to
+     * completion before the caller's frame is reused. */
     atomic_store_explicit(&w->next_job, 0, memory_order_relaxed);
-    atomic_store_explicit(&w->active, 0, memory_order_relaxed);
+    atomic_store_explicit(&w->done, 0, memory_order_relaxed);
+    atomic_thread_fence(memory_order_seq_cst);
     atomic_fetch_add_explicit(&w->epoch, 1, memory_order_release);
 }
 
 void nn_pw_wait(nn_pw_t *w) {
     if (!w || w->n_threads < 2) return;
     for (;;) {
-        if (atomic_load_explicit(&w->active, memory_order_acquire) == 0 &&
-            atomic_load_explicit(&w->next_job, memory_order_acquire)
-                >= w->n_jobs)   /* plain read: set before the epoch store */
+        /* every claim ran fn to completion before the caller's frame may
+         * be reused (fn increments `done` after finishing) */
+        if (atomic_load_explicit(&w->done, memory_order_acquire)
+                >= w->n_jobs)
             return;
         for (int b = 0; b < 32; b++)
 #if defined(__aarch64__)

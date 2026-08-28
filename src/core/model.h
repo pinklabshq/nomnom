@@ -34,6 +34,7 @@ typedef struct {
     /* NN_FP16: fp16-bit resident experts (halve the decode weight traffic
      * - the 0.5B wall is 1.25GB/token f32 reads); f32 stays the default */
     uint16_t *w1h, *w3h, *w2h;
+    uint16_t *oh;             /* NN_FP16 tiled output-proj (attn_mix wall) */
     /* NN_Q8: q8_0 int8 + per-block scales (resident; spin-pool decoded) */
     int8_t *w1q, *w3q, *w2q;
     float  *w1s, *w3s, *w2s;
@@ -61,6 +62,7 @@ typedef struct {
     float    *lm_head_f;      /* [vocab][hidden] T1 widen (resident only) */
     uint16_t *lm_head_h;      /* NN_FP16 resident lm_head (halved traffic) */
     int       fp16_on;        /* NN_FP16 engaged (resident fp16 experts+lmhead) */
+    int       fp16_ok;        /* tiled fp16 path armed (NN_F16T, post race-fix) */
     int       use_cached;     /* 1 when auto-tune picked Accelerate + Wf usable */
     int8_t   *lm_head_q8;     /* NN_Q8 opt-in: Q8_0 lm_head (int8 + f32 scale) */
     float    *lm_head_ws;
