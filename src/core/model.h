@@ -73,7 +73,8 @@ typedef struct {
     int       fp16_on;        /* NN_FP16 engaged (resident fp16 experts+lmhead) */
     int       fp16_ok;        /* tiled bf16 path armed (NN_TILED) */
     int       f16mac;         /* NN_F16MAC opt-in: fp16-accumulate kernels */
-    nn_f16_t *x16;            /* [hidden] fp16 activation (NN_F16MAC) */
+    nn_f16_t *x16;            /* [max(H,FF)] fp16 activation (NN_F16MAC) */
+    nn_f16_t *x162;           /* dual: second sequence's fp16 activation */
     int       q8ok;           /* NN_Q8 resident q8 experts armed */
     int       use_cached;     /* 1 when auto-tune picked Accelerate + Wf usable */
     int8_t   *lm_head_q8;     /* NN_Q8 opt-in: Q8_0 lm_head (int8 + f32 scale) */
