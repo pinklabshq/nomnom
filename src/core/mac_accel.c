@@ -264,21 +264,10 @@ static void fp16_row_slice(size_t p, void *arg) {
     }
 }
 
-/* ---- tiled fp16: contiguous 4x64 tiles (llama.cpp-style repack) ---- */
-
-static uint16_t bf16_to_f16_bits(uint16_t b) {
-    uint32_t u = (uint32_t)b << 16;
-    uint32_t sign = (u >> 16) & 0x8000u;
-    int32_t ex = (int32_t)((u >> 23) & 0xFF) - 127 + 15;
-    uint32_t man = (u >> 13) & 0x3FFu;
-    if (ex >= 0x1F) return (uint16_t)(sign | 0x7C00u);
-    if (ex <= 0) {
-        if (ex < -10) return (uint16_t)sign;
-        man = (man | 0x400u) >> (1 - ex);
-        ex = 0;
-    }
-    return (uint16_t)(sign | ((uint32_t)ex << 10) | man);
-}
+/* ---- tiled bf16: contiguous 4x64 tiles (llama.cpp-style repack).
+ * BIT-IDENTICAL reorder of the model's own bf16 weights - the runtime runs
+ * the model AT ITS PROVIDED PRECISION (no fp16/q8 conversion in the default
+ * path - user-correct: full-capacity means the checkpoint's bf16). ---- */
 
 int nn_repack_fp16_tiles(const uint16_t *src, uint16_t *dst, int in, int out) {
     if (in % NN_F16_KB) return -1;
@@ -291,7 +280,7 @@ int nn_repack_fp16_tiles(const uint16_t *src, uint16_t *dst, int in, int out) {
                 if (r >= out) continue;
                 const uint16_t *srow = src + (size_t)r * in + kb * NN_F16_KB;
                 uint16_t *dt = dst + (((size_t)rb * nkb + kb) * NN_F16_TILES + r4) * NN_F16_KB;
-                for (int k = 0; k < NN_F16_KB; k++) dt[k] = bf16_to_f16_bits(srow[k]);
+                memcpy(dt, srow, NN_F16_KB * sizeof(uint16_t));  /* EXACT */
             }
     return 0;
 }
@@ -332,11 +321,15 @@ static void f16t_rowblock(size_t p, void *arg) {
             for (int r4 = 0; r4 < NN_F16_TILES; r4++) {
                 const int r = rbase + r4;
                 if (r >= a->out) break;
-                const __fp16 *wr = (const __fp16 *)(tt + (size_t)r4 * NN_F16_KB);
+                const uint16_t *wr = tt + (size_t)r4 * NN_F16_KB;
                 const float *xs = a->x + (size_t)kb * NN_F16_KB;
                 float32x4_t acc4 = vdupq_n_f32(0.0f);
                 for (int k = 0; k < NN_F16_KB; k += 4) {
-                    float32x4_t wf = vcvt_f32_f16(vld1_f16((const float16_t *)(wr + k)));
+                    /* EXACT bf16->f32: bits << 16 (contract: widening is a
+                     * shift; NO fp16 conversion anywhere in the default path) */
+                    int16x4_t b = vreinterpret_s16_u16(vld1_u16(wr + k));
+                    int32x4_t w32 = vshll_n_s16(b, 16);
+                    float32x4_t wf = vreinterpretq_f32_s32(w32);
                     float32x4_t xf = vld1q_f32(xs + k);
                     acc4 = vmlaq_f32(acc4, wf, xf);
                 }
@@ -389,13 +382,15 @@ static void f16t2_rowblock(size_t p, void *arg) {
             const float *xs = a->x + (size_t)kb * NN_F16_KB;
             for (int r4 = 0; r4 < NN_F16_TILES; r4++) {
                 if (rbase + r4 >= a->out) break;
-                const __fp16 *w1 = (const __fp16 *)(t1 + (size_t)r4 * NN_F16_KB);
-                const __fp16 *w2 = (const __fp16 *)(t2 + (size_t)r4 * NN_F16_KB);
+                const uint16_t *w1 = t1 + (size_t)r4 * NN_F16_KB;
+                const uint16_t *w2 = t2 + (size_t)r4 * NN_F16_KB;
                 float32x4_t a1 = vdupq_n_f32(0), a2 = vdupq_n_f32(0);
                 for (int k = 0; k < NN_F16_KB; k += 4) {
                     float32x4_t xf = vld1q_f32(xs + k);
-                    a1 = vmlaq_f32(a1, vcvt_f32_f16(vld1_f16((const float16_t *)(w1 + k))), xf);
-                    a2 = vmlaq_f32(a2, vcvt_f32_f16(vld1_f16((const float16_t *)(w2 + k))), xf);
+                    int32x4_t w1_32 = vshll_n_s16(vreinterpret_s16_u16(vld1_u16(w1 + k)), 16);
+                    int32x4_t w2_32 = vshll_n_s16(vreinterpret_s16_u16(vld1_u16(w2 + k)), 16);
+                    a1 = vmlaq_f32(a1, vreinterpretq_f32_s32(w1_32), xf);
+                    a2 = vmlaq_f32(a2, vreinterpretq_f32_s32(w2_32), xf);
                 }
                 acc1[r4] += vaddvq_f32(a1);
                 acc2[r4] += vaddvq_f32(a2);
