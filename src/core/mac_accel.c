@@ -569,7 +569,105 @@ int nn_gemv_f16mac_spin2x(float *y0, float *y1,
     f16mx_rowblock(0, &arg);
     return 0;
 }
-int nn_gemv_f16mac_spin(float *y, const nn_f16_t *x, const void *T,
+/* TILED-Q8 (NN_Q8 fast path, iter 42): int8 4x64 tiles + per-block f32
+   scales; sdot row-split kernel on the spin pool. Traffic 2.78GB ->
+   0.58GB per 1.5B token (explicit opt-in - the single-stream DRAM wall).
+   The activation x is block-quantized per call; the per-row accumulation
+   is sequential over kb (per-row order preserved: acc += sw*sx*sdot). */
+struct q8t_arg { const int8_t *T; const float *S; const int8_t *x8;
+                 const float *xsc; int in, out, nkb, nth; float *y; };
+static void q8t_rowblock(size_t p, void *arg) {
+    struct q8t_arg *a = arg;
+    const int nkb = a->nkb;
+    const int nrbs = (a->out + 3) / 4;
+    const size_t sz = ((size_t)nrbs + (size_t)a->nth - 1) / (size_t)a->nth;
+    const size_t rb0 = p * sz, rb1 = rb0 + sz < (size_t)nrbs ? rb0 + sz : (size_t)nrbs;
+    for (size_t rbp = rb0; rbp < rb1; rbp++) {
+        float acc[4] = { 0, 0, 0, 0 };
+        const int rbase = (int)rbp * 4;
+        for (int kb = 0; kb < nkb; kb++) {
+            const int8_t *t = a->T + ((size_t)rbp * nkb + kb) * 128;
+            const float *s4 = a->S + ((size_t)rbp * nkb + kb) * 4;
+            const int8_t *x8 = a->x8 + (size_t)kb * 32;
+            const float sx = a->xsc[kb];
+            for (int r4 = 0; r4 < 4; r4++) {
+                if (rbase + r4 >= a->out) break;
+                const int8_t *wr = t + r4 * 32;
+                int32x4_t k0 = vdupq_n_s32(0), k1 = vdupq_n_s32(0);
+                k0 = vdotq_s32(k0, vld1q_s8(wr), vld1q_s8(x8));
+                k1 = vdotq_s32(k1, vld1q_s8(wr + 16), vld1q_s8(x8 + 16));
+                const int32_t s = k0[0] + k0[1] + k0[2] + k0[3] + k1[0] + k1[1] + k1[2] + k1[3];
+                acc[r4] += s4[r4] * sx * (float)s;
+            }
+        }
+        for (int r4 = 0; r4 < 4; r4++) {
+            const int r = rbase + r4;
+            if (r < a->out) a->y[r] = acc[r4];
+        }
+    }
+}
+static void f32_to_q8block(const float *x, int n, int8_t *x8, float *xsc) {
+    const int nb = n / 32;
+    for (int kb = 0; kb < nb; kb++) {
+        float amax = 0.0f;
+        for (int i = 0; i < 32; i++) { float f = fabsf(x[kb*32+i]); if (f > amax) amax = f; }
+        float d = amax / 127.0f; if (d == 0) d = 1e-12f;
+        xsc[kb] = d;
+        for (int i = 0; i < 32; i++) {
+            float v = x[kb*32+i] / d;
+            int q = (int)lrintf(v); if (q > 127) q = 127; if (q < -128) q = -128;
+            x8[kb*32+i] = (int8_t)q;
+        }
+    }
+}
+int nn_repack_q8_tiles(const uint16_t *src, int8_t *tq, float *qs,
+                       int in, int out) {
+    const int nb = in / 32;
+    const int nrbs = (out + 3) / 4;
+    for (int rb = 0; rb < nrbs; rb++)
+        for (int kb = 0; kb < nb; kb++)
+            for (int r4 = 0; r4 < 4; r4++) {
+                const int r = rb * 4 + r4;
+                if (r >= out) continue;
+                const uint16_t *row = src + (size_t)r * in + kb * 32;
+                float amax = 0.0f;
+                for (int i = 0; i < 32; i++) {
+                    union { uint32_t u; float f; } v;
+                    v.u = (uint32_t)row[i] << 16;
+                    float f = fabsf(v.f); if (f > amax) amax = f;
+                }
+                float d = amax / 127.0f; if (d == 0) d = 1e-12f;
+                qs[((size_t)rb * nb + kb) * 4 + r4] = d;
+                int8_t *tt = tq + (((size_t)rb * nb + kb) * 4 + r4) * 32;
+                for (int i = 0; i < 32; i++) {
+                    union { uint32_t u; float f; } v;
+                    v.u = (uint32_t)row[i] << 16;
+                    float f = v.f / d;
+                    int q = (int)lrintf(f); if (q > 127) q = 127; if (q < -128) q = -128;
+                    tt[i] = (int8_t)q;
+                }
+            }
+    return 0;
+}
+int nn_gemv_q8t_spin(float *y, const float *x, const void *Tq, const void *Sq,
+                     int in, int out, void *pw) {
+    int8_t x8[16384];
+    float xsc[512];
+    f32_to_q8block(x, in, x8, xsc);
+    struct q8t_arg arg = { (const int8_t *)Tq, (const float *)Sq, x8, xsc,
+                           in, out, in / 32, 1, y };
+    if (pw) {
+        nn_pw_t *p = (nn_pw_t *)pw;
+        arg.nth = nn_pw_threads(p);
+        if (arg.nth > 1 && (size_t)out >= 8) {
+            nn_pw_begin(p, (size_t)arg.nth, q8t_rowblock, &arg);
+            nn_pw_wait(p);
+            return 0;
+        }
+    }
+    q8t_rowblock(0, &arg);
+    return 0;
+}int nn_gemv_f16mac_spin(float *y, const nn_f16_t *x, const void *T,
                         int in, int out, void *pw) {
     struct f16m_arg arg = { (const nn_f16_t *)T, x, in, out, 1, y };
     if (pw) {
