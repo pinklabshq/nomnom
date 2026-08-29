@@ -649,6 +649,66 @@ int nn_repack_q8_tiles(const uint16_t *src, int8_t *tq, float *qs,
             }
     return 0;
 }
+/* q8t 2x: one int8 matrix, two token columns (dual's read-once + the
+   Q8 traffic) - system-level push after iter 43's single parity-ahead. */
+struct q8t2_arg { const int8_t *T; const float *S; const int8_t *x80, *x81;
+                  const float *xs0, *xs1; int in, out, nkb, nth; float *y0, *y1; };
+static void q8t2_rowblock(size_t p, void *arg) {
+    struct q8t2_arg *a = arg;
+    const int nkb = a->nkb;
+    const int nrbs = (a->out + 3) / 4;
+    const size_t sz = ((size_t)nrbs + (size_t)a->nth - 1) / (size_t)a->nth;
+    const size_t rb0 = p * sz, rb1 = rb0 + sz < (size_t)nrbs ? rb0 + sz : (size_t)nrbs;
+    for (size_t rbp = rb0; rbp < rb1; rbp++) {
+        float acc0[4] = { 0, 0, 0, 0 }, acc1[4] = { 0, 0, 0, 0 };
+        const int rbase = (int)rbp * 4;
+        for (int kb = 0; kb < nkb; kb++) {
+            const int8_t *t = a->T + ((size_t)rbp * nkb + kb) * 128;
+            const float *s4 = a->S + ((size_t)rbp * nkb + kb) * 4;
+            const int8_t *x0 = a->x80 + (size_t)kb * 32;
+            const int8_t *x1 = a->x81 + (size_t)kb * 32;
+            const float sx0 = a->xs0[kb], sx1 = a->xs1[kb];
+            for (int r4 = 0; r4 < 4; r4++) {
+                if (rbase + r4 >= a->out) break;
+                const int8_t *wr = t + r4 * 32;
+                int32x4_t k0 = vdupq_n_s32(0), k1 = vdupq_n_s32(0);
+                int32x4_t m0 = vdupq_n_s32(0), m1 = vdupq_n_s32(0);
+                k0 = vdotq_s32(k0, vld1q_s8(wr), vld1q_s8(x0));
+                k1 = vdotq_s32(k1, vld1q_s8(wr + 16), vld1q_s8(x0 + 16));
+                m0 = vdotq_s32(m0, vld1q_s8(wr), vld1q_s8(x1));
+                m1 = vdotq_s32(m1, vld1q_s8(wr + 16), vld1q_s8(x1 + 16));
+                const int32_t s0 = k0[0]+k0[1]+k0[2]+k0[3]+k1[0]+k1[1]+k1[2]+k1[3];
+                const int32_t s1 = m0[0]+m0[1]+m0[2]+m0[3]+m1[0]+m1[1]+m1[2]+m1[3];
+                acc0[r4] += s4[r4] * sx0 * (float)s0;
+                acc1[r4] += s4[r4] * sx1 * (float)s1;
+            }
+        }
+        for (int r4 = 0; r4 < 4; r4++) {
+            const int r = rbase + r4;
+            if (r < a->out) { a->y0[r] = acc0[r4]; a->y1[r] = acc1[r4]; }
+        }
+    }
+}
+int nn_gemv_q8t_spin2x(float *y0, float *y1, const float *x0, const float *x1,
+                       const void *Tq, const void *Sq, int in, int out, void *pw) {
+    int8_t x80[16384], x81[16384];
+    float xs0[512], xs1[512];
+    f32_to_q8block(x0, in, x80, xs0);
+    f32_to_q8block(x1, in, x81, xs1);
+    struct q8t2_arg arg = { (const int8_t *)Tq, (const float *)Sq,
+                            x80, x81, xs0, xs1, in, out, in / 32, 1, y0, y1 };
+    if (pw) {
+        nn_pw_t *p = (nn_pw_t *)pw;
+        arg.nth = nn_pw_threads(p);
+        if (arg.nth > 1 && (size_t)out >= 8) {
+            nn_pw_begin(p, (size_t)arg.nth, q8t2_rowblock, &arg);
+            nn_pw_wait(p);
+            return 0;
+        }
+    }
+    q8t2_rowblock(0, &arg);
+    return 0;
+}
 int nn_gemv_q8t_spin(float *y, const float *x, const void *Tq, const void *Sq,
                      int in, int out, void *pw) {
     int8_t x8[16384];
