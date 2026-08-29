@@ -421,6 +421,9 @@ static int cmd_modelbench(const char *dir, int tokens) {
                 oracle_step_dual(&m, nxta, posa++, nxtb, posb++);
                 steps2 += 2;
             }
+            /* D2 fix: dual work is 2*tokens forward steps, nothing more.
+             * The old code ALSO ran the unconditional "+= tokens" below,
+             * inflating every NN_DUAL tok/s print by 1.5x. */
             total_steps += steps2;
         } else {
         for (int gi = 0; gi < tokens; gi++) {
@@ -428,9 +431,9 @@ static int cmd_modelbench(const char *dir, int tokens) {
             chk = chk * 1099511628211ull + (unsigned long long)(uint32_t)nxt;
             oracle_step(&m, nxt, pos++);
         }
+        total_steps += tokens;
         }
         total_dt += now_s() - t0;
-        total_steps += tokens;
     }
     const double dt = total_dt;
     printf("modelbench %s: %ld steps in %.3fs -> %.1f tok/s | fnv=%llx\n",
