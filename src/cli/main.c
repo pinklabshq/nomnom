@@ -403,6 +403,7 @@ static int cmd_modelbench(const char *dir, int tokens) {
     double total_dt = 0.0;
     long total_steps = 0;
     unsigned long long chk = 0;
+    long pass_steps0 = 0;   /* per-pass step count (for per-pass tok/s) */
     for (int pass = 0; pass < passes; pass++) {
         oracle_reset(&m);
         int pos = 0;
@@ -433,7 +434,17 @@ static int cmd_modelbench(const char *dir, int tokens) {
         }
         total_steps += tokens;
         }
-        total_dt += now_s() - t0;
+        {
+            /* per-pass tok/s: noise floors need >=3 samples without paying
+             * a full model load per sample (bench harness only) */
+            const double pdt = now_s() - t0;
+            total_dt += pdt;
+            const long psteps = total_steps - pass_steps0;
+            pass_steps0 = total_steps;
+            if (passes > 1)
+                printf("  pass %d: %ld steps in %.3fs -> %.1f tok/s\n",
+                       pass, psteps, pdt, (double)psteps / pdt);
+        }
     }
     const double dt = total_dt;
     printf("modelbench %s: %ld steps in %.3fs -> %.1f tok/s | fnv=%llx\n",
