@@ -267,7 +267,18 @@ static void moe_block(oracle_t *m, const oracle_layer_t *ly, size_t layer_i,
             if (has_w3) F3 = ly->w3f + (size_t)e2 * FF * H;
         }
         if (getenv("NN_DEBUG")) fprintf(stderr, "[fp16] fp16_on=%d pw=%p st=%d w1h=%p\n", m->fp16_on, (void *)m->pw, m->streamed, (void *)ly->w1h);
-        if (m->q8ok && m->pw && !m->streamed && ly->w1q
+        if (m->q8ok && m->pw && !m->streamed && ly->w1qt
+            && ly->router == NULL && m->n_experts == 1 && m->top_k == 1) {
+            nn_gemv_q8t_spin(m->hb, xn, ly->w1qt, ly->w1qs, H, FF, m->pw);
+            if (has_w3) {
+                nn_gemv_q8t_spin(m->hb3, xn, ly->w3qt, ly->w3qs, H, FF, m->pw);
+                for (int i = 0; i < FF; i++)
+                    m->hb[i] = m->act_fn(m->hb[i]) * m->hb3[i];
+            } else {
+                act_apply(m->hb, FF, m->act_fn);
+            }
+            nn_gemv_q8t_spin(m->hb2, m->hb, ly->w2qt, ly->w2qs, FF, H, m->pw);
+        } else if (m->q8ok && m->pw && !m->streamed && ly->w1q
             && ly->router == NULL && m->n_experts == 1 && m->top_k == 1) {
             nn_gemv_q8_spin(m->hb, xn,
                             ly->w1q + (size_t)e2 * FF * H * 33 / 32,
@@ -451,6 +462,12 @@ static void forward_token(oracle_t *m, int32_t token, int pos) {
         else if (m->fp16_on && m->pw && m->lm_head_h && m->fp16_ok)
             nn_gemv_fp16_tiled_spin(m->logits, m->xn, m->lm_head_h,
                               H, m->vocab, m->pw);
+        else if (m->lm_head_qt && m->pw)
+            nn_gemv_q8t_spin(m->logits, m->xn, m->lm_head_qt,
+                             m->lm_head_qs, H, m->vocab, m->pw);
+        else if (m->lm_head_qt && m->pw)
+            nn_gemv_q8t_spin(m->logits, m->xn, m->lm_head_qt,
+                             m->lm_head_qs, H, m->vocab, m->pw);
         else if (m->lm_head_q8 && m->pw)
             nn_gemv_q8_spin(m->logits, m->xn, m->lm_head_q8,
                             m->lm_head_ws, H, m->vocab, m->pw);
@@ -1405,6 +1422,12 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
             free(m->lm_head_q8); free(m->lm_head_ws);
             m->lm_head_q8 = NULL; m->lm_head_ws = NULL;
         }
+        m->lm_head_qt = malloc((size_t)m->vocab * m->hidden);
+        m->lm_head_qs = malloc((size_t)m->vocab * (m->hidden / 32)
+                               * sizeof(float));
+        if (m->lm_head_qt && m->lm_head_qs)
+            nn_repack_q8_tiles(m->lm_head, m->lm_head_qt, m->lm_head_qs,
+                               m->hidden, m->vocab);
         if (!m->streamed) {
             int qok = 1;
             for (int L = 0; L < m->n_layers; L++) {
@@ -1429,6 +1452,29 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
                 if (m->ffn_matrices == 3)
                     nn_quant_q8_0(ly->w3, m->hidden, m->ff,
                                   ly->w3q, ly->w3s);
+                /* tiled-q8 fast path: int8 4x64 tiles + scales */
+                ly->w1qt = malloc((size_t)m->ff * m->hidden);
+                ly->w2qt = malloc((size_t)m->hidden * m->ff);
+                ly->w1qs = malloc((size_t)m->ff * (m->hidden / 32)
+                                  * sizeof(float));
+                ly->w2qs = malloc((size_t)m->hidden * (m->ff / 32)
+                                  * sizeof(float));
+                if (m->ffn_matrices == 3) {
+                    ly->w3qt = malloc((size_t)m->ff * m->hidden);
+                    ly->w3qs = malloc((size_t)m->ff * (m->hidden / 32)
+                                      * sizeof(float));
+                } else { ly->w3qt = NULL; ly->w3qs = NULL; }
+                if (!ly->w1qt || !ly->w2qt || !ly->w1qs || !ly->w2qs ||
+                    (m->ffn_matrices == 3 && (!ly->w3qt || !ly->w3qs))) {
+                    qok = 0; break;
+                }
+                nn_repack_q8_tiles(ly->w1, ly->w1qt, ly->w1qs,
+                                   m->hidden, m->ff);
+                if (m->ffn_matrices == 3)
+                    nn_repack_q8_tiles(ly->w3, ly->w3qt, ly->w3qs,
+                                       m->hidden, m->ff);
+                nn_repack_q8_tiles(ly->w2, ly->w2qt, ly->w2qs,
+                                   m->ff, m->hidden);
             }
             if (!qok) {
                 for (int L = 0; L < m->n_layers; L++) {
@@ -1632,6 +1678,9 @@ void oracle_free(oracle_t *m) {
         free(m->layers[L].w1q); free(m->layers[L].w1s);
         free(m->layers[L].w3q); free(m->layers[L].w3s);
         free(m->layers[L].w2q); free(m->layers[L].w2s);
+        free(m->layers[L].w1qt); free(m->layers[L].w1qs);
+        free(m->layers[L].w2qt); free(m->layers[L].w2qs);
+        free(m->layers[L].w3qt); free(m->layers[L].w3qs);
     }
     free(m->layers);
     free(m->blob);
@@ -1639,6 +1688,7 @@ void oracle_free(oracle_t *m) {
     free(m->lm_head_h);
     free(m->lm_head_q8);
     free(m->lm_head_ws);
+    free(m->lm_head_qt); free(m->lm_head_qs);
     free(m->logits_batch);
     free(m->k_cache); free(m->v_cache);
     free(m->x); free(m->xn); free(m->q); free(m->att);

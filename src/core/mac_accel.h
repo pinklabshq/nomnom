@@ -65,7 +65,13 @@ int nn_gemv_bf16_tiled_spin2x(float *y0, float *y1, const float *x0,
 #ifndef NN_F16_T_DEFINED
 #define NN_F16_T_DEFINED
 typedef uint16_t nn_f16_t;
+
 #endif
+
+int nn_repack_q8_tiles(const uint16_t *src, int8_t *tq, float *qs,
+                       int in, int out);
+int nn_gemv_q8t_spin(float *y, const float *x, const void *Tq, const void *Sq,
+                     int in, int out, void *pw);
 int nn_gemv_f16mac_spin(float *y, const nn_f16_t *x, const void *T,
                         int in, int out, void *pw);
 int nn_gemv_f16mac_spin2x(float *y0, float *y1, const nn_f16_t *x0,

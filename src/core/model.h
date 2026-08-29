@@ -47,6 +47,9 @@ typedef struct {
     /* NN_Q8: q8_0 int8 + per-block scales (resident; spin-pool decoded) */
     int8_t *w1q, *w3q, *w2q;
     float  *w1s, *w3s, *w2s;
+    /* tiled-q8 (NN_Q8 fast path): int8 4x64 tiles + block scales */
+    int8_t *w1qt, *w3qt, *w2qt;
+    float  *w1qs, *w3qs, *w2qs;
 } oracle_layer_t;
 
 typedef struct {
@@ -78,6 +81,8 @@ typedef struct {
     int       q8ok;           /* NN_Q8 resident q8 experts armed */
     int       use_cached;     /* 1 when auto-tune picked Accelerate + Wf usable */
     int8_t   *lm_head_q8;     /* NN_Q8 opt-in: Q8_0 lm_head (int8 + f32 scale) */
+    int8_t   *lm_head_qt;     /* tiled-q8 lm_head (fast path) */
+    float    *lm_head_qs;     /* its block scales */
     float    *lm_head_ws;
     float    *logits_batch;   /* [T][vocab] prefill output (lazy, <= 512 T) */
     size_t    logits_batch_cap;
