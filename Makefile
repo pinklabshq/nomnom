@@ -65,6 +65,20 @@ $(BUILD)/test_m12: tests/test_m12.c $(CORE) $(IOSRC) | $(BUILD)
 $(BUILD)/test_m13: tests/test_m13.c $(CORE) $(IOSRC) | $(BUILD)
 	$(CC) $(CFLAGS) -Iinclude -Isrc/core -o $@ $^ $(LDLIBS) $(ACCEL_LIBS) $(ACCEL_LIBS)
 
+# Phase 0 perf-correctness gate (tests/perf/correctness.*): pins greedy
+# token ids EXACTLY + logits within measured thresholds per engine path.
+$(BUILD)/test_perf_correctness: tests/perf/correctness.c $(CORE) $(IOSRC) | $(BUILD)
+	$(CC) $(CFLAGS) -Iinclude -Isrc/core -o $@ $^ $(LDLIBS) $(ACCEL_LIBS)
+
+perfgate: $(BUILD)/test_perf_correctness
+	sh tests/perf/correctness.sh check
+
+$(BUILD)/membw: tools/membw.c | $(BUILD)
+	$(CC) $(CFLAGS) -O3 -o $@ $< $(LDLIBS)
+
+membw: $(BUILD)/membw
+	./$(BUILD)/membw
+
 # Fixtures are generated, deterministic, and stdlib-only for CI. The real
 # tiktoken set is added when the package is available (acceptance evidence).
 fixtures: $(FIX)/m1 $(FIX)/cfg $(FIX)/tok $(FIX)/m2 $(FIX)/m3 $(FIX)/m4 $(FIX)/m5 $(FIX)/m7/draft/oracle_cfg.json $(FIX)/m8 $(FIX)/real $(FIX)/m9 $(FIX)/m11
@@ -139,4 +153,4 @@ sizebench: $(CORE) $(IOSRC)
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: all test check-python bench sizebench clean fixtures bigfix
+.PHONY: all test check-python bench sizebench clean fixtures bigfix perfgate membw
