@@ -942,7 +942,28 @@ void oracle_step_dual(oracle_t *m, int32_t ta, int posa,
         rms_g(m->xn2, m->x2, ly->post_norm, H, m->eps);
         {
             const int FF = m->ff, f3 = m->ffn_matrices == 3;
-            if (m->f16mac && ly->router == NULL && m->n_experts == 1
+            if (m->q8ok && ly->router == NULL && m->n_experts == 1
+                && m->top_k == 1 && ly->w1qt && m->pw) {
+                nn_gemv_q8t_spin2x(m->hb, m->hb2_2, m->xn, m->xn2,
+                                   ly->w1qt, ly->w1qs, H, FF, m->pw);
+                if (f3) {
+                    nn_gemv_q8t_spin2x(m->hb3, m->hb3_2, m->xn, m->xn2,
+                                       ly->w3qt, ly->w3qs, H, FF, m->pw);
+                    for (int i = 0; i < FF; i++) {
+                        m->hb[i] = m->act_fn(m->hb[i]) * m->hb3[i];
+                        m->hb2_2[i] = m->act_fn(m->hb2_2[i]) * m->hb3_2[i];
+                    }
+                } else {
+                    act_apply(m->hb, FF, m->act_fn);
+                    act_apply(m->hb2_2, FF, m->act_fn);
+                }
+                nn_gemv_q8t_spin2x(m->hb2, m->hb2x, m->hb, m->hb2_2,
+                                   ly->w2qt, ly->w2qs, FF, H, m->pw);
+                for (int i = 0; i < H; i++) {
+                    m->x[i] += m->hb2[i];
+                    m->x2[i] += m->hb2x[i];
+                }
+            } else if (m->f16mac && ly->router == NULL && m->n_experts == 1
                 && m->top_k == 1 && ly->w1h && m->pw) {
                 f2x16(m->xn, m->x16, H);
                 f2x16(m->xn2, m->x162, H);
@@ -978,7 +999,10 @@ void oracle_step_dual(oracle_t *m, int32_t ta, int posa,
     /* final norm + lm_head SHARED */
     final_norm_to(m, m->x, m->xn);
     final_norm_to(m, m->x2, m->xn2);
-    if (m->f16mac && m->pw && m->lm_head_h) {
+    if (m->q8ok && m->pw && m->lm_head_qt) {
+        nn_gemv_q8t_spin2x(m->logits, m->logits2, m->xn, m->xn2,
+                           m->lm_head_qt, m->lm_head_qs, H, m->vocab, m->pw);
+    } else if (m->f16mac && m->pw && m->lm_head_h) {
         f2x16(m->xn, m->x16, H);
         f2x16(m->xn2, m->x162, H);
         nn_gemv_f16mac_spin2x(m->logits, m->logits2, m->x16, m->x162,
