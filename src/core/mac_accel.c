@@ -709,6 +709,77 @@ int nn_gemv_q8t_spin2x(float *y0, float *y1, const float *x0, const float *x1,
     q8t2_rowblock(0, &arg);
     return 0;
 }
+/* G4: SWiGLU gate fused in ONE spin phase - hb[r] = act(w1[r]-x)*(w3[r]-x).
+ * Same per-row kb order as the separate kernels + the model's own act fn
+ * pointer => BIT-IDENTICAL to the previous 3-phase sequence, with one
+ * x-quant and one barrier instead of two of each plus a serial elementwise
+ * pass. (First try measured +4.6% under an 8-12% floor and was reverted;
+ * re-tried after G2b collapsed the floor to 0.6%.) */
+struct q8tg_arg { const int8_t *T1, *T3; const float *S1, *S3;
+                  const int8_t *x8; const float *xsc;
+                  float (*act)(float);
+                  int in, out, nkb, nth; float *y; };
+static void q8tg_rowblock(size_t p, void *arg) {
+    struct q8tg_arg *a = arg;
+    const int nkb = a->nkb;
+    const int nrbs = (a->out + 3) / 4;
+    const size_t sz = ((size_t)nrbs + (size_t)a->nth - 1) / (size_t)a->nth;
+    const size_t rb0 = p * sz, rb1 = rb0 + sz < (size_t)nrbs ? rb0 + sz : (size_t)nrbs;
+    for (size_t rbp = rb0; rbp < rb1; rbp++) {
+        float acc1[4] = { 0, 0, 0, 0 }, acc3[4] = { 0, 0, 0, 0 };
+        const int rbase = (int)rbp * 4;
+        for (int kb = 0; kb < nkb; kb++) {
+            const int8_t *t1 = a->T1 + ((size_t)rbp * nkb + kb) * 128;
+            const int8_t *t3 = a->T3 + ((size_t)rbp * nkb + kb) * 128;
+            const float *s1 = a->S1 + ((size_t)rbp * nkb + kb) * 4;
+            const float *s3 = a->S3 + ((size_t)rbp * nkb + kb) * 4;
+            const int8_t *x8 = a->x8 + (size_t)kb * 32;
+            const float sx = a->xsc[kb];
+            for (int r4 = 0; r4 < 4; r4++) {
+                if (rbase + r4 >= a->out) break;
+                const int8_t *w1 = t1 + r4 * 32;
+                const int8_t *w3 = t3 + r4 * 32;
+                int32x4_t k0 = vdupq_n_s32(0), k1 = vdupq_n_s32(0);
+                int32x4_t m0 = vdupq_n_s32(0), m1 = vdupq_n_s32(0);
+                k0 = vdotq_s32(k0, vld1q_s8(w1), vld1q_s8(x8));
+                k1 = vdotq_s32(k1, vld1q_s8(w1 + 16), vld1q_s8(x8 + 16));
+                m0 = vdotq_s32(m0, vld1q_s8(w3), vld1q_s8(x8));
+                m1 = vdotq_s32(m1, vld1q_s8(w3 + 16), vld1q_s8(x8 + 16));
+                const int32_t s1i = k0[0]+k0[1]+k0[2]+k0[3]+k1[0]+k1[1]+k1[2]+k1[3];
+                const int32_t s3i = m0[0]+m0[1]+m0[2]+m0[3]+m1[0]+m1[1]+m1[2]+m1[3];
+                acc1[r4] += s1[r4] * sx * (float)s1i;
+                acc3[r4] += s3[r4] * sx * (float)s3i;
+            }
+        }
+        for (int r4 = 0; r4 < 4; r4++) {
+            const int r = rbase + r4;
+            if (r < a->out) a->y[r] = a->act(acc1[r4]) * acc3[r4];
+        }
+    }
+}
+int nn_gemv_q8t_gate_spin(float *y, const float *x,
+                          const void *T1, const void *S1,
+                          const void *T3, const void *S3,
+                          float (*act)(float),
+                          int in, int out, void *pw) {
+    int8_t x8[16384];
+    float xsc[512];
+    f32_to_q8block(x, in, x8, xsc);
+    struct q8tg_arg arg = { (const int8_t *)T1, (const int8_t *)T3,
+                            (const float *)S1, (const float *)S3,
+                            x8, xsc, act, in, out, in / 32, 1, y };
+    if (pw) {
+        nn_pw_t *p = (nn_pw_t *)pw;
+        arg.nth = nn_pw_threads(p);
+        if (arg.nth > 1 && (size_t)out >= 8) {
+            nn_pw_begin(p, (size_t)arg.nth, q8tg_rowblock, &arg);
+            nn_pw_wait(p);
+            return 0;
+        }
+    }
+    q8tg_rowblock(0, &arg);
+    return 0;
+}
 int nn_gemv_q8t_spin(float *y, const float *x, const void *Tq, const void *Sq,
                      int in, int out, void *pw) {
     int8_t x8[16384];
@@ -807,4 +878,7 @@ int nn_gemv_f16mac_spin2x(float *y0, float *y1, const nn_f16_t *x0,
                           int in, int out, void *pw) { (void)y0; (void)y1; (void)x0; (void)x1; (void)T; (void)in; (void)out; (void)pw; return -1; }
 int nn_gemm_q8_pooled(float *Y, const float *X, const int8_t *wq, const float *ws,
                       int in, int out, int T, void *tp) { (void)Y; (void)X; (void)wq; (void)ws; (void)in; (void)out; (void)T; (void)tp; return -1; }
+int nn_gemv_q8t_gate_spin(float *y, const float *x, const void *T1, const void *S1,
+                          const void *T3, const void *S3, float (*act)(float),
+                          int in, int out, void *pw) { (void)y; (void)x; (void)T1; (void)S1; (void)T3; (void)S3; (void)act; (void)in; (void)out; (void)pw; return -1; }
 #endif

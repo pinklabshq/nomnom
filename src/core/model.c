@@ -317,12 +317,14 @@ static void moe_block(oracle_t *m, const oracle_layer_t *ly, size_t layer_i,
         if (getenv("NN_DEBUG")) fprintf(stderr, "[fp16] fp16_on=%d pw=%p st=%d w1h=%p\n", m->fp16_on, (void *)m->pw, m->streamed, (void *)ly->w1h);
         if (m->q8ok && m->pw && !m->streamed && ly->w1qt
             && ly->router == NULL && m->n_experts == 1 && m->top_k == 1) {
-            nn_gemv_q8t_spin(m->hb, xn, ly->w1qt, ly->w1qs, H, FF, m->pw);
             if (has_w3) {
-                nn_gemv_q8t_spin(m->hb3, xn, ly->w3qt, ly->w3qs, H, FF, m->pw);
-                for (int i = 0; i < FF; i++)
-                    m->hb[i] = m->act_fn(m->hb[i]) * m->hb3[i];
+                /* G4: w1+w3+act fused in ONE phase, one x-quant (bit-
+                 * identical per-row order; gate-verified) */
+                nn_gemv_q8t_gate_spin(m->hb, xn, ly->w1qt, ly->w1qs,
+                                      ly->w3qt, ly->w3qs, m->act_fn,
+                                      H, FF, m->pw);
             } else {
+                nn_gemv_q8t_spin(m->hb, xn, ly->w1qt, ly->w1qs, H, FF, m->pw);
                 act_apply(m->hb, FF, m->act_fn);
             }
             nn_gemv_q8t_spin(m->hb2, m->hb, ly->w2qt, ly->w2qs, FF, H, m->pw);
@@ -478,7 +480,9 @@ static void forward_token(oracle_t *m, int32_t token, int pos) {
         PF_STOP(attn_scores);
 
         PF_START(attn_mix);
-        if (m->fp16_ok && m->pw && ly->oh)
+        if (m->q8ok && m->pw && ly->oqt)   /* G1b: int8-class o-proj */
+            nn_gemv_q8t_spin(attn_out, att, ly->oqt, ly->oqs, H, H, m->pw);
+        else if (m->fp16_ok && m->pw && ly->oh)
             nn_gemv_fp16_tiled_spin(attn_out, att, ly->oh, H, H, m->pw);
         else
             lin_bf16(attn_out, ly->o, ly->of, att, H, H);
@@ -621,6 +625,10 @@ static void ensure_f32(oracle_t *m) {
                                (size_t)m->vocab * (size_t)m->hidden);
         if (!m->lm_head_f) { fprintf(stderr, "oracle: oom lm_head widen\n"); exit(70); }
     }
+}
+
+void oracle_prefill_warm(oracle_t *m) {
+    if (g_use_cached) ensure_f32(m);
 }
 
 void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T,
@@ -1511,13 +1519,16 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
                                  m->ff, m->hidden);
             }
             (void)ffe;
-            /* tiled o-proj: the attn_mix's cblas N=1 gemv was ~1ms/token */
+            if (!skip_bf16_dead) {
+            /* tiled o-proj: the attn_mix's cblas N=1 gemv was ~1ms/token
+             * (dead under NN_Q8 since G1b - o runs from q8 tiles) */
             ly->oh = malloc((size_t)m->hidden * m->hidden * sizeof(uint16_t));
             if (ly->oh)
                 nn_repack_fp16_tiles(ly->o, ly->oh,
                                      m->hidden, m->hidden);
             else
                 fok = 0;
+            }
             if (!skip_bf16_dead) {
             /* tiled q/k/v: the last cblas N=1 calls at H x H per layer */
             ly->qh = malloc((size_t)m->hidden * m->hidden * sizeof(uint16_t));
@@ -1647,6 +1658,15 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
                                        m->hidden, (int)kvd);
                     nn_repack_q8_tiles(ly->v, ly->vqt, ly->vqs,
                                        m->hidden, (int)kvd);
+                    /* G1b: o-proj joins the int8 class (the last bf16
+                     * weight tensor in the q8 path; llama Q8_0 quantizes
+                     * attn_output too) */
+                    ly->oqt = malloc((size_t)m->hidden * m->hidden);
+                    ly->oqs = malloc((size_t)m->hidden * (m->hidden / 32)
+                                     * sizeof(float));
+                    if (!ly->oqt || !ly->oqs) { qok = 0; break; }
+                    nn_repack_q8_tiles(ly->o, ly->oqt, ly->oqs,
+                                       m->hidden, m->hidden);
                 }
             }
             if (!qok) {
@@ -1847,6 +1867,7 @@ void oracle_free(oracle_t *m) {
         free(m->layers[L].qqt); free(m->layers[L].qqs);
         free(m->layers[L].kqt); free(m->layers[L].kqs);
         free(m->layers[L].vqt); free(m->layers[L].vqs);
+        free(m->layers[L].oqt); free(m->layers[L].oqs);
     }
     free(m->layers);
     free(m->blob);

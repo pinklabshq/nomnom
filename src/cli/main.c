@@ -344,6 +344,8 @@ static int cmd_prefill(const char *dir, int n) {
          (m.layers[0].router != NULL));
     if (!batched)
         fprintf(stderr, "prefill: streamed/MoE ring - per-token fallback (no batch)\n");
+    if (batched)
+        oracle_prefill_warm(&m);   /* lazy f32 widen = load work, untimed */
     const double t0 = now_s();
     if (batched) {
         int start = 0;

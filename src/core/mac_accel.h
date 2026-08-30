@@ -74,6 +74,10 @@ int nn_gemv_q8t_spin2x(float *y0, float *y1, const float *x0, const float *x1,
                        const void *Tq, const void *Sq, int in, int out, void *pw);
 int nn_gemv_q8t_spin(float *y, const float *x, const void *Tq, const void *Sq,
                      int in, int out, void *pw);
+int nn_gemv_q8t_gate_spin(float *y, const float *x,
+                          const void *T1, const void *S1,
+                          const void *T3, const void *S3,
+                          float (*act)(float), int in, int out, void *pw);
 int nn_gemv_f16mac_spin(float *y, const nn_f16_t *x, const void *T,
                         int in, int out, void *pw);
 int nn_gemv_f16mac_spin2x(float *y0, float *y1, const nn_f16_t *x0,
