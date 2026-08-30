@@ -180,24 +180,16 @@ static int cmd_iobench(const char *path) {
 static int cmd_generate(const char *dir, const char *prompt_s, int n_gen) {
     char path[4096], cpath[4096], err[512];
     oracle_t m;
+    memset(&m, 0, sizeof m);
     snprintf(path, sizeof path, "%s/oracle.safetensors", dir);
     snprintf(cpath, sizeof cpath, "%s/oracle_cfg.json", dir);
     err[0] = 0;
-    {
-        const int resident = getenv("NN_RESIDENT") != NULL;
-        const int lrc = resident
-            ? oracle_load(&m, path, cpath, 256, err, sizeof err)
-            : oracle_load_streamed(&m, path, cpath, 256, err, sizeof err);
-        if (lrc != 0) {
-            fprintf(stderr, "generate: load failed: %s\n", err);
-            return 1;
-        }
-    }
     if (n_gen < 0) n_gen = 0;
     if (n_gen > (1 << 20)) n_gen = (1 << 20);
 
     /* ---- optional byte-level BPE tokenizer from config ---- */
     nn_tok_t *tok = NULL;
+    nn_tok_t *tok_keep = NULL;
     {
         nn_cfg_t *cfg = NULL;
         char terr[512]; terr[0] = 0;
@@ -212,40 +204,77 @@ static int cmd_generate(const char *dir, const char *prompt_s, int n_gen) {
                 if (tp->u.s.len >= sizeof rel) {
                     fprintf(stderr, "generate: tokenizer_path too long\n");
                     nn_cfg_free(cfg);
-                    oracle_free(&m);
                     return 1;
                 }
                 memcpy(rel, tp->u.s.ptr, tp->u.s.len);
                 rel[tp->u.s.len] = '\0';
                 snprintf(tokpath, sizeof tokpath, "%s/%s", dir, rel);
-                if (nn_tok_load(&tok, tokpath, err, sizeof err) != 0) {
+                if (nn_tok_load(&tok_keep, tokpath, err, sizeof err) != 0) {
                     fprintf(stderr, "generate: tokenizer load failed: %s\n",
                             err);
                     nn_cfg_free(cfg);
-                    oracle_free(&m);
                     return 1;
                 }
             }
         }
         nn_cfg_free(cfg);
     }
+    tok = tok_keep;
 
     const int plen = (int)strlen(prompt_s);
+
+    /* ---- A3/A8: size the context from the actual need (prompt + gen),
+     * refusing loudly instead of dying mid-run with exit(70) at pos
+     * max_ctx-1 (the pre-A8 path loaded a fixed 256). The load happens
+     * AFTER encoding so max_ctx >= prompt ids + gen + slack. ---- */
+    size_t preamble = 0;
+    int32_t *ids = NULL;
+    size_t n_ids = 0;
+    if (tok) {
+        if (nn_tok_encode(tok, (const unsigned char *)prompt_s,
+                          (size_t)plen, &ids, &n_ids, err, sizeof err) != 0) {
+            fprintf(stderr, "generate: encode failed: %s\n", err);
+            nn_tok_free(tok);
+            return 1;
+        }
+        preamble = n_ids;
+    } else {
+        preamble = (size_t)plen;
+    }
+    {
+        int mctx = (int)preamble + n_gen + 8;
+        if (mctx < 256) mctx = 256;
+        const int resident = getenv("NN_RESIDENT") != NULL;
+        int lrc;
+        if (mctx > NN_MAX_CTX) {
+            fprintf(stderr,
+                    "generate: prompt (%zu ids) + %d gen needs max_ctx %d "
+                    "> NN_MAX_CTX %d; refusing (A3/A8) - shorten the prompt "
+                    "or raise NN_MAX_CTX\n",
+                    preamble, n_gen, mctx, NN_MAX_CTX);
+            if (tok) nn_tok_free(tok);
+            if (ids) free(ids);
+            return 1;
+        }
+        lrc = resident
+            ? oracle_load(&m, path, cpath, mctx, err, sizeof err)
+            : oracle_load_streamed(&m, path, cpath, mctx, err, sizeof err);
+        if (lrc != 0) {
+            fprintf(stderr, "generate: load failed: %s\n", err);
+            if (tok) nn_tok_free(tok);
+            if (ids) free(ids);
+            oracle_free(&m);
+            return 1;
+        }
+    }
+
     int pos = 0;
     int32_t *seq = NULL;
     size_t n_seq = 0, cap = 0;
 
     if (tok) {
-        /* encode prompt -> ids (byte-level BPE; byte roundtrip is exact) */
-        int32_t *ids = NULL;
-        size_t n_ids = 0;
-        if (nn_tok_encode(tok, (const unsigned char *)prompt_s,
-                          (size_t)plen, &ids, &n_ids, err, sizeof err) != 0) {
-            fprintf(stderr, "generate: encode failed: %s\n", err);
-            nn_tok_free(tok);
-            oracle_free(&m);
-            return 1;
-        }
+        /* ids already encoded above (A3/A8 sizing); feed prompt through
+         * the model FIRST (A1) - generation starts at pos = n_ids. */
         cap = n_ids + (size_t)n_gen;
         seq = malloc(cap * sizeof(int32_t));
         if (!seq) { fprintf(stderr, "generate: oom\n"); free(ids);
@@ -337,8 +366,15 @@ static int cmd_prefill(const char *dir, int n) {
             return 1;
         }
     }
-    if (n < 1) n = 1;
-    if (n > 4096) n = 4096;   /* chunked: 512 per GEMM pass */
+    /* A8: n may not exceed the loaded context (2048) - the old code
+     * silently accepted up to 4096 and guaranteed exit(70) mid-run at
+     * pos 2048. Refuse loudly listing the limit (contract #6). */
+    if (n < 1 || n > NN_MAX_CTX) {
+        fprintf(stderr,
+                "prefill: n=%d out of range (1..%d = NN_MAX_CTX); refusing "
+                "(A8 ctx-refusal)\n", n, NN_MAX_CTX);
+        return 1;
+    }
     int32_t *ids = malloc((size_t)n * sizeof(int32_t));
     if (!ids) { oracle_free(&m); return 1; }
     for (int i = 0; i < n; i++)

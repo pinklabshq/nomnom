@@ -1438,7 +1438,17 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
     }
     nn_st_close(&ix);
 
-    m->max_ctx = max_ctx > 0 && max_ctx <= 2048 ? max_ctx : 512;
+    /* A3: out-of-range max_ctx is a LOAD ERROR listing the limit, never a
+     * silent clamp (the old default of 512 made a 4096-token run die later
+     * with exit(70) at pos 512). Embedders raise NN_MAX_CTX deliberately. */
+    if (max_ctx <= 0 || max_ctx > NN_MAX_CTX) {
+        snprintf(err, errsz,
+                 "oracle: max_ctx %d out of range (1..%d); refusing "
+                 "(raise NN_MAX_CTX to allow longer contexts)",
+                 max_ctx, NN_MAX_CTX);
+        return -1;
+    }
+    m->max_ctx = max_ctx;
     const size_t H = (size_t)m->hidden;
     m->kvd = m->kv_heads * m->head_dim;   /* packed KV row width (G2a) */
     m->k_cache = calloc((size_t)m->n_layers * m->max_ctx,
