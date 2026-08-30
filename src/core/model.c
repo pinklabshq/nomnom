@@ -432,7 +432,7 @@ static void forward_token(oracle_t *m, int32_t token, int pos) {
         rms_g(m->xn, m->x, ly->in_norm, H, m->eps);
         if (m->q8ok && m->pw && ly->qqt)   /* G1: int8-class projections */
             nn_gemv_q8t_spin(m->q, m->xn, ly->qqt, ly->qqs, H, H, m->pw);
-        else if (m->fp16_ok && m->pw && ly->qh && getenv("NN_F16QKV"))
+        else if (m->fp16_ok && m->pw && ly->qh)   /* tiled bf16 qkv default */
             nn_gemv_fp16_tiled_spin(m->q, m->xn, ly->qh, H, H, m->pw);
         else
             lin_bf16(m->q, ly->q, ly->qf, m->xn, H, H);
@@ -443,14 +443,14 @@ static void forward_token(oracle_t *m, int32_t token, int pos) {
          * stale tail bytes are never read). RoPE rotates kv_heads groups. */
         if (m->q8ok && m->pw && ly->kqt)
             nn_gemv_q8t_spin(kr, m->xn, ly->kqt, ly->kqs, H, kvh * hd, m->pw);
-        else if (m->fp16_ok && m->pw && ly->kh && getenv("NN_F16QKV"))
+        else if (m->fp16_ok && m->pw && ly->kh)
             nn_gemv_fp16_tiled_spin(kr, m->xn, ly->kh, H, kvh * hd, m->pw);
         else
             lin_bf16(kr, ly->k, ly->kf, m->xn, H, kvh * hd);
         if (m->rope_on) rope_apply(kr, pos, hd, kvh, m->rope_theta);
         if (m->q8ok && m->pw && ly->vqt)
             nn_gemv_q8t_spin(vr, m->xn, ly->vqt, ly->vqs, H, kvh * hd, m->pw);
-        else if (m->fp16_ok && m->pw && ly->vh && getenv("NN_F16QKV"))
+        else if (m->fp16_ok && m->pw && ly->vh)
             nn_gemv_fp16_tiled_spin(vr, m->xn, ly->vh, H, kvh * hd, m->pw);
         else
             lin_bf16(vr, ly->v, ly->vf, m->xn, H, kvh * hd);
@@ -1397,7 +1397,8 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
         const int tiled_now = !streamed && getenv("NN_TILED") != NULL &&
                               !(m->hidden % NN_F16_KB);
         const int dense_now = m->n_experts == 1 && m->top_k == 1;
-        if (!q8_now) {   /* q8 decode projects q/k/v from int8 tiles */
+        if (!q8_now && !tiled_now) {   /* fast decode paths project q/k/v
+                                          from int8 / bf16 tiles */
             ly->qf = widen_w(ly->q, (size_t)m->hidden * m->hidden);
             ly->kf = widen_w(ly->k,
                              (size_t)m->hidden * m->kv_heads * m->head_dim);
