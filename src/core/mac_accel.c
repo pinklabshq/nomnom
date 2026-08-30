@@ -898,6 +898,115 @@ int nn_gemm_q8t_i8mm(float *Y, const float *X, const void *Tq, const void *Sq,
     free(xq); free(xsc);
     return 0;
 }
+
+/* W4-real: block_q8_0x4 INTERLEAVED 4x8 tiles (llama's layout) + i8mm GEMM.
+ * Layout per (rb,kb): qs[(c*32)+(r*8)+i] = k-chunk c, row r, elem i; scales
+ * d[4] f32 (same d=amax/127, lrintf block math as nn_repack_q8_tiles). */
+int nn_repack_q8_tiles_4x8(const uint16_t *src, int8_t *tq, float *qs,
+                           int in, int out) {
+    if (in % 32 || out % 4) return -1;
+    const int nb = in / 32;
+    const int nrbs = out / 4;
+    for (int rb = 0; rb < nrbs; rb++) {
+        for (int kb = 0; kb < nb; kb++) {
+            const int8_t *base = tq + ((size_t)rb * nb + kb) * 128;
+            float *sbase = qs + ((size_t)rb * nb + kb) * 4;
+            for (int r4 = 0; r4 < 4; r4++) {
+                const int r = rb * 4 + r4;
+                const uint16_t *row = src + (size_t)r * in + kb * 32;
+                float amax = 0.0f;
+                for (int i = 0; i < 32; i++) {
+                    union { uint32_t u; float f; } v;
+                    v.u = (uint32_t)row[i] << 16;
+                    float f = fabsf(v.f);
+                    if (f > amax) amax = f;
+                }
+                float d = amax / 127.0f;
+                if (d == 0) d = 1e-12f;
+                sbase[r4] = d;
+            }
+            for (int c = 0; c < 4; c++)
+                for (int r4 = 0; r4 < 4; r4++) {
+                    const int r = rb * 4 + r4;
+                    const uint16_t *row = src + (size_t)r * in + kb * 32;
+                    const float inv = 1.0f / sbase[r4];
+                    int8_t *dst = (int8_t *)(void *)(base + c * 32 + r4 * 8);
+                    for (int i = 0; i < 8; i++) {
+                        union { uint32_t u; float f; } v;
+                        v.u = (uint32_t)row[c * 8 + i] << 16;
+                        const float qv = v.f * inv;
+                        int q = (int)lrintf(qv);
+                        if (q > 127) q = 127;
+                        if (q < -128) q = -128;
+                        dst[i] = (int8_t)q;
+                    }
+                }
+        }
+    }
+    return 0;
+}
+
+int nn_gemm_q8t_i8x8(float *Y, const float *X, const void *Tq, const void *Sq,
+                     int in, int out, int T) {
+    if (in <= 0 || in % 32 || out <= 0 || out % 4 || T <= 0) return -1;
+    const int nb = in / 32;
+    const int nrbs = out / 4;
+    int8_t *xq = malloc((size_t)nb * 32);
+    float *xsc = malloc((size_t)nb * sizeof(float));
+    if (!xq || !xsc) { free(xq); free(xsc); return -1; }
+    for (int t = 0; t < T; t++) {
+        const float *xt = X + (size_t)t * in;
+        for (int kb = 0; kb < nb; kb++) {
+            float amax = 0.0f;
+            for (int i = 0; i < 32; i++) {
+                float f = fabsf(xt[kb * 32 + i]);
+                if (f > amax) amax = f;
+            }
+            float d = amax / 127.0f;
+            if (d == 0) d = 1e-12f;
+            xsc[kb] = d;
+            for (int i = 0; i < 32; i++) {
+                float v = xt[kb * 32 + i] / d;
+                int q = (int)lrintf(v);
+                if (q > 127) q = 127;
+                if (q < -128) q = -128;
+                xq[kb * 32 + i] = (int8_t)q;
+            }
+        }
+        float *yt = Y + (size_t)t * out;
+        for (int rb = 0; rb < nrbs; rb++) {
+            float acc[4] = { 0, 0, 0, 0 };
+            for (int kb = 0; kb < nb; kb++) {
+                const int8_t *base = (const int8_t *)Tq
+                    + ((size_t)rb * nb + kb) * 128;
+                const float *sc = (const float *)Sq
+                    + ((size_t)rb * nb + kb) * 4;
+                const int8_t *xr = xq + kb * 32;
+                int32x4_t s01 = vdupq_n_s32(0), s23 = vdupq_n_s32(0);
+                for (int c = 0; c < 4; c++) {
+                    int8x16_t a01 = vcombine_s8(vld1_s8(base + c * 32),
+                                                vld1_s8(base + c * 32 + 8));
+                    int8x16_t a23 = vcombine_s8(vld1_s8(base + c * 32 + 16),
+                                                vld1_s8(base + c * 32 + 24));
+                    int8x16_t xv = vcombine_s8(vld1_s8(xr + c * 8),
+                                               vld1_s8(xr + c * 8));
+                    s01 = vmmlaq_s32(s01, a01, xv);
+                    s23 = vmmlaq_s32(s23, a23, xv);
+                }
+                /* b-halves duplicate the SAME x -> lanes [r0k, r0k, r1k, r1k]
+                 * for s01 and [r2k, r2k, r3k, r3k] for s23: use ONE lane each. */
+                const float sx = xsc[kb];
+                acc[0] += sc[0] * sx * (float)vgetq_lane_s32(s01, 0);
+                acc[1] += sc[1] * sx * (float)vgetq_lane_s32(s01, 2);
+                acc[2] += sc[2] * sx * (float)vgetq_lane_s32(s23, 0);
+                acc[3] += sc[3] * sx * (float)vgetq_lane_s32(s23, 2);
+            }
+            for (int r4 = 0; r4 < 4; r4++) yt[(size_t)rb * 4 + r4] = acc[r4];
+        }
+    }
+    free(xq); free(xsc);
+    return 0;
+}
 #else
 int nn_gemm_q8t_i8mm(float *Y, const float *X, const void *Tq, const void *Sq,
                      int in, int out, int T) {

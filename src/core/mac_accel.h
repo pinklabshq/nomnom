@@ -75,6 +75,13 @@ int nn_repack_q8_tiles(const uint16_t *src, int8_t *tq, float *qs,
  * Returns 0 ok, -1 on dims the kernel cannot serve (in%32 or out%4). */
 int nn_gemm_q8t_i8mm(float *Y, const float *X, const void *Tq, const void *Sq,
                      int in, int out, int T);
+/* W4-real: block_q8_0x4 INTERLEAVED 4x8 tiles (llama's layout) + their
+ * i8mm GEMM. The interleave lets SMMLA run at full rate (4 rows x 4 cols x
+ * 8 k per 4 instructions); opt-in behind NN_GEMM_I8X8 when measured. */
+int nn_repack_q8_tiles_4x8(const uint16_t *src, int8_t *tq, float *qs,
+                           int in, int out);
+int nn_gemm_q8t_i8x8(float *Y, const float *X, const void *Tq, const void *Sq,
+                     int in, int out, int T);
 int nn_gemv_q8t_spin2x(float *y0, float *y1, const float *x0, const float *x1,
                        const void *Tq, const void *Sq, int in, int out, void *pw);
 int nn_gemv_q8t_spin(float *y, const float *x, const void *Tq, const void *Sq,
