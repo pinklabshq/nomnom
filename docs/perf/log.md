@@ -20,6 +20,44 @@ median of passes 1–9 (pass 0 = warm-up), spread = (max−min)/median.
   KL-vs-bf16 quality trail recorded here (user mission 2026-08-29 defines
   the class as llama-Q8_0-equivalent = all weights quantized).
 
+## G2b — decode attention threaded per-head on the spin pool — SHIPPED 2026-08-30
+
+* Change: scores+softmax+V-mix moved into one pool phase, one job per
+  q-head (pw's atomic claim counter load-balances 12 heads over 8 workers);
+  per-head order identical to the serial loops ⇒ bit-identical (gate 12/12
+  vs unchanged refs).
+* Measured (after G7-lite stabilized the machine; G7 cannot affect
+  steady-state decode, so deltas vs G2a attribute to G2b):
+  - d1800: 18.2 (pre-G2) / 24–36 (G2a, bimodal) → **70.1–79.1, median 78.0**
+    (vs llama Q8_0 98.3 ± 2.2 ⇒ 0.79×, from 0.19×).
+  - short ctx: 92.5 (G2a) → **104.5, pass spread 0.6%** — the old 4–12%
+    "noise floor" was largely the serial attention thread migrating cores;
+    with it parallelized the bench went quiet.
+  - cumulative spearhead: 69.7 → 104.5 (+50%); target 115, llama 118.4.
+* fnv: unchanged per gate (probes 0.0 vs pinned refs).
+
+## G7-lite — load only what the active path reads — SHIPPED 2026-08-30
+
+* Trigger: repeated SILENT process kills during d1800 benches right after
+  gate runs — the q8+tiled 1.5B load held ~18 GB across 5+ weight copies on
+  a 24 GB machine (memory-pressure kill; ASAN run was clean, bare rerun
+  succeeded — classic OOM signature).
+* Changes (value-neutral, gate 12/12 vs unchanged refs):
+  1. f32 widen of q/k/v (q8 covers), o (tiles cover), experts + lm_head
+     (dense fast paths cover) SKIPPED at load; prefill/teacher lazily widen
+     identical values via ensure_f32() on first use.
+  2. bf16 FFN/qkv/lm_head tiles skipped under NN_Q8 (dead copies, 3.4 GB);
+     o-proj tiles kept (q8 path reads them).
+  3. Legacy block-q8 buffers (w1q/… + lm_head_q8) behind NN_Q8_LEGACY
+     (dead by default, 1.6 GB + quant time).
+  4. Auto-tuner: ONE availability probe instead of 1300 timed matmuls whose
+     result was ignored (was ~5 s of every 1.5B load; half on the slow CPU
+     kernel).
+  5. (from G2a) KV cache rows packed: 470 → 118 MB at 2048 ctx.
+* Measured: peak RSS 18 GB → **7.24 GB**; load+16-step run 2.43 s wall.
+  Also fixed en passant: k/v f32 widen was sized hidden×hidden instead of
+  hidden×kvd (over-read past the tensor into neighboring blob bytes).
+
 ## G4 — fused w1+w3+act single-phase q8 kernel — NULL, REVERTED 2026-08-30
 
 * Change tried: one spin phase computing hb=act(w1·x)·(w3·x) with a single
