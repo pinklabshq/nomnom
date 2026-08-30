@@ -227,3 +227,21 @@ Secondary numeric marks (constraints, not the optimization target):
 * Q8 quality note: KL(bf16‖Q8) ≈ 0.23 on 1.5B logits is ~100× llama.cpp's
   typical Q8_0 drift — investigate the Q8 rounding path in Phase 2 before
   building further on it.
+
+## 5d. SCOREBOARD v3 (2026-08-31, INTERLEAVED, A6-CORRECTED MODELS)
+
+**IMPORTANT:** the A6 fix (attention biases now carried) RETIRED all v1/v2
+
+qwen15/qwen05 numbers - the old oracles were a DIFFERENT model (missing
+
+q/k/v biases llama applies). v3 is the first honest table (details +
+
+full table in docs/perf/log.md). Headline: smol int8 WON 1.09x; smol f16
+
+0.68->0.93x, q15 d1800 f16 0.47->0.71x (W1 kv16), q05 int8 0.92->0.96x.
+
+Still red: q15 int8 decode (0.93x), d1800 int8 (0.73x), all pp256
+
+(0.33-0.40x - W4 i8mm correct but needs the 4x8-interleaved tile repack
+
+to beat Accelerate's AMX).
