@@ -114,8 +114,12 @@ typedef struct {
     int kvd;                  /* kv_heads*head_dim: the PACKED KV row width
                                  (G2a: rows were hidden-wide with a stale
                                  tail - 6x stride waste at 1.5B GQA) */
-    float *k_cache;           /* [n_layers][max_ctx][kvd] */
-    float *v_cache;
+    int    kv16;               /* NN_KV16: KV cache stored f16 (llama's default
+                                 class; halves long-ctx KV traffic). Decode
+                                 attention then uses the tolerance-class
+                                 k_attn_decode_f16kv kernel (f32-acc dot). */
+    void  *k_cache;            /* [n_layers][max_ctx][kvd] (f16 or f32) */
+    void  *v_cache;
     float *x, *xn, *q, *att, *hb, *hb2, *logits;
     /* continuous-decode (dual) second-sequence buffers */
     float *x2, *xn2, *q2, *att2, *attn_out2;
@@ -135,6 +139,10 @@ typedef struct {
     float   *selw;            /* [top_k] selected-expert weights */
     int32_t *sel;             /* [top_k] selected-expert ids */
     float   *hb3;             /* [ff] SWiGLU up-activation scratch */
+    float   *kvscratch;       /* [kvd] f32 k/v row build area (W1: f16 store
+                                 needs f32 projection output first; f32-KV
+                                 path points the projections straight into
+                                 the cache, so this is kv16-only) */
 
     /* Streaming mode: experts are NOT resident; their bytes come off disk
      * through a ring at step time. Outputs MUST be bit-identical to the
