@@ -171,3 +171,16 @@ median of passes 1–9 (pass 0 = warm-up), spread = (max−min)/median.
 - delta: N/A (robustness) | verdict: SHIP
 - notes: negative verifications: prefill 4097/0 refuse; generate 4000-char
   prompt refuses with limit listed; BPE generate output unchanged.
+
+## 2026-08-31 W0.4 C9/F1/R2/F3: mechanical cleanup - SHIPPED (ee50a09)
+- gate: perfgate 13/13 | preflight: n/a (no timing; mechanical)
+- C9: NN_DEBUG getenv hoisted to load-once flags (model.c moe loop +
+  mac_accel f16t worker-0) - was a hot-loop syscall per expert/layer/token
+- F1: deleted nn_gemm_q8_pooled + nn_gemv_fp16_spin (+ slices/stubs/decls)
+  - ZERO callers (tree-grepped); also removes the R1 1.125MB stack frame
+- R2: _SC_NPROCESSORS_ONLN (POSIX, exists on macOS) replaces hardcoded 58
+- F3: Makefile object rules - one .o per core source, binaries link same
+  objects (was: all ~22 sources recompiled per target, ACCEL_LIBS x2)
+- notes: correctness.sh now bootstraps m11/out_llama_bpe via
+  test_real_to_oracle.py so generate_bpe runs standalone (not only after
+  make test). Build time drops; no perf claim.
