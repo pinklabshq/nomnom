@@ -1,7 +1,15 @@
 # docs/perf/goal.md — what "fastest" means for nomnom, and the target
 
-Status: **PROPOSED — awaiting user confirm/redirect** (Phase 1 of the perf
-program). Baselines measured 2026-08-29 on branch `perf/gate-and-goal`
+Status: **CONFIRMED 2026-08-29 by user: "beat llama.cpp on mac in all
+directions."** The mission is therefore a SCOREBOARD (§5b): nomnom ≥
+llama.cpp at matched weight class on every workload row, this machine.
+The 1.5B int8 single-stream target below stays the spearhead (deepest gap,
+most shared infrastructure); the other rows are ranked next.
+Decisions delegated to the agent and taken: MLX anchor SKIPPED (the user's
+benchmark is llama.cpp; revisit only after the scoreboard is won); DUAL
+(D1) PARKED until the scoreboard is won, then fixed as a differentiator
+(llama-bench has no matching single-process 2-stream row).
+Baselines measured 2026-08-29 on branch `perf/gate-and-goal`
 (= `tiled-q8` @ ff07b8a + Phase 0 gate @ 18222bc).
 
 ## 1. Hardware and models this goal is defined on
@@ -92,6 +100,49 @@ llama.cpp demonstrates 76% of the measured ceiling is reachable on this
 machine at int8 gemv. nomnom's Q8 path wastes bytes (f32 qkv = 4× the
 traffic it needs) and cycles (x is block-quantized twice per layer for w1
 and w3; one spin-pool barrier per matrix; serial f32 attention).
+
+## 5b. THE SCOREBOARD (user mission 2026-08-29: "beat llama.cpp on mac in
+## all directions") — every cell ≥ 1.0× at matched weight class
+
+Measured 2026-08-30 (post-/tmp-wipe rebuild: fresh HF downloads, re-converted,
+gate 9/9 green vs committed refs — conversion chain is bit-reproducible).
+nomnom = median of ≥3 passes/reps; llama.cpp 90c26fc CPU/BLAS -t 8 (rebuilt
+at ~/llama.cpp-bench, same commit), mean ± σ from llama-bench.
+
+### Decode tg128 (tok/s, single stream)
+
+| model | class | nomnom | llama.cpp | ratio | target |
+|---|---|---|---|---|---|
+| Qwen2.5-1.5B | int8 | **69.7** | 118.4 ± 5.1 | **0.59×** | ≥ 119 (spearhead) |
+| Qwen2.5-1.5B | f16/bf16 | 52.9 | 66.0 ± 0.4 | 0.80× | ≥ 67 |
+| Qwen2.5-0.5B | int8 | 182.6 | 322.8 ± 4.1 | 0.57× | ≥ 323 |
+| Qwen2.5-0.5B | f16/bf16 | 144.4 | 197.7 ± 0.6 | 0.73× | ≥ 198 |
+| SmolLM2-135M | int8 | 374.2 | 665.9 ± 4.4 | 0.56× | ≥ 666 |
+| SmolLM2-135M | f16/bf16 | 312.2 | 552.7 ± 6.0 | 0.56× | ≥ 553 |
+
+### Prefill pp256 (tok/s)
+
+| model | nomnom (f32 GEMM) | llama f16 / Q8_0 | worst ratio | target |
+|---|---|---|---|---|
+| Qwen2.5-1.5B | 413 | 718 ± 17 / 812 ± 10 | 0.51× | ≥ 812 |
+| Qwen2.5-0.5B | 977 | 1993 ± 25 / 2564 ± 111 | 0.38× | ≥ 2564 |
+| SmolLM2-135M | 2040 | 3750 ± 106 / 6180 ± 31 | 0.33× | ≥ 6180 |
+
+### Long-context decode tg32 @ depth 1800 (tok/s)
+
+| model | class | nomnom | llama.cpp | ratio | target |
+|---|---|---|---|---|---|
+| Qwen2.5-1.5B | int8 | 18.7 | 98.3 ± 2.2 | **0.19×** | ≥ 99 |
+| Qwen2.5-1.5B | f16/bf16 | 16.5 | 59.2 ± 0.1 | 0.28× | ≥ 60 |
+| SmolLM2-135M | f16/bf16 | 53.3 | 372.8 ± 2.9 | **0.14×** | ≥ 373 |
+
+nomnom-only row (llama.cpp has no entry): streamed >RAM decode 7.5 t/s @1.5B.
+
+**Dates: spearhead cell by 2026-09-05; full scoreboard ≥1.0× by 2026-09-12.**
+Class notes: "int8" for llama = Q8_0 on ALL weights incl. q/k/v/o; nomnom's
+NN_Q8 today is a hybrid (q/k/v f32, o bf16) — closing that IS part of the
+int8-class work and will re-pin the q15_q8/smol gate references (recorded in
+docs/perf/log.md when it happens, per the gate's format-change policy).
 
 ## 5. The target
 

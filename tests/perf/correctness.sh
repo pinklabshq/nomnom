@@ -20,6 +20,10 @@ REF=tests/perf/ref
 make $BIN >/dev/null || exit 2
 [ -d build/fixtures/m5 ] || make fixtures >/dev/null 2>&1
 
+# model roots: durable by default (/tmp gets wiped on reboot - learned the
+# hard way); override with NN_MODELS=<dir> if yours live elsewhere.
+MODELS="${NN_MODELS:-$HOME/models/nomnom}"
+
 fails=0; ran=0; skipped=0
 
 run_case() {   # name mdir env kind a1 a2 a3 a4
@@ -45,14 +49,14 @@ run_case() {   # name mdir env kind a1 a2 a3 a4
 
 # case table: name model_dir env kind a1 a2 a3 a4
 run_case oracle_default  build/fixtures/m5 ""                   decode 8    64 0,32,63 ""
-run_case smol_default    /tmp/smol_out     ""                   decode 8    64 0,32,63 ""
-run_case smol_tiled      /tmp/smol_out     "NN_TILED=1"         decode 8    64 0,32,63 ""
-run_case smol_streamed   /tmp/smol_out     ""                   decode 8    64 0,32,63 stream
-run_case smol_tiled_long /tmp/smol_out     "NN_TILED=1"         decode 1800 32 0,16,31 ""
-run_case smol_prefill256 /tmp/smol_out     ""                   prefill 256 0,127,255 "" ""
-run_case q15_tiled       /tmp/qwen15_out   "NN_TILED=1"         decode 8    32 0,16,31 ""
-run_case q15_q8          /tmp/qwen15_out   "NN_TILED=1 NN_Q8=1" decode 8    32 0,16,31 ""
-run_case q15_prefill256  /tmp/qwen15_out   ""                   prefill 256 0,127,255 "" ""
+run_case smol_default    "$MODELS"/smol_out     ""                   decode 8    64 0,32,63 ""
+run_case smol_tiled      "$MODELS"/smol_out     "NN_TILED=1"         decode 8    64 0,32,63 ""
+run_case smol_streamed   "$MODELS"/smol_out     ""                   decode 8    64 0,32,63 stream
+run_case smol_tiled_long "$MODELS"/smol_out     "NN_TILED=1"         decode 1800 32 0,16,31 ""
+run_case smol_prefill256 "$MODELS"/smol_out     ""                   prefill 256 0,127,255 "" ""
+run_case q15_tiled       "$MODELS"/qwen15_out   "NN_TILED=1"         decode 8    32 0,16,31 ""
+run_case q15_q8          "$MODELS"/qwen15_out   "NN_TILED=1 NN_Q8=1" decode 8    32 0,16,31 ""
+run_case q15_prefill256  "$MODELS"/qwen15_out   ""                   prefill 256 0,127,255 "" ""
 
 echo "----------------------------------------"
 echo "perf correctness gate: $ran ran, $skipped skipped, $fails FAILED ($MODE)"
