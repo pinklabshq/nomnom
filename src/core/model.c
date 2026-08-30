@@ -178,9 +178,13 @@ static void prefill_attn_row_job(size_t p, void *arg) {
         const float *qi = a->Q + i * (size_t)a->H + hoff;
         const size_t upto = a->S - a->T + i;      /* start + i */
         for (size_t j = 0; j <= upto; j++) {
+            /* D3 fix: K rows hold kv_heads*head_dim dims; a q-head reads
+             * its GQA GROUP's K at g*hd (was hoff = h*hd, which for
+             * h >= kv_heads dotted against zero fill - wrong context for
+             * every GQA model; V below always used g*hd correctly). */
             const float *kj = m->k_cache
                               + ((size_t)a->L * m->max_ctx + j) * a->H
-                              + hoff;
+                              + (size_t)g * a->hd;
             si[j] = nn_dot4(qi, kj, a->hd) * a->inv;
         }
         softmax_prefix(si, (int)upto + 1);
@@ -648,6 +652,7 @@ void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T,
                 const size_t SG = T + (size_t)start_pos;
                 for (int h = 0; h < nh; h++) {
                     const size_t hoff = (size_t)h * hd;
+                    const int gk = (h * kvh) / nh;   /* D3 fix: GQA group */
                     float *sh = scores + (size_t)h * SG * T;
                     for (size_t i = 0; i < T; i++) {
                         const float *qi = Q + i * H + hoff;
@@ -656,7 +661,7 @@ void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T,
                         for (size_t j = 0; j <= upto; j++) {
                             const float *kj = m->k_cache
                                               + ((size_t)L * m->max_ctx + j) * H
-                                              + hoff;
+                                              + (size_t)gk * hd;
                             si[j] = nn_dot4(qi, kj, hd) * inv;
                         }
                         softmax_prefix(si, (int)upto + 1);

@@ -20,6 +20,42 @@ median of passes 1–9 (pass 0 = warm-up), spread = (max−min)/median.
   KL-vs-bf16 quality trail recorded here (user mission 2026-08-29 defines
   the class as llama-Q8_0-equivalent = all weights quantized).
 
+## G4 — fused w1+w3+act single-phase q8 kernel — NULL, REVERTED 2026-08-30
+
+* Change tried: one spin phase computing hb=act(w1·x)·(w3·x) with a single
+  x-quant (bit-identical per-row order; gate passed against UNCHANGED refs,
+  fnv identical).
+* Measured: moe phase 7.7→7.9/7.6/7.9 ms (no move); e2e median 84.4 → 88.3
+  (+4.6%) — INSIDE the 7.8–12.4% floor. Arithmetic post-mortem: the saved
+  work was only ~80 µs/token (1 barrier 645 ns + 1 x-quant 370 ns per layer
+  + a cheap serial act loop) — the gaps.md estimate attributed the
+  in-engine-vs-isolated moe gap (177 vs 224 GB/s) to phase structure;
+  that attribution was WRONG (correction queued for gaps.md pass 2).
+* Verdict: NULL → REVERTED per protocol. Lesson recorded: measure the
+  serial pieces before estimating their sum.
+
+## D3 — GQA batch-prefill attended q-heads ≥ kv_heads against ZERO K — FIXED 2026-08-30
+
+* Found while mapping KV layout for G2: both prefill attention paths read K
+  at the q-head offset (hoff=h·hd) instead of the GQA group offset (g·hd):
+  `model.c` prefill_attn_row_job (~181) and the serial batch scores loop
+  (~657). V always used g·hd. Every GQA model (= all three real models)
+  produced WRONG prefill context; per-path gate references were
+  self-consistent so the per-path gate could not see it.
+* Proof: GEMM-prefill-then-decode vs stepwise-prefill-then-decode fnv:
+  q15 a17c1d278f7c1ecc ≠ dc993ac227a53f14 before; IDENTICAL after the fix
+  (both models); non-GQA oracle control identical before AND after.
+* Consequences: all published prefill outputs for GQA models were wrong
+  (throughput barely changes: post-fix smol 2018 / q05 1041 / q15 408 t/s);
+  the pre-fix long-context depth-mode numbers ran on corrupted context
+  (post-fix: q15 19.6 tiled / 18.2 q8, smol 50.2 tg32@d1800). M13's
+  batch-vs-incremental gate never used a GQA fixture — a test the bug
+  survived.
+* Gate hardening: NEW `xprefill` self-check case (batch vs stepwise
+  last-row logits): measured agreement after fix = 4.1e-05…2.4e-04 max-abs;
+  threshold 2e-2 (~100× headroom, fails loudly on any future cross-path
+  break). Gate now 12 cases, all green; smol/q15 prefill refs re-pinned.
+
 ## G3 — q8-class lm_head was unreachable (branch order) — SHIPPED 2026-08-30
 
 * Change: `model.c` forward_token final: check `q8ok && lm_head_qt` before
