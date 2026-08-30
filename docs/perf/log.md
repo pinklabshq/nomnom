@@ -139,3 +139,12 @@ median of passes 1–9 (pass 0 = warm-up), spread = (max−min)/median.
 * Gate: 8/9 cases bit-identical; `q15_q8` re-pinned (format completion).
   Quality trail s0: KL(bf16‖q8) 0.2338 → 0.2363 (+0.0025 from the head).
 * fnv: e0a195c24a461d52 → 3d3c8ec1f8046c59 (expected: logits format change).
+
+## 2026-08-31 W0.1 A1: BPE generate forwards the prompt before decoding - SHIPPED (0356311)
+- gate: perfgate 13/13 (NEW generate_bpe gencli case) | preflight: n/a (correctness-only, no timing)
+- baseline: BPE generate output was unconditioned garbage (first nn_argmax read uninitialized logits)
+- change: prompt ids fed through the model (oracle_step at pos 0..n_ids-1); generation starts at pos = n_ids
+- delta: N/A (correctness fix) | verdict: SHIP
+- notes: pinned gate case generate_bpe = REAL CLI generate on m11 byte-BPE fixture,
+  byte-compares stdout. Validated the gate FAILS when the bug is reintroduced
+  (checked). M11 CLI generate gate still green (fix preserves prompt echo).
