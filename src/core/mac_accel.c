@@ -122,14 +122,21 @@ int nn_quant_q8_0(const uint16_t *Wbf16, int in, int out, int8_t *wq,
 }
 
 /* shared body: quantize x, then row-slice it over (tp condvar | pw spin |
- * serial). */
-static void q8_gemv_common(float *y, const float *x, const int8_t *wq,
-                           const float *ws, int in, int out,
-                           void *tp, void *pw) {
+ * serial). Fails LOUDLY (contract #7) on dims the fixed stack buffers
+ * cannot serve - the silent no-write return would leave y stale while
+ * callers report success (defect A4). */
+static int q8_gemv_common(float *y, const float *x, const int8_t *wq,
+                          const float *ws, int in, int out,
+                          void *tp, void *pw) {
     const int nb = in / 32;
     int8_t xq[2048];
     float  xs[64];
-    if (in > 2048 || in % 32) return;
+    if (in <= 0 || in > 2048 || in % 32) {
+        fprintf(stderr,
+                "mac_accel: q8_gemv_common refused in=%d (require 0<in<=2048"
+                " and in%%32==0; block-grid + stack-buffer limit)\n", in);
+        return -1;
+    }
     for (int b = 0; b < nb; b++) {
         float amax = 0.0f;
         for (int i = 0; i < 32; i++) {
@@ -149,29 +156,28 @@ static void q8_gemv_common(float *y, const float *x, const int8_t *wq,
         if (arg.nth > 1 && (size_t)out >= 2u * arg.nth) {
             nn_pw_begin(p, (size_t)arg.nth, q8_row_slice, &arg);
             nn_pw_wait(p);
-            return;
+            return 0;
         }
     }
     if (tp) {
         arg.nth = nn_tp_threads((nn_tp_t *)tp);
         if (arg.nth > 1 && (size_t)out >= 2u * arg.nth) {
             nn_tp_run((nn_tp_t *)tp, (size_t)arg.nth, q8_row_slice, &arg);
-            return;
+            return 0;
         }
     }
     q8_row_slice(0, &arg);
+    return 0;
 }
 
 int nn_gemv_q8_pooled(float *y, const float *x, const int8_t *wq,
                       const float *ws, int in, int out, void *tp) {
-    q8_gemv_common(y, x, wq, ws, in, out, tp, NULL);
-    return 0;
+    return q8_gemv_common(y, x, wq, ws, in, out, tp, NULL);
 }
 
 int nn_gemv_q8_spin(float *y, const float *x, const int8_t *wq,
                     const float *ws, int in, int out, void *pw) {
-    q8_gemv_common(y, x, wq, ws, in, out, NULL, pw);
-    return 0;
+    return q8_gemv_common(y, x, wq, ws, in, out, NULL, pw);
 }
 
 struct q8g_arg {
@@ -689,12 +695,49 @@ static void q8t2_rowblock(size_t p, void *arg) {
         }
     }
 }
+/* A5: nn_gemv_q8t_* quantize the input into FIXED stack buffers
+ * (x8[16384] = in<=16384, xsc[512] = in/32<=512). Any model with a
+ * projection input dim > 16384 (e.g. Qwen2.5-7B FF=18944 feeding w2)
+ * used to smash the stack. Now: refuse %32!=0 loudly (block grid), and
+ * heap-allocate the scratch for big dims (in > 16384). */
+#define NN_Q8T_MAX_IN 16384
+static int q8t_prep(const float *x, int in, int8_t **x8, float **xsc,
+                    int8_t *x8stk, float *xscstk) {
+    if (in <= 0 || in % 32) {
+        fprintf(stderr,
+                "mac_accel: q8t gemv refused in=%d (require in%%32==0)"
+                "\n", in);
+        return -1;
+    }
+    if (in > NN_Q8T_MAX_IN) {
+        *x8 = malloc((size_t)in);
+        *xsc = malloc((size_t)(in / 32) * sizeof(float));
+        if (!*x8 || !*xsc) {
+            fprintf(stderr, "mac_accel: q8t gemv oom scratch in=%d\n", in);
+            free(*x8); free(*xsc);
+            return -1;
+        }
+    } else {
+        *x8 = x8stk;
+        *xsc = xscstk;
+    }
+    f32_to_q8block(x, in, *x8, *xsc);
+    return 0;
+}
+static void q8t_release(int8_t *x8, float *xsc, int in) {
+    if (in > NN_Q8T_MAX_IN) { free(x8); free(xsc); }
+}
+
 int nn_gemv_q8t_spin2x(float *y0, float *y1, const float *x0, const float *x1,
                        const void *Tq, const void *Sq, int in, int out, void *pw) {
-    int8_t x80[16384], x81[16384];
-    float xs0[512], xs1[512];
-    f32_to_q8block(x0, in, x80, xs0);
-    f32_to_q8block(x1, in, x81, xs1);
+    int8_t x80stk[16384], x81stk[16384];
+    float xs0stk[512], xs1stk[512];
+    int8_t *x80, *x81; float *xs0, *xs1;
+    if (q8t_prep(x0, in, &x80, &xs0, x80stk, xs0stk) != 0) return -1;
+    if (q8t_prep(x1, in, &x81, &xs1, x81stk, xs1stk) != 0) {
+        q8t_release(x80, xs0, in);
+        return -1;
+    }
     struct q8t2_arg arg = { (const int8_t *)Tq, (const float *)Sq,
                             x80, x81, xs0, xs1, in, out, in / 32, 1, y0, y1 };
     if (pw) {
@@ -703,10 +746,14 @@ int nn_gemv_q8t_spin2x(float *y0, float *y1, const float *x0, const float *x1,
         if (arg.nth > 1 && (size_t)out >= 8) {
             nn_pw_begin(p, (size_t)arg.nth, q8t2_rowblock, &arg);
             nn_pw_wait(p);
+            q8t_release(x80, xs0, in);
+            q8t_release(x81, xs1, in);
             return 0;
         }
     }
     q8t2_rowblock(0, &arg);
+    q8t_release(x80, xs0, in);
+    q8t_release(x81, xs1, in);
     return 0;
 }
 /* G4: SWiGLU gate fused in ONE spin phase - hb[r] = act(w1[r]-x)*(w3[r]-x).
@@ -762,9 +809,10 @@ int nn_gemv_q8t_gate_spin(float *y, const float *x,
                           const void *T3, const void *S3,
                           float (*act)(float),
                           int in, int out, void *pw) {
-    int8_t x8[16384];
-    float xsc[512];
-    f32_to_q8block(x, in, x8, xsc);
+    int8_t x8stk[16384];
+    float xscstk[512];
+    int8_t *x8; float *xsc;
+    if (q8t_prep(x, in, &x8, &xsc, x8stk, xscstk) != 0) return -1;
     struct q8tg_arg arg = { (const int8_t *)T1, (const int8_t *)T3,
                             (const float *)S1, (const float *)S3,
                             x8, xsc, act, in, out, in / 32, 1, y };
@@ -774,17 +822,20 @@ int nn_gemv_q8t_gate_spin(float *y, const float *x,
         if (arg.nth > 1 && (size_t)out >= 8) {
             nn_pw_begin(p, (size_t)arg.nth, q8tg_rowblock, &arg);
             nn_pw_wait(p);
+            q8t_release(x8, xsc, in);
             return 0;
         }
     }
     q8tg_rowblock(0, &arg);
+    q8t_release(x8, xsc, in);
     return 0;
 }
 int nn_gemv_q8t_spin(float *y, const float *x, const void *Tq, const void *Sq,
                      int in, int out, void *pw) {
-    int8_t x8[16384];
-    float xsc[512];
-    f32_to_q8block(x, in, x8, xsc);
+    int8_t x8stk[16384];
+    float xscstk[512];
+    int8_t *x8; float *xsc;
+    if (q8t_prep(x, in, &x8, &xsc, x8stk, xscstk) != 0) return -1;
     struct q8t_arg arg = { (const int8_t *)Tq, (const float *)Sq, x8, xsc,
                            in, out, in / 32, 1, y };
     if (pw) {
@@ -793,10 +844,12 @@ int nn_gemv_q8t_spin(float *y, const float *x, const void *Tq, const void *Sq,
         if (arg.nth > 1 && (size_t)out >= 8) {
             nn_pw_begin(p, (size_t)arg.nth, q8t_rowblock, &arg);
             nn_pw_wait(p);
+            q8t_release(x8, xsc, in);
             return 0;
         }
     }
     q8t_rowblock(0, &arg);
+    q8t_release(x8, xsc, in);
     return 0;
 }int nn_gemv_f16mac_spin(float *y, const nn_f16_t *x, const void *T,
                         int in, int out, void *pw) {

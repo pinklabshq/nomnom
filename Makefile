@@ -113,6 +113,7 @@ $(FIX)/m7/draft/oracle_cfg.json: tools/gen_oracle.py
 	python3 tools/gen_oracle.py --layers 3 $(FIX)/m7/draft
 $(FIX)/m8: tools/gen_oracle.py
 	python3 tools/gen_oracle.py --hidden 64 --ff 96 --experts 80 --topk 2 --vocab 4096 --layers 2 $(FIX)/m8
+	python3 tools/gen_oracle.py --hidden 68 --ff 96 --experts 1 --topk 1 --vocab 256 --layers 1 $(FIX)/m8/negq8
 $(FIX)/m4: tools/gen_m4_fixture.py tools/pack_model.py tools/gen_oracle.py
 	python3 tools/gen_m4_fixture.py $(FIX)/m4
 	python3 tools/pack_model.py --checkpoint $(FIX)/m4/oracle_src.safetensors --policy $(FIX)/m4/policy.json --out-prefix $(FIX)/m4/oracle >/dev/null

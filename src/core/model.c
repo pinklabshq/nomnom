@@ -1572,6 +1572,17 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
     /* NN_Q8 opt-in: Q8_0 weights (lm_head + resident experts) + spin pool.
      * Tolerance-correct backend; deterministic; NOT the default path. */
     if (getenv("NN_Q8")) {
+        /* A4/A5: the q8 kernels quantize x into block-32 grids with fixed
+         * stack buffers; a projection input dim that is not %32==0 would
+         * silently no-write or truncate (A4), and >16384 would smash the
+         * stack (A5). Refuse loudly instead of guessing (contract #6/#7). */
+        if (m->hidden % 32 != 0 || m->ff % 32 != 0) {
+            snprintf(err, errsz,
+                     "oracle: NN_Q8 requires all projection dims %%32==0 "
+                     "(got hidden=%d ff=%d); refusing (A4/A5 dim-guard)",
+                     m->hidden, m->ff);
+            return -1;
+        }
         m->q8ok = 1;
         /* G7-lite: the block-layout q8 lm_head is a LEGACY path (the tiled
          * q8 lm_head ships); its extra copy is opt-in only. */
