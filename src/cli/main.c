@@ -385,7 +385,14 @@ static int cmd_modelbench(const char *dir, int tokens) {
     snprintf(path, sizeof path, "%s/oracle.safetensors", dir);
     snprintf(cpath, sizeof cpath, "%s/oracle_cfg.json", dir);
     err[0] = 0;
-    const int mctx = tokens <= 200 ? 256 : 2048;
+    /* NN_MB_DEPTH=D: decode-at-depth mode (mirrors llama-bench -d): the
+     * context is prefilled to D positions first (chunked GEMM when the
+     * model supports the batch path, per-token steps otherwise) and ONLY
+     * the decode steps after D are timed. */
+    int depth = getenv("NN_MB_DEPTH") ? atoi(getenv("NN_MB_DEPTH")) : 0;
+    if (depth < 0) depth = 0;
+    if (depth > 2048 - tokens - 4) depth = 2048 - tokens - 4;
+    const int mctx = (depth > 0 || tokens > 200) ? 2048 : 256;
     const int resident = getenv("NN_RESIDENT") != NULL;
     /* modelbench honored NN_RESIDENT like generate: previously it loaded
      * STREAMED unconditionally, so every resident/fp16 measurement through
@@ -407,9 +414,44 @@ static int cmd_modelbench(const char *dir, int tokens) {
     for (int pass = 0; pass < passes; pass++) {
         oracle_reset(&m);
         int pos = 0;
+        if (depth > 0) {
+            /* fill the context to the requested depth (untimed) */
+            int32_t *pid = malloc((size_t)depth * sizeof(int32_t));
+            if (!pid) { oracle_free(&m); return 1; }
+            for (int i = 0; i < depth; i++)
+                pid[i] = (int32_t)(((uint32_t)(i * 2654435761u) >> 12)
+                                   % (uint32_t)m.vocab);
+            const int batched =
+                (m.ffn_matrices == 2 || m.ffn_matrices == 3) && !m.streamed &&
+                ((m.n_experts == 1 && m.top_k == 1) ||
+                 (m.layers[0].router != NULL));
+            if (batched) {
+                int start = 0;
+                int last_chunk = 0;
+                while (start < depth) {
+                    const int chunk = depth - start < 512 ? depth - start : 512;
+                    oracle_prefill_dense(&m, pid + start, (size_t)chunk, start);
+                    last_chunk = chunk;
+                    start += chunk;
+                }
+                /* seed decode logits from the last prefill row (the
+                 * decode loop's first argmax must not read stale memory) */
+                memcpy(m.logits,
+                       m.logits_batch + (size_t)(last_chunk - 1) * m.vocab,
+                       (size_t)m.vocab * sizeof(float));
+            } else {
+                for (int i = 0; i < depth; i++) oracle_step(&m, pid[i], pos + i);
+            }
+            pos = depth;
+            free(pid);
+            if (pass == 0)
+                fprintf(stderr, "modelbench: decode at depth %d (%s prefill)\n",
+                        depth, batched ? "GEMM" : "stepwise");
+        } else {
         const char *warm = "warm";
         for (int i = 0; i < 4; i++)
             oracle_step(&m, (int32_t)(unsigned char)warm[i], pos++);
+        }
         const double t0 = now_s();
         if (getenv("NN_DUAL")) {
             int posa = pos, posb = pos;
