@@ -461,12 +461,17 @@ static void forward_token(oracle_t *m, int32_t token, int pos) {
             nn_gemv_f16mac_spin(m->logits, m->x16, m->lm_head_h,
                                 H, m->vocab, m->pw);
         }
+        /* G3 (docs/perf/gaps.md): under NN_Q8 the int8 lm_head tiles were
+         * built at load but UNREACHABLE - the bf16 branch was checked
+         * first, reading 467 MB/token instead of 262 MB at 1.5B. Q8 class
+         * now uses the q8 lm_head (matches llama.cpp Q8_0, which
+         * quantizes the output head too). */
+        else if (m->q8ok && m->lm_head_qt && m->pw)
+            nn_gemv_q8t_spin(m->logits, m->xn, m->lm_head_qt,
+                             m->lm_head_qs, H, m->vocab, m->pw);
         else if (m->fp16_on && m->pw && m->lm_head_h && m->fp16_ok)
             nn_gemv_fp16_tiled_spin(m->logits, m->xn, m->lm_head_h,
                               H, m->vocab, m->pw);
-        else if (m->lm_head_qt && m->pw)
-            nn_gemv_q8t_spin(m->logits, m->xn, m->lm_head_qt,
-                             m->lm_head_qs, H, m->vocab, m->pw);
         else if (m->lm_head_qt && m->pw)
             nn_gemv_q8t_spin(m->logits, m->xn, m->lm_head_qt,
                              m->lm_head_qs, H, m->vocab, m->pw);
