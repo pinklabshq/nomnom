@@ -25,6 +25,14 @@
 typedef uint16_t nn_f16_t;
 #endif
 
+/* Architecture context cap (A3): the KV cache is sized from the caller's
+ * max_ctx at load; out-of-range requests (<=0 or > NN_MAX_CTX) are a LOAD
+ * ERROR listing the limit - never a silent clamp (contract #6 refuse-to-
+ * guess). 2048 is the default cap (f32 KV @2048 = 118 MB @1.5B); embedders
+ * can raise it by defining NN_MAX_CTX before including this header. */
+#ifndef NN_MAX_CTX
+#define NN_MAX_CTX 2048
+#endif
 
 typedef struct {
     uint16_t *q, *k, *v, *o;   /* [hidden*hidden] row-major */
