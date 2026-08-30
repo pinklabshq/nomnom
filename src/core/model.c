@@ -1941,8 +1941,15 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
                 }
             }
         }
-        if (nn_pw_init(&m->pw, m->tp_n > 1 ? m->tp_n : 8) != 0)
-            m->pw = NULL;
+        {
+            /* W5(b)/C7: honor NN_PW on the Q8 spin pool (was hardcoded 8 -
+             * the knob was silently ignored under NN_Q8). Default 8 stays
+             * (measured sweet spot at 1.5B); NN_PW sweeps 4/6/8 override. */
+            const int pw_n = getenv("NN_PW") ? atoi(getenv("NN_PW")) : 8;
+            if (nn_pw_init(&m->pw, m->tp_n > 1 && pw_n <= 1
+                           ? m->tp_n : (pw_n > 0 ? pw_n : 8)) != 0)
+                m->pw = NULL;
+        }
     }
     if (m->fp16_on && getenv("NN_TILED")) {
         m->fp16_ok = 1;
