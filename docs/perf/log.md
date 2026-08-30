@@ -245,3 +245,39 @@ median of passes 1–9 (pass 0 = warm-up), spread = (max−min)/median.
   (matches cool 118.1 baseline) - no regression, marginal direct win.
 - W4 i8mm (d7ce7b6): correct but 84 GMAC/s vs Accelerate 2488 (lm_head) -
   PARTIAL, pp256 stays f32 until a 4x8-interleaved tile repack lands.
+## FINAL SCOREBOARD v3 (2026-08-31, interleaved same-window; A6-corrected models)
+
+nomnom @ HEAD (W0-A6 fixed, W1 kv16, W2 rope); llama.cpp 90c26fc CPU/BLAS -t 8.
+nomnom = median of 2-3 passes (NN_MB_PASSES=6); llama = llama-bench r=2 mean.
+The A6 model fix RETIRED all v1/v2 qwen15/qwen05 cells (old oracles were a
+DIFFERENT model - missing attention biases); v3 is the first honest table.
+
+Decode tg128 (tok/s):
+| cell | class | nomnom | llama | ratio | vs v2 |
+|---|---|---|---|---|---|
+| smol  | int8 | 744 (738/751)   | 685.3 ± 4.3 | 1.09x WON  | 1.04x |
+| q05   | int8 | 321 (319/321)   | 332.7 ± 3.6 | 0.96x      | 0.92x |
+| q15   | int8 | 118 (117/118)   | 127.2 ± 0.7 | 0.93x      | (1.06x on WRONG model) |
+| smol  | f16  | 527 (525/529)   | 569.6 ± 2.3 | 0.93x      | 0.68x |
+| q05   | f16  | 194 (194/194)   | 204.0 ± 0.1 | 0.95x      | 0.89x |
+| q15   | f16  | 67.3 (67.1/67.5)| 71.7 ± 0.2  | 0.94x      | 0.87x |
+
+Long-ctx tg32 @ d1800:
+| cell | class | nomnom | llama | ratio | vs v2 |
+|---|---|---|---|---|---|
+| q15  | int8(kv16) | 80 (78.8/80.9) | 110.0 ± 0.8 | 0.73x | 0.75x (f32kv) |
+| smol | f16  | 127 (127/127) | 381.8 ± 0.3 | 0.33x | 0.34x |
+| q15  | f16  | 47 (42/51)    | 65.8 ± 0.3  | 0.71x | 0.47x (f32kv!) |
+
+Prefill pp256 (vs llama BEST column):
+| cell | nomnom | llama F16 / Q8_0 | ratio (vs best) | vs v2 |
+|---|---|---|---|---|
+| smol | 2012 (2010/2014) | 3829 / 6170-6208 | 0.33x | 0.33x |
+| q05  | 1002 (999/1005)  | 2073 / 2695-2751 | 0.37x | 0.41x |
+| q15  | 332 (246/418)    | 723 / 830        | 0.40x | 0.51x |
+
+Won: smol int8 (1.09x). Closed most: smol f16 0.68->0.93, q15 d1800 f16
+0.47->0.71 (W1 kv16), q05 int8 0.92->0.96. Still red: q15 int8 decode
+(0.93x - the OLD 1.06x was on a wrong model; now honest), d1800 int8
+(attention still 3x), all prefill cells (f32 sgemm/attention; W4 i8mm is
+correct but needs the 4x8 interleaved tile repack to beat Accelerate).
