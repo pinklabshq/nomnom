@@ -214,3 +214,19 @@ median of passes 1–9 (pass 0 = warm-up), spread = (max−min)/median.
   previously published qwen15/qwen05 numbers (incl. the 1.04-1.06x
   decode-int8 'wins') were measured against the WRONG model and are
   RETIRED pending re-measurement on the corrected oracle.
+## 2026-08-31 W1/W2/W4 pending-verdict status (timed batch deferred to a clean window)
+- W1 (7121cd5): f16 KV + k_attn_decode_f16kv (NN_KV16=1) IMPLEMENTED + verified
+  correct vs llama: our kv16-q8 logits vs llama-q8 (both f16 KV) KL=0.000767 at
+  s@0; fnv at depth-300 equals the f32-KV run (same argmaxes). DEFAULT path
+  gate refs did NOT move (kv16 opt-in). d1800 timing pending clean window.
+- W2 (b897e3f): RoPE powval table - BIT-IDENTICAL (perfgate 13/13 vs unchanged
+  refs, incl. the RoPE-heavy q15 cases). Timing pending.
+- W4 (d7ce7b6): k_gemm_q8_i8mm (NN_GEMM_I8) - CORRECT (5-shape sweep, fnv
+  identical across thread counts and vs f32 path) but 84 GMAC/s vs Accelerate
+  2488 GMAC/s on the lm_head shape: PARTIAL, pp256 cells stay f32 until a
+  4x8-interleaved tile repack + tuned kernel lands (per plan W4 ACCEPT allows
+  "logged partial + analysis").
+- reasons timing was deferred: Chrome GUI renderer spiked to ~100-330% CPU
+  during the session (repainting this streaming GUI) - membw itself stayed
+  248-249 GB/s (platform DRAM-healthy); interleaved A/Bs require a quiet
+  window and will run as one batch before the final scoreboard.
