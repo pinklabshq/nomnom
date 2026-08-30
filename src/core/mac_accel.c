@@ -180,95 +180,11 @@ int nn_gemv_q8_spin(float *y, const float *x, const int8_t *wq,
     return q8_gemv_common(y, x, wq, ws, in, out, NULL, pw);
 }
 
-struct q8g_arg {
-    const float *X; const int8_t *wq; const float *ws;
-    int in, out, T, nth; int8_t *xq; float *xs; float *Y;
-};
-
-static void q8_gemm_slice(size_t p, void *arg) {
-    struct q8g_arg *a = arg;
-    const int nb = a->in / 32;
-    const size_t sz = ((size_t)a->out + (size_t)a->nth - 1) / (size_t)a->nth;
-    const size_t r0 = p * sz,
-                   r1 = r0 + sz < (size_t)a->out ? r0 + sz : (size_t)a->out;
-    for (size_t r = r0; r < r1; r++) {
-        const int8_t *wr = a->wq + r * (size_t)nb * 32;
-        const float  *sc = a->ws + r * (size_t)nb;
-        float *yr = a->Y + r * (size_t)a->T;
-        for (int t = 0; t < a->T; t++) {
-            const int8_t *xr = a->xq + (size_t)t * 2048;
-            const float  *xsr = a->xs + (size_t)t * 64;
-            float acc = 0.0f;
-            for (int b = 0; b < nb; b++) {
-                int32x4_t s = vdupq_n_s32(0);
-                s = vdotq_s32(s, vld1q_s8(wr + b * 32),
-                              vld1q_s8(xr + b * 32));
-                s = vdotq_s32(s, vld1q_s8(wr + b * 32 + 16),
-                              vld1q_s8(xr + b * 32 + 16));
-                acc += sc[b] * xsr[b] * (float)(s[0]+s[1]+s[2]+s[3]);
-            }
-            yr[t] = acc;
-        }
-    }
-}
-
-int nn_gemm_q8_pooled(float *Y, const float *X, const int8_t *wq,
-                      const float *ws, int in, int out, int T, void *tp) {
-    const int nb = in / 32;
-    if (in > 2048 || in % 32 || T > 512) return -1;
-    int8_t xq[512][2048] __attribute__((aligned(16)));
-    float  xs[512][64];
-    for (int t = 0; t < T; t++)
-        for (int b = 0; b < nb; b++) {
-            float amax = 0.0f;
-            const float *xt = X + (size_t)t * in;
-            for (int i = 0; i < 32; i++) {
-                float f = fabsf(xt[b * 32 + i]);
-                if (f > amax) amax = f;
-            }
-            float d = amax / 127.0f;
-            if (d == 0) d = 1e-9f;
-            xs[t][b] = d;
-            for (int i = 0; i < 32; i++)
-                xq[t][b * 32 + i] = (int8_t)lrintf(xt[b * 32 + i] / d);
-        }
-    struct q8g_arg arg = { X, wq, ws, in, out, T, 1, &xq[0][0], &xs[0][0], Y };
-    if (tp) {
-        arg.nth = nn_tp_threads((nn_tp_t *)tp);
-        if (arg.nth > 1 && (size_t)out >= 2u * arg.nth) {
-            nn_tp_run((nn_tp_t *)tp, (size_t)arg.nth, q8_gemm_slice, &arg);
-            return 0;
-        }
-    }
-    q8_gemm_slice(0, &arg);
-    return 0;
-}
-
-
-struct fp16_slice_arg {
-    const __fp16 *W; const float *x;
-    int in, out, nth; float *y;
-};
-
-static void fp16_row_slice(size_t p, void *arg) {
-    struct fp16_slice_arg *a = arg;
-    const size_t sz = ((size_t)a->out + (size_t)a->nth - 1) / (size_t)a->nth;
-    const size_t r0 = p * sz,
-                   r1 = r0 + sz < (size_t)a->out ? r0 + sz : (size_t)a->out;
-    for (size_t r = r0; r < r1; r++) {
-        const __fp16 *wr = a->W + (size_t)r * a->in;
-        float32x4_t acc = vdupq_n_f32(0.0f);
-        size_t i = 0;
-        for (; i + 4 <= (size_t)a->in; i += 4) {
-            float32x4_t wf = vcvt_f32_f16(vld1_f16((const float16_t *)(wr + i)));
-            float32x4_t xf = vld1q_f32(a->x + i);
-            acc = vmlaq_f32(acc, wf, xf);
-        }
-        float s = vaddvq_f32(acc);
-        for (; i < (size_t)a->in; i++) s += (float)wr[i] * a->x[i];
-        a->y[r] = s;
-    }
-}
+/* F1: nn_gemm_q8_pooled + nn_gemv_fp16_spin + their slice helpers were
+ * DEAD (zero callers; also carried the R1 1.125MB stack frame and legacy
+ * fp16-acc path) - deleted. Quarantine note: if the q8 GEMM prefill work
+ * (W4) needs a pooled int8 GEMM it will land as a NEW kernel with the
+ * i8mm micro-architecture, not this block-layout one. */
 
 /* ---- tiled bf16: contiguous 4x64 tiles (llama.cpp-style repack).
  * BIT-IDENTICAL reorder of the model's own bf16 weights - the runtime runs
@@ -296,9 +212,17 @@ struct f16t_arg {
     int in, out, nth; float *y;
 };
 
+/* C9: NN_DEBUG was read with getenv() per phase on worker 0 (hot loop);
+ * hoisted to a load-once flag (same pattern as model.c nn_debug). */
+static int mac_debug_on = -1;
+static int mac_debug(void) {
+    if (mac_debug_on < 0) mac_debug_on = getenv("NN_DEBUG") != NULL;
+    return mac_debug_on;
+}
+
 static void f16t_rowblock(size_t p, void *arg) {
     struct f16t_arg *a = arg;
-    if (getenv("NN_DEBUG") && p == 0)
+    if (mac_debug() && p == 0)
         fprintf(stderr, "[f16t] y=%p out=%d in=%d\n", (void *)a->y, a->out, a->in);
     const int nkb = a->in / NN_F16_KB;
     const int nrbs = (a->out + NN_F16_TILES - 1) / NN_F16_TILES;
@@ -882,21 +806,6 @@ int nn_gemv_fp16_tiled_spin2(float *y1, float *y2, const float *x,
     f16t2_rowblock(0, &arg);
     return 0;
 }
-int nn_gemv_fp16_spin(float *y, const float *x, const void *Wh,
-                      int in, int out, void *pw) {
-    struct fp16_slice_arg arg = { (const __fp16 *)Wh, x, in, out, 1, y };
-    if (pw) {
-        nn_pw_t *p = (nn_pw_t *)pw;
-        arg.nth = nn_pw_threads(p);
-        if (arg.nth > 1 && (size_t)out >= 2u * arg.nth) {
-            nn_pw_begin(p, (size_t)arg.nth, fp16_row_slice, &arg);
-            nn_pw_wait(p);
-            return 0;
-        }
-    }
-    fp16_row_slice(0, &arg);
-    return 0;
-}
 
 #else
 /* portable stub: must never be called on non-Apple builds */
@@ -913,8 +822,6 @@ int nn_gemv_q8_pooled(float *y, const float *x, const int8_t *wq, const float *w
                       int in, int out, void *tp) { (void)y; (void)x; (void)wq; (void)ws; (void)in; (void)out; (void)tp; return -1; }
 int nn_gemv_q8_spin(float *y, const float *x, const int8_t *wq, const float *ws,
                     int in, int out, void *pw) { (void)y; (void)x; (void)wq; (void)ws; (void)in; (void)out; (void)pw; return -1; }
-int nn_gemv_fp16_spin(float *y, const float *x, const void *Wh,
-                      int in, int out, void *pw) { (void)y; (void)x; (void)Wh; (void)in; (void)out; (void)pw; return -1; }
 int nn_repack_fp16_tiles(const uint16_t *s, uint16_t *d, int in, int out) { (void)s; (void)d; (void)in; (void)out; return -1; }
 int nn_gemv_fp16_tiled_spin(float *y, const float *x, const void *Tt,
                             int in, int out, void *pw) { (void)y; (void)x; (void)Tt; (void)in; (void)out; (void)pw; return -1; }
@@ -929,8 +836,6 @@ int nn_gemv_f16mac_spin(float *y, const nn_f16_t *x, const void *T,
 int nn_gemv_f16mac_spin2x(float *y0, float *y1, const nn_f16_t *x0,
                           const nn_f16_t *x1, const void *T,
                           int in, int out, void *pw) { (void)y0; (void)y1; (void)x0; (void)x1; (void)T; (void)in; (void)out; (void)pw; return -1; }
-int nn_gemm_q8_pooled(float *Y, const float *X, const int8_t *wq, const float *ws,
-                      int in, int out, int T, void *tp) { (void)Y; (void)X; (void)wq; (void)ws; (void)in; (void)out; (void)T; (void)tp; return -1; }
 int nn_gemv_q8t_gate_spin(float *y, const float *x, const void *T1, const void *S1,
                           const void *T3, const void *S3, float (*act)(float),
                           int in, int out, void *pw) { (void)y; (void)x; (void)T1; (void)S1; (void)T3; (void)S3; (void)act; (void)in; (void)out; (void)pw; return -1; }
