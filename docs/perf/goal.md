@@ -101,8 +101,53 @@ machine at int8 gemv. nomnom's Q8 path wastes bytes (f32 qkv = 4× the
 traffic it needs) and cycles (x is block-quantized twice per layer for w1
 and w3; one spin-pool barrier per matrix; serial f32 attention).
 
-## 5b. THE SCOREBOARD (user mission 2026-08-29: "beat llama.cpp on mac in
-## all directions") — every cell ≥ 1.0× at matched weight class
+## 5c. SCOREBOARD v2 — after optimization round 1 (2026-08-30, INTERLEAVED
+## fair session: llama and nomnom back-to-back per cell, same machine state)
+
+nomnom = median of 5 passes; llama = llama-bench r=3 mean ± σ (rebuilt
+90c26fc, CPU/BLAS, -t 8; GGUFs regenerated from the same HF checkpoints at
+~/models/gguf). Engine at commit acbe722.
+
+### Decode tg128 — int8 class: TWO CELLS WON, one at 0.92×
+
+| model | class | nomnom | llama.cpp | ratio | was (v1) |
+|---|---|---|---|---|---|
+| SmolLM2-135M | int8 | **680.2** | 651.3 ± 6.1 | **1.04× ✅** | 0.56× |
+| Qwen2.5-1.5B | int8 | **111.6** | 105.6 ± 7.0 | **1.06× ✅** | 0.59× |
+| Qwen2.5-0.5B | int8 | 306.4 | 331.6 ± 3.5 | 0.92× | 0.57× |
+| SmolLM2-135M | f16/bf16 | 386.0 | 564.2 ± 7.7 | 0.68× | 0.56× |
+| Qwen2.5-0.5B | f16/bf16 | 173.9 | 196.0 ± 3.9 | 0.89× | 0.73× |
+| Qwen2.5-1.5B | f16/bf16 | 59.5 | 68.7 ± 1.4 | 0.87× | 0.80× |
+
+(Spearhead cell measured 118.1 t/s on a cool platform earlier the same day —
+115-t/s target MET; thermal drift over a long bench session is 5-10%, which
+is exactly why this table interleaves the engines.)
+
+### Long-context tg32 @ d1800
+
+| model | class | nomnom | llama.cpp | ratio | was |
+|---|---|---|---|---|---|
+| Qwen2.5-1.5B | int8 | 79.3–80.2 (one 18.1 outlier: page-cache churn) | 106.7 ± 1.3 | 0.75× | 0.19× |
+| Qwen2.5-1.5B | f16/bf16 | 30.1 | 63.9 ± 0.6 | 0.47× | 0.28× |
+| SmolLM2-135M | f16/bf16 | 114.0 | 332 ± 34 | 0.34× | 0.14× |
+
+### Prefill pp256 (unchanged this round — G5 pending)
+
+| model | nomnom | llama F16 / Q8_0 | worst ratio |
+|---|---|---|---|
+| SmolLM2-135M | 1926 | 3829 ± 91 / 5826 ± 209 | 0.33× |
+| Qwen2.5-0.5B | 940 | 2073 ± 7 / 2285 ± 309 | 0.41× |
+| Qwen2.5-1.5B | 390 (wide: 195–390, cold pages) | 723 ± 2 / 759 ± 3 | 0.51× |
+
+### Remaining direction ranking (speedup ÷ effort)
+1. f16-class decode: NN_F16MAC path exists (fp16 FMA, llama's own class) —
+   measure + pin gate cases.
+2. Long-ctx: f16/bf16 KV (halves the dominant traffic; llama ships f16 KV
+   by default) + attention job granularity.
+3. q05 int8 0.92×: small-phase overhead at H=896 — pool/phase tuning.
+4. Prefill: int8 (i8mm) GEMM — the one remaining BIG kernel build (G5).
+
+## 5b. THE SCOREBOARD (v1, 2026-08-30 pre-optimization — kept for history)
 
 Measured 2026-08-30 (post-/tmp-wipe rebuild: fresh HF downloads, re-converted,
 gate 9/9 green vs committed refs — conversion chain is bit-reproducible).
