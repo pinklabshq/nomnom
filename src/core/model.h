@@ -36,6 +36,12 @@ typedef uint16_t nn_f16_t;
 
 typedef struct {
     uint16_t *q, *k, *v, *o;   /* [hidden*hidden] row-major */
+    /* A6 fix: attention projection biases (bf16 in the oracle; b2f widen is
+     * an EXACT shift = the f32 the llama.cpp anchor keeps, so both engines
+     * apply the same values). Dropping them silently made real-model
+     * oracles a DIFFERENT model than the llama.cpp anchor. NULL when the
+     * checkpoint has none. */
+    uint16_t *qb, *kb, *vb;    /* [hidden] / [kv_heads*head_dim] / same */
     uint16_t *router;          /* [n_experts*hidden] */
     uint16_t *w1;              /* [n_experts*ff*hidden] gate/SWiGLU-w1 */
     uint16_t *w3;              /* [n_experts*ff*hidden] SWiGLU up (ffn=3) or NULL */

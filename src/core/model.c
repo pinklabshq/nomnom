@@ -64,6 +64,16 @@ static float b2f(uint16_t h) {
     return v.f;
 }
 
+/* A6: add a layer's learned attention-projection bias to a computed row
+ * (q: [H]; k/v: [kv_heads*head_dim]). Bias is NULL when absent. Stored
+ * bf16 in the oracle; b2f is an exact shift, so these are the same f32
+ * values llama.cpp applies. Must run BEFORE RoPE (llama adds bias then
+ * ropes). */
+static void add_attn_bias(float *row, const uint16_t *b, int n) {
+    if (!b) return;
+    for (int i = 0; i < n; i++) row[i] += b2f(b[i]);
+}
+
 static uint16_t bf16_to_f16_bits2(uint16_t b) {
     uint32_t u = (uint32_t)b << 16;
     uint32_t sign = (u >> 16) & 0x8000u;
@@ -110,6 +120,13 @@ static uint16_t *find_w_opt(nn_st_index_t *ix, const unsigned char *blob,
     const nn_tensor_info_t *ti = nn_st_find(ix, name, strlen(name));
     return ti ? (uint16_t *)(blob + ti->abs_off) : NULL;
 }
+
+/* A6: attention biases are read as bf16 + exact-shift widen (b2f) - the
+ * same f32 values llama.cpp applies (its GGUF widens the checkpoint's
+ * bf16 bias to f32 exactly). No separate f32 lookup needed; if a future
+ * checkpoint stores bias as F32 the converter will need a dtype-aware
+ * read here. */
+
 
 /* Learned RMS gamma: normalize then scale by the stored weight. gamma == NULL
  * keeps the exact oracle path (identity). */
@@ -445,6 +462,7 @@ static void forward_token(oracle_t *m, int32_t token, int pos) {
             nn_gemv_fp16_tiled_spin(m->q, m->xn, ly->qh, H, H, m->pw);
         else
             lin_bf16(m->q, ly->q, ly->qf, m->xn, H, H);
+        add_attn_bias(m->q, ly->qb, H);   /* A6 */
         if (m->rope_on) rope_apply(m->q, pos, hd, nh, m->rope_theta);
         float *kr = m->k_cache + ((size_t)L * m->max_ctx + pos) * m->kvd;
         float *vr = m->v_cache + ((size_t)L * m->max_ctx + pos) * m->kvd;
@@ -456,6 +474,7 @@ static void forward_token(oracle_t *m, int32_t token, int pos) {
             nn_gemv_fp16_tiled_spin(kr, m->xn, ly->kh, H, kvh * hd, m->pw);
         else
             lin_bf16(kr, ly->k, ly->kf, m->xn, H, kvh * hd);
+        add_attn_bias(kr, ly->kb, kvh * hd);   /* A6 */
         if (m->rope_on) rope_apply(kr, pos, hd, kvh, m->rope_theta);
         if (m->q8ok && m->pw && ly->vqt)
             nn_gemv_q8t_spin(vr, m->xn, ly->vqt, ly->vqs, H, kvh * hd, m->pw);
@@ -463,6 +482,7 @@ static void forward_token(oracle_t *m, int32_t token, int pos) {
             nn_gemv_fp16_tiled_spin(vr, m->xn, ly->vh, H, kvh * hd, m->pw);
         else
             lin_bf16(vr, ly->v, ly->vf, m->xn, H, kvh * hd);
+        add_attn_bias(vr, ly->vb, kvh * hd);   /* A6 */
         PF_STOP(qkv);
 
         const float inv = 1.0f / sqrtf((float)hd);
@@ -714,6 +734,10 @@ void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T,
             const int p = start_pos + (int)t;
             float *kr = m->k_cache + ((size_t)L * m->max_ctx + p) * m->kvd;
             float *vr = m->v_cache + ((size_t)L * m->max_ctx + p) * m->kvd;
+            /* A6: attention projection biases (llama applies these). */
+            add_attn_bias(Q + t * H, ly->qb, H);
+            add_attn_bias(K + t * KVROWS, ly->kb, (int)KVROWS);
+            add_attn_bias(VB + t * KVROWS, ly->vb, (int)KVROWS);
             memcpy(kr, K + t * KVROWS, KVROWS * sizeof(float));
             memcpy(vr, VB + t * KVROWS, KVROWS * sizeof(float));
             if (m->rope_on) {
@@ -1013,18 +1037,24 @@ void oracle_step_dual(oracle_t *m, int32_t ta, int posa,
                         m->xn, m->xn2, ly->qh, H, H, m->pw);
             else { lin_bf16(m->q, ly->q, ly->qf, m->xn, H, H);
                            lin_bf16(m->q2, ly->q, ly->qf, m->xn2, H, H); }
+            add_attn_bias(m->q, ly->qb, H);   /* A6 */
+            add_attn_bias(m->q2, ly->qb, H);  /* A6 */
             if (m->rope_on) { rope_apply(m->q, posa, hd, nh, m->rope_theta);
                                rope_apply(m->q2, posb, hd, nh, m->rope_theta); }
             if (ly->kh && m->pw) nn_gemv_bf16_tiled_spin2x(kra, krb,
                         m->xn, m->xn2, ly->kh, H, kvh * hd, m->pw);
             else { lin_bf16(kra, ly->k, ly->kf, m->xn, H, kvh * hd);
                            lin_bf16(krb, ly->k, ly->kf, m->xn2, H, kvh * hd); }
+            add_attn_bias(kra, ly->kb, kvh * hd);   /* A6 */
+            add_attn_bias(krb, ly->kb, kvh * hd);   /* A6 */
             if (m->rope_on) { rope_apply(kra, posa, hd, kvh, m->rope_theta);
                                rope_apply(krb, posb, hd, kvh, m->rope_theta); }
             if (ly->vh && m->pw) nn_gemv_bf16_tiled_spin2x(vra, vrb,
                         m->xn, m->xn2, ly->vh, H, kvh * hd, m->pw);
             else { lin_bf16(vra, ly->v, ly->vf, m->xn, H, kvh * hd);
                            lin_bf16(vrb, ly->v, ly->vf, m->xn2, H, kvh * hd); }
+            add_attn_bias(vra, ly->vb, kvh * hd);   /* A6 */
+            add_attn_bias(vrb, ly->vb, kvh * hd);   /* A6 */
         }
         /* attention scores+mix per token (serial; small at decode ctx),
          * o-projection SHARED (2x) */
@@ -1331,6 +1361,19 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
                      L, parts[pi]);
             if ((*dst[pi] = find_w(&ix, m->blob, nm, err, errsz)) == NULL)
                 return -1;
+        }
+        /* A6: attention projection biases (optional; NULL when absent).
+         * llama.cpp applies attn q/k/v bias (llama-graph.cpp ggml_add on
+         * Qcur/Kcur/Vcur) - the old converter dropped them, making our
+         * real-model oracle a DIFFERENT model than the anchor. */
+        {
+            static const char *bparts[3] = { "q_proj", "k_proj", "v_proj" };
+            uint16_t **bdst[3] = { &ly->qb, &ly->kb, &ly->vb };
+            for (int bpi = 0; bpi < 3; bpi++) {
+                snprintf(nm, sizeof nm, "model.layers.%d.attn.%s.bias",
+                         L, bparts[bpi]);
+                *bdst[bpi] = find_w_opt(&ix, m->blob, nm);
+            }
         }
         snprintf(nm, sizeof nm, "model.layers.%d.router.weight", L);
         ly->router = find_w_opt(&ix, m->blob, nm);
