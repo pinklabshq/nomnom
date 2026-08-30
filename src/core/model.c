@@ -131,6 +131,17 @@ static inline float kdot(const oracle_t *m, const float *q, const void *row,
     return nn_dot4(q, (const float *)row, hd) * inv;
 }
 
+/* C1/W3-lite: PREFILL attention scores use the f32 NEON dot (tolerance-
+ * class; prefill refs are re-pinned tolerance refs, not the f64 contract).
+ * Decode keeps kdot (f64 on f32-KV) so the touch-free default path stays
+ * bit-identical. */
+static inline float kdot_pref(const oracle_t *m, const float *q,
+                              const void *row, int hd, float inv) {
+    if (m->kv16)
+        return nn_dot_f32_f16(q, (const uint16_t *)row, hd) * inv;
+    return nn_dot_f32(q, (const float *)row, hd) * inv;
+}
+
 /* W1: f32 -> IEEE f16 bits, round-to-nearest-even (hardware __fp16 on
  * arm64; same value llama stores in its f16 KV). The __fp16 cast is the
  * numeric RNE conversion; copying its 2 bytes is the bit pattern. */
@@ -354,8 +365,8 @@ static void prefill_attn_row_job(size_t p, void *arg) {
              * its GQA GROUP's K at g*hd (was hoff = h*hd, which for
              * h >= kv_heads dotted against zero fill - wrong context for
              * every GQA model; V below always used g*hd correctly). */
-            si[j] = kdot(m, qi, krow(m, a->L, (int)j, g, a->hd), a->hd,
-                         a->inv);
+            si[j] = kdot_pref(m, qi, krow(m, a->L, (int)j, g, a->hd),
+                             a->hd, a->inv);
         }
         softmax_prefix(si, (int)upto + 1);
         float *Ai = a->ATT + i * (size_t)a->H + hoff;
@@ -939,8 +950,8 @@ void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T,
                         float *si = sh + i * SG;
                         const size_t upto = start_pos + i;
                         for (size_t j = 0; j <= upto; j++) {
-                            si[j] = kdot(m, qi, krow(m, L, (int)j, gk, hd),
-                                         hd, inv);
+                            si[j] = kdot_pref(m, qi, krow(m, L, (int)j,
+                                                       gk, hd), hd, inv);
                         }
                         softmax_prefix(si, (int)upto + 1);
                     }
