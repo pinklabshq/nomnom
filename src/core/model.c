@@ -183,7 +183,7 @@ static void prefill_attn_row_job(size_t p, void *arg) {
              * h >= kv_heads dotted against zero fill - wrong context for
              * every GQA model; V below always used g*hd correctly). */
             const float *kj = m->k_cache
-                              + ((size_t)a->L * m->max_ctx + j) * a->H
+                              + ((size_t)a->L * m->max_ctx + j) * m->kvd
                               + (size_t)g * a->hd;
             si[j] = nn_dot4(qi, kj, a->hd) * a->inv;
         }
@@ -192,7 +192,7 @@ static void prefill_attn_row_job(size_t p, void *arg) {
         for (size_t j = 0; j <= upto; j++) {
             const float wgt = si[j];
             const float *vj = m->v_cache
-                              + ((size_t)a->L * m->max_ctx + j) * a->H
+                              + ((size_t)a->L * m->max_ctx + j) * m->kvd
                               + (size_t)g * a->hd;
             for (int d = 0; d < a->hd; d++) Ai[d] += wgt * vj[d];
         }
@@ -391,8 +391,8 @@ static void forward_token(oracle_t *m, int32_t token, int pos) {
         else
             lin_bf16(m->q, ly->q, ly->qf, m->xn, H, H);
         if (m->rope_on) rope_apply(m->q, pos, hd, nh, m->rope_theta);
-        float *kr = m->k_cache + ((size_t)L * m->max_ctx + pos) * H;
-        float *vr = m->v_cache + ((size_t)L * m->max_ctx + pos) * H;
+        float *kr = m->k_cache + ((size_t)L * m->max_ctx + pos) * m->kvd;
+        float *vr = m->v_cache + ((size_t)L * m->max_ctx + pos) * m->kvd;
         /* GQA: k/v project kv_heads*head_dim dims only (rows are H wide;
          * stale tail bytes are never read). RoPE rotates kv_heads groups. */
         if (m->q8ok && m->pw && ly->kqt)
@@ -421,7 +421,7 @@ static void forward_token(oracle_t *m, int32_t token, int pos) {
             float *sh = scores + (size_t)h * m->max_ctx;
             for (int j = 0; j <= pos && j < m->max_ctx; j++) {
                 const float *kj = m->k_cache
-                                  + ((size_t)L * m->max_ctx + j) * H
+                                  + ((size_t)L * m->max_ctx + j) * m->kvd
                                   + (size_t)g * hd;
                 sh[j] = nn_dot4(qh, kj, hd) * inv;
             }
@@ -439,7 +439,7 @@ static void forward_token(oracle_t *m, int32_t token, int pos) {
             for (int j = 0; j <= pos && j < m->max_ctx; j++) {
                 const float wgt = sh[j];
                 const float *restrict vj = m->v_cache
-                                           + ((size_t)L * m->max_ctx + j) * H
+                                           + ((size_t)L * m->max_ctx + j) * m->kvd
                                            + (size_t)g * hd;
                 for (int i = 0; i < hd; i++) Ah[i] += wgt * vj[i];
             }
@@ -629,8 +629,8 @@ void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T,
         }
         for (size_t t = 0; t < T; t++) {
             const int p = start_pos + (int)t;
-            float *kr = m->k_cache + ((size_t)L * m->max_ctx + p) * H;
-            float *vr = m->v_cache + ((size_t)L * m->max_ctx + p) * H;
+            float *kr = m->k_cache + ((size_t)L * m->max_ctx + p) * m->kvd;
+            float *vr = m->v_cache + ((size_t)L * m->max_ctx + p) * m->kvd;
             memcpy(kr, K + t * KVROWS, KVROWS * sizeof(float));
             memcpy(vr, VB + t * KVROWS, KVROWS * sizeof(float));
             if (m->rope_on) {
@@ -660,7 +660,7 @@ void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T,
                         const size_t upto = start_pos + i;
                         for (size_t j = 0; j <= upto; j++) {
                             const float *kj = m->k_cache
-                                              + ((size_t)L * m->max_ctx + j) * H
+                                              + ((size_t)L * m->max_ctx + j) * m->kvd
                                               + (size_t)gk * hd;
                             si[j] = nn_dot4(qi, kj, hd) * inv;
                         }
@@ -677,7 +677,7 @@ void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T,
                         for (size_t j = 0; j <= upto; j++) {
                             const float wgt = sh[i * SG + j];
                             const float *vj = m->v_cache
-                                              + ((size_t)L * m->max_ctx + j) * H
+                                              + ((size_t)L * m->max_ctx + j) * m->kvd
                                               + (size_t)g * hd;
                             for (int d = 0; d < hd; d++) Ai[d] += wgt * vj[d];
                         }
@@ -854,7 +854,7 @@ static void decode_attn_sm_to(oracle_t *m, int L, int pos, float inv,
         const float *qh = q + (size_t)h * hd;
         float *sh = m->scores + (size_t)h * m->max_ctx;
         for (int j = 0; j <= pos && j < m->max_ctx; j++) {
-            const float *kj = m->k_cache + ((size_t)L * m->max_ctx + j) * H + (size_t)g * hd;
+            const float *kj = m->k_cache + ((size_t)L * m->max_ctx + j) * m->kvd + (size_t)g * hd;
             sh[j] = nn_dot4(qh, kj, hd) * inv;
         }
         softmax_prefix(sh, pos + 1);
@@ -867,7 +867,7 @@ static void decode_attn_sm_to(oracle_t *m, int L, int pos, float inv,
         float *Ah = A + (size_t)h * hd;
         for (int j = 0; j <= pos && j < m->max_ctx; j++) {
             const float wgt = sh[j];
-            const float *restrict vj = m->v_cache + ((size_t)L * m->max_ctx + j) * H + (size_t)g * hd;
+            const float *restrict vj = m->v_cache + ((size_t)L * m->max_ctx + j) * m->kvd + (size_t)g * hd;
             for (int i = 0; i < hd; i++) Ah[i] += wgt * vj[i];
         }
     }
@@ -922,10 +922,10 @@ void oracle_step_dual(oracle_t *m, int32_t ta, int posa,
         rms_g(m->xn2, m->x2, ly->in_norm, H, m->eps);
         {
 
-            float *kra = m->k_cache + ((size_t)L * m->max_ctx + posa) * H;
-            float *vra = m->v_cache + ((size_t)L * m->max_ctx + posa) * H;
-            float *krb = m->k_cache + ((size_t)L * m->max_ctx + posb) * H;
-            float *vrb = m->v_cache + ((size_t)L * m->max_ctx + posb) * H;
+            float *kra = m->k_cache + ((size_t)L * m->max_ctx + posa) * m->kvd;
+            float *vra = m->v_cache + ((size_t)L * m->max_ctx + posa) * m->kvd;
+            float *krb = m->k_cache + ((size_t)L * m->max_ctx + posb) * m->kvd;
+            float *vrb = m->v_cache + ((size_t)L * m->max_ctx + posb) * m->kvd;
             if (ly->qh && m->pw) nn_gemv_bf16_tiled_spin2x(m->q, m->q2,
                         m->xn, m->xn2, ly->qh, H, H, m->pw);
             else { lin_bf16(m->q, ly->q, ly->qf, m->xn, H, H);
@@ -1343,8 +1343,11 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
 
     m->max_ctx = max_ctx > 0 && max_ctx <= 2048 ? max_ctx : 512;
     const size_t H = (size_t)m->hidden;
-    m->k_cache = calloc((size_t)m->n_layers * m->max_ctx, H * sizeof(float));
-    m->v_cache = calloc((size_t)m->n_layers * m->max_ctx, H * sizeof(float));
+    m->kvd = m->kv_heads * m->head_dim;   /* packed KV row width (G2a) */
+    m->k_cache = calloc((size_t)m->n_layers * m->max_ctx,
+                        (size_t)m->kvd * sizeof(float));
+    m->v_cache = calloc((size_t)m->n_layers * m->max_ctx,
+                        (size_t)m->kvd * sizeof(float));
     m->x   = malloc(H * sizeof(float));
     m->xn  = malloc(H * sizeof(float));
     m->q   = malloc(H * sizeof(float));
