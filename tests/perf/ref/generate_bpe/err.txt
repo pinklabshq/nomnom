@@ -1,1 +1,0 @@
-[auto-tune] matmul backend: accelerate-cblas (availability probe, dims 32x32)
