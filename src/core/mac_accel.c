@@ -697,6 +697,87 @@ static void q8t_release(int8_t *x8, float *xsc, int in) {
     if (in > NN_Q8T_MAX_IN) { free(x8); free(xsc); }
 }
 
+
+/* W5a: f32 x, quantized ONCE, applied to q|k|v tiles in ONE pool phase.
+ * Output layout: y0 = q [out0], y1 = k [out1], y2 = v [out2]; the three
+ * matrices share the SAME activation row x. Each worker takes a contiguous
+ * run of 4-row blocks across the CONCATENATED output (out0+out1+out2),
+ * so the row-slicing is uniform (same per-row kb order -> bit-identical
+ * to the 3-phase sequence, gates must not move). */
+typedef struct {
+    const int8_t *Tq, *Tk, *Tv; const float *Sq, *Sk, *Sv;
+    const int8_t *x8; const float *xsc;
+    int in, out0, out1, out2, nkb, nth;
+    float *y0, *y1, *y2;
+} q8t3_arg;
+
+static void q8t3_rowblock(size_t p, void *arg) {
+    const q8t3_arg *a = arg;
+    const int tot = a->out0 + a->out1 + a->out2;
+    const int nrbs = (tot + 3) / 4;
+    const size_t sz = ((size_t)nrbs + (size_t)a->nth - 1) / (size_t)a->nth;
+    const size_t rb0 = p * sz, rb1 = rb0 + sz < (size_t)nrbs ? rb0 + sz : (size_t)nrbs;
+    for (size_t rbp = rb0; rbp < rb1; rbp++) {
+        const int rbase = (int)rbp * 4;
+        for (int rr = 0; rr < 4; rr++) {
+            const int r = rbase + rr;
+            if (r >= tot) break;
+            /* select the matrix segment for output row r */
+            const int8_t *T; const float *S; float *y;
+            int orow = r;                    /* row within its segment */
+            if (r < a->out0) { T = a->Tq; S = a->Sq; y = a->y0; }
+            else if (r < a->out0 + a->out1) {
+                T = a->Tk; S = a->Sk; y = a->y1; orow = r - a->out0;
+            } else {
+                T = a->Tv; S = a->Sv; y = a->y2; orow = r - a->out0 - a->out1;
+            }
+            const int rb = orow / 4, r4 = orow % 4;
+            const int nb = a->nkb;
+            float acc = 0.0f;
+            for (int kb = 0; kb < nb; kb++) {
+                const int8_t *t = T + ((size_t)rb * nb + kb) * 128 + r4 * 32;
+                const float s4 = S[((size_t)rb * nb + kb) * 4 + r4];
+                const int8_t *x8 = a->x8 + (size_t)kb * 32;
+                int32x4_t k0 = vdupq_n_s32(0), k1 = vdupq_n_s32(0);
+                k0 = vdotq_s32(k0, vld1q_s8(t), vld1q_s8(x8));
+                k1 = vdotq_s32(k1, vld1q_s8(t + 16), vld1q_s8(x8 + 16));
+                const int32_t s = k0[0]+k0[1]+k0[2]+k0[3]+k1[0]+k1[1]+k1[2]+k1[3];
+                acc += s4 * a->xsc[kb] * (float)s;
+            }
+            y[orow] = acc;
+        }
+    }
+}
+
+int nn_gemv_q8t3_spin(float *y0, float *y1, float *y2, const float *x,
+                      const void *Tq, const void *Sq,
+                      const void *Tk, const void *Sk,
+                      const void *Tv, const void *Sv,
+                      int in, int out0, int out1, int out2, void *pw) {
+    if (in <= 0 || in % 32 || out0 % 4 || out1 % 4 || out2 % 4) return -1;
+    const int nb = in / 32;
+    int8_t *x8 = malloc((size_t)nb * 32);
+    float *xsc = malloc((size_t)nb * sizeof(float));
+    if (!x8 || !xsc) { free(x8); free(xsc); return -1; }
+    f32_to_q8block(x, in, x8, xsc);
+    q8t3_arg arg = { (const int8_t *)Tq, (const int8_t *)Tk, (const int8_t *)Tv,
+                     (const float *)Sq, (const float *)Sk, (const float *)Sv,
+                     x8, xsc, in, out0, out1, out2, nb, 1, y0, y1, y2 };
+    if (pw) {
+        nn_pw_t *p = (nn_pw_t *)pw;
+        arg.nth = nn_pw_threads(p);
+        if (arg.nth > 1 && (size_t)(out0 + out1 + out2) >= 4u * arg.nth) {
+            nn_pw_begin(p, (size_t)arg.nth, q8t3_rowblock, &arg);
+            nn_pw_wait(p);
+            free(x8); free(xsc);
+            return 0;
+        }
+    }
+    q8t3_rowblock(0, &arg);
+    free(x8); free(xsc);
+    return 0;
+}
+
 /* W4: k_gemm_q8_i8mm - prefill/GEMM int8 path on the RESIDENT 4-row q8
  * tiles, using i8mm SMMLA (vmmlaq_s32, available on M4). Layout per tile
  * (rb,kb): 4 rows x KB=32 columns: tq[((rb*nb+kb)*4+r4)*32 + i], with
