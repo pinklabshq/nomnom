@@ -83,6 +83,14 @@ int nn_gemv_q8t_gate_spin(float *y, const float *x,
                           const void *T1, const void *S1,
                           const void *T3, const void *S3,
                           float (*act)(float), int in, int out, void *pw);
+/* W5a: q|k|v fused INTO ONE spin phase - one x-quant, one barrier, three
+ * disjoint outputs (q [out0], k [out1], v [out2]), same per-row kb order
+ * as the separate phases => BIT-IDENTICAL outputs (gates must not move). */
+int nn_gemv_q8t3_spin(float *y0, float *y1, float *y2, const float *x,
+                      const void *Tq, const void *Sq,
+                      const void *Tk, const void *Sk,
+                      const void *Tv, const void *Sv,
+                      int in, int out0, int out1, int out2, void *pw);
 int nn_gemv_f16mac_spin(float *y, const nn_f16_t *x, const void *T,
                         int in, int out, void *pw);
 /* W1 (k_attn_decode_f16kv): f32-accumulated dot of an f32 q row against an
