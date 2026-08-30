@@ -399,7 +399,24 @@ static void decode_attn_job(size_t p, void *arg) {
         for (int j = 0; j <= a->pos && j < m->max_ctx; j++) {
             const float wgt = sh[j];
             const void *vj = vrow(m, a->L, j, g, a->hd);
-            for (int i = 0; i < a->hd; i++) Ah[i] += wgt * vget(m, vj, i);
+            if (m->kv16) {
+                /* W1: NEON f16 V mix (4-lane vcvt + FMA) - the per-element
+                 * software widen was ~30x slower than the f32 load it
+                 * replaced (measured regression at d1800). */
+                const uint16_t *v16 = (const uint16_t *)vj;
+                int i = 0;
+                for (; i + 4 <= a->hd; i += 4) {
+                    float32x4_t vf = vcvt_f32_f16(
+                        vreinterpret_f16_u16(vld1_u16(v16 + i)));
+                    float32x4_t acc = vld1q_f32(Ah + i);
+                    acc = vmlaq_n_f32(acc, vf, wgt);
+                    vst1q_f32(Ah + i, acc);
+                }
+                for (; i < a->hd; i++) Ah[i] += wgt * half_to_f32(v16[i]);
+            } else {
+                const float *vf32 = (const float *)vj;
+                for (int i = 0; i < a->hd; i++) Ah[i] += wgt * vf32[i];
+            }
         }
     }
 }
