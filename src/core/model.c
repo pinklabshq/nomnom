@@ -161,14 +161,19 @@ static void kv_store_row(oracle_t *m, int L, int pos, const float *src,
     (void)dst32;
 }
 
+/* A7 fix: bf16 -> fp16 with round-to-nearest-EVEN (the old version
+ * TRUNCATED - dropped the low 3 mantissa bits with no rounding, a
+ * systematic -1/2 ulp bias per converted weight in the whole NN_F16MAC
+ * class). bf16->f32 is an exact shift; the scalar __fp16 cast applies
+ * hardware RNE. No FMA intrinsics; load-time only. */
 static uint16_t bf16_to_f16_bits2(uint16_t b) {
     uint32_t u = (uint32_t)b << 16;
-    uint32_t sign = (u >> 16) & 0x8000u;
-    int32_t ex = (int32_t)((u >> 23) & 0xFF) - 127 + 15;
-    uint32_t man = (u >> 13) & 0x3FFu;
-    if (ex >= 0x1F) return (uint16_t)(sign | 0x7C00u);
-    if (ex <= 0) { if (ex < -10) return (uint16_t)sign; man = (man | 0x400u) >> (1 - ex); ex = 0; }
-    return (uint16_t)(sign | ((uint32_t)ex << 10) | man);
+    float f;
+    memcpy(&f, &u, sizeof f);
+    __fp16 h = (__fp16)f;
+    uint16_t out;
+    memcpy(&out, &h, sizeof out);
+    return out;
 }
 
 static void f2x16(const float *src, nn_f16_t *dst, int n) {

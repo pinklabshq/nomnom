@@ -96,6 +96,10 @@ run_case q15_q8          "$MODELS"/qwen15_out   "NN_TILED=1 NN_Q8=1" decode 8   
 # W1: the f16-KV decode path (NN_KV16) is tolerance-class - same model,
 # f16 KV rounding only. Pinned separately so it can never silently regress.
 run_case q15_q8_kv16      "$MODELS"/qwen15_out   "NN_TILED=1 NN_Q8=1 NN_KV16=1" decode 8 32 0,16,31 ""
+# W7: the NN_F16MAC (fp16-accumulate) class - pinned so the f16 path (and
+# the A7 RNE conversion) can never silently regress. Tolerance-class: same
+# model, fp16 rounding of the bf16 tiles only.
+run_case q15_f16mac       "$MODELS"/qwen15_out   "NN_TILED=1 NN_F16MAC=1" decode 8 32 0,16,31 ""
 run_case q15_prefill256  "$MODELS"/qwen15_out   ""                   prefill 256 0,127,255 "" ""
 run_case oracle_xprefill build/fixtures/m5 ""                   xprefill 64 "" "" ""
 run_case smol_xprefill   "$MODELS"/smol_out     ""                   xprefill 64 "" "" ""
