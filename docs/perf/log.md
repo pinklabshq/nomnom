@@ -281,3 +281,23 @@ Won: smol int8 (1.09x). Closed most: smol f16 0.68->0.93, q15 d1800 f16
 (0.93x - the OLD 1.06x was on a wrong model; now honest), d1800 int8
 (attention still 3x), all prefill cells (f32 sgemm/attention; W4 i8mm is
 correct but needs the 4x8 interleaved tile repack to beat Accelerate).
+## 2026-08-31 W7 (A7 RNE + F16MAC pin) / W5b (NN_PW) / W3-lite (prefill f32 dot) verdicts
+- W7 (902dc9a): F16MAC-vs-TILED A/B on a clean window (plan-mandated re-run):
+  q15 66.2->67.1 (+1.4%), q05 190.8->198.6 (+4.1%), smol 524->527 (+0.6%) -
+  consistently ahead but inside the e2e noise floor => speed NULL. SHIPPED the
+  A7 correctness fix anyway: bf16_to_f16_bits2 TRUNCATED (dropped 3 mantissa
+  bits); now bf16->f32 shift + hardware __fp16 RNE (verified: differs from
+  truncation on 2% of 300k values). NEW pinned gate case q15_f16mac (perfgate
+  14->15) so the f16 class can never silently regress.
+- W5b (78abb68): NN_PW honored on the Q8 spin pool (was hardcoded 8). Sweep
+  on q05 int8: pw4 320 / pw6 322 / pw8 324 / pw10 158 (E-core cliff, matches
+  plan). 8 stays optimal => speed NULL; ships as knob-honesty.
+- W3-lite (05f97ef): prefill attention scores use nn_dot_f32 (f32 4-wide FMA,
+  tolerance-class; was f64-contract nn_dot4). Decode f32-KV untouched (bit-
+  identity). xprefill 6.4e-05 ok; smol/q15 prefill256 re-pinned. pp256
+  interleaved A/B (same window as llama): smol 2117 vs 6023 (0.35x),
+  q05 1019 vs 2556 (0.38x), q15 noisy 157-432 vs 828-839 - the f32-dot does
+  NOT move the ratio => pp256 bottleneck is the GEMM path (f32-widened
+  weights + per-op requant), not attention scores. W4 tile-repack remains
+  the pp256 lever (proposal-level, L).
+EOF
