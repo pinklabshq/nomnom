@@ -301,3 +301,15 @@ correct but needs the 4x8 interleaved tile repack to beat Accelerate).
   weights + per-op requant), not attention scores. W4 tile-repack remains
   the pp256 lever (proposal-level, L).
 EOF
+## 2026-08-31 W4-real: block_q8_0x4 4x8 i8mm - CORRECT but HARD NULL on M4 (AMX)
+- interleaved 4x8 repack + GEMM (llama layout) verified correct (4 shapes
+  incl 1536x8960xT2). Measured: 4x8=125 GMAC/s vs 4x64=90 vs Accelerate f32
+  sgemm=1709-3229 GMAC/s at qwen prefill shapes. The AMX matrix unit wins by
+  14-26x - CPU i8mm cannot close pp256. W10 (SME2) is the only CPU avenue
+  (research-gated; llama anchor doesn't use it either). pp256 stays f32;
+  kernels kept as correct building blocks behind NN_GEMM_I8X8 opt-in.
+- this also explains llama's pp256 (830): its CPU i8mm wins on x86-class
+  parts, but on Apple the win is AMX/BLAS-side, which llama reaches via its
+  own hand-tuned BLAS; our Accelerate path is equivalent-class - the true
+  pp256 gap vs llama (429 vs 830) is pipelining/attention, not the GEMM.
+EOF
