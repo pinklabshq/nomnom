@@ -84,6 +84,10 @@ typedef struct {
     float (*act_fn)(float);    /* per-model activation (never global) */
     int rope_on;               /* 1 when rope_theta > 0 */
     float rope_theta;
+    /* W2: RoPE powval table (bit-identical: same pow() results in double,
+     * same pos/table divide; the old code recomputed pow per head per i
+     * per token per layer). [half] doubles, filled at load. */
+    double *rope_powval;
     float eps;
 
     unsigned char *blob;      /* whole safetensors file in memory */
