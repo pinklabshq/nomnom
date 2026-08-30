@@ -236,13 +236,20 @@ static float act_gelu(float x) {
  * pairs (x[i], x[i+hd/2]) rotated by angle pos * theta^(-2i/hd), i<half.
  * Applied in place to q (per token) and to the k cache row at store time
  * (position p only ever compares against positions <= p). */
-static void rope_apply(float *v, int pos, int hd, int n_heads, float theta) {
+static void rope_apply(oracle_t *m, float *v, int pos, int hd,
+                         int n_heads) {
     const int half = hd / 2;
-    const double t = (double)theta;
+    /* W2: powval table. Bit-identity: the table holds pow(theta, 2i/hd)
+     * computed in double at load; each angle is pos/table[i] - the SAME
+     * double divide the old code did with an identical pow() result.
+     * (Fall back to the inline pow when no table, e.g. very early load.) */
+    const double *tbl = (m && m->rope_powval) ? m->rope_powval : NULL;
     for (int h = 0; h < n_heads; h++) {
         float *x = v + (size_t)h * hd;
         for (int i = 0; i < half; i++) {
-            const double ang = (double)pos / pow(t, (double)(2 * i) / hd);
+            const double den = tbl ? tbl[i] : pow((double)m->rope_theta,
+                                                  (double)(2 * i) / hd);
+            const double ang = (double)pos / den;
             const float c = (float)cos(ang), s = (float)sin(ang);
             const float a = x[i], b = x[i + half];
             x[i]        = a * c - b * s;
@@ -544,7 +551,7 @@ static void forward_token(oracle_t *m, int32_t token, int pos) {
         else
             lin_bf16(m->q, ly->q, ly->qf, m->xn, H, H);
         add_attn_bias(m->q, ly->qb, H);   /* A6 */
-        if (m->rope_on) rope_apply(m->q, pos, hd, nh, m->rope_theta);
+        if (m->rope_on) rope_apply(m, m->q, pos, hd, nh);
         /* W1: under NN_KV16, project k/v into the f32 scratch row then
          * convert-and-store f16 (f32-KV keeps the direct in-cache write). */
         float *kr = m->kv16
@@ -562,7 +569,7 @@ static void forward_token(oracle_t *m, int32_t token, int pos) {
         else
             lin_bf16(kr, ly->k, ly->kf, m->xn, H, kvh * hd);
         add_attn_bias(kr, ly->kb, kvh * hd);   /* A6 */
-        if (m->rope_on) rope_apply(kr, pos, hd, kvh, m->rope_theta);
+        if (m->rope_on) rope_apply(m, kr, pos, hd, kvh);
         if (m->q8ok && m->pw && ly->vqt)
             nn_gemv_q8t_spin(vr, m->xn, ly->vqt, ly->vqs, H, kvh * hd, m->pw);
         else if (m->fp16_ok && m->pw && ly->vh)
@@ -840,8 +847,8 @@ void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T,
             memcpy(kr, K + t * KVROWS, KVROWS * sizeof(float));
             memcpy(vr, VB + t * KVROWS, KVROWS * sizeof(float));
             if (m->rope_on) {
-                rope_apply(Q + t * H, p, hd, nh, m->rope_theta);
-                rope_apply(kr, p, hd, kvh, m->rope_theta);
+                rope_apply(m, Q + t * H, p, hd, nh);
+                rope_apply(m, kr, p, hd, kvh);
             }
             if (m->kv16) {
                 kv_store_row(m, L, p, kr, m->k_cache);
@@ -1147,16 +1154,16 @@ void oracle_step_dual(oracle_t *m, int32_t ta, int posa,
                            lin_bf16(m->q2, ly->q, ly->qf, m->xn2, H, H); }
             add_attn_bias(m->q, ly->qb, H);   /* A6 */
             add_attn_bias(m->q2, ly->qb, H);  /* A6 */
-            if (m->rope_on) { rope_apply(m->q, posa, hd, nh, m->rope_theta);
-                               rope_apply(m->q2, posb, hd, nh, m->rope_theta); }
+            if (m->rope_on) { rope_apply(m, m->q, posa, hd, nh);
+                               rope_apply(m, m->q2, posb, hd, nh); }
             if (ly->kh && m->pw) nn_gemv_bf16_tiled_spin2x(kra, krb,
                         m->xn, m->xn2, ly->kh, H, kvh * hd, m->pw);
             else { lin_bf16(kra, ly->k, ly->kf, m->xn, H, kvh * hd);
                            lin_bf16(krb, ly->k, ly->kf, m->xn2, H, kvh * hd); }
             add_attn_bias(kra, ly->kb, kvh * hd);   /* A6 */
             add_attn_bias(krb, ly->kb, kvh * hd);   /* A6 */
-            if (m->rope_on) { rope_apply(kra, posa, hd, kvh, m->rope_theta);
-                               rope_apply(krb, posb, hd, kvh, m->rope_theta); }
+            if (m->rope_on) { rope_apply(m, kra, posa, hd, kvh);
+                               rope_apply(m, krb, posb, hd, kvh); }
             if (ly->vh && m->pw) nn_gemv_bf16_tiled_spin2x(vra, vrb,
                         m->xn, m->xn2, ly->vh, H, kvh * hd, m->pw);
             else { lin_bf16(vra, ly->v, ly->vf, m->xn, H, kvh * hd);
@@ -1371,6 +1378,20 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
             m->activation = act;
             m->rope_theta = theta;
             m->rope_on = theta > 0.0f ? 1 : 0;
+            /* W2: precompute theta^(2i/hd) in DOUBLE (bit-identical to the
+             * per-call pow(); the per-token divide below is pos/table[i],
+             * the same operation the old code did per (head,i). */
+            if (m->rope_on && m->head_dim > 0 && !m->rope_powval) {
+                const int half = m->head_dim / 2;
+                m->rope_powval = malloc((size_t)half * sizeof(double));
+                if (!m->rope_powval) {
+                    snprintf(err, errsz, "oracle: oom rope table");
+                    return -1;
+                }
+                for (int i = 0; i < half; i++)
+                    m->rope_powval[i] = pow((double)theta,
+                                            (double)(2 * i) / m->head_dim);
+            }
         }
         nn_cfg_free(cfg);
 
@@ -2064,6 +2085,7 @@ void oracle_free(oracle_t *m) {
     free(m->lm_head_qt); free(m->lm_head_qs);
     free(m->logits_batch);
     free(m->k_cache); free(m->v_cache);
+    free(m->rope_powval);
     free(m->x); free(m->xn); free(m->q); free(m->att);
     free(m->attn_out); free(m->moe_out); free(m->scores);
     free(m->rlog); free(m->sel); free(m->selw);
