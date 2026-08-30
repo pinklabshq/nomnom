@@ -20,6 +20,36 @@ median of passes 1–9 (pass 0 = warm-up), spread = (max−min)/median.
   KL-vs-bf16 quality trail recorded here (user mission 2026-08-29 defines
   the class as llama-Q8_0-equivalent = all weights quantized).
 
+## D4 — spin-pool phase-recycle race (intermittent SIGBUS) — FIXED 2026-08-30
+
+* Symptom: q05+NN_Q8 decode crashed SIGBUS ~50% of runs (q15 by luck did
+  not); ASAN and lldb runs clean — a timing race. Analysis: a worker still
+  inside phase N's claim loop can fetch_add AFTER nn_pw_begin(N+1) reset
+  the shared next_job, running the OLD fn on the NEW arg (torn phase).
+  Latent since the pool was built; exposed when decode grew to ~230
+  heterogeneous phases/token (q8 gemv args vs datt_t args interleave).
+* Fix path measured honestly: (a) "wait until all workers parked" handshake
+  — correct but 645→1900 ns/barrier and gq8 stream 224→210 GB/s: rejected.
+  (b) SHIPPED: double-buffered phase slots (per-parity fn/arg/n_jobs/
+  next_job/done; acq_rel claim pairs with release re-arm): stale claims are
+  harmless (odd distance: exhausted counter) or execute the NEW phase
+  correctly (distance-2 by construction). Barrier ~1100 ns; e2e A/B racy-vs-
+  slot on the same machine state: 104.2 vs 104.2 median — cost ≈ 0.
+* Stress: 30/30 clean (was ~50% SIGBUS); gate 12/12.
+* Note on numbers: spearhead 118.1 was measured on a cooler platform; after
+  hours of sustained benching the same binary (either pool) measures
+  ~104-107. Thermal drift is real; the FINAL scoreboard interleaves nomnom
+  and llama.cpp runs so both see identical machine state.
+
+## bf16-class: tiled q/k/v by default under NN_TILED — SHIPPED 2026-08-30
+
+* The tiled qkv kernels existed behind NN_F16QKV; default was f32 cblas
+  (4 B/w + BLAS pool handshake). Flipped default; f32 q/k/v copies now
+  lazy (prefill-only). Gate: 12/12 vs UNCHANGED refs — reorder drift stayed
+  under thresholds and no greedy token flipped anywhere (incl. 1800-ctx).
+* q15 TILED tg128 52.9 → 57.1 (llama F16 66.0 ⇒ 0.87×); d1800 16.5 → 49.1
+  (llama 59.2 ⇒ 0.83×); smol TILED 312 → ~370; smol d1800 53.3 → ~117.
+
 ## G2b — decode attention threaded per-head on the spin pool — SHIPPED 2026-08-30
 
 * Change: scores+softmax+V-mix moved into one pool phase, one job per
