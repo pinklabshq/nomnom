@@ -64,6 +64,29 @@ static float b2f(uint16_t h) {
     return v.f;
 }
 
+/* f16 (IEEE half) -> f32 exact bit expansion (W1: f16 KV reads). */
+static float half_to_f32(uint16_t h) {
+    const uint32_t u = (uint32_t)h;
+    const uint32_t sign = (u & 0x8000u) << 16;
+    const uint32_t exp = (u >> 10) & 0x1Fu;
+    const uint32_t man = u & 0x3FFu;
+    uint32_t f;
+    if (exp == 0) {
+        if (man == 0) f = sign;                       /* +/-0 */
+        else {                                        /* subnormal */
+            uint32_t m = man;
+            int e = -14;
+            while ((m & 0x400u) == 0) { m <<= 1; e--; }
+            m &= 0x3FFu;
+            f = sign | ((uint32_t)(e + 127) << 23) | (m << 13);
+        }
+    } else if (exp == 0x1F) f = sign | 0x7F800000u | (man << 13);
+    else f = sign | ((exp + 112u) << 23) | (man << 13);
+    union { uint32_t u; float f; } v;
+    v.u = f;
+    return v.f;
+}
+
 /* A6: add a layer's learned attention-projection bias to a computed row
  * (q: [H]; k/v: [kv_heads*head_dim]). Bias is NULL when absent. Stored
  * bf16 in the oracle; b2f is an exact shift, so these are the same f32
@@ -72,6 +95,70 @@ static float b2f(uint16_t h) {
 static void add_attn_bias(float *row, const uint16_t *b, int n) {
     if (!b) return;
     for (int i = 0; i < n; i++) row[i] += b2f(b[i]);
+}
+
+/* W1 (NN_KV16): cache element width is 2 (f16) or 4 (f32) bytes. */
+static inline size_t kv_elem(const oracle_t *m) {
+    return m->kv16 ? sizeof(uint16_t) : sizeof(float);
+}
+/* K-row pointer for head g (float* when f32-KV, uint16_t* when f16-KV).
+ * Callers use nn_dot_f32_f16 or nn_dot4 accordingly. */
+static inline const void *krow(const oracle_t *m, int L, int j, int g,
+                               int hd) {
+    const char *base = (const char *)m->k_cache
+                       + ((size_t)L * m->max_ctx + (size_t)j) * m->kvd
+                       * kv_elem(m);
+    return base + (size_t)g * hd * kv_elem(m);
+}
+static inline const void *vrow(const oracle_t *m, int L, int j, int g,
+                               int hd) {
+    const char *base = (const char *)m->v_cache
+                       + ((size_t)L * m->max_ctx + (size_t)j) * m->kvd
+                       * kv_elem(m);
+    return base + (size_t)g * hd * kv_elem(m);
+}
+/* one V element widened to f32 (bit-exact from f16, identity from f32) */
+static inline float vget(const oracle_t *m, const void *row, int i) {
+    if (m->kv16)
+        return half_to_f32(((const uint16_t *)row)[i]);
+    return ((const float *)row)[i];
+}
+/* one K dot: f32-acc f16 dot when kv16, else the f64 contract dot */
+static inline float kdot(const oracle_t *m, const float *q, const void *row,
+                         int hd, float inv) {
+    if (m->kv16)
+        return nn_dot_f32_f16(q, (const uint16_t *)row, hd) * inv;
+    return nn_dot4(q, (const float *)row, hd) * inv;
+}
+
+/* W1: f32 -> IEEE f16 bits, round-to-nearest-even (hardware __fp16 on
+ * arm64; same value llama stores in its f16 KV). The __fp16 cast is the
+ * numeric RNE conversion; copying its 2 bytes is the bit pattern. */
+static nn_f16_t f32_to_f16_bits(float f) {
+    const __fp16 h = (__fp16)f;
+    nn_f16_t bits;
+    memcpy(&bits, &h, sizeof bits);
+    return bits;
+}
+
+/* W1 (NN_KV16): f32 row -> f16 packed store (nn_f16_t = uint16_t);
+ * f32 path keeps the raw row. The f16 rounding is the tolerance-class
+ * element of the f16-KV path (llama's default KV class). */
+static void kv_store_row(oracle_t *m, int L, int pos, const float *src,
+                         void *cache) {
+    float *dst32 = (float *)cache;
+    dst32 = dst32 + ((size_t)L * m->max_ctx + pos) * m->kvd;
+    if (m->kv16) {
+        nn_f16_t *dst16 = (nn_f16_t *)cache;
+        dst16 = dst16 + ((size_t)L * m->max_ctx + pos) * m->kvd;
+        for (int i = 0; i < m->kvd; i++)
+            dst16[i] = f32_to_f16_bits(src[i]);
+    } else {
+        float *dst32b = (float *)cache;
+        dst32b = dst32b + ((size_t)L * m->max_ctx + pos) * m->kvd;
+        memcpy(dst32b, src, (size_t)m->kvd * sizeof(float));
+    }
+    (void)dst32;
 }
 
 static uint16_t bf16_to_f16_bits2(uint16_t b) {
@@ -208,19 +295,15 @@ static void prefill_attn_row_job(size_t p, void *arg) {
              * its GQA GROUP's K at g*hd (was hoff = h*hd, which for
              * h >= kv_heads dotted against zero fill - wrong context for
              * every GQA model; V below always used g*hd correctly). */
-            const float *kj = m->k_cache
-                              + ((size_t)a->L * m->max_ctx + j) * m->kvd
-                              + (size_t)g * a->hd;
-            si[j] = nn_dot4(qi, kj, a->hd) * a->inv;
+            si[j] = kdot(m, qi, krow(m, a->L, (int)j, g, a->hd), a->hd,
+                         a->inv);
         }
         softmax_prefix(si, (int)upto + 1);
         float *Ai = a->ATT + i * (size_t)a->H + hoff;
         for (size_t j = 0; j <= upto; j++) {
             const float wgt = si[j];
-            const float *vj = m->v_cache
-                              + ((size_t)a->L * m->max_ctx + j) * m->kvd
-                              + (size_t)g * a->hd;
-            for (int d = 0; d < a->hd; d++) Ai[d] += wgt * vj[d];
+            const void *vj = vrow(m, a->L, (int)j, g, a->hd);
+            for (int d = 0; d < a->hd; d++) Ai[d] += wgt * vget(m, vj, d);
         }
     }
 }
@@ -251,20 +334,18 @@ static void decode_attn_job(size_t p, void *arg) {
         const float *qh = a->q + (size_t)h * a->hd;
         float *sh = a->scores + (size_t)h * m->max_ctx;
         for (int j = 0; j <= a->pos && j < m->max_ctx; j++) {
-            const float *kj = m->k_cache
-                              + ((size_t)a->L * m->max_ctx + j) * m->kvd
-                              + (size_t)g * a->hd;
-            sh[j] = nn_dot4(qh, kj, a->hd) * a->inv;
+            /* W1: k_attn_decode_f16kv - f32-acc dot over f16 KV rows when
+             * kv16 (tolerance-class; re-pins those decode cases), else the
+             * f64 contract dot on f32 rows (authority unchanged). */
+            sh[j] = kdot(m, qh, krow(m, a->L, j, g, a->hd), a->hd, a->inv);
         }
         softmax_prefix(sh, a->pos + 1);
         float *Ah = a->att + (size_t)h * a->hd;
         memset(Ah, 0, (size_t)a->hd * sizeof(float));
         for (int j = 0; j <= a->pos && j < m->max_ctx; j++) {
             const float wgt = sh[j];
-            const float *restrict vj = m->v_cache
-                                       + ((size_t)a->L * m->max_ctx + j) * m->kvd
-                                       + (size_t)g * a->hd;
-            for (int i = 0; i < a->hd; i++) Ah[i] += wgt * vj[i];
+            const void *vj = vrow(m, a->L, j, g, a->hd);
+            for (int i = 0; i < a->hd; i++) Ah[i] += wgt * vget(m, vj, i);
         }
     }
 }
@@ -464,8 +545,14 @@ static void forward_token(oracle_t *m, int32_t token, int pos) {
             lin_bf16(m->q, ly->q, ly->qf, m->xn, H, H);
         add_attn_bias(m->q, ly->qb, H);   /* A6 */
         if (m->rope_on) rope_apply(m->q, pos, hd, nh, m->rope_theta);
-        float *kr = m->k_cache + ((size_t)L * m->max_ctx + pos) * m->kvd;
-        float *vr = m->v_cache + ((size_t)L * m->max_ctx + pos) * m->kvd;
+        /* W1: under NN_KV16, project k/v into the f32 scratch row then
+         * convert-and-store f16 (f32-KV keeps the direct in-cache write). */
+        float *kr = m->kv16
+            ? m->kvscratch
+            : (float *)m->k_cache + ((size_t)L * m->max_ctx + pos) * m->kvd;
+        float *vr = m->kv16
+            ? m->kvscratch + (size_t)m->kvd
+            : (float *)m->v_cache + ((size_t)L * m->max_ctx + pos) * m->kvd;
         /* GQA: k/v project kv_heads*head_dim dims only (rows are H wide;
          * stale tail bytes are never read). RoPE rotates kv_heads groups. */
         if (m->q8ok && m->pw && ly->kqt)
@@ -483,6 +570,10 @@ static void forward_token(oracle_t *m, int32_t token, int pos) {
         else
             lin_bf16(vr, ly->v, ly->vf, m->xn, H, kvh * hd);
         add_attn_bias(vr, ly->vb, kvh * hd);   /* A6 */
+        if (m->kv16) {
+            kv_store_row(m, L, pos, kr, m->k_cache);
+            kv_store_row(m, L, pos, vr, m->v_cache);
+        }
         PF_STOP(qkv);
 
         const float inv = 1.0f / sqrtf((float)hd);
@@ -732,8 +823,16 @@ void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T,
         }
         for (size_t t = 0; t < T; t++) {
             const int p = start_pos + (int)t;
-            float *kr = m->k_cache + ((size_t)L * m->max_ctx + p) * m->kvd;
-            float *vr = m->v_cache + ((size_t)L * m->max_ctx + p) * m->kvd;
+            /* W1: under kv16, k/v rows are built in the f32 scratch then
+             * converted at store (f32-KV writes the cache directly). */
+            float *kr = m->kv16
+                ? m->kvscratch
+                : (float *)m->k_cache
+                  + ((size_t)L * m->max_ctx + p) * m->kvd;
+            float *vr = m->kv16
+                ? m->kvscratch + (size_t)m->kvd
+                : (float *)m->v_cache
+                  + ((size_t)L * m->max_ctx + p) * m->kvd;
             /* A6: attention projection biases (llama applies these). */
             add_attn_bias(Q + t * H, ly->qb, H);
             add_attn_bias(K + t * KVROWS, ly->kb, (int)KVROWS);
@@ -743,6 +842,10 @@ void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T,
             if (m->rope_on) {
                 rope_apply(Q + t * H, p, hd, nh, m->rope_theta);
                 rope_apply(kr, p, hd, kvh, m->rope_theta);
+            }
+            if (m->kv16) {
+                kv_store_row(m, L, p, kr, m->k_cache);
+                kv_store_row(m, L, p, vr, m->v_cache);
             }
         }
         /* per-head causal attention over the batch: row parcels via the
@@ -766,10 +869,8 @@ void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T,
                         float *si = sh + i * SG;
                         const size_t upto = start_pos + i;
                         for (size_t j = 0; j <= upto; j++) {
-                            const float *kj = m->k_cache
-                                              + ((size_t)L * m->max_ctx + j) * m->kvd
-                                              + (size_t)gk * hd;
-                            si[j] = nn_dot4(qi, kj, hd) * inv;
+                            si[j] = kdot(m, qi, krow(m, L, (int)j, gk, hd),
+                                         hd, inv);
                         }
                         softmax_prefix(si, (int)upto + 1);
                     }
@@ -783,10 +884,9 @@ void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T,
                         const size_t upto = start_pos + i;
                         for (size_t j = 0; j <= upto; j++) {
                             const float wgt = sh[i * SG + j];
-                            const float *vj = m->v_cache
-                                              + ((size_t)L * m->max_ctx + j) * m->kvd
-                                              + (size_t)g * hd;
-                            for (int d = 0; d < hd; d++) Ai[d] += wgt * vj[d];
+                            const void *vj = vrow(m, L, (int)j, g, hd);
+                            for (int d = 0; d < hd; d++)
+                                Ai[d] += wgt * vget(m, vj, d);
                         }
                     }
                 }
@@ -1006,6 +1106,14 @@ void oracle_step_dual(oracle_t *m, int32_t ta, int posa,
         oracle_step(m, ta, posa);
         oracle_step(m, tb, posb);
         return;
+    }
+    if (m->kv16) {
+        /* DUAL is parked (D1) AND its f32 KV reads are incompatible with
+         * the f16 KV cache; refuse loudly rather than read garbage. */
+        fprintf(stderr,
+                "oracle: NN_KV16 is not supported with NN_DUAL (parked "
+                "D1); refusing\n");
+        exit(70);
     }
     if (posa < 0 || posa >= m->max_ctx || posb < 0 || posb >= m->max_ctx) {
         fprintf(stderr, "oracle: dual pos out of context\n");
@@ -1503,10 +1611,13 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
     m->max_ctx = max_ctx;
     const size_t H = (size_t)m->hidden;
     m->kvd = m->kv_heads * m->head_dim;   /* packed KV row width (G2a) */
-    m->k_cache = calloc((size_t)m->n_layers * m->max_ctx,
-                        (size_t)m->kvd * sizeof(float));
-    m->v_cache = calloc((size_t)m->n_layers * m->max_ctx,
-                        (size_t)m->kvd * sizeof(float));
+    m->kv16 = getenv("NN_KV16") != NULL;
+    {
+        const size_t kvel = (size_t)m->n_layers * (size_t)m->max_ctx
+                            * (size_t)m->kvd;
+        m->k_cache = calloc(kvel, m->kv16 ? sizeof(uint16_t) : sizeof(float));
+        m->v_cache = calloc(kvel, m->kv16 ? sizeof(uint16_t) : sizeof(float));
+    }
     m->x   = malloc(H * sizeof(float));
     m->xn  = malloc(H * sizeof(float));
     m->q   = malloc(H * sizeof(float));
@@ -1517,6 +1628,7 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
                           * sizeof(float));
     m->hb  = malloc((size_t)m->ff * sizeof(float));
     m->hb3 = malloc((size_t)m->ff * sizeof(float));
+    m->kvscratch = malloc(2u * (size_t)m->kvd * sizeof(float)); /* W1: k+v rows */
     m->hb2 = malloc(H * sizeof(float));
     m->rlog = malloc((size_t)m->n_experts * sizeof(float));
     m->sel  = malloc((size_t)m->top_k * sizeof(int32_t));
@@ -1539,7 +1651,7 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
     if (!m->k_cache || !m->v_cache || !m->x || !m->xn || !m->q || !m->att ||
         !m->attn_out || !m->moe_out || !m->scores ||
         !m->hb || !m->hb3 || !m->hb2 || !m->rlog || !m->sel || !m->selw ||
-        !m->logits) {
+        !m->logits || !m->kvscratch) {
         snprintf(err, errsz, "oracle: oom scratch");
         return -1;
     }
@@ -1956,6 +2068,7 @@ void oracle_free(oracle_t *m) {
     free(m->attn_out); free(m->moe_out); free(m->scores);
     free(m->rlog); free(m->sel); free(m->selw);
     free(m->hb); free(m->hb3); free(m->hb2); free(m->logits);
+    free(m->kvscratch);
     free(m->x16); free(m->x162);
     free(m->x2); free(m->xn2); free(m->q2);
     free(m->att2); free(m->attn_out2);

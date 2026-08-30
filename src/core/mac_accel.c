@@ -3,6 +3,7 @@
 
 #if defined(__APPLE__)
 #include <stdlib.h>
+#include <string.h>
 #include <math.h>
 #include <arm_neon.h>
 #define ACCELERATE_NEW_LAPACK 1       /* ILP64 CBLAS interface */
@@ -579,6 +580,50 @@ int nn_repack_q8_tiles(const uint16_t *src, int8_t *tq, float *qs,
             }
     return 0;
 }
+/* W1: k_attn_decode_f16kv - f32-accumulated NEON dot over f16 KV rows.
+ * Scores for one (q-head x KV range): q is f32, k row is f16 (KV cache
+ * stored f16 = 2x traffic saving at long ctx, llama's default class).
+ * f16->f32 widening is exact (bit-shift), the dot accumulates in f32 with
+ * 4x unrolled NEON FMAs - TOLERANCE-class (re-pins the decode gate cases
+ * that use NN_KV16; the f32-KV contract path stays the authority).
+ * NN_KV16 is opt-in at this stage (W1 first step); d1800 is the play. */
+
+/* s = dot(q_f32[hd], k_f16[hd]) in f32 (4x NEON unroll + scalar tail). */
+float nn_dot_f32_f16(const float *q, const uint16_t *k, int hd) {
+    float32x4_t acc = vdupq_n_f32(0.0f);
+    int i = 0;
+    for (; i + 4 <= hd; i += 4) {
+        float32x4_t qf = vld1q_f32(q + i);
+        uint16x4_t kh = vld1_u16(k + i);
+        float32x4_t kf = vcvt_f32_f16(vreinterpret_f16_u16(kh));
+        acc = vmlaq_f32(acc, qf, kf);
+    }
+    float s = vaddvq_f32(acc);
+    /* f16 -> f32 is an exact bit expansion (IEEE half -> single) */
+    for (; i < hd; i++) {
+        const uint32_t u = (uint32_t)k[i];
+        const uint32_t sign = (u & 0x8000u) << 16;
+        const uint32_t exp = (u >> 10) & 0x1Fu;
+        const uint32_t man = u & 0x3FFu;
+        uint32_t f;
+        if (exp == 0) {
+            if (man == 0) f = sign;                       /* +/-0 */
+            else {                                        /* subnormal */
+                uint32_t m = man;
+                int e = -14;
+                while ((m & 0x400u) == 0) { m <<= 1; e--; }
+                m &= 0x3FFu;
+                f = sign | ((uint32_t)(e + 127) << 23) | (m << 13);
+            }
+        } else if (exp == 0x1F) f = sign | 0x7F800000u | (man << 13);
+        else f = sign | ((exp + 112u) << 23) | (man << 13);
+        float v;
+        memcpy(&v, &f, sizeof v);
+        s += q[i] * v;
+    }
+    return s;
+}
+
 /* q8t 2x: one int8 matrix, two token columns (dual's read-once + the
    Q8 traffic) - system-level push after iter 43's single parity-ahead. */
 struct q8t2_arg { const int8_t *T; const float *S; const int8_t *x80, *x81;

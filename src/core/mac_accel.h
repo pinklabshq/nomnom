@@ -78,6 +78,9 @@ int nn_gemv_q8t_gate_spin(float *y, const float *x,
                           float (*act)(float), int in, int out, void *pw);
 int nn_gemv_f16mac_spin(float *y, const nn_f16_t *x, const void *T,
                         int in, int out, void *pw);
+/* W1 (k_attn_decode_f16kv): f32-accumulated dot of an f32 q row against an
+ * f16 KV row (tolerance-class; used by the NN_KV16 decode attention). */
+float nn_dot_f32_f16(const float *q, const uint16_t *k, int hd);
 int nn_gemv_f16mac_spin2x(float *y0, float *y1, const nn_f16_t *x0,
                           const nn_f16_t *x1, const void *T,
                           int in, int out, void *pw);
