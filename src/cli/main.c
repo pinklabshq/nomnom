@@ -258,6 +258,11 @@ static int cmd_generate(const char *dir, const char *prompt_s, int n_gen) {
                 return 1;
             }
             seq[n_seq++] = ids[i];
+            /* A1: feed the prompt through the model FIRST - generated
+             * tokens must be conditioned on it and start at pos = n_ids
+             * (previously the first nn_argmax read UNINITIALIZED logits
+             * and generation began at pos 0 = unconditioned garbage). */
+            oracle_step(&m, ids[i], (int)i);
         }
         free(ids);
         for (int32_t gi = 0; gi < n_gen; gi++) {
@@ -269,7 +274,7 @@ static int cmd_generate(const char *dir, const char *prompt_s, int n_gen) {
                 return 1;
             }
             seq[n_seq++] = nxt;
-            oracle_step(&m, nxt, pos++);
+            oracle_step(&m, nxt, (int)n_ids + gi);
         }
         unsigned char *dec = NULL;
         size_t dec_len = 0;
