@@ -589,6 +589,23 @@ int nn_repack_q8_tiles(const uint16_t *src, int8_t *tq, float *qs,
  * NN_KV16 is opt-in at this stage (W1 first step); d1800 is the play. */
 
 /* s = dot(q_f32[hd], k_f16[hd]) in f32 (4x NEON unroll + scalar tail). */
+/* C1/W3-lite: f32 x f32 NEON dot with 4-wide FMA accumulation -
+ * TOLERANCE-class attention score kernel (the contract path keeps
+ * nn_dot4's f64 lanes; this one trades the 4 FLOP/cycle f64 dot for the
+ * 16 FLOP/cycle f32 FMA, same per-lane iteration order => deterministic). */
+float nn_dot_f32(const float *x, const float *w, int n) {
+    float32x4_t acc = vdupq_n_f32(0.0f);
+    int i = 0;
+    for (; i + 4 <= n; i += 4) {
+        float32x4_t xv = vld1q_f32(x + i);
+        float32x4_t wv = vld1q_f32(w + i);
+        acc = vmlaq_f32(acc, xv, wv);
+    }
+    float s = vaddvq_f32(acc);
+    for (; i < n; i++) s += x[i] * w[i];
+    return s;
+}
+
 float nn_dot_f32_f16(const float *q, const uint16_t *k, int hd) {
     float32x4_t acc = vdupq_n_f32(0.0f);
     int i = 0;

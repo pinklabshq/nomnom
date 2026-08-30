@@ -96,6 +96,9 @@ int nn_gemv_f16mac_spin(float *y, const nn_f16_t *x, const void *T,
 /* W1 (k_attn_decode_f16kv): f32-accumulated dot of an f32 q row against an
  * f16 KV row (tolerance-class; used by the NN_KV16 decode attention). */
 float nn_dot_f32_f16(const float *q, const uint16_t *k, int hd);
+/* C1/W3-lite: f32 x f32 NEON dot (4-wide FMA, tolerance-class) - the
+ * prefill attention score kernel; replaces the f64-contract nn_dot4. */
+float nn_dot_f32(const float *x, const float *w, int n);
 int nn_gemv_f16mac_spin2x(float *y0, float *y1, const nn_f16_t *x0,
                           const nn_f16_t *x1, const void *T,
                           int in, int out, void *pw);
