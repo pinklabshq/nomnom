@@ -55,6 +55,8 @@ typedef struct {
      * handshake per call) */
     int8_t *qqt, *kqt, *vqt;
     float  *qqs, *kqs, *vqs;
+    int8_t *oqt;              /* G1b: o-proj int8 tiles (class completion) */
+    float  *oqs;
 } oracle_layer_t;
 
 typedef struct {
@@ -153,6 +155,10 @@ void oracle_teacher_logits(oracle_t *m, const int32_t *tokens, size_t T);
  * fallback stays selectable). */
 void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T,
                         int start_pos);
+/* G7-lite: the GEMM prefill runs on lazily-widened f32 copies; benchmarks
+ * call this BEFORE their timer so the one-time widen (load-class work)
+ * never pollutes a throughput number. Prefill itself calls it too. */
+void oracle_prefill_warm(oracle_t *m);
 int32_t nn_argmax(const float *logits, int vocab);
 
 #endif /* NN_MODEL_H */
