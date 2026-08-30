@@ -159,3 +159,15 @@ median of passes 1–9 (pass 0 = warm-up), spread = (max−min)/median.
 - delta: N/A (correctness/robustness) | verdict: SHIP
 - notes: new m8 gates: negq8 loads on default path, NN_Q8 refusal loud,
   A5 heap path verified vs serial tile reference at in=32768 (9 m8 gates).
+
+## 2026-08-31 W0.3 A3/A8: ctx refusal - SHIPPED (5818afb)
+- gate: perfgate 13/13 | preflight: n/a (correctness-only, no timing)
+- baseline: A3 silent clamp max_ctx->512 (4096-run dies at pos 512 exit(70));
+  A8 prefill n<=4096 vs ctx 2048 (exit(70) for n>2048); generate loaded ctx 256
+- change: oracle_load refuses max_ctx outside 1..NN_MAX_CTX (2048, model.h,
+  embedder-raisable); cmd_prefill refuses n outside 1..NN_MAX_CTX;
+  cmd_generate sizes max_ctx from encoded prompt+gen (A1 fix forwarded the
+  prompt, so a fixed-256 load would exit(70) on any long prompt)
+- delta: N/A (robustness) | verdict: SHIP
+- notes: negative verifications: prefill 4097/0 refuse; generate 4000-char
+  prompt refuses with limit listed; BPE generate output unchanged.
