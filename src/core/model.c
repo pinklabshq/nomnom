@@ -191,6 +191,53 @@ static void lin_bf16(float *out, const uint16_t *W, const float *Wf,
         g_model_matmul(out, x, W, in, out_n);
 }
 
+/* W4: batched prefill matmul Y[T x out] = X[T x in] . W[out x in]^T.
+ * Under NN_GEMM_I8+NN_Q8 this runs the i8mm SMMLA GEMM over the resident
+ * q8 tiles (Y, X, Tq, Sq given); otherwise the f32 Accelerate path.
+ * Shape-guards fall back to the f32 path (the prefill caller also does).
+ * The i8mm path threads over token slices on the condvar pool (each slice
+ * is independent; the kernel allocs its own scratch), matching ACCELERATE
+ * BLAS's own thread fan-out. */
+typedef struct {
+    float *Y; const float *X; const int8_t *Tq; const float *Sq;
+    int in, out, T; int t0, t1; int nth;
+} gemm_i8_job_t;
+
+static void gemm_i8_job(size_t p, void *arg) {
+    const gemm_i8_job_t *j = arg;
+    /* contiguous token slice per worker (deterministic: each <t,row> is
+     * computed exactly once; slices are disjoint so results are identical
+     * to the serial kernel row-for-row) */
+    const int n = j->t1 - j->t0;
+    const int slice = (n + j->nth - 1) / j->nth;
+    int lo = j->t0 + (int)p * slice;
+    int hi = lo + slice < j->t1 ? lo + slice : j->t1;
+    if (hi <= lo) return;
+    nn_gemm_q8t_i8mm(j->Y + (size_t)lo * j->out,
+                     j->X + (size_t)lo * j->in,
+                     j->Tq, j->Sq, j->in, j->out, hi - lo);
+}
+
+static void gemm_prefill(oracle_t *m, float *Y, const float *X,
+                         const int8_t *Tq, const float *Sq,
+                         int in, int out, int T,
+                         const uint16_t *Wb, const float *Wf) {
+    if (m->gemm_i8 && Tq && in % 32 == 0 && out % 4 == 0) {
+        if (m->tp && T >= 32 && m->tp_n >= 2) {
+            gemm_i8_job_t j = { Y, X, Tq, Sq, in, out, T, 0, T,
+                                  m->tp_n };
+            nn_tp_run(m->tp, (size_t)m->tp_n, gemm_i8_job, &j);
+        } else {
+            nn_gemm_q8t_i8mm(Y, X, Tq, Sq, in, out, T);
+        }
+    } else if (g_use_cached)
+        nn_matmul_bf16_mac_cached_T(Y, X, Wf, in, out, T);
+    else
+        for (int t = 0; t < T; t++)
+            lin_bf16(Y + (size_t)t * out, Wb, Wf, X + (size_t)t * in,
+                     in, out);
+}
+
 /* T1: widen a bf16 row-major [rows][cols] weight to an f32 buffer
  * (b2f is an exact shift; same values the per-call path would produce). */
 static float *widen_w(const uint16_t *W, size_t n) {
@@ -815,19 +862,13 @@ void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T,
         const oracle_layer_t *ly = &m->layers[L];
         for (size_t t = 0; t < T; t++)
             rms_g(XN + t * H, X + t * H, ly->in_norm, H, m->eps);
-        if (g_use_cached) {
-            nn_matmul_bf16_mac_cached_T(Q, XN, ly->qf, H, H, (int)T);
-            nn_matmul_bf16_mac_cached_T(K, XN, ly->kf, H, (int)KVROWS, (int)T);
-            nn_matmul_bf16_mac_cached_T(VB, XN, ly->vf, H, (int)KVROWS, (int)T);
-        } else {
-            for (size_t t = 0; t < T; t++) {
-                lin_bf16(Q + t * H, ly->q, ly->qf, XN + t * H, H, H);
-                lin_bf16(K + t * KVROWS, ly->k, ly->kf, XN + t * H, H,
-                         (int)KVROWS);
-                lin_bf16(VB + t * KVROWS, ly->v, ly->vf, XN + t * H, H,
-                         (int)KVROWS);
-            }
-        }
+        /* W4: i8mm GEMM on the q8 tiles when enabled (else f32 sgemm). */
+        gemm_prefill(m, Q, XN, ly->qqt, ly->qqs, H, H, (int)T,
+                     ly->q, ly->qf);
+        gemm_prefill(m, K, XN, ly->kqt, ly->kqs, H, (int)KVROWS, (int)T,
+                     ly->k, ly->kf);
+        gemm_prefill(m, VB, XN, ly->vqt, ly->vqs, H, (int)KVROWS, (int)T,
+                     ly->v, ly->vf);
         for (size_t t = 0; t < T; t++) {
             const int p = start_pos + (int)t;
             /* W1: under kv16, k/v rows are built in the f32 scratch then
@@ -899,11 +940,8 @@ void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T,
                 }
             }
         }
-        if (g_use_cached)
-            nn_matmul_bf16_mac_cached_T(MOE, ATT, ly->of, H, H, (int)T);
-        else
-            for (size_t t = 0; t < T; t++) lin_bf16(MOE + t * H, ly->o, ly->of,
-                                                    ATT + t * H, H, H);
+        gemm_prefill(m, MOE, ATT, ly->oqt, ly->oqs, H, H, (int)T,
+                     ly->o, ly->of);
         for (size_t t = 0; t < T; t++)
             for (int i = 0; i < H; i++) X[t * H + i] += MOE[t * H + i];
 
@@ -917,17 +955,11 @@ void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T,
             const float *W1e, *W3e, *W2e; const uint16_t *W1b, *W3b, *W2b;
             if (!fetch_expert_fp(m, ly, (size_t)L, 0, f3, RB, EF1, EF3, EF2,
                                  &W1e, &W3e, &W2e, &W1b, &W3b, &W2b)) continue;
-            if (g_use_cached) {
-                nn_matmul_bf16_mac_cached_T(HB, XN, W1e, H, FF, (int)T);
-                if (f3)
-                    nn_matmul_bf16_mac_cached_T(HB3, XN, W3e, H, FF, (int)T);
-            } else {
-                for (size_t t = 0; t < T; t++) {
-                    lin_bf16(HB + t * FF, W1b, W1e, XN + t * H, H, FF);
-                    if (f3)
-                        lin_bf16(HB3 + t * FF, W3b, W3e, XN + t * H, H, FF);
-                }
-            }
+            gemm_prefill(m, HB, XN, ly->w1qt, ly->w1qs, H, FF, (int)T,
+                         W1b, W1e);
+            if (f3)
+                gemm_prefill(m, HB3, XN, ly->w3qt, ly->w3qs, H, FF, (int)T,
+                             W3b, W3e);
             for (size_t t = 0; t < T; t++)
                 for (int i = 0; i < FF; i++)
                     if (f3)
@@ -935,12 +967,8 @@ void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T,
                                          * HB3[t * FF + i];
                     else
                         HB[t * FF + i] = m->act_fn(HB[t * FF + i]);
-            if (g_use_cached)
-                nn_matmul_bf16_mac_cached_T(MOE, HB, W2e, FF, H, (int)T);
-            else
-                for (size_t t = 0; t < T; t++) lin_bf16(MOE + t * H, W2b,
-                                                        W2e, HB + t * FF,
-                                                        FF, H);
+            gemm_prefill(m, MOE, HB, ly->w2qt, ly->w2qs, FF, H, (int)T,
+                         W2b, W2e);
             for (size_t t = 0; t < T; t++)
                 for (int i = 0; i < H; i++) X[t * H + i] += MOE[t * H + i];
         } else {
@@ -1049,7 +1077,10 @@ void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T,
         m->logits_batch = nl;
         m->logits_batch_cap = need_l;
     }
-    if (g_use_cached)
+    if (m->gemm_i8 && m->lm_head_qt && H % 32 == 0 && V % 4 == 0)
+        nn_gemm_q8t_i8mm(m->logits_batch, XN, m->lm_head_qt, m->lm_head_qs,
+                         H, V, (int)T);
+    else if (g_use_cached)
         nn_matmul_bf16_mac_cached_T(m->logits_batch, XN, m->lm_head_f,
                                     H, V, (int)T);
     else
@@ -1779,6 +1810,7 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
             return -1;
         }
         m->q8ok = 1;
+        m->gemm_i8 = getenv("NN_GEMM_I8") != NULL;   /* W4 */
         /* G7-lite: the block-layout q8 lm_head is a LEGACY path (the tiled
          * q8 lm_head ships); its extra copy is opt-in only. */
         if (getenv("NN_Q8_LEGACY")) {
