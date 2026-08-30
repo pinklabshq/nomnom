@@ -50,6 +50,11 @@ typedef struct {
     /* tiled-q8 (NN_Q8 fast path): int8 4x64 tiles + block scales */
     int8_t *w1qt, *w3qt, *w2qt;
     float  *w1qs, *w3qs, *w2qs;
+    /* G1: int8-class attention projections (q/k/v tiles; llama Q8_0
+     * quantizes these too - the f32-cblas path was 4 B/w + a BLAS pool
+     * handshake per call) */
+    int8_t *qqt, *kqt, *vqt;
+    float  *qqs, *kqs, *vqs;
 } oracle_layer_t;
 
 typedef struct {
