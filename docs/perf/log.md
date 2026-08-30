@@ -184,3 +184,33 @@ median of passes 1–9 (pass 0 = warm-up), spread = (max−min)/median.
 - notes: correctness.sh now bootstraps m11/out_llama_bpe via
   test_real_to_oracle.py so generate_bpe runs standalone (not only after
   make test). Build time drops; no perf claim.
+## 2026-08-31 W0-extra A6: Q8 anomaly ROOT-CAUSED + FIXED - SHIPPED (5178841)
+- gate: perfgate 13/13 (q15_tiled/q15_q8/q15_prefill256 RE-PINNED with
+  sign-off: model-correctness change, see below) | make test: green
+- FINDING: the KL(bf16||q8) ~0.239 'Q8 quality anomaly' was NOT a
+  quantizer defect. real_to_oracle.py silently DROPPED the q/k/v attention
+  biases present in the HF checkpoints (k_proj bias maxabs ~317 @qwen15);
+  llama.cpp applies them (llama-graph.cpp ggml_add on Qcur/Kcur/Vcur). Our
+  real-model oracles were a DIFFERENT model than the llama.cpp anchor.
+- per-tensor evidence (reproducible via docs/perf/a6_analysis.py):
+  nn_repack_q8_tiles vs llama quantize_row_q8_0 on the SAME qwen15 weights:
+  max-abs dequant err ours 0.02122 == llama 0.02121; q-value mismatch 0.17%.
+  The quantizer layout was statistically identical all along.
+- llama control (record_llama_logits.sh pattern, LCG 0xC0FFEE prompt P=8):
+  llama F16-vs-Q8 KL = 0.0020 (s@0), 0.0010 (s@16), 0.0019 (s@31) -
+  flat with context, matching llama's advertised ~1e-3 class.
+- BEFORE fix: our KL(tiled||q8) = 0.2394 GROWING to 2.78 @s31 (error
+  compounded THROUGH the KV/attention path); cross-engine KL vs llama ~5
+  even on the bit-exact default path (models differed).
+- AFTER fix (biases carried, bf16 store + b2f exact widen = llama f32):
+  our KL(tiled||q8) = 0.002184 (s@0) equals llama 0.002009;
+  cross KL(our-tiled||llama-F16) = 0.000042 (models now IDENTICAL);
+  cross KL(our-q8||llama-Q8) = 0.001509 (q8 class matches).
+- RE-PIN SIGN-OFF: q15_tiled/q15_q8/q15_prefill256 refs re-captured on
+  the corrected model (KL vs prior ref: 5.3-8.8 - a model change, not a
+  reorder; correctness.md procedure followed). smol oracle md5-identical;
+  generate_bpe bytes identical; all other refs untouched.
+- side effect: qwen15/qwen05 oracles are now the REAL model; ALL
+  previously published qwen15/qwen05 numbers (incl. the 1.04-1.06x
+  decode-int8 'wins') were measured against the WRONG model and are
+  RETIRED pending re-measurement on the corrected oracle.
