@@ -28,7 +28,15 @@ $(BUILD):
 	@mkdir -p $(BUILD)
 
 $(BUILD)/%.o: src/core/%.c | $(BUILD)
-	$(CC) $(CFLAGS) $(INC) -c -o $@ $<
+	$(CC) $(CFLAGS) $(INC) $(CFLAGS_$*) -c -o $@ $<
+
+# W4: i8mm (vmmlaq_s32) micro-kernels need MATMUL_INT8; the file's other
+# kernels need dotprod+fullfp16, so enable the full M4 feature set.
+# (M4 has all three; x86 fallback keeps the stub.) Linux-aarch64 can add
+# its own CFLAGS_mac_accel override.
+ifeq ($(shell uname -s),Darwin)
+CFLAGS_mac_accel := -march=armv8.2-a+dotprod+i8mm+fp16
+endif
 
 $(BUILD)/nomnom: $(OBJS) src/cli/main.c | $(BUILD)
 	$(CC) $(CFLAGS) $(INC) -o $@ $(OBJS) src/cli/main.c $(LDLIBS) $(ACCEL_LIBS)

@@ -68,6 +68,13 @@ typedef uint16_t nn_f16_t;
 
 int nn_repack_q8_tiles(const uint16_t *src, int8_t *tq, float *qs,
                        int in, int out);
+/* W4: int8 GEMM on the resident 4-row q8 tiles via i8mm SMMLA (M4):
+ * Y[T x out] = X[T x in] . W[out x in]^T. X is quantized per 32-block
+ * once per call (d=amax/127, int8, f32 block scale). Same block math as
+ * the q8t gemv, therefore tolerance-class with the SAME re-pin trail.
+ * Returns 0 ok, -1 on dims the kernel cannot serve (in%32 or out%4). */
+int nn_gemm_q8t_i8mm(float *Y, const float *X, const void *Tq, const void *Sq,
+                     int in, int out, int T);
 int nn_gemv_q8t_spin2x(float *y0, float *y1, const float *x0, const float *x1,
                        const void *Tq, const void *Sq, int in, int out, void *pw);
 int nn_gemv_q8t_spin(float *y, const float *x, const void *Tq, const void *Sq,

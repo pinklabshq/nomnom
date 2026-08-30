@@ -122,6 +122,10 @@ typedef struct {
                                  class; halves long-ctx KV traffic). Decode
                                  attention then uses the tolerance-class
                                  k_attn_decode_f16kv kernel (f32-acc dot). */
+    int    gemm_i8;            /* W4: NN_GEMM_I8 (with NN_Q8) - prefill mats use
+                                 the i8mm SMMLA GEMM on the resident q8 tiles
+                                 instead of f32 Accelerate sgemm. Tolerance-
+                                 class (same block math as the q8t gemv). */
     void  *k_cache;            /* [n_layers][max_ctx][kvd] (f16 or f32) */
     void  *v_cache;
     float *x, *xn, *q, *att, *hb, *hb2, *logits;

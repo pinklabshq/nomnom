@@ -697,6 +697,117 @@ static void q8t_release(int8_t *x8, float *xsc, int in) {
     if (in > NN_Q8T_MAX_IN) { free(x8); free(xsc); }
 }
 
+/* W4: k_gemm_q8_i8mm - prefill/GEMM int8 path on the RESIDENT 4-row q8
+ * tiles, using i8mm SMMLA (vmmlaq_s32, available on M4). Layout per tile
+ * (rb,kb): 4 rows x KB=32 columns: tq[((rb*nb+kb)*4+r4)*32 + i], with
+ * f32 block scales qs[((rb*nb+kb)*4+r4)]. The activation X (T x in) is
+ * quantized per 32-block once per call - same contract as f32_to_q8block.
+ *
+ * SMMLA tile: vmmlaq_s32(acc, a, b) accumulates a 2x2 (rows0|1 x cols0|1)
+ * int8 dot per 8-element chunk, using a = 2 rows of 8 and b = 2 cols of 8.
+ * For one 4-row x 32-kb output tile we do:
+ *   for kb: load xq[kb*32..+31] as two 16-byte halves (c0=cols0..7, c1=8..15,
+ *   c2=16..23, c3=24..31);
+ *   acc0 = SMMLA(row0,row1 x c0,c1) -> [r0c0 r1c0 r0c1 r1c1]
+ *   acc1 = SMMLA(row2,row3 x c0,c1)
+ *   acc2 = SMMLA(row0,row1 x c2,c3)
+ *   acc3 = SMMLA(row2,row3 x c2,c3)
+ *   acc[4] += scale[row] * xscale[kb] * int(accX lane)
+ * ACROSS KBs, accumulation order per output row is kb-major (0..nb), and
+ * within a kb the 4 lanes of SMMLA reduce in hardware order - the same
+ * per-row block order as the q8t gemv (tolerance-class; same re-pin). */
+#if defined(__ARM_NEON) && defined(__aarch64__) && defined(__ARM_FEATURE_MATMUL_INT8)
+int nn_gemm_q8t_i8mm(float *Y, const float *X, const void *Tq, const void *Sq,
+                     int in, int out, int T) {
+    if (in <= 0 || in % 32 || out <= 0 || out % 4 || T <= 0) return -1;
+    const int nb = in / 32;
+    const int nrbs = out / 4;
+    /* activation quant scratch: per token per kb one block of 32 int8 + f32
+     * scale; two tokens buffered for the pair-SMMLA (N=2 output cols). */
+    int8_t *xq = malloc(2u * (size_t)nb * 32 * sizeof(int8_t));
+    float *xsc = malloc(2u * (size_t)nb * sizeof(float));
+    if (!xq || !xsc) { free(xq); free(xsc); return -1; }
+    for (int t = 0; t < T; t += 2) {
+        const int tn = (t + 1 < T) ? 2 : 1;   /* 2 or 1 tokens this pass */
+        const float *xt = X + (size_t)t * in;
+        const float *xtp = tn == 2 ? X + (size_t)(t + 1) * in : NULL;
+        int8_t *xqa = xq, *xqb = xq + (size_t)nb * 32;
+        float *xsa = xsc, *xsb = xsc + (size_t)nb;
+        for (int kb = 0; kb < nb; kb++) {
+            for (int ti = 0; ti < tn; ti++) {
+                const float *xp = ti == 0 ? xt : xtp;
+                int8_t *xqo = ti == 0 ? xqa : xqb;
+                float *xso = ti == 0 ? xsa : xsb;
+                float amax = 0.0f;
+                for (int i = 0; i < 32; i++) {
+                    float f = fabsf(xp[kb * 32 + i]);
+                    if (f > amax) amax = f;
+                }
+                float d = amax / 127.0f;
+                if (d == 0) d = 1e-12f;
+                xso[kb] = d;
+                for (int i = 0; i < 32; i++) {
+                    float v = xp[kb * 32 + i] / d;
+                    int q = (int)lrintf(v);
+                    if (q > 127) q = 127;
+                    if (q < -128) q = -128;
+                    xqo[kb * 32 + i] = (int8_t)q;
+                }
+            }
+        }
+        for (int rb = 0; rb < nrbs; rb++) {
+            float accA[4] = { 0, 0, 0, 0 }, accB[4] = { 0, 0, 0, 0 };
+            for (int kb = 0; kb < nb; kb++) {
+                const int8_t *tile = (const int8_t *)Tq
+                    + (((size_t)rb * nb + kb) * 4) * 32;
+                const float *sc = (const float *)Sq
+                    + (((size_t)rb * nb + kb) * 4);
+                /* b-vector holds 8 k of token A in low, token B in high:
+                 * SMMLA lanes = [rA.cA(t), rA.cB(t+1), rB.cA(t), rB.cB(t+1)] */
+                for (int c = 0; c < 4; c++) {
+                    int8x16_t xv = tn == 2
+                        ? vcombine_s8(vld1_s8(xqa + kb * 32 + c * 8),
+                                      vld1_s8(xqb + kb * 32 + c * 8))
+                        : vcombine_s8(vld1_s8(xqa + kb * 32 + c * 8),
+                                      vld1_s8(xqa + kb * 32 + c * 8));
+                    /* rows 0,1 (tile octets 0,1 at offset c*8) */
+                    int8x16_t a01 = vcombine_s8(vld1_s8(tile + c * 8),
+                                                vld1_s8(tile + 32 + c * 8));
+                    /* rows 2,3 */
+                    int8x16_t a23 = vcombine_s8(vld1_s8(tile + 64 + c * 8),
+                                                vld1_s8(tile + 96 + c * 8));
+                    int32x4_t q01 = vmmlaq_s32(vdupq_n_s32(0), a01, xv);
+                    int32x4_t q23 = vmmlaq_s32(vdupq_n_s32(0), a23, xv);
+                    const float sxA = xsa[kb], sxB = xsb[kb];
+                    accA[0] += sc[0] * sxA * (float)vgetq_lane_s32(q01, 0);
+                    accB[0] += sc[0] * sxB * (float)vgetq_lane_s32(q01, 1);
+                    accA[1] += sc[1] * sxA * (float)vgetq_lane_s32(q01, 2);
+                    accB[1] += sc[1] * sxB * (float)vgetq_lane_s32(q01, 3);
+                    accA[2] += sc[2] * sxA * (float)vgetq_lane_s32(q23, 0);
+                    accB[2] += sc[2] * sxB * (float)vgetq_lane_s32(q23, 1);
+                    accA[3] += sc[3] * sxA * (float)vgetq_lane_s32(q23, 2);
+                    accB[3] += sc[3] * sxB * (float)vgetq_lane_s32(q23, 3);
+                }
+            }
+            float *yA = Y + ((size_t)t + 0) * out + (size_t)rb * 4;
+            float *yB = Y + ((size_t)t + 1) * out + (size_t)rb * 4;
+            for (int r4 = 0; r4 < 4; r4++) {
+                yA[r4] = accA[r4];
+                if (tn == 2) yB[r4] = accB[r4];
+            }
+        }
+    }
+    free(xq); free(xsc);
+    return 0;
+}
+#else
+int nn_gemm_q8t_i8mm(float *Y, const float *X, const void *Tq, const void *Sq,
+                     int in, int out, int T) {
+    (void)Y; (void)X; (void)Tq; (void)Sq; (void)in; (void)out; (void)T;
+    return -1;   /* no i8mm on this build */
+}
+#endif
+
 int nn_gemv_q8t_spin2x(float *y0, float *y1, const float *x0, const float *x1,
                        const void *Tq, const void *Sq, int in, int out, void *pw) {
     int8_t x80stk[16384], x81stk[16384];
