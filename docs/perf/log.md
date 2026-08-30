@@ -148,3 +148,14 @@ median of passes 1–9 (pass 0 = warm-up), spread = (max−min)/median.
 - notes: pinned gate case generate_bpe = REAL CLI generate on m11 byte-BPE fixture,
   byte-compares stdout. Validated the gate FAILS when the bug is reintroduced
   (checked). M11 CLI generate gate still green (fix preserves prompt echo).
+
+## 2026-08-31 W0.2 A4/A5: q8 loud failures + heap path - SHIPPED (eb4a989)
+- gate: perfgate 13/13 | preflight: n/a (correctness-only, no timing)
+- baseline: A4 silent no-write (y stale, callers report success) on in>2048 || in%32;
+  A5 x8[16384] stack smash on any projection input dim >16384 (Qwen2.5-7B FF=18944)
+- change: q8_gemv_common -> int, loud refusal, propagated; q8t_spin/_gate/_2x ->
+  refuse in%32!=0 loudly, heap scratch for in>16384 (hot dims stay stack);
+  loader refuses NN_Q8 when hidden|ff %32!=0 (contract #6/#7); negq8 fixture (H=68)
+- delta: N/A (correctness/robustness) | verdict: SHIP
+- notes: new m8 gates: negq8 loads on default path, NN_Q8 refusal loud,
+  A5 heap path verified vs serial tile reference at in=32768 (9 m8 gates).
