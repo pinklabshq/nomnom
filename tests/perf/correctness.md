@@ -70,6 +70,15 @@ Real-model cases need `/tmp/smol_out` and `/tmp/qwen15_out` (from
 oracle case always runs (CI-safe). References live in `tests/perf/ref/`
 (~9 MB, committed — they ARE the contract).
 
+## Cross-path invariant cases (added 2026-08-30 after D3)
+
+`xprefill` cases (oracle, smol, q15) assert |GEMM-batch logits − stepwise
+logits| ≤ 2e-2 at the same position — a SELF-check, no pinned reference.
+Measured agreement on the fixed code: 4.1e-05 … 2.4e-04 max-abs (threshold
+has ~100× headroom over GEMM-vs-gemv accumulation drift). Rationale: defect
+D3 was invisible to per-path pinning because each path was deterministic
+and self-consistent; only mutual agreement exposes such bugs.
+
 ## Pre-existing defects found while building this gate (2026-08-29)
 
 * **D1 — NN_DUAL violates its documented contract.** BENCHMARKS.md claims the
@@ -87,5 +96,11 @@ oracle case always runs (CI-safe). References live in `tests/perf/ref/`
   earlier "DUAL/system" number in BENCHMARKS.md carries the 1.5× inflation:
   measured honest smol dual = 128 steps / 0.356 s ≈ **360 t/s ≈ single (366)**,
   not the published ~540-650.
+
+* **D3 — GQA batch prefill read K at the q-head offset** (h·hd, not the
+  group's g·hd) in both prefill attention paths → wrong context for every
+  GQA model. Found + fixed 2026-08-30 (see docs/perf/log.md); prefill refs
+  re-pinned; `xprefill` cases added. M13's tolerance gate never used a GQA
+  fixture — the classic "test a plausible bug survives".
 
 Consequences for existing claims are recorded in `docs/perf/goal.md`.

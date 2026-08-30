@@ -147,12 +147,14 @@ static int save_logits(const char *refdir, const char *tag, int step,
 }
 
 int main(int argc, char **argv) {
-    if (argc < 7 ||
-        (strcmp(argv[4], "decode") == 0 && argc < 8)) {
+    if (argc < 6 ||
+        (strcmp(argv[4], "decode") == 0 && argc < 8) ||
+        (strcmp(argv[4], "prefill") == 0 && argc < 7)) {
         fprintf(stderr,
             "usage: %s <capture|check> <model_dir> <ref_dir> decode  <P> <N> <probes> [stream]\n"
-            "       %s <capture|check> <model_dir> <ref_dir> prefill <T> <rows>\n",
-            argv[0], argv[0]);
+            "       %s <capture|check> <model_dir> <ref_dir> prefill <T> <rows>\n"
+            "       %s <capture|check> <model_dir> <ref_dir> xprefill <P>\n",
+            argv[0], argv[0], argv[0]);
         return 2;
     }
     const char *mode = argv[1], *mdir = argv[2], *refdir = argv[3];
@@ -300,6 +302,41 @@ int main(int argc, char **argv) {
         }
         free(ids);
         oracle_free(&m);
+    } else if (strcmp(kind, "xprefill") == 0) {
+        /* CROSS-PATH INVARIANT (added after defect D3): the GEMM batch
+         * prefill must produce the same last-position logits as stepwise
+         * decode of the same ids, within GEMM-vs-gemv accumulation
+         * tolerance. This is a self-check (no pinned reference): D3 (GQA
+         * prefill read K at the q-head offset) survived per-path pinning
+         * because BOTH paths were self-consistent - only their mutual
+         * agreement exposes it. */
+        const int P = atoi(argv[5]);
+        const double th_x = env_thresh("NN_GATE_XABS", 2e-2);
+        if (P < 2 || P > 512) return 2;
+        if (oracle_load(&m, spath, cpath, 512, err, sizeof err) != 0) {
+            fprintf(stderr, "gate: load failed: %s\n", err);
+            return 2;
+        }
+        int32_t *ids = malloc((size_t)P * sizeof(int32_t));
+        uint32_t seed = 0xC0FFEEu;
+        for (int i = 0; i < P; i++)
+            ids[i] = (int32_t)((lcg(&seed) >> 8) % (uint32_t)m.vocab);
+        for (int i = 0; i < P; i++) oracle_step(&m, ids[i], i);
+        float *stepw = malloc((size_t)m.vocab * sizeof(float));
+        memcpy(stepw, m.logits, (size_t)m.vocab * sizeof(float));
+        oracle_reset(&m);
+        oracle_prefill_dense(&m, ids, (size_t)P, 0);
+        if (!m.logits_batch) { fprintf(stderr, "gate: no batch path\n"); return 2; }
+        double ma, kl;
+        logit_metrics(stepw, m.logits_batch + (size_t)(P - 1) * m.vocab,
+                      m.vocab, &ma, &kl);
+        const int ok = ma <= th_x;
+        printf("  xprefill P=%d: |batch - stepwise| max_abs=%.3e KL=%.3e  %s\n",
+               P, ma, kl, ok ? "ok" : "OVER THRESHOLD");
+        if (!ok) fails++;
+        free(ids); free(stepw);
+        oracle_free(&m);
+        if (capture) { printf("(xprefill is a self-check; nothing captured)\n"); }
     } else {
         fprintf(stderr, "gate: unknown kind '%s'\n", kind);
         return 2;

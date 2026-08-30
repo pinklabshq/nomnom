@@ -39,6 +39,10 @@ run_case() {   # name mdir env kind a1 a2 a3 a4
         # shellcheck disable=SC2086
         env $cenv $BIN "$MODE" "$mdir" "$REF/$name" decode "$a1" "$a2" "$a3" $a4 \
             || fails=$((fails + 1))
+    elif [ "$kind" = xprefill ]; then
+        # shellcheck disable=SC2086
+        env $cenv $BIN "$MODE" "$mdir" "$REF/$name" xprefill "$a1" \
+            || fails=$((fails + 1))
     else
         # shellcheck disable=SC2086
         env $cenv $BIN "$MODE" "$mdir" "$REF/$name" prefill "$a1" "$a2" \
@@ -57,6 +61,9 @@ run_case smol_prefill256 "$MODELS"/smol_out     ""                   prefill 256
 run_case q15_tiled       "$MODELS"/qwen15_out   "NN_TILED=1"         decode 8    32 0,16,31 ""
 run_case q15_q8          "$MODELS"/qwen15_out   "NN_TILED=1 NN_Q8=1" decode 8    32 0,16,31 ""
 run_case q15_prefill256  "$MODELS"/qwen15_out   ""                   prefill 256 0,127,255 "" ""
+run_case oracle_xprefill build/fixtures/m5 ""                   xprefill 64 "" "" ""
+run_case smol_xprefill   "$MODELS"/smol_out     ""                   xprefill 64 "" "" ""
+run_case q15_xprefill    "$MODELS"/qwen15_out   ""                   xprefill 64 "" "" ""
 
 echo "----------------------------------------"
 echo "perf correctness gate: $ran ran, $skipped skipped, $fails FAILED ($MODE)"
