@@ -93,6 +93,9 @@ run_case smol_tiled_long "$MODELS"/smol_out     "NN_TILED=1"         decode 1800
 run_case smol_prefill256 "$MODELS"/smol_out     ""                   prefill 256 0,127,255 "" ""
 run_case q15_tiled       "$MODELS"/qwen15_out   "NN_TILED=1"         decode 8    32 0,16,31 ""
 run_case q15_q8          "$MODELS"/qwen15_out   "NN_TILED=1 NN_Q8=1" decode 8    32 0,16,31 ""
+# W1: the f16-KV decode path (NN_KV16) is tolerance-class - same model,
+# f16 KV rounding only. Pinned separately so it can never silently regress.
+run_case q15_q8_kv16      "$MODELS"/qwen15_out   "NN_TILED=1 NN_Q8=1 NN_KV16=1" decode 8 32 0,16,31 ""
 run_case q15_prefill256  "$MODELS"/qwen15_out   ""                   prefill 256 0,127,255 "" ""
 run_case oracle_xprefill build/fixtures/m5 ""                   xprefill 64 "" "" ""
 run_case smol_xprefill   "$MODELS"/smol_out     ""                   xprefill 64 "" "" ""
