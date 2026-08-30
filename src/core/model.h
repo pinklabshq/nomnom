@@ -95,7 +95,10 @@ typedef struct {
     oracle_layer_t *layers;   /* [n_layers] */
 
     int max_ctx;
-    float *k_cache;           /* [n_layers][max_ctx][hidden] */
+    int kvd;                  /* kv_heads*head_dim: the PACKED KV row width
+                                 (G2a: rows were hidden-wide with a stale
+                                 tail - 6x stride waste at 1.5B GQA) */
+    float *k_cache;           /* [n_layers][max_ctx][kvd] */
     float *v_cache;
     float *x, *xn, *q, *att, *hb, *hb2, *logits;
     /* continuous-decode (dual) second-sequence buffers */
