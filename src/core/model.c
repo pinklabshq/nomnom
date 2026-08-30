@@ -14,11 +14,12 @@
 #include "threadpool.h"
 #include <time.h>
 
-#if defined(__APPLE__)
-#define NN_SC_NPROC 58      /* macOS: _SC_NPROCESSORS_ONLN */
-#elif !defined(_SC_NPROCESSORS_ONLN)
-#define NN_SC_NPROC 84      /* POSIX fallback */
+#if !defined(_SC_NPROCESSORS_ONLN)
+#define NN_SC_NPROC 84      /* POSIX fallback (should be unreachable) */
 #else
+/* R2: _SC_NPROCESSORS_ONLN is POSIX and exists on macOS - the old code
+ * hardcoded the selector value 58 (a guess that drifted across OS
+ * releases). Use the symbolic name everywhere. */
 #define NN_SC_NPROC _SC_NPROCESSORS_ONLN
 #endif
 
@@ -33,6 +34,14 @@ static double pf_now(void) {
 static int     pf_on  = -1;
 static void pf_maybe_init(void) {
     if (pf_on < 0) pf_on = getenv("NN_PROFILE") != NULL;
+}
+/* C9: NN_DEBUG was read with getenv() per expert per layer per token
+ * (a hot-loop syscall + fprintf-pointer probe). Hoist to a load-once
+ * flag; the fprintf itself only fires when the flag is set. */
+static int nn_debug_on = -1;
+static int nn_debug(void) {
+    if (nn_debug_on < 0) nn_debug_on = getenv("NN_DEBUG") != NULL;
+    return nn_debug_on;
 }
 static double  pf_embed, pf_qkv, pf_attn_scores, pf_attn_mix, pf_moe, pf_final;
 static long    pf_steps;
@@ -314,7 +323,7 @@ static void moe_block(oracle_t *m, const oracle_layer_t *ly, size_t layer_i,
             F2 = ly->w2f + (size_t)e2 * H * FF;
             if (has_w3) F3 = ly->w3f + (size_t)e2 * FF * H;
         }
-        if (getenv("NN_DEBUG")) fprintf(stderr, "[fp16] fp16_on=%d pw=%p st=%d w1h=%p\n", m->fp16_on, (void *)m->pw, m->streamed, (void *)ly->w1h);
+        if (nn_debug()) fprintf(stderr, "[fp16] fp16_on=%d pw=%p st=%d w1h=%p\n", m->fp16_on, (void *)m->pw, m->streamed, (void *)ly->w1h);
         if (m->q8ok && m->pw && !m->streamed && ly->w1qt
             && ly->router == NULL && m->n_experts == 1 && m->top_k == 1) {
             if (has_w3) {

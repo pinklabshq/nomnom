@@ -43,8 +43,6 @@ int nn_gemv_q8_pooled(float *y, const float *x, const int8_t *wq,
                       const float *ws, int in, int out, void *tp);
 int nn_gemv_q8_spin(float *y, const float *x, const int8_t *wq,
                     const float *ws, int in, int out, void *pw);
-int nn_gemv_fp16_spin(float *y, const float *x, const void *Wh,
-                      int in, int out, void *pw);
 /* tiled fp16 constants (shared with model.c load-time repack) */
 #ifndef NN_F16_TILES
 #define NN_F16_TILES 4
@@ -83,7 +81,5 @@ int nn_gemv_f16mac_spin(float *y, const nn_f16_t *x, const void *T,
 int nn_gemv_f16mac_spin2x(float *y0, float *y1, const nn_f16_t *x0,
                           const nn_f16_t *x1, const void *T,
                           int in, int out, void *pw);
-int nn_gemm_q8_pooled(float *Y, const float *X, const int8_t *wq,
-                      const float *ws, int in, int out, int T, void *tp);
 
 #endif /* NN_MAC_ACCEL_H */

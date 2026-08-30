@@ -18,7 +18,7 @@ BIN=build/test_perf_correctness
 REF=tests/perf/ref
 
 make $BIN >/dev/null || exit 2
-{ [ -d build/fixtures/m5 ] && [ -d build/fixtures/m11/out_llama_bpe ]; } || make fixtures >/dev/null 2>&1
+{ [ -d build/fixtures/m5 ] && [ -d build/fixtures/m11/out_llama_bpe ]; } || { make fixtures >/dev/null 2>&1 && python3 tools/test_real_to_oracle.py build/fixtures/real build/fixtures/m11 >/dev/null 2>&1; }
 
 # model roots: durable by default (/tmp gets wiped on reboot - learned the
 # hard way); override with NN_MODELS=<dir> if yours live elsewhere.
