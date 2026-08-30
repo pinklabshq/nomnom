@@ -230,3 +230,18 @@ median of passes 1–9 (pass 0 = warm-up), spread = (max−min)/median.
   during the session (repainting this streaming GUI) - membw itself stayed
   248-249 GB/s (platform DRAM-healthy); interleaved A/Bs require a quiet
   window and will run as one batch before the final scoreboard.
+## 2026-08-31 W1 SHIPPED TIMED VERDICT (39f70a0) + W5a NULL (c3c9975)
+- W1 d1800 q15 int8 interleaved (3 rounds, same window, preflight-clean):
+  f32-KV 80.4/76.1/80.0 med 80.0 | kv16 82.8/81.5/82.6 med 82.6 (+3.2% e2e 3/3)
+  attn_scores phase 3.235 -> 2.926 ms/step (-9.6%; ~5x its own variance)
+  => SHIP per protocol phase-rule. kv16 gate case q15_q8_kv16 pinned (14 cases).
+  Regression fixed mid-measure: scalar f16->f32 V-mix was ~35 tok/s at d1800;
+  NEON vcvt+vmlaq version is bit-identical and full speed.
+- W5a fused q|k|v (nn_gemv_q8t3_spin, one quant+barrier, bit-identical):
+  q05 short-ctx interleaved fused 325.8/330.9 vs 3-phase 329.3/331.8 -> NULL
+  (~1% slower; per-row segment branch eats the barrier savings). REVERTED to
+  3-phase default; kernel kept behind NN_FUSED_QKV opt-in.
+- W2 rope table (b897e3f): bit-identical; q15 short-ctx 118.8 t/s measured
+  (matches cool 118.1 baseline) - no regression, marginal direct win.
+- W4 i8mm (d7ce7b6): correct but 84 GMAC/s vs Accelerate 2488 (lm_head) -
+  PARTIAL, pp256 stays f32 until a 4x8-interleaved tile repack lands.
