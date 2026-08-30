@@ -34,7 +34,7 @@ static int     pf_on  = -1;
 static void pf_maybe_init(void) {
     if (pf_on < 0) pf_on = getenv("NN_PROFILE") != NULL;
 }
-static double  pf_embed, pf_attn_scores, pf_attn_mix, pf_moe, pf_final;
+static double  pf_embed, pf_qkv, pf_attn_scores, pf_attn_mix, pf_moe, pf_final;
 static long    pf_steps;
 #define PF_START(name) const double pf_t_##name = pf_now()
 #define PF_STOP(name) do { if (pf_on) pf_##name += pf_now() - pf_t_##name; } while (0)
@@ -378,6 +378,7 @@ static void forward_token(oracle_t *m, int32_t token, int pos) {
     const int nh = m->n_heads, hd = m->head_dim, kvh = m->kv_heads;
     for (int L = 0; L < m->n_layers; L++) {
         const oracle_layer_t *ly = &m->layers[L];
+        PF_START(qkv);
         rms_g(m->xn, m->x, ly->in_norm, H, m->eps);
         if (m->fp16_ok && m->pw && ly->qh && getenv("NN_F16QKV"))
             nn_gemv_fp16_tiled_spin(m->q, m->xn, ly->qh, H, H, m->pw);
@@ -397,6 +398,7 @@ static void forward_token(oracle_t *m, int32_t token, int pos) {
             nn_gemv_fp16_tiled_spin(vr, m->xn, ly->vh, H, kvh * hd, m->pw);
         else
             lin_bf16(vr, ly->v, ly->vf, m->xn, H, kvh * hd);
+        PF_STOP(qkv);
 
         const float inv = 1.0f / sqrtf((float)hd);
         /* decode attention stays SERIAL: measured, the pool handshake per
@@ -439,8 +441,8 @@ static void forward_token(oracle_t *m, int32_t token, int pos) {
         for (int i = 0; i < H; i++) m->x[i] += attn_out[i];
         PF_STOP(attn_mix);
 
+        PF_START(moe);      /* includes post-norm (bucket accounting) */
         rms_g(m->xn, m->x, ly->post_norm, H, m->eps);
-        PF_START(moe);
         moe_block(m, ly, (size_t)L, m->xn, moe_out);
         PF_STOP(moe);
         for (int i = 0; i < H; i++) m->x[i] += moe_out[i];
@@ -1677,15 +1679,20 @@ int oracle_load_streamed(oracle_t *m, const char *sp, const char *cp, int mc,
 void oracle_free(oracle_t *m) {
     if (!m) return;
     if (pf_on == 1 && pf_steps > 0) {
-        const double tot = pf_embed + pf_attn_scores + pf_attn_mix +
+        const double tot = pf_embed + pf_qkv + pf_attn_scores + pf_attn_mix +
                            pf_moe + pf_final;
         fprintf(stderr,
-                "[NN_PROFILE] steps=%ld total=%.3fs | embed %.1f%% "
-                "attn_scores %.1f%% attn_mix %.1f%% moe %.1f%% final %.1f%%\n",
+                "[NN_PROFILE] steps=%ld total=%.3fs | embed %.1f%% qkv %.1f%% "
+                "attn_scores %.1f%% attn_mix %.1f%% moe %.1f%% final %.1f%% "
+                "| ms/step: qkv %.3f scores %.3f mix %.3f moe %.3f final %.3f\n",
                 pf_steps, tot,
-                100.0 * pf_embed / tot, 100.0 * pf_attn_scores / tot,
+                100.0 * pf_embed / tot, 100.0 * pf_qkv / tot,
+                100.0 * pf_attn_scores / tot,
                 100.0 * pf_attn_mix / tot, 100.0 * pf_moe / tot,
-                100.0 * pf_final / tot);
+                100.0 * pf_final / tot,
+                1e3 * pf_qkv / pf_steps, 1e3 * pf_attn_scores / pf_steps,
+                1e3 * pf_attn_mix / pf_steps, 1e3 * pf_moe / pf_steps,
+                1e3 * pf_final / pf_steps);
     }
     for (int L = 0; L < m->n_layers; L++) {
         free(m->layers[L].w1);

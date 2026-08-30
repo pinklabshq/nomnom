@@ -76,6 +76,9 @@ perfgate: $(BUILD)/test_perf_correctness
 $(BUILD)/membw: tools/membw.c | $(BUILD)
 	$(CC) $(CFLAGS) -O3 -o $@ $< $(LDLIBS)
 
+$(BUILD)/ubench: tools/ubench.c src/core/mac_accel.c src/core/pipeline.c src/core/threadpool.c | $(BUILD)
+	$(CC) $(CFLAGS) -O3 -Iinclude -Isrc/core -o $@ tools/ubench.c src/core/mac_accel.c src/core/pipeline.c src/core/threadpool.c $(LDLIBS) $(ACCEL_LIBS)
+
 membw: $(BUILD)/membw
 	./$(BUILD)/membw
 
