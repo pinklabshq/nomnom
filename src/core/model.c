@@ -199,6 +199,50 @@ static void prefill_attn_row_job(size_t p, void *arg) {
     }
 }
 
+/* G2b: decode attention parcels - each job owns a contiguous slice of
+ * q-heads and runs scores -> softmax -> V-mix for them, exactly the serial
+ * per-head order (disjoint writes: scores + h*max_ctx, att + h*hd) =>
+ * results BIT-IDENTICAL to the serial loops, now on all pool workers.
+ * (The old "pool handshake exceeds the work" note predates packed KV and
+ * long contexts: at d1800 the serial pass was 33 ms/step vs a 645 ns
+ * barrier - measured in docs/perf/gaps.md.) */
+typedef struct {
+    oracle_t *m;
+    int L, pos, nh, hd, kvh, nth;
+    float inv;
+    const float *q;
+    float *att, *scores;
+} datt_t;
+
+static void decode_attn_job(size_t p, void *arg) {
+    const datt_t *a = arg;
+    oracle_t *m = a->m;
+    const int per = (a->nh + a->nth - 1) / a->nth;
+    const int h0 = (int)p * per;
+    const int h1 = h0 + per < a->nh ? h0 + per : a->nh;
+    for (int h = h0; h < h1; h++) {
+        const int g = (h * a->kvh) / a->nh;
+        const float *qh = a->q + (size_t)h * a->hd;
+        float *sh = a->scores + (size_t)h * m->max_ctx;
+        for (int j = 0; j <= a->pos && j < m->max_ctx; j++) {
+            const float *kj = m->k_cache
+                              + ((size_t)a->L * m->max_ctx + j) * m->kvd
+                              + (size_t)g * a->hd;
+            sh[j] = nn_dot4(qh, kj, a->hd) * a->inv;
+        }
+        softmax_prefix(sh, a->pos + 1);
+        float *Ah = a->att + (size_t)h * a->hd;
+        memset(Ah, 0, (size_t)a->hd * sizeof(float));
+        for (int j = 0; j <= a->pos && j < m->max_ctx; j++) {
+            const float wgt = sh[j];
+            const float *restrict vj = m->v_cache
+                                       + ((size_t)a->L * m->max_ctx + j) * m->kvd
+                                       + (size_t)g * a->hd;
+            for (int i = 0; i < a->hd; i++) Ah[i] += wgt * vj[i];
+        }
+    }
+}
+
 static void moe_block(oracle_t *m, const oracle_layer_t *ly, size_t layer_i,
                       const float *xn, float *out_add) {
     const int H = m->hidden, FF = m->ff;
@@ -411,39 +455,29 @@ static void forward_token(oracle_t *m, int32_t token, int pos) {
         PF_STOP(qkv);
 
         const float inv = 1.0f / sqrtf((float)hd);
-        /* decode attention stays SERIAL: measured, the pool handshake per
-         * layer-step exceeded the work here (pool is used in prefill where
-         * parcels are per-row and large - see oracle_prefill_dense). */
         PF_START(attn_scores);
-        for (int h = 0; h < nh; h++) {
-            const int g = (h * kvh) / nh;   /* GQA: shared KV group */
-            const float *qh = m->q + (size_t)h * hd;
-            float *sh = scores + (size_t)h * m->max_ctx;
-            for (int j = 0; j <= pos && j < m->max_ctx; j++) {
-                const float *kj = m->k_cache
-                                  + ((size_t)L * m->max_ctx + j) * m->kvd
-                                  + (size_t)g * hd;
-                sh[j] = nn_dot4(qh, kj, hd) * inv;
+        {
+            /* G2b: one pool phase runs scores+softmax+mix for all heads
+             * (bit-identical per-head order; disjoint writes). Serial
+             * fallback when no pool. */
+            datt_t da = { m, L, pos, nh, hd, kvh,
+                          m->pw ? nn_pw_threads(m->pw) : 1, inv,
+                          m->q, att, scores };
+            if (m->pw && da.nth > 1 && nh >= 2) {
+                /* one job per head: pw's atomic claim counter load-balances
+                 * 12 heads over 8 workers dynamically */
+                datt_t da2 = da;
+                da2.nth = nh;
+                nn_pw_begin(m->pw, (size_t)nh, decode_attn_job, &da2);
+                nn_pw_wait(m->pw);
+            } else {
+                da.nth = 1;
+                decode_attn_job(0, &da);
             }
-            softmax_prefix(sh, pos + 1);
         }
         PF_STOP(attn_scores);
 
         PF_START(attn_mix);
-        float *restrict A = att;
-        memset(A, 0, H * sizeof(float));
-        for (int h = 0; h < nh; h++) {
-            const int g = (h * kvh) / nh;   /* GQA: shared KV group */
-            const float *sh = scores + (size_t)h * m->max_ctx;
-            float *Ah = A + (size_t)h * hd;
-            for (int j = 0; j <= pos && j < m->max_ctx; j++) {
-                const float wgt = sh[j];
-                const float *restrict vj = m->v_cache
-                                           + ((size_t)L * m->max_ctx + j) * m->kvd
-                                           + (size_t)g * hd;
-                for (int i = 0; i < hd; i++) Ah[i] += wgt * vj[i];
-            }
-        }
         if (m->fp16_ok && m->pw && ly->oh)
             nn_gemv_fp16_tiled_spin(attn_out, att, ly->oh, H, H, m->pw);
         else
@@ -558,9 +592,41 @@ static int fetch_expert_fp(oracle_t *m, const oracle_layer_t *ly,
     return 1;
 }
 
+/* G7-lite: the GEMM prefill path runs on f32 copies (cblas); when the
+ * fast decode paths skipped those at load, widen them here ONCE - the
+ * values are identical to the eager path (b2f is exact), so prefill
+ * results are unchanged (gate-verified). */
+static void ensure_f32(oracle_t *m) {
+    if (m->streamed) return;
+    const size_t kvdn = (size_t)m->kv_heads * m->head_dim;
+    const size_t ffe = (size_t)m->ff * m->hidden;
+    for (int L = 0; L < m->n_layers; L++) {
+        oracle_layer_t *ly = &m->layers[L];
+        if (!ly->qf) ly->qf = widen_w(ly->q, (size_t)m->hidden * m->hidden);
+        if (!ly->kf) ly->kf = widen_w(ly->k, (size_t)m->hidden * kvdn);
+        if (!ly->vf) ly->vf = widen_w(ly->v, (size_t)m->hidden * kvdn);
+        if (!ly->of) ly->of = widen_w(ly->o, (size_t)m->hidden * m->hidden);
+        if (!ly->w1f) ly->w1f = widen_w(ly->w1, (size_t)m->n_experts * ffe);
+        if (!ly->w2f) ly->w2f = widen_w(ly->w2, (size_t)m->n_experts * ffe);
+        if (m->ffn_matrices == 3 && !ly->w3f)
+            ly->w3f = widen_w(ly->w3, (size_t)m->n_experts * ffe);
+        if (!ly->qf || !ly->kf || !ly->vf || !ly->of || !ly->w1f ||
+            !ly->w2f || (m->ffn_matrices == 3 && !ly->w3f)) {
+            fprintf(stderr, "oracle: oom lazy widen (prefill)\n");
+            exit(70);
+        }
+    }
+    if (!m->lm_head_f) {
+        m->lm_head_f = widen_w(m->lm_head,
+                               (size_t)m->vocab * (size_t)m->hidden);
+        if (!m->lm_head_f) { fprintf(stderr, "oracle: oom lm_head widen\n"); exit(70); }
+    }
+}
+
 void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T,
                         int start_pos) {
     if (T == 0) return;
+    if (g_use_cached) ensure_f32(m);
     /* ffn 2 or 3 required; streamed experts are FETCHED ONCE per batch via
      * the ring (the per-token fetch+widen disappears). Anything else falls
      * back to per-token steps (the fallback stays selectable). */
@@ -1312,31 +1378,53 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
                 if (t3) m->w3_off[iL] = t3->abs_off;
             }
         }
-        /* T1: widen (the always-resident layer weights in EVERY mode; the
-         * streamed ring expert bytes stay bf16 - no f32 copies on disk-warm
-         * path). Same b2f values the per-call path would widen to; loads
-         * once at load time so decode never re-widens. */
-        ly->qf = widen_w(ly->q, (size_t)m->hidden * m->hidden);
-        ly->kf = widen_w(ly->k, (size_t)m->hidden * m->hidden);
-        ly->vf = widen_w(ly->v, (size_t)m->hidden * m->hidden);
-        ly->of = widen_w(ly->o, (size_t)m->hidden * m->hidden);
+        /* T1: widen the always-resident layer weights. G7-lite: when a
+         * fast decode path will cover a tensor (q8 tiles / bf16 tiles),
+         * its f32 copy is NOT built here - prefill/teacher widen lazily
+         * via ensure_f32() to the SAME values (b2f is exact), so decode-
+         * only runs stop paying ~7 GB of dead copies at 1.5B (measured
+         * OOM kills on the 24 GB machine, docs/perf/log.md G7). q8_now /
+         * tiled_now mirror the flags computed later (env-based). */
+        const int q8_now = !streamed && getenv("NN_Q8") != NULL;
+        const int tiled_now = !streamed && getenv("NN_TILED") != NULL &&
+                              !(m->hidden % NN_F16_KB);
+        const int dense_now = m->n_experts == 1 && m->top_k == 1;
+        if (!q8_now) {   /* q8 decode projects q/k/v from int8 tiles */
+            ly->qf = widen_w(ly->q, (size_t)m->hidden * m->hidden);
+            ly->kf = widen_w(ly->k,
+                             (size_t)m->hidden * m->kv_heads * m->head_dim);
+            ly->vf = widen_w(ly->v,
+                             (size_t)m->hidden * m->kv_heads * m->head_dim);
+            if (!ly->qf || !ly->kf || !ly->vf) {
+                snprintf(err, errsz, "oracle: oom widen");
+                return -1;
+            }
+        }
+        if (!tiled_now) {   /* tiled decode o-proj reads oh tiles */
+            ly->of = widen_w(ly->o, (size_t)m->hidden * m->hidden);
+            if (!ly->of) { snprintf(err, errsz, "oracle: oom widen"); return -1; }
+        }
         ly->router_f = ly->router
                       ? widen_w(ly->router,
                                 (size_t)m->n_experts * m->hidden)
                       : NULL;   /* dense clamp: no router tensor */
-        if (!streamed) {
+        if (ly->router && !ly->router_f) {
+            snprintf(err, errsz, "oracle: oom widen");
+            return -1;
+        }
+        if (!streamed && !(dense_now && (q8_now || tiled_now))) {
+            /* routed MoE or plain-cblas mode: decode itself reads the f32
+             * expert copies - keep them eager */
             const size_t ffe = (size_t)m->ff * m->hidden;
             ly->w1f = widen_w(ly->w1, (size_t)m->n_experts * ffe);
             ly->w2f = widen_w(ly->w2, (size_t)m->n_experts * ffe);
             if (m->ffn_matrices == 3)
                 ly->w3f = widen_w(ly->w3, (size_t)m->n_experts * ffe);
-        }
-        if (!ly->qf || !ly->kf || !ly->vf || !ly->of ||
-            (ly->router && !ly->router_f) ||
-            (!streamed && (!ly->w1f || !ly->w2f ||
-                           (m->ffn_matrices == 3 && !ly->w3f)))) {
-            snprintf(err, errsz, "oracle: oom widen");
-            return -1;
+            if (!ly->w1f || !ly->w2f ||
+                (m->ffn_matrices == 3 && !ly->w3f)) {
+                snprintf(err, errsz, "oracle: oom widen");
+                return -1;
+            }
         }
     }
     nn_st_close(&ix);
@@ -1384,28 +1472,36 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
         snprintf(err, errsz, "oracle: oom scratch");
         return -1;
     }
-    /* T1: lm_head is always resident; widen once (never per token) */
-    m->lm_head_f = widen_w(m->lm_head,
-                           (size_t)m->vocab * (size_t)m->hidden);
-    if (!m->lm_head_f) { snprintf(err, errsz, "oracle: oom lm_head widen"); return -1; }
+    /* T1: lm_head f32 copy - only when the decode path reads it (plain
+     * cblas mode); tiled/q8 decode uses lm_head_h / lm_head_qt and
+     * prefill widens lazily (ensure_f32). */
+    if (!(getenv("NN_TILED") || getenv("NN_Q8")) || m->streamed) {
+        m->lm_head_f = widen_w(m->lm_head,
+                               (size_t)m->vocab * (size_t)m->hidden);
+        if (!m->lm_head_f) { snprintf(err, errsz, "oracle: oom lm_head widen"); return -1; }
+    }
     /* TILED BF16 ENGINE (NN_TILED opt-in): the model's own bf16 bits,
      * EXACT widening (shift) + f32 accumulate - runs the checkpoint at ITS
      * PRECISION; only the reduction order differs (tolerance-class). The
      * DEFAULT resident path stays the bit-identical cblas-widen authority. */
     if (getenv("NN_TILED") && !m->streamed) {
         int fok = 1;
+        /* G7-lite: under NN_Q8 the q8 tiles serve the FFN, q/k/v and
+         * lm_head - the bf16 tiles for those are DEAD copies (2.9 GB at
+         * 1.5B) and are skipped (kept under NN_F16MAC, which converts the
+         * FFN tiles in place). o-proj tiles stay: q8 keeps o at bf16. */
+        const int skip_bf16_dead = getenv("NN_Q8") != NULL &&
+                                   getenv("NN_F16MAC") == NULL;
         for (int L = 0; L < m->n_layers; L++) {
             oracle_layer_t *ly = &m->layers[L];
             const size_t ffe = (size_t)m->ff * m->hidden;
+            if (!skip_bf16_dead) {
             ly->w1h = malloc(ffe * sizeof(uint16_t));
             ly->w2h = malloc(ffe * sizeof(uint16_t));
             if (m->ffn_matrices == 3)
                 ly->w3h = malloc(ffe * sizeof(uint16_t));
             if (!ly->w1h || !ly->w2h ||
                 (m->ffn_matrices == 3 && !ly->w3h)) { fok = 0; break; }
-            (void)ffe;
-            const int kb64 = NN_F16_KB;
-            const int nkb = (int)m->hidden / kb64;    /* w1/w3 K=hidden */
             nn_repack_fp16_tiles(ly->w1, ly->w1h,
                                  m->hidden, m->ff);
             if (m->ffn_matrices == 3)
@@ -1413,6 +1509,8 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
                                      m->hidden, m->ff);
             nn_repack_fp16_tiles(ly->w2, ly->w2h,
                                  m->ff, m->hidden);
+            }
+            (void)ffe;
             /* tiled o-proj: the attn_mix's cblas N=1 gemv was ~1ms/token */
             ly->oh = malloc((size_t)m->hidden * m->hidden * sizeof(uint16_t));
             if (ly->oh)
@@ -1420,6 +1518,7 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
                                      m->hidden, m->hidden);
             else
                 fok = 0;
+            if (!skip_bf16_dead) {
             /* tiled q/k/v: the last cblas N=1 calls at H x H per layer */
             ly->qh = malloc((size_t)m->hidden * m->hidden * sizeof(uint16_t));
             ly->kh = malloc((size_t)m->hidden * (size_t)m->kv_heads * m->head_dim
@@ -1433,13 +1532,17 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
             } else {
                 fok = 0;
             }
-            (void)kb64; (void)nkb;
+            }
         }
-        m->lm_head_h = malloc((size_t)m->vocab * (size_t)m->hidden
-                              * sizeof(uint16_t));
-        if (fok && m->lm_head_h && !(m->hidden % NN_F16_KB)) {
-            nn_repack_fp16_tiles(m->lm_head, m->lm_head_h,
-                                 m->hidden, m->vocab);
+        if (!skip_bf16_dead) {
+            m->lm_head_h = malloc((size_t)m->vocab * (size_t)m->hidden
+                                  * sizeof(uint16_t));
+        }
+        if (fok && !(m->hidden % NN_F16_KB) &&
+            (skip_bf16_dead || m->lm_head_h)) {
+            if (m->lm_head_h)
+                nn_repack_fp16_tiles(m->lm_head, m->lm_head_h,
+                                     m->hidden, m->vocab);
             m->fp16_on = 1;
         } else {
             for (int L = 0; L < m->n_layers; L++) {
@@ -1458,6 +1561,9 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
      * Tolerance-correct backend; deterministic; NOT the default path. */
     if (getenv("NN_Q8")) {
         m->q8ok = 1;
+        /* G7-lite: the block-layout q8 lm_head is a LEGACY path (the tiled
+         * q8 lm_head ships); its extra copy is opt-in only. */
+        if (getenv("NN_Q8_LEGACY")) {
         m->lm_head_q8 = malloc((size_t)m->vocab * m->hidden * 33 / 32);
         m->lm_head_ws = malloc((size_t)m->vocab * ((size_t)m->hidden / 32)
                                * sizeof(float));
@@ -1466,6 +1572,7 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
                           m->lm_head_q8, m->lm_head_ws) != 0) {
             free(m->lm_head_q8); free(m->lm_head_ws);
             m->lm_head_q8 = NULL; m->lm_head_ws = NULL;
+        }
         }
         m->lm_head_qt = malloc((size_t)m->vocab * m->hidden);
         m->lm_head_qs = malloc((size_t)m->vocab * (m->hidden / 32)
@@ -1478,6 +1585,7 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
             for (int L = 0; L < m->n_layers; L++) {
                 oracle_layer_t *ly = &m->layers[L];
                 const size_t ffe = (size_t)m->ff * m->hidden;
+                if (getenv("NN_Q8_LEGACY")) {   /* G7-lite: dead by default */
                 ly->w1q = malloc(ffe * 33 / 32);
                 ly->w1s = malloc(ffe / 32 * sizeof(float));
                 ly->w2q = malloc(ffe * 33 / 32);
@@ -1497,6 +1605,7 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
                 if (m->ffn_matrices == 3)
                     nn_quant_q8_0(ly->w3, m->hidden, m->ff,
                                   ly->w3q, ly->w3s);
+                }
                 /* tiled-q8 fast path: int8 4x64 tiles + scales */
                 ly->w1qt = malloc((size_t)m->ff * m->hidden);
                 ly->w2qt = malloc((size_t)m->hidden * m->ff);
@@ -1608,12 +1717,13 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
     }
 
     /* ---- automatic highest-throughput matmul selection ---- */
-    /* Benchmark Accelerate (AMX/threaded) vs the CPU kernel on THIS model's
-     * dims with warmup + best-of-3 (single-shot reads after model load are
-     * dominated by cold-cache / BLAS thread spin-up and mislead). Verified by
-     * tools/size-bench: Accelerate wins on Apple Silicon down to small sizes. */
+    /* G7-lite: the pick has been FULLY DETERMINISTIC for a long time
+     * (Accelerate whenever it is available - see the comment below), yet
+     * the old code still burned ~5 s per 1.5B load timing 1300 matmuls
+     * (half of them on the slow CPU kernel) to compute numbers it then
+     * ignored. Availability is now probed with ONE small call. */
     {
-        const int ITERS = 200;             /* warmup+timed reps */
+        const int ITERS = 1;               /* availability probe */
         const int k1 = m->hidden, k2 = m->ff > 0 ? m->ff : m->hidden;
         /* dynamic: hidden*ff overflows the old static cap (Qwen ff=4864:
          * 896*4864 > 1<<22) - was a global-buffer-overflow caught by ASAN */
@@ -1651,36 +1761,20 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
             }
         }
         for (int i = 0; i < k1; i++) xin[i] = (float)(i % 7) / 7.0f - 0.5f;
-        double best_cpu = 1e30, best_mac = 1e30;
-        struct timespec ta, tb;
-        /* warm both backends, then take best of 3 timed samples each */
-        for (int r = 0; r < 50; r++) { nn_matmul_bf16(ya_cpu, xin, Wb, k1, k2); }
-        for (int r = 0; r < 50; r++) { nn_matmul_bf16_mac(ya_mac, xin, Wb, k1, k2); }
-        for (int s = 0; s < 3; s++) {
-            clock_gettime(CLOCK_MONOTONIC, &ta);
-            for (int r = 0; r < ITERS; r++) nn_matmul_bf16(ya_cpu, xin, Wb, k1, k2);
-            clock_gettime(CLOCK_MONOTONIC, &tb);
-            { double d = (double)(tb.tv_sec - ta.tv_sec) + 1e-9*(tb.tv_nsec-ta.tv_nsec); if (d < best_cpu) best_cpu = d; }
-            clock_gettime(CLOCK_MONOTONIC, &ta);
-            int rc = 0;
-            for (int r = 0; r < ITERS; r++) rc |= nn_matmul_bf16_mac(ya_mac, xin, Wb, k1, k2);
-            clock_gettime(CLOCK_MONOTONIC, &tb);
-            { double d = (double)(tb.tv_sec-ta.tv_sec)+1e-9*(tb.tv_nsec-ta.tv_nsec); if (rc==0 && d < best_mac) best_mac = d; }
-        }
-        /* FULLY DETERMINISTIC: pick Accelerate when available, always.
-         * The timing was advisory only - under load the mac path could time
-         * worse and flip the pick, silently changing every decode (different
-         * reduction order) - the fnv contract needs ONE stable back end. */
-        if (best_mac < 1e29) {
+        /* FULLY DETERMINISTIC: pick Accelerate when AVAILABLE, always.
+         * (Timing was advisory-only and ignored; see G7-lite note above.) */
+        const int mac_ok =
+            nn_matmul_bf16_mac(ya_mac, xin, Wb, k1, k2 > 64 ? 64 : k2) == 0;
+        (void)ya_cpu; (void)ITERS;
+        if (mac_ok) {
             g_model_matmul = nn_matmul_bf16_mac;
-            g_use_cached = 1;   /* Accelerate won: use its pre-widened f32s */
+            g_use_cached = 1;   /* Accelerate available: cached-f32 path */
         } else {
-            g_use_cached = 0;   /* CPU kernel won: keep bf16 path everywhere */
+            g_use_cached = 0;   /* no Accelerate: bf16 CPU kernel everywhere */
         }
         fprintf(stderr,
-                "[auto-tune] matmul backend: %s (best cpu %.3fms mac %.3fms per %d, dims %dx%d)\n",
-                g_model_matmul == nn_matmul_bf16_mac ? "accelerate-cblas" : "cpu-kernel",
-                best_cpu * 1e3, best_mac * 1e3, ITERS, k1, k2);
+                "[auto-tune] matmul backend: %s (availability probe, dims %dx%d)\n",
+                mac_ok ? "accelerate-cblas" : "cpu-kernel", k1, k2);
     }
     /* gap B: forward-pass thread pool (default: all cores, capped 12;
      * NN_THREADS=N overrides, NN_THREADS=0 keeps the serial fallback). */
