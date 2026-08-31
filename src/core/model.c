@@ -345,6 +345,7 @@ typedef struct {
     int L, nh, hd, kvh, H, nth, start;
     float inv;
     size_t T, S;
+    int stream;   /* W3: online-softmax streaming (no full score material) */
 } pfa_t;
 
 static void prefill_attn_row_job(size_t p, void *arg) {
@@ -360,6 +361,29 @@ static void prefill_attn_row_job(size_t p, void *arg) {
         float *si = a->Scores + ((size_t)h * a->T + i) * a->S;
         const float *qi = a->Q + i * (size_t)a->H + hoff;
         const size_t upto = a->S - a->T + i;      /* start + i */
+        if (a->stream) {
+            /* W3: online-softmax in ONE streaming pass - q dot K, rescale
+             * the running output by exp(m_old - m_new) on max change, no
+             * full nh*T*S score tensor (kills the O(T^2) write+read
+             * round-trip; tolerance-class, same kdot_pref per-element). */
+            float mm = -INFINITY, ll = 0.0f;
+            float *Ai = a->ATT + i * (size_t)a->H + hoff;
+            for (int d = 0; d < a->hd; d++) Ai[d] = 0.0f;
+            for (size_t j = 0; j <= upto; j++) {
+                const float sj = kdot_pref(a->m, qi,
+                    krow(a->m, a->L, (int)j, g, a->hd), a->hd, a->inv);
+                const float nm = mm > sj ? mm : sj;
+                const float sc = expf(mm - nm);
+                const float pj = expf(sj - nm);
+                ll = ll * sc + pj;
+                const void *vj = vrow(a->m, a->L, (int)j, g, a->hd);
+                for (int d = 0; d < a->hd; d++)
+                    Ai[d] = Ai[d] * sc + pj * vget(a->m, vj, d);
+                mm = nm;
+            }
+            for (int d = 0; d < a->hd; d++) Ai[d] /= ll;
+            continue;   /* this row done - next kk */
+        }
         for (size_t j = 0; j <= upto; j++) {
             /* D3 fix: K rows hold kv_heads*head_dim dims; a q-head reads
              * its GQA GROUP's K at g*hd (was hoff = h*hd, which for
@@ -956,7 +980,8 @@ void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T,
         {
             const float inv = 1.0f / sqrtf((float)hd);
             pfa_t pa = { m, Q, ATT, scores, L, nh, hd, kvh, H, m->tp_n,
-                         start_pos, inv, T, T + (size_t)start_pos };
+                         start_pos, inv, T, T + (size_t)start_pos,
+                         getenv("NN_PFSTREAM") != NULL };
             if (m->tp && start_pos == 0 && T <= 512 &&
                 (size_t)nh * T >= 4u * m->tp_n) {
                 nn_tp_run(m->tp, (size_t)m->tp_n, prefill_attn_row_job, &pa);
