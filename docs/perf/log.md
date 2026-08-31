@@ -383,3 +383,10 @@ EOF
 - Explains W5a q05 null: 896-row segments don't amortize the per-row
   branch; 1536-row q15 segments do.
 EOF
+## 2026-08-31 q15 int8 decode cell refreshed (post fused-qkv ship 3134c44)
+interleaved same-window q15 int8 d128: nom 121.7/121.0/121.1 (med 121.1)
+vs llama 127.96/127.10/126.95 (med 127.3) => 0.95x (was 0.93x in v4).
+Fused-qkv (NN_FUSED_QKV) +1.6% e2e moved the cell 0.93 -> 0.95x.
+Cells at session end: smol i8 1.06x WON; q05 i8 0.96x; q15 i8 0.95x;
+smol/q05/q15 f16 decode 0.90-0.96x; d1800 0.31-0.76x; pp256 0.25-0.40x.
+EOF
