@@ -313,3 +313,13 @@ EOF
   own hand-tuned BLAS; our Accelerate path is equivalent-class - the true
   pp256 gap vs llama (429 vs 830) is pipelining/attention, not the GEMM.
 EOF
+## 2026-08-31 W6 park+QoS SHIPPED (threading v2, part 1)
+- pipeline.c: condvar park (~1ms spin threshold) + QoS USER_INTERACTIVE.
+  Idle pool CPU 799%->0.0% (8 cores freed). 2 bugs found+fixed:
+  begin lost-wakeup (gate deadlock), free hang on parked workers.
+  Threshold 16384 after 128 collapsed decode (29 vs 320 tok/s).
+- A/B (make -B binaries, knobs, same window, q05): 326.7 vs 324.8
+  (-0.6% inside noise) => no e2e regression; SHIP per phase rule.
+- Verification: perfgate 15/15, make test green, 20/20 stress clean.
+- Remaining W6: chunk-claim scheduler (L) for q05/smol latency cells.
+EOF
