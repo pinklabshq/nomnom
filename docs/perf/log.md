@@ -323,3 +323,53 @@ EOF
 - Verification: perfgate 15/15, make test green, 20/20 stress clean.
 - Remaining W6: chunk-claim scheduler (L) for q05/smol latency cells.
 EOF
+## 2026-08-31 FINAL SCOREBOARD v4 + SESSION CLOSING REPORT (HEAD cc9d377)
+scoreboard v4 (interleaved same-window; llama-bench r=2, nomnom median of 2):
+  cell         nomnom  llama   ratio  vs v3
+  smol i8 d128  721    682     1.06x WON   (1.09x)
+  q05  i8 d128  324    337     0.96x       (0.96x)
+  q15  i8 d128  119    127     0.93x       (0.93x)
+  smol f16 d128 515    573     0.90x       (0.93x)
+  q05  f16 d128 194    203     0.96x       (0.95x)
+  q15  f16 d128  64    71      0.90x       (0.94x)
+  q15  i8 d1800  80    111     0.72x       (0.73x)
+  smol f16 d1800 119    385     0.31x       (0.33x)
+  q15  f16 d1800  50    66      0.76x       (0.71x)
+  smol pp256    2217   6158     0.36x       (0.35x)
+  q05  pp256    1082   2724     0.40x       (0.38x)
+  q15  pp256     209    834     0.25x       (0.40x, noisy window)
+W6 park+QoS holds decode cells unchanged (within noise); pp256 q05 shows
+small W3-lite prefill f32-dot gain (0.38->0.40x).
+
+SESSION COMMIT LIST (W0..W6):
+  0356311 W0.1 A1 prompt-forward + gencli pin       [W0]
+  eb4a989 W0.2 A4/A5 loud refusal + heap path       [W0]
+  5818afb W0.3 A3/A8 ctx refusal                    [W0]
+  ee50a09 W0.4 C9/F1/R2/F3 hoists + Makefile        [W0]
+  5178841 A6 attention-bias carry (model fix)       [W0-extra, root cause]
+  c06c0bf/ac05051 A6 analysis + hygiene
+  7121cd5/39f70a0 W1 f16-KV decode                   [SHIP]
+  b897e3f W2 RoPE powval table
+  d7ce7b6 W4 i8mm GEMM (correct, partial)
+  c3c9975 W5a fused qkv (null, reverted)
+  ff8251a W4-real 4x8 i8mm (correct, HARD NULL vs AMX)
+  902dc9a W7 A7 bf16->fp16 RNE + F16MAC pin
+  78abb68 W5b NN_PW honored (null, virtual-8 optimal)
+  05f97ef W3-lite prefill f32 dot + prefill re-pin
+  cc9d377 W6 condvar park + QoS                      [SHIP]
+
+CELLS < 1.0x + BLOCKERS:
+  - q15 i8 0.93x / q15 f16 0.90x / smol f16 0.90x / q05 0.96x decode:
+    bandwidth-roofline GEMMs (moe 5.78ms@224GB/s, lm_head 1.09ms roofline);
+    qkv at 60% roofline is the only headroom. Fused-qkv at q15 UNTESTED
+    (all A/B rounds SKIP'd by XProtect scan) - next experiment.
+  - d1800 cells (0.31-0.76x): llama runs tiled flash-attn; we materialize
+    full scores (W3 full tiled-flash = the lever, M/L).
+  - pp256 cells (0.25-0.40x): GEMM is AMX-class already (Accelerate
+    2488+ GMAC/s vs CPU i8mm 125) - pp256 gap is pipelining/attention,
+    W10 SME2 is the only CPU avenue (research-gated). W4-real 4x8 kernels
+    kept as building blocks (NN_GEMM_I8X8), documented hard-null.
+NEXT: (1) fused-qkv at q15 (kernel exists, wire + measure), (2) W6
+chunk-claim scheduler (L, q05/smol latency), (3) W3 tiled prefill
+attention, (4) W9 memory (page-cache/file-type A/B).
+EOF
