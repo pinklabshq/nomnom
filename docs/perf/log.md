@@ -474,3 +474,13 @@ EOF
   tolerance-class (prefill refs re-pinnable with sign-off), target
   pp512 nomnom rate flat ~ llama-relative near-parity.
 EOF
+## 2026-08-31 W3 streaming prefill attention - NULL (documented, kept behind NN_PFSTREAM)
+- Online-softmax (no full nh*T*S scores) verified tolerance (xprefill
+  6.1e-05 <= 2e-2) but NOT faster (T=256: 421.4 vs 435.3 default; T=512:
+  375.5 vs 397.1). The score-buffer round-trip is not the pp256 wall.
+- Corrected attribution: pp256 nominal rate dip at large T is GEMM/cache
+  side (Accelerate batch sgemm + scores buffer cache pressure), and the
+  absolute gap to llama (flat ~828 at p128-512) is the GEMM pipeline,
+  not attention materialization. W7 f16-class and kv16 remain the
+  shipped wins; pp256 CPU-close stays W10/SME2-scoped (research-gated).
+EOF
