@@ -461,3 +461,16 @@ EOF
 - Ship stands; the v5 smol f16 cell (489 vs llama 569) is window noise,
   prior v4 read 515 (0.90x). No code change for this entry.
 EOF
+## 2026-08-31 pp256 attribution: attention scales O(T^2), llama flat -> W3 CONFIRMED
+- Prefill T-scaling probe (q15, nomnom vs llama-bench q8):
+  nomnom: T=128 -> 328 tok/s, T=256 -> 431, T=512 -> 392 (rate FALLS
+  with larger batch) | llama p128/p256/p512: 839/828/828 (FLAT).
+- Flat llama across T + our falling rate = full score-tensor attention
+  materialization (nh*T*S) dominates large-batch prefill; GEMM is NOT
+  the pp256 wall (Accelerate AMX already; W4-real i8mm hard-null).
+- => W3 (tiled/online-softmax prefill attention, no full scores) is the
+  CONFIRMED pp256 lever; the O(T) GEMM side is already AMX-class.
+- Scope (next workstream): per-head online-softmax tiles over kv16 rows,
+  tolerance-class (prefill refs re-pinnable with sign-off), target
+  pp512 nomnom rate flat ~ llama-relative near-parity.
+EOF
