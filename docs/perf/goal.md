@@ -245,3 +245,22 @@ Still red: q15 int8 decode (0.93x), d1800 int8 (0.73x), all pp256
 (0.33-0.40x - W4 i8mm correct but needs the 4x8-interleaved tile repack
 
 to beat Accelerate's AMX).
+
+## Session status (2026-08-31, HEAD 09b9ad1)
+Ships this session: A6 bias-carry fix; W1 f16-KV + kv16 as the
+perf-class LONG-CONTEXT default (NN_TILED + ctx>1024; NN_KV16=0 = f32-KV
+authority); W6 condvar park (idle CPU 799%->0); q8 + bf16-tiled FUSED
+q|k|v defaults (bit-identical; q15 +1.6%); W7 A7 RNE; W3-lite prefill
+f32 dot; W5b NN_PW; W4 + W4-real 4x8 (CPU i8mm hard-null vs AMX,
+SME2 building blocks). Perfgate 15/15 + make test green at every commit.
+
+Corrected key cells (interleaved): smol i8 d128 1.06x WON; q05 i8 0.96x;
+q15 i8 0.95x; f16 decode 0.90-0.96x; d1800: smol f16 0.44x (was 0.31x
+mis-measured without kv16; auto-kv16 170 vs 385), q15 i8 0.72x, q15 f16
+0.76x; pp256 0.25-0.40x.
+
+Blockers (documented in log.md): decode GEMMs at bandwidth roofline
+(incremental llama stream efficiency); d1800 + pp256 dominated by full
+score-tensor attention -> W3 full tiled-flash (M/L) next; pp256 needs
+W10 SME2 (research-gated) for a CPU-only close.
+EOF
