@@ -88,6 +88,12 @@ int nn_gemm_q8t_i8mm(float *Y, const float *X, const void *Tq, const void *Sq,
  * 8 k per 4 instructions); opt-in behind NN_GEMM_I8X8 when measured. */
 int nn_repack_q8_tiles_4x8(const uint16_t *src, int8_t *tq, float *qs,
                            int in, int out);
+/* P5: sdot-lane 4x4 q8 GEMM + its repack (NN_GEMM_SDOT opt-in; the layout
+ * is [vc][row][k4] per (4-tile, 32-block); scales f32 per (row, block)). */
+int nn_repack_q8_tiles_sdot(const uint16_t *src, int8_t *tq, float *qs,
+                            int in, int out);
+int nn_gemm_q8t_sdot4x4(float *Y, const float *X, const void *Tq,
+                        const void *Sq, int in, int out, int T);
 int nn_gemm_q8t_i8x8(float *Y, const float *X, const void *Tq, const void *Sq,
                      int in, int out, int T);
 int nn_gemv_q8t_spin2x(float *y0, float *y1, const float *x0, const float *x1,

@@ -669,3 +669,25 @@ EOF
 - Next: P5 hand-asm q8_0 4x8 SMMLA kernel (from arch/arm/repack.cpp) +
   per-layer activation quantization + load-time repack; A/B vs cblas; then
   the q8 GGUF prefill cells.
+
+## 2026-08-31 P5 progress: verified sdot-lane 4x4 q8 GEMM (NN_GEMM_SDOT, opt-in)
+- Replaced the reverse-engineered i8mm path with a sdot-lane 4x4 kernel
+  (vdotq_laneq_s32, lane=output col; semantics PROBED on M4 and the kernel
+  VERIFIED byte-exact vs a scalar q8 reference at small dims). Both
+  operands repacked SMMLA-ready: per (4-tile, 32-block) 8 vecs of
+  [r0:k0..3|r1|r2|r3] + 4 f32 scales (same buffer footprints as the old
+  tiles, so load-time buffers are reused via repack_q8_maybe).
+- Standalone: 310-322 GMAC/s @1 thread (vs ~24 for llama's generic loop at
+  -O3, ~60 for our old i8mm/core); pooled 4-aligned token slices in
+  gemm_sdot_job. maxrel metric vs cblas-f32 is dominated by near-zero
+  cells, not a bug (kernel == scalar ref exactly).
+- In-engine A/B (qwen15 pp512, 2 rounds): cblas f32 221-240 tok/s; sdot-i8
+  210-212 (0.94-0.95x cblas, WITH q8 weights = half the weight traffic);
+  old i8mm 81-82 (2.6x worse than sdot). Opt-in NN_GEMM_I8=1 NN_GEMM_SDOT=1
+  NN_Q8=1; default/gate path untouched (perfgate fnv EXACT both pins,
+  make test green; one transient gate flake re-verified clean).
+- Remaining P5 upside: llama's smmla (i8mm) is 2x sdot density; their asm
+  port (arch/arm/repack.cpp q4_0_4x8 asm pattern without nibble shifts)
+  would push the q8 prefill to ~2x cblas -> their 1.48x/3.15x cells.
+  The smmla operand assembly needs llama's shuffle choreography; the
+  sdot-lane layout does NOT feed vmmlaq directly (probed).

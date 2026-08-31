@@ -234,12 +234,33 @@ static void gemm_i8_job(size_t p, void *arg) {
                      j->Tq, j->Sq, j->in, j->out, hi - lo);
 }
 
+/* P5: sdot-lane job with 4-aligned token slices (kernel needs T%4==0). */
+static void gemm_sdot_job(size_t p, void *arg) {
+    const gemm_i8_job_t *j = arg;
+    const int n = j->t1 - j->t0;
+    const int slice = (((n + j->nth - 1) / j->nth + 3) & ~3);
+    int lo = j->t0 + (int)p * slice;
+    int hi = lo + slice < j->t1 ? lo + slice : j->t1;
+    if (hi <= lo || (hi - lo) % 4) return;
+    nn_gemm_q8t_sdot4x4(j->Y + (size_t)lo * j->out,
+                        j->X + (size_t)lo * j->in,
+                        j->Tq, j->Sq, j->in, j->out, hi - lo);
+}
+
 static void gemm_prefill(oracle_t *m, float *Y, const float *X,
                          const int8_t *Tq, const float *Sq,
                          int in, int out, int T,
                          const uint16_t *Wb, const float *Wf) {
     if (m->gemm_i8 && Tq && in % 32 == 0 && out % 4 == 0) {
-        if (m->tp && T >= 32 && m->tp_n >= 2) {
+        if (getenv("NN_GEMM_SDOT") && T % 4 == 0) {
+            if (m->tp && T >= 4 && m->tp_n >= 2) {
+                gemm_i8_job_t j = { Y, X, Tq, Sq, in, out, T, 0, T,
+                                      m->tp_n };
+                nn_tp_run(m->tp, (size_t)m->tp_n, gemm_sdot_job, &j);
+            } else {
+                nn_gemm_q8t_sdot4x4(Y, X, Tq, Sq, in, out, T);
+            }
+        } else if (m->tp && T >= 32 && m->tp_n >= 2) {
             gemm_i8_job_t j = { Y, X, Tq, Sq, in, out, T, 0, T,
                                   m->tp_n };
             nn_tp_run(m->tp, (size_t)m->tp_n, gemm_i8_job, &j);
@@ -256,6 +277,17 @@ static void gemm_prefill(oracle_t *m, float *Y, const float *X,
 
 /* T1: widen a bf16 row-major [rows][cols] weight to an f32 buffer
  * (b2f is an exact shift; same values the per-call path would produce). */
+/* P5: NN_GEMM_SDOT selects the sdot-lane repack at load (same buffer
+ * footprints: tq out*in int8, qs out*(in/32) f32); default keeps the old
+ * tiles so the gate path is byte-identical. */
+static void repack_q8_maybe(const uint16_t *src, int8_t *tq, float *qs,
+                            int in, int out) {
+    if (getenv("NN_GEMM_SDOT") && in % 32 == 0 && out % 4 == 0)
+        nn_repack_q8_tiles_sdot(src, tq, qs, in, out);
+    else
+        nn_repack_q8_tiles(src, tq, qs, in, out);
+}
+
 static float *widen_w(const uint16_t *W, size_t n) {
     float *out = malloc(n * sizeof(float));
     if (!out) return NULL;
@@ -1417,9 +1449,14 @@ void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T,
         m->logits_batch = nl;
         m->logits_batch_cap = need_l;
     }
-    if (m->gemm_i8 && m->lm_head_qt && H % 32 == 0 && V % 4 == 0)
-        nn_gemm_q8t_i8mm(m->logits_batch, XN, m->lm_head_qt, m->lm_head_qs,
-                         H, V, (int)T);
+    if (m->gemm_i8 && m->lm_head_qt && H % 32 == 0 && V % 4 == 0) {
+        if (getenv("NN_GEMM_SDOT") && T % 4 == 0)
+            nn_gemm_q8t_sdot4x4(m->logits_batch, XN, m->lm_head_qt,
+                                m->lm_head_qs, H, V, (int)T);
+        else
+            nn_gemm_q8t_i8mm(m->logits_batch, XN, m->lm_head_qt,
+                             m->lm_head_qs, H, V, (int)T);
+    }
     else if (g_use_cached)
         nn_matmul_bf16_mac_cached_T(m->logits_batch, XN, m->lm_head_f,
                                     H, V, (int)T);
@@ -2179,7 +2216,7 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
         m->lm_head_qs = malloc((size_t)m->vocab * (m->hidden / 32)
                                * sizeof(float));
         if (m->lm_head_qt && m->lm_head_qs)
-            nn_repack_q8_tiles(m->lm_head, m->lm_head_qt, m->lm_head_qs,
+            repack_q8_maybe(m->lm_head, m->lm_head_qt, m->lm_head_qs,
                                m->hidden, m->vocab);
         if (!m->streamed) {
             int qok = 1;
@@ -2223,12 +2260,12 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
                     (m->ffn_matrices == 3 && (!ly->w3qt || !ly->w3qs))) {
                     qok = 0; break;
                 }
-                nn_repack_q8_tiles(ly->w1, ly->w1qt, ly->w1qs,
+                repack_q8_maybe(ly->w1, ly->w1qt, ly->w1qs,
                                    m->hidden, m->ff);
                 if (m->ffn_matrices == 3)
-                    nn_repack_q8_tiles(ly->w3, ly->w3qt, ly->w3qs,
+                    repack_q8_maybe(ly->w3, ly->w3qt, ly->w3qs,
                                        m->hidden, m->ff);
-                nn_repack_q8_tiles(ly->w2, ly->w2qt, ly->w2qs,
+                repack_q8_maybe(ly->w2, ly->w2qt, ly->w2qs,
                                    m->ff, m->hidden);
                 /* G1: q/k/v int8 tiles (kv rows = kv_heads*head_dim) */
                 {
@@ -2242,11 +2279,11 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
                     ly->vqs = malloc(kvd * (m->hidden / 32) * sizeof(float));
                     if (!ly->qqt || !ly->qqs || !ly->kqt || !ly->kqs ||
                         !ly->vqt || !ly->vqs) { qok = 0; break; }
-                    nn_repack_q8_tiles(ly->q, ly->qqt, ly->qqs,
+                    repack_q8_maybe(ly->q, ly->qqt, ly->qqs,
                                        m->hidden, m->hidden);
-                    nn_repack_q8_tiles(ly->k, ly->kqt, ly->kqs,
+                    repack_q8_maybe(ly->k, ly->kqt, ly->kqs,
                                        m->hidden, (int)kvd);
-                    nn_repack_q8_tiles(ly->v, ly->vqt, ly->vqs,
+                    repack_q8_maybe(ly->v, ly->vqt, ly->vqs,
                                        m->hidden, (int)kvd);
                     /* G1b: o-proj joins the int8 class (the last bf16
                      * weight tensor in the q8 path; llama Q8_0 quantizes
@@ -2255,7 +2292,7 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
                     ly->oqs = malloc((size_t)m->hidden * (m->hidden / 32)
                                      * sizeof(float));
                     if (!ly->oqt || !ly->oqs) { qok = 0; break; }
-                    nn_repack_q8_tiles(ly->o, ly->oqt, ly->oqs,
+                    repack_q8_maybe(ly->o, ly->oqt, ly->oqs,
                                        m->hidden, m->hidden);
                 }
             }
