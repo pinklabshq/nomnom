@@ -69,6 +69,22 @@ int nn_matmul_bf16_mac_cached_T(float *Y, const float *X, const float *Wf,
     return 0;
 }
 
+/* P1 (prefill flash attn): generic strided f32 sgemm on opaque buffers.
+ * Y[M x N] = A[M x Klda] . B[N x Kldb]^T   (row-major A/B, B transposed,
+ * beta=0) — used for chunked Q_h . K_tile^T scores. */
+void nn_sgemm_abt_stride(float *Y, const float *A, int lda,
+                         const float *B, int ldb, int M, int N, int K) {
+    cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
+                M, N, K, 1.0f, A, lda, B, ldb, 0.0f, Y, N);
+}
+/* Y[M x Nldc] += A[M x Klda] . B[Kldb x N]  (beta=1 accumulate) — used for
+ * softmax(KQ) . V_tile accumulation into per-head output rows. */
+void nn_sgemm_nn_acc_stride(float *Y, int ldc, const float *A, int lda,
+                            const float *B, int ldb, int M, int N, int K) {
+    cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans,
+                M, N, K, 1.0f, A, lda, B, ldb, 1.0f, Y, ldc);
+}
+
 /* ---- NN_Q8: Q8_0 quant + pooled sdot gemv (opt-in decoder bandwidth
  * lever; contiguous row slices; handshake amortized at out>=~8k rows).
  * Tolerance-correct like the Accelerate backend; NOT bit-identity. ----- */

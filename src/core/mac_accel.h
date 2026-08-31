@@ -32,6 +32,14 @@ int nn_matmul_bf16_mac_cached_rows(float *y, const float *x,
 int nn_matmul_bf16_mac_cached_T(float *Y, const float *X, const float *Wf,
                                 int in, int out, int T);
 
+/* P1 prefill flash-attn: generic strided f32 sgemm helpers (Accelerate).
+ * Abt: Y[M x N] = A[M x lda] . B[N x ldb]^T (beta=0);
+ * NN_acc: Y[M x ldc] += A[M x lda] . B[ldb x N] (beta=1). */
+void nn_sgemm_abt_stride(float *Y, const float *A, int lda,
+                         const float *B, int ldb, int M, int N, int K);
+void nn_sgemm_nn_acc_stride(float *Y, int ldc, const float *A, int lda,
+                            const float *B, int ldb, int M, int N, int K);
+
 /* NN_Q8 opt-in: Q8_0 (block-32 int8 + f32 scale) throughput path - a
  * bandwidth lever, tolerance-correct like the Accelerate backend, NOT
  * bit-identity. wq rows are blocks of 32 int8 (row-major over out); ws is

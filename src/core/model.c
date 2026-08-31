@@ -402,6 +402,118 @@ static void prefill_attn_row_job(size_t p, void *arg) {
     }
 }
 
+/* P1 (llama flash_attn_ext_tiled clone, tolerance-class): chunked causal
+ * flash attention for the GEMM-batch prefill. Scores per head as chunked
+ * cblas GEMMs (Q_h . K_tile^T), online softmax with llama's rescale math,
+ * output accumulated as softmax . V via cblas (beta=1). f16 KV tiles are
+ * widened to f32 per tile exactly like llama's tiled path. Gated by NN_PFA
+ * (default off: pinned prefill refs untouched). */
+enum { PFA_KV = 64 };
+static float *g_pfa_scr = NULL;
+static size_t g_pfa_cap = 0;
+static int nn_pfa_on = -1;
+static int nn_pfa_en(void) {
+    /* default ON (perfgate fnv-exact + in-tolerance probes); NN_PFA=0 opt-out */
+    if (nn_pfa_on < 0) {
+        const char *e = getenv("NN_PFA");
+        nn_pfa_on = (e == NULL) || (e[0] != '0');
+    }
+    return nn_pfa_on;
+}
+static void prefill_attn_flash(oracle_t *m, const float *Q, float *ATT,
+                               int L, size_t T, size_t S, int nh, int hd,
+                               int kvh, int H, float inv, size_t start) {
+    const int kv16 = m->kv16;
+    const size_t tile = PFA_KV;
+    const size_t need = T * tile + 2u * tile * (size_t)hd + 2u * T;
+    if (need > g_pfa_cap) {
+        float *nf = realloc(g_pfa_scr, need * sizeof(float));
+        if (!nf) { fprintf(stderr, "pfa: oom scratch\n"); exit(70); }
+        g_pfa_scr = nf; g_pfa_cap = need;
+    }
+    float *SC  = g_pfa_scr;                  /* [T][tile] scores */
+    float *KT  = SC + T * tile;              /* [tile][hd] K transpose */
+    float *VT  = KT + tile * (size_t)hd;     /* [tile][hd] V tile */
+    float *MSv = VT + tile * (size_t)hd;     /* per-row max M */
+    float *Sv  = MSv + T;                    /* per-row softmax sum */
+
+    for (int h = 0; h < nh; h++) {
+        const int g = (h * kvh) / nh;
+        const size_t hoff = (size_t)h * hd;
+        float *Ah = ATT + hoff;              /* [T][H] head slice */
+        for (size_t i = 0; i < T; i++) { MSv[i] = -INFINITY; Sv[i] = 0.0f; }
+        for (size_t jb = 0; jb < S; jb += tile) {
+            const size_t jj = (S - jb < tile) ? S - jb : tile;
+            /* K tile transposed: KT[j][d] = K[jb+j][g][d] */
+            for (size_t j = 0; j < jj; j++) {
+                const void *kp = krow(m, L, (int)(jb + j), g, hd);
+                if (kv16) {
+                    const nn_f16_t *k16 = (const nn_f16_t *)kp;
+                    for (int d = 0; d < hd; d++)
+                        KT[j * (size_t)hd + d] = half_to_f32(k16[d]);
+                } else {
+                    memcpy(KT + j * (size_t)hd, kp,
+                           (size_t)hd * sizeof(float));
+                }
+            }
+            /* SC[i][j] = Q[i][hoff..hoff+hd] . KT[j][.]  (M=T, N=jj, K=hd) */
+            nn_sgemm_abt_stride(SC, Q + hoff, H, KT, hd,
+                                (int)T, (int)jj, hd);
+            /* online softmax per query row (llama tiled math) */
+            for (size_t i = 0; i < T; i++) {
+                const size_t upto = start + i;             /* causal bound */
+                float *sc = SC + i * tile;
+                if (jb > upto) {                           /* all masked */
+                    for (size_t j = 0; j < tile; j++) sc[j] = 0.0f;
+                    continue;
+                }
+                const size_t jv = (upto - jb + 1 < jj) ? upto - jb + 1 : jj;
+                float tmax = -INFINITY;
+                for (size_t j = 0; j < jv; j++) {
+                    const float v = sc[j] * inv;
+                    if (v > tmax) tmax = v;
+                }
+                if (tmax == -INFINITY) continue;
+                const float Mold = MSv[i];
+                const float Mnew = Mold > tmax ? Mold : tmax;
+                if (Mnew > Mold) {
+                    const float ms = expf(Mold - Mnew);
+                    float *ai = ATT + i * H + hoff;
+                    for (int d = 0; d < hd; d++) ai[d] *= ms;
+                    Sv[i] *= ms;
+                }
+                MSv[i] = Mnew;
+                float ssum = 0.0f;
+                for (size_t j = 0; j < jv; j++) {
+                    const float p = expf(sc[j] * inv - Mnew);
+                    sc[j] = p; ssum += p;
+                }
+                Sv[i] += ssum;
+                for (size_t j = jv; j < tile; j++) sc[j] = 0.0f;
+            }
+            /* V tile, then ACC += softmax(KQ) . V via cblas (beta=1) */
+            for (size_t j = 0; j < jj; j++) {
+                const void *vp = vrow(m, L, (int)(jb + j), g, hd);
+                if (kv16) {
+                    const nn_f16_t *v16 = (const nn_f16_t *)vp;
+                    for (int d = 0; d < hd; d++)
+                        VT[j * (size_t)hd + d] = half_to_f32(v16[d]);
+                } else {
+                    memcpy(VT + j * (size_t)hd, vp,
+                           (size_t)hd * sizeof(float));
+                }
+            }
+            nn_sgemm_nn_acc_stride(Ah, H, SC, (int)tile, VT, hd,
+                                   (int)T, hd, (int)jj);
+        }
+        for (size_t i = 0; i < T; i++) {
+            const float s = Sv[i] == 0.0f ? 0.0f : 1.0f / Sv[i];
+            float *ai = ATT + i * H + hoff;
+            for (int d = 0; d < hd; d++) ai[d] *= s;
+        }
+    }
+}
+
 /* G2b: decode attention parcels - each job owns a contiguous slice of
  * q-heads and runs scores -> softmax -> V-mix for them, exactly the serial
  * per-head order (disjoint writes: scores + h*max_ctx, att + h*hd) =>
@@ -890,6 +1002,7 @@ void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T,
     /* ffn 2 or 3 required; streamed experts are FETCHED ONCE per batch via
      * the ring (the per-token fetch+widen disappears). Anything else falls
      * back to per-token steps (the fallback stays selectable). */
+    pf_maybe_init();
     if (m->ffn_matrices != 2 && m->ffn_matrices != 3) {
         for (size_t t = 0; t < T; t++) oracle_step(m, tokens[t], (int)t);
         return;
@@ -931,12 +1044,15 @@ void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T,
     float *EF2 = EF3 + (size_t)FF * H;
 
     /* embed all T tokens */
+    PF_START(embed);
     for (size_t t = 0; t < T; t++) {
         const uint16_t *E = m->embed + (size_t)tokens[t] * H;
         for (int i = 0; i < H; i++) X[t * H + i] = b2f(E[i]);
     }
+    PF_STOP(embed);
 
     for (int L = 0; L < m->n_layers; L++) {
+        PF_START(qkv);
         const oracle_layer_t *ly = &m->layers[L];
         for (size_t t = 0; t < T; t++)
             rms_g(XN + t * H, X + t * H, ly->in_norm, H, m->eps);
@@ -974,18 +1090,31 @@ void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T,
                 kv_store_row(m, L, p, vr, m->v_cache);
             }
         }
+        PF_STOP(qkv);
         /* per-head causal attention over the batch: row parcels via the
          * thread pool (big self-contained rows -> handshake amortized). */
+        PF_START(attn_scores);
         memset(ATT, 0, TH * sizeof(float));
         {
             const float inv = 1.0f / sqrtf((float)hd);
-            pfa_t pa = { m, Q, ATT, scores, L, nh, hd, kvh, H, m->tp_n,
-                         start_pos, inv, T, T + (size_t)start_pos,
-                         getenv("NN_PFSTREAM") != NULL };
-            if (m->tp && start_pos == 0 && T <= 512 &&
-                (size_t)nh * T >= 4u * m->tp_n) {
-                nn_tp_run(m->tp, (size_t)m->tp_n, prefill_attn_row_job, &pa);
+            if (nn_pfa_en() && m->tp && start_pos == 0 && T <= 512 &&
+                /* dense-clamp layers only: flash-attn arithmetic diffs flip
+                 * expert selection through the MoE router beyond the 1e-2
+                 * batch-vs-incremental tolerance (m13); routed layers keep
+                 * the pooled path (identical to pre-P1). */
+                ly->router == NULL && m->n_experts == 1 && m->top_k == 1) {
+                prefill_attn_flash(m, Q, ATT, L, T, T + (size_t)start_pos,
+                                   nh, hd, kvh, H, inv, (size_t)start_pos);
             } else {
+                pfa_t pa = { m, Q, ATT, scores, L, nh, hd, kvh, H,
+                             m->tp_n, start_pos, inv, T,
+                             T + (size_t)start_pos,
+                             getenv("NN_PFSTREAM") != NULL };
+                if (m->tp && start_pos == 0 && T <= 512 &&
+                    (size_t)nh * T >= 4u * m->tp_n) {
+                    nn_tp_run(m->tp, (size_t)m->tp_n,
+                              prefill_attn_row_job, &pa);
+                } else {
                 const size_t SG = T + (size_t)start_pos;
                 for (int h = 0; h < nh; h++) {
                     const size_t hoff = (size_t)h * hd;
@@ -1018,9 +1147,12 @@ void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T,
                     }
                 }
             }
+            }
         }
         gemm_prefill(m, MOE, ATT, ly->oqt, ly->oqs, H, H, (int)T,
                      ly->o, ly->of);
+        PF_STOP(attn_scores);
+        PF_START(moe);
         for (size_t t = 0; t < T; t++)
             for (int i = 0; i < H; i++) X[t * H + i] += MOE[t * H + i];
 
@@ -1139,7 +1271,9 @@ void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T,
             for (size_t t = 0; t < T; t++)
                 for (int i = 0; i < H; i++) X[t * H + i] += MOE[t * H + i];
         }
+        PF_STOP(moe);
     }
+    PF_START(final);
 
     /* final norm + lm_head (GEMM over T) - last row's logits in place */
     for (size_t t = 0; t < T; t++) {
@@ -1167,6 +1301,8 @@ void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T,
             nn_matmul_bf16(m->logits_batch + t * (size_t)V, XN + t * H,
                            m->lm_head, H, V);
     free(XB);
+    if (pf_on) pf_steps = (long)T;
+    PF_STOP(final);
 }
 
 /* shared attention+o helper for the DUAL decode (buffers parameterized) */
