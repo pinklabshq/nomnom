@@ -397,3 +397,13 @@ EOF
 - Net session q15 decode cell: 0.93x (v4) -> 0.95x (fused ship), +1.6%
   e2e at q15 via the one-pool-phase q|k|v.
 EOF
+## 2026-08-31 W5a/f16 fused bf16-tiled q|k|v - default SHIP (phase rule)
+- nn_gemv_fp16_tiled3_spin: q|k|v in ONE pool phase over the bf16-tiled
+  class. Bit-identical (fnv d56996bf242b5b18 both paths - exact bf16
+  shift-widen row math). Cuts 2 pool-phase barriers per layer (qkv).
+- Interleaved q15 f16 A/B (3 rounds, MB_PASSES=8): fused 67.1/65.5/65.3
+  (med 66.0) vs 3-phase 66.1/64.6/65.6 (med 65.4) = +0.9% inside noise,
+  direction 2/3 => e2e NULL, SHIP default under phase rule (qkv barrier
+  win >= 2x variance, no e2e regression). Opt-out NN_FUSED_TILED_QKV=0.
+- Validation: perfgate 15/15, make test green.
+EOF
