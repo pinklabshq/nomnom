@@ -614,3 +614,29 @@ EOF
 - Next: P2 - moe/act bucket is the new dominator (qwen15 moe 68.6% =
   3.13 ms/step @512): silu expf loop (T x FF x f3) + HB f32 staging +
   residual; thread/vectorize act + stage HB better.
+
+## 2026-08-31 P2 SHIP: threaded prefill loops + rope position cache (both bit-safe)
+- llama n_tasks=n_threads equivalent for elementwise prefill work: row-sliced
+  worker-pool parallel-for (pj_run + pj_*_fn in model.c; pure loop partition,
+  per-row identical math, disjoint rows -> byte-identical) over embed, in/post
+  norms, pre+ffn residual adds, dense+routed act loops. Serial fallback when
+  no pool / T<2 / tiny rows (routed expert cnt).
+- Rope: per-position cos/sin cache for the GEMM-batch prefill (SAME libm
+  calls computed once per (pos,i) -> bit-identical replay), replacing the
+  per-pair cos/sin in the per-token kv loop. qkv bucket -70% (smol).
+- Bit-safety proven STEPWISE: (A) conversions only -> perfgate 15/15 fnv
+  EXACT; (B) + rope cache -> 15/15 fnv EXACT. The mid-development gate
+  failures were traced to a temporary instrumentation build (moe sub-bucket
+  probes) that was NOT shipped (excluded).
+- perfgate 15/15 0 FAILED (smol 422ca369deb2895c, q15 730f6aef06a39a64 exact);
+  make test green (m13 dense + MoE batch-vs-incremental within 1e-2).
+- A/B (same-window): smol T=512 prefill 0.598s (855 tok/s, pre-P1) ->
+  0.188-0.190s (2700-2725 tok/s) = 3.15x vs pre-P1 and 2.4-2.5x vs llama
+  f16 pp512 (1107 tok/s). qwen15 T=512 1.88-2.25s (227-273 tok/s; 0.48-0.51x
+  llama f16 450; llama q8 784 still ahead).
+- During investigation: moe bucket for qwen15 = 96-97% GEMM (cblas), act only
+  ~3%; cblas per-call cost was found OSCILLATING 14-52 ms/call with machine
+  state (thermal/OS), not a code issue (standalone sustained 1900+ GMAC/s
+  stable; in-process per-layer healthy runs hit 14-16 ms/layer). i8mm path
+  (NN_GEMM_I8=1) currently 5-10x slower than cblas at these shapes -> P5
+  needs the real 4x8 kernel, not the current one.
