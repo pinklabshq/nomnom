@@ -553,3 +553,40 @@ EOF
   COMPLETE with the rope-table ship + this documented assessment. No
   code change for this entry.
 EOF
+## 2026-08-31 llama.cpp DEEP PASS (b10675) - full report in docs/perf/llamadive.md
+Mission: "why can't we match llama.cpp; read the codebase; test their opts".
+Clone: ~/llama.cpp-bench (the exact llama-bench build). Read: ggml-cpu.c
+(scheduler/mul_mat/n_tasks/fusion), ops.cpp (flash_attn_ext one-chunk+tiled),
+quants.c + arch/arm/quants.c (q8_0 NEON i8mm 2x2 vec_dot), repack.cpp
+(block_q8_0x4 4x8 GEMMs incl. hand smmla asm + SVE svmmla), simd-gemm.h
+(attention f32 microkernel), vec.h (SVE f16 dot), ggml-blas.cpp (cblas path),
+kleidiai/ (SME2, not default), llama-graph.cpp (per-layer build), llama-bench.
+- FINDING 1: on F16 GGUFs llama uses the SAME cblas_sgemm we do
+  (ggml-blas.cpp:142) => pp gap is NOT the GEMM; it is fused chunked
+  flash-attention (O(T) memory, simd_gemm KQ/AV), threaded every-op
+  (n_tasks=n_threads), runtime fusion (RMS_NORM x MUL), f16 KV + f16 mask,
+  one qkv GEMM, zero per-token host loops.
+- FINDING 2: Q8 GGUFs run a 4x8 i8mm SMMLA GEMM (block_q8_0x4 interleave,
+  act quantized once/layer): 3.15x their own f32 pp256 on smol, 1.48x on
+  qwen15. W4-real upside is real; kernel layout now documented (repack.cpp
+  ggml_gemm_q8_0_4x8_q8_0_generic:2334).
+- pp tok/s (llama -t 8 -p N -n 0 vs nomnom prefill GEMM batch, same day):
+  smol F16: 1105/1862/1107 vs 943/860/453 (gap 2.44x @512);
+  qwen15 F16: 193/545/450 vs 61/91/133 (gap 6.0x @256);
+  smol Q8: 5868/5864/5520 (their f32-line x3.15); qwen15 Q8: 466/805/784.
+- Thread scaling (smol f16 pp256): -t1 2395, -t4 4234, -t8 3591 => +77% gain
+  from threading NON-GEMM ops alone (cblas multithreads regardless) => P2.
+- cblas f32 anchor: 1384-2830 GMAC/s @M=256 prefill shapes; 108-277 @M=1.
+- Root cause quantified: qwen15 pp256 llama 0.47s vs us 2.81s; GEMM replay
+  ~0.25s => ~2.3s is O(T^2) attention + serial layer loop + per-token
+  bias/rope/kv host passes (T=512 smol collapse 860->453 matches O(T^2)).
+- Port plan (ROI order, each A/B-able, prefill = tolerance class, keep
+  argmax fnv contract #8): P1 fused chunked flash attention; P2 thread the
+  layer loop; P3 fused qkv + bias (one cblas call); P4 RMS_NORM x MUL fusion;
+  P5 W4-real i8mm 4x8 prefill (after P1-P4); P6 KleidiAI SME2 (stretch).
+  These are the next workstreams. No code changes in this entry (docs only).
+- i8mm hand-kernel experiments (/tmp/i8bench*): vmmlaq operand mapping is
+  transpose-sensitive; naive layouts give wrong numerics + O2 crash (stride
+  bug). Do NOT hand-derive; copy llama's generic 4x8 loop / asm block.
+EOF
+
