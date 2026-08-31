@@ -390,3 +390,10 @@ Fused-qkv (NN_FUSED_QKV) +1.6% e2e moved the cell 0.93 -> 0.95x.
 Cells at session end: smol i8 1.06x WON; q05 i8 0.96x; q15 i8 0.95x;
 smol/q05/q15 f16 decode 0.90-0.96x; d1800 0.31-0.76x; pp256 0.25-0.40x.
 EOF
+## 2026-08-31 W5a fused-qkv -> Q8 DEFAULT (validated, pins held)
+- NN_FUSED_QKV default-on for the q8 decode path (opt-out = 0). Perfgate
+  15/15 with the q8 cases running the fused default: all pinned refs
+  unchanged (bit-identity proven on the gate path), make test green.
+- Net session q15 decode cell: 0.93x (v4) -> 0.95x (fused ship), +1.6%
+  e2e at q15 via the one-pool-phase q|k|v.
+EOF

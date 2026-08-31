@@ -635,7 +635,11 @@ static void forward_token(oracle_t *m, int32_t token, int pos) {
          * q|k|v - bit-identical (same per-row kb order as the 3-phase
          * chain; measured-NULL at q05, NEVER measured at q15 where rows
          * amortize the segment branch). */
-        const int fused = getenv("NN_FUSED_QKV") != NULL
+        /* W5a/q15: fused q|k|v is the Q8 DEFAULT (bit-identical - same
+         * per-row kb order - and +1.6% e2e at q15 vs 3-phase). Opt out
+         * with NN_FUSED_QKV=0. */
+        const char *fq = getenv("NN_FUSED_QKV");
+        const int fused = (fq == NULL || fq[0] != '0')
             && m->q8ok && m->pw && ly->qqt && ly->kqt && ly->vqt;
         if (fused)
             nn_gemv_q8t3_spin(m->q, kr, vr, m->xn,
