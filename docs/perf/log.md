@@ -484,3 +484,15 @@ EOF
   not attention materialization. W7 f16-class and kv16 remain the
   shipped wins; pp256 CPU-close stays W10/SME2-scoped (research-gated).
 EOF
+## 2026-08-31 pp256 residency probe: streamed-vs-resident prefill
+- Scoreboard prefill rows ran WITHOUT NN_RESIDENT (streamed weights);
+  llama-bench is resident. Measured: q15 pp256 streamed 418.3/435.0 vs
+  NN_RESIDENT=1 435.4/437.7; smol 2146 vs 2155. => only ~2-5% apart
+  (weights fit the OS page cache in both modes). The pp256 gap to
+  llama (q15 ~430 vs ~828) is REAL and GEMM-pipeline-side, NOT a
+  streaming artifact and NOT attention (W3 streaming NULL, 6eeeeee).
+- Open pp256 lever: batch-sgemm pipeline efficiency (end-to-end runs
+  GEMMs at ~39% of isolated Accelerate rate; FFN = 74% of MACs; w2
+  shape 256x8960x1536 and per-call cblas overhead candidates). Next
+  workstream scope; no code change for this entry.
+EOF
