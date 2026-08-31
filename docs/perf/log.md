@@ -526,3 +526,19 @@ EOF
   the remaining scoped pp256 orchestration item is the attention kdot
   loop + bias/rope/kv-setup batching (next workstream).
 EOF
+## 2026-08-31 pp256 orchestration: 3rd consecutive NULL (vmix) -> PROPOSAL status per plan 0.8
+- vmix (4-wide f32-FMA prefill V-mix, 1.4G scalar ops removed): xprefill
+  6.4e-05 ok, prefill q15 T=256 431-437 (unchanged), T=512 392.
+- NULL chain on pp256 orchestration: W3 streaming (6eeeeee), act-dispatch
+  (b69e06b), vmix (reverted) - all bit-safe, all zero speed effect.
+  The ~0.30s orchestration is NOT instruction-bound: it is cache-
+  residency/memory-latency between the Accelerate GEMM calls (score/KV
+  interplay with cblas internal blocking). Instruction-level fixes are
+  exhausted => per plan 0.8, pp256 becomes a PROPOSAL-SCOPED item.
+- Proposal (next): measure + fix cache residency across the prefill
+  layer loop (page-locality of the X/ATT/scores scratch wrt cblas
+  blocking; consider per-layer scratch staging or aligned subpools);
+  alternatively accept GEMM-side ceiling ~0.42s (GEMM 0.25 + expf 0.17)
+  which caps pp256 near ~610 tok/s e2e vs llama 828 without a
+  residency fix.
+EOF
