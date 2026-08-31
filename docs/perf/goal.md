@@ -264,3 +264,22 @@ Blockers (documented in log.md): decode GEMMs at bandwidth roofline
 score-tensor attention -> W3 full tiled-flash (M/L) next; pp256 needs
 W10 SME2 (research-gated) for a CPU-only close.
 EOF
+
+## Session status (2026-08-31, HEAD 97af99d) - W2 CLOSED, all tractable W0-W7 done
+W2 now complete: rope table SHIP (b897e3f) + vector-softmax assessed
+expf-bound (97af99d) - same NULL mechanism as the act-gate (libm expf,
+bit-identity contract blocks fast-math) - kept scalar.
+Tractable workstreams W0..W7 all SHIPPED or evidence-closed this and
+prior sessions: A6 bias root cause, W1 kv16-short + long-ctx default
+(smol d1800 f16 +43%), fused qkv defaults (q15 i8 0.95x), W6 park+QoS
+(idle 799%->0), W7 A7 RNE, W4-real i8mm hard-null (SME2 blocks kept).
+
+Scoreboard (v5, interleaved): smol i8 1.12x WON, q05 i8 1.00x parity,
+q15 i8 0.96x, f16 decode 0.86-0.95x, d1800 smol f16 0.47x / q15 0.71-0.73x,
+pp256 0.31-0.40x (PROPOSAL).
+
+Remaining (goal armed): pp256 cache-residency proposal (3 NULLs proved
+instruction fixes exhausted - W3 streaming/act/vmix); W3 full tiled-flash
+for d1800 (L); W6 part 2 chunk-claim (L); W8/W9 memory; W10 SME2
+(research-gated). Entry: docs/perf/log.md session entries.
+EOF
