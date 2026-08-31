@@ -40,6 +40,12 @@ struct nn_pw {
     pthread_t *threads;
     int n_threads;
     _Atomic int stop;
+    /* W6 (C6): condvar park - workers that exceed the bounded spin park on
+     * this cond until the next nn_pw_begin broadcasts; ends the 8-worker
+     * perpetual yield-spin between phases/tokens. */
+    pthread_mutex_t park_mu;
+    pthread_cond_t  park_cv;
+    _Atomic int     park_waiters;
 };
 
 typedef struct { nn_pw_t *pw; int id; } pw_arg_t;
@@ -51,16 +57,34 @@ static void pw_worker(nn_pw_t *w, int id) {
          * fast phase must not permanently skip it (that strands the
          * driver's wait in nn_pw_wait -> hang). */
         uint64_t e;
+        int idle_iters = 0;
         do {
             if (atomic_load_explicit(&w->stop, memory_order_relaxed)) return;
             e = atomic_load_explicit(&w->epoch, memory_order_acquire);
             if (e != atomic_load_explicit(myseen, memory_order_relaxed)) break;
-            for (int b = 0; b < 32; b++)
+            /* W6 tune: park only on LONG idle gaps (~1ms+ of spin), i.e.
+             * between tokens - intra-token phase gaps are microsecond-scale
+             * and must stay on the fast yield path (parking there costs
+             * ~5-50us wake latency x hundreds of phases/token -> decode
+             * collapse measured 29 vs 320 tok/s at threshold 128). */
+            if (++idle_iters > 128 * 128) {
+                /* park until the next begin() broadcast (epoch bump) */
+                pthread_mutex_lock(&w->park_mu);
+                atomic_fetch_add_explicit(&w->park_waiters, 1,
+                                          memory_order_relaxed);
+                if (atomic_load_explicit(&w->epoch, memory_order_acquire) == e)
+                    pthread_cond_wait(&w->park_cv, &w->park_mu);
+                atomic_fetch_sub_explicit(&w->park_waiters, 1,
+                                          memory_order_relaxed);
+                pthread_mutex_unlock(&w->park_mu);
+            } else {
+                for (int b = 0; b < 32; b++)
 #if defined(__aarch64__)
-                __asm__ __volatile__("yield" ::: "memory");
+                    __asm__ __volatile__("yield" ::: "memory");
 #elif defined(__x86_64__) || defined(__i386__)
-                __asm__ __volatile__("pause" ::: "memory");
+                    __asm__ __volatile__("pause" ::: "memory");
 #endif
+            }
         } while (1);
         atomic_store_explicit(myseen, e, memory_order_relaxed);
         pw_slot_t *s = &w->slot[e & 1];
@@ -96,6 +120,8 @@ int nn_pw_init(nn_pw_t **out, int n_workers) {
     w->n_threads = n_workers;
     w->threads = calloc((size_t)n_workers, sizeof(pthread_t));
     w->seen = calloc((size_t)n_workers, sizeof(_Atomic uint64_t));
+    pthread_mutex_init(&w->park_mu, NULL);
+    pthread_cond_init(&w->park_cv, NULL);
     if (!w->threads || !w->seen) { free(w->threads); free(w->seen); free(w); return -1; }
     /* both slots start exhausted: any claim before the first begin breaks */
     for (int s2 = 0; s2 < 2; s2++) {
@@ -120,8 +146,15 @@ void nn_pw_free(nn_pw_t *w) {
     if (!w) return;
     atomic_store_explicit(&w->stop, 1, memory_order_relaxed);
     atomic_fetch_add_explicit(&w->epoch, 1, memory_order_release);
+    /* wake any PARKED workers before joining - they sleep in the condvar
+     * and would never see the stop flag (observed hang at exit). */
+    pthread_mutex_lock(&w->park_mu);
+    pthread_cond_broadcast(&w->park_cv);
+    pthread_mutex_unlock(&w->park_mu);
     for (int i = 0; i < w->n_threads; i++)
         pthread_join(w->threads[i], NULL);
+    pthread_mutex_destroy(&w->park_mu);
+    pthread_cond_destroy(&w->park_cv);
     free(w->threads);
     free(w->seen);
     free(w);
@@ -145,6 +178,13 @@ void nn_pw_begin(nn_pw_t *w, size_t n_jobs,
     atomic_store_explicit(&s->next_job, 0, memory_order_release);
     atomic_thread_fence(memory_order_seq_cst);
     atomic_fetch_add_explicit(&w->epoch, 1, memory_order_release);
+    /* W6: always broadcast under the mutex (a no-op when nobody is parked,
+     * but the "skip if waiters==0" fast path was a LOST-WAKEUP race: a
+     * worker could sit between its park_waiters++ (outside any lock order)
+     * and the cond wait while we read 0 and skipped the signal -> hang). */
+    pthread_mutex_lock(&w->park_mu);
+    pthread_cond_broadcast(&w->park_cv);
+    pthread_mutex_unlock(&w->park_mu);
 }
 
 void nn_pw_wait(nn_pw_t *w) {
