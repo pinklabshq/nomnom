@@ -452,3 +452,12 @@ reached 1.00x parity (0.92x at session start), smol d1800 f16 0.31x->
 0.47x (kv16 default), q15 i8 0.95x. Remaining gaps are documented
 below with blockers. Head 09b9ad1; perfgate 15/15 + make test green.
 EOF
+## 2026-08-31 f16 fused-tiled default: SMOL cross-check (missing pre-ship A/B)
+- 6ae0430 shipped on a q15-only A/B. smol v5 read 0.86x hinted at a
+  possible regression; interleaved smol f16 A/B (3 rounds, MB_PASSES=8):
+  fused 482.6/501.2/499.5 (med 499.5) vs 3-phase 500.2/499.6/498.7
+  (med 499.6) => statistical TIE, no regression beyond window noise.
+  The smallest model (576) amortizes the segment branch as well as q15.
+- Ship stands; the v5 smol f16 cell (489 vs llama 569) is window noise,
+  prior v4 read 515 (0.90x). No code change for this entry.
+EOF
