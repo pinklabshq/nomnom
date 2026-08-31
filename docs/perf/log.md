@@ -496,3 +496,20 @@ EOF
   shape 256x8960x1536 and per-call cblas overhead candidates). Next
   workstream scope; no code change for this entry.
 EOF
+## 2026-08-31 pp256 ROOT CAUSE: prefill GEMMs NOT the wall - orchestration is (layer replay)
+- Layer replay: exact prefill GEMM sequence - 7 cblas_sgemm x 28 layers
+  @ T=256, same dims (1536/8960/1536), same Accelerate calls - runs at
+  1456 GMAC/s, wall 0.250s; + lm_head ~0.037s => pure-GEMM theoretical
+  ~0.29s for 256 tokens (~880 tok/s ceiling).
+- Measured e2e prefill wall: ~0.59s at 435 tok/s. => ~0.30s (HALF the
+  wall) is NOT the GEMMs: per-layer orchestration (per-token rms/bias/
+  rope/kv-store loops + cache pollution between Accelerate calls inside
+  oracle_prefill_dense). The FFN 74%-of-MACs intuition was right about
+  compute but the gap is the ORCHESTRATION, not the sgemm calls.
+- This IS the scoped, actionable pp256 lever (next workstream): batch
+  the per-token loops, fuse bias/rope/kv-setup, keep Accelerate calls
+  back-to-back with no per-token memory traffic between them.
+- Note: llama's flat ~828 pp128-512 means its orchestration is fused;
+  matching that level would put pp256 near parity. No code change for
+  this entry; evidence stands in this log.
+EOF
