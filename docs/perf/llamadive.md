@@ -112,10 +112,10 @@ T=512 collapse driver (smol: 860 -> 453 tok/s at 2x tokens; qwen15: rate
 
 ## 4. Recommended ports (ROI order, each independently A/B-able)
 
-P1. **Prefill flash attention clone (biggest)**: chunked KQ/V via small
-    simd_gemm or 2 cblas calls per head-group + online softmax + f16 KV direct.
-    Kills the O(T^2) scalar loops and the T=512 collapse. Tolerance-class
-    (prefill already is); keep argmax fnv byte-identical (contract #8).
+P1. **SHIPPED (afd5e56, 2026-08-31)**: chunked KQ/V via cblas per head +
+    online softmax + f16 KV tiles; fnv-exact (422ca369deb2895c /
+    730f6aef06a39a64), perfgate 15/15, smol pp512 +118-125%, attention phase
+    -74-77%. Dense-clamp layers only (routed-MoE keeps pooled path, m13).
 P2. **Thread the prefill layer loop** (norms, rope, kv store, residual) over
     m->tp like llama's n_tasks=n_threads.
 P3. **Fuse qkv into one GEMM + fused bias** (concatenated weight, one cblas
