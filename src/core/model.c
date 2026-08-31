@@ -624,39 +624,56 @@ static void forward_token(oracle_t *m, int32_t token, int pos) {
         const oracle_layer_t *ly = &m->layers[L];
         PF_START(qkv);
         rms_g(m->xn, m->x, ly->in_norm, H, m->eps);
-        if (m->q8ok && m->pw && ly->qqt)   /* G1: int8-class projections */
-            nn_gemv_q8t_spin(m->q, m->xn, ly->qqt, ly->qqs, H, H, m->pw);
-        else if (m->fp16_ok && m->pw && ly->qh)   /* tiled bf16 qkv default */
-            nn_gemv_fp16_tiled_spin(m->q, m->xn, ly->qh, H, H, m->pw);
-        else
-            lin_bf16(m->q, ly->q, ly->qf, m->xn, H, H);
-        add_attn_bias(m->q, ly->qb, H);   /* A6 */
-        if (m->rope_on) rope_apply(m, m->q, pos, hd, nh);
-        /* W1: under NN_KV16, project k/v into the f32 scratch row then
-         * convert-and-store f16 (f32-KV keeps the direct in-cache write). */
+        /* W1: k/v row destinations (kv16 scratch or direct in-cache write) */
         float *kr = m->kv16
             ? m->kvscratch
             : (float *)m->k_cache + ((size_t)L * m->max_ctx + pos) * m->kvd;
         float *vr = m->kv16
             ? m->kvscratch + (size_t)m->kvd
             : (float *)m->v_cache + ((size_t)L * m->max_ctx + pos) * m->kvd;
-        /* GQA: k/v project kv_heads*head_dim dims only (rows are H wide;
-         * stale tail bytes are never read). RoPE rotates kv_heads groups. */
-        if (m->q8ok && m->pw && ly->kqt)
-            nn_gemv_q8t_spin(kr, m->xn, ly->kqt, ly->kqs, H, kvh * hd, m->pw);
-        else if (m->fp16_ok && m->pw && ly->kh)
-            nn_gemv_fp16_tiled_spin(kr, m->xn, ly->kh, H, kvh * hd, m->pw);
+        /* W5a (opt-in NN_FUSED_QKV): quantize x ONCE, one pool phase for
+         * q|k|v - bit-identical (same per-row kb order as the 3-phase
+         * chain; measured-NULL at q05, NEVER measured at q15 where rows
+         * amortize the segment branch). */
+        const int fused = getenv("NN_FUSED_QKV") != NULL
+            && m->q8ok && m->pw && ly->qqt && ly->kqt && ly->vqt;
+        if (fused)
+            nn_gemv_q8t3_spin(m->q, kr, vr, m->xn,
+                              ly->qqt, ly->qqs, ly->kqt, ly->kqs,
+                              ly->vqt, ly->vqs,
+                              H, H, kvh * hd, kvh * hd, m->pw);
+        else if (m->q8ok && m->pw && ly->qqt)   /* G1: int8-class q */
+            nn_gemv_q8t_spin(m->q, m->xn, ly->qqt, ly->qqs, H, H, m->pw);
+        else if (m->fp16_ok && m->pw && ly->qh)   /* tiled bf16 q */
+            nn_gemv_fp16_tiled_spin(m->q, m->xn, ly->qh, H, H, m->pw);
         else
-            lin_bf16(kr, ly->k, ly->kf, m->xn, H, kvh * hd);
-        add_attn_bias(kr, ly->kb, kvh * hd);   /* A6 */
-        if (m->rope_on) rope_apply(m, kr, pos, hd, kvh);
-        if (m->q8ok && m->pw && ly->vqt)
-            nn_gemv_q8t_spin(vr, m->xn, ly->vqt, ly->vqs, H, kvh * hd, m->pw);
-        else if (m->fp16_ok && m->pw && ly->vh)
-            nn_gemv_fp16_tiled_spin(vr, m->xn, ly->vh, H, kvh * hd, m->pw);
-        else
-            lin_bf16(vr, ly->v, ly->vf, m->xn, H, kvh * hd);
-        add_attn_bias(vr, ly->vb, kvh * hd);   /* A6 */
+            lin_bf16(m->q, ly->q, ly->qf, m->xn, H, H);
+        add_attn_bias(m->q, ly->qb, H);   /* A6 */
+        if (m->rope_on) rope_apply(m, m->q, pos, hd, nh);
+        if (fused) {
+            /* fused kernel already wrote kr/vr: bias+rope same order */
+            add_attn_bias(kr, ly->kb, kvh * hd);
+            if (m->rope_on) rope_apply(m, kr, pos, hd, kvh);
+            add_attn_bias(vr, ly->vb, kvh * hd);
+        } else {
+            /* GQA: k/v project kv_heads*head_dim dims (rows H wide; stale
+             * tail bytes never read). RoPE rotates kv_heads groups. */
+            if (m->q8ok && m->pw && ly->kqt)
+                nn_gemv_q8t_spin(kr, m->xn, ly->kqt, ly->kqs, H, kvh * hd, m->pw);
+            else if (m->fp16_ok && m->pw && ly->kh)
+                nn_gemv_fp16_tiled_spin(kr, m->xn, ly->kh, H, kvh * hd, m->pw);
+            else
+                lin_bf16(kr, ly->k, ly->kf, m->xn, H, kvh * hd);
+            add_attn_bias(kr, ly->kb, kvh * hd);   /* A6 */
+            if (m->rope_on) rope_apply(m, kr, pos, hd, kvh);
+            if (m->q8ok && m->pw && ly->vqt)
+                nn_gemv_q8t_spin(vr, m->xn, ly->vqt, ly->vqs, H, kvh * hd, m->pw);
+            else if (m->fp16_ok && m->pw && ly->vh)
+                nn_gemv_fp16_tiled_spin(vr, m->xn, ly->vh, H, kvh * hd, m->pw);
+            else
+                lin_bf16(vr, ly->v, ly->vf, m->xn, H, kvh * hd);
+            add_attn_bias(vr, ly->vb, kvh * hd);   /* A6 */
+        }
         if (m->kv16) {
             kv_store_row(m, L, pos, kr, m->k_cache);
             kv_store_row(m, L, pos, vr, m->v_cache);
