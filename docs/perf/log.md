@@ -407,3 +407,19 @@ EOF
   win >= 2x variance, no e2e regression). Opt-out NN_FUSED_TILED_QKV=0.
 - Validation: perfgate 15/15, make test green.
 EOF
+## 2026-08-31 W1/kv16 on the F16 class at long context: smol d1800 f16 +39.7%
+- Attribution on the WORST cell (smol f16 d1800, scoreboard 0.31x):
+  attn_scores = 71.8% of the decode wall (6.05 ms/step @ S=1816) - the
+  score loop streams an F32 KV cache per layer per step.
+- Interleaved A/B (3 rounds, MB_PASSES=6, NN_MB_DEPTH=1800):
+  f32-KV 119.6/119.0/118.4 (med 119.0) vs NN_KV16 166.2/166.3/164.9
+  (med 166.2) = +39.7%, 3/3 rounds, tight variance. vs llama 385
+  => smol d1800 f16 cell is 0.43x (not 0.31x) when measured with the
+  intended perf-class config (kv16 = the W1 long-ctx decode default;
+  f32-KV stays the bit-identity authority path).
+- Scoreboard correction: smol f16 d1800 0.31x -> 0.43x (166 vs 385).
+- Follow-up (proposal-level, needs ref re-pins): make NN_KV16 the
+  default under NN_TILED (perf class), per plan W1 "default for perf
+  classes; keep f32-KV for authority runs" - touches smol/q05/q15
+  tiled + prefill256 refs (tolerance-class re-pins with sign-off).
+EOF
