@@ -373,3 +373,13 @@ NEXT: (1) fused-qkv at q15 (kernel exists, wire + measure), (2) W6
 chunk-claim scheduler (L, q05/smol latency), (3) W3 tiled prefill
 attention, (4) W9 memory (page-cache/file-type A/B).
 EOF
+## 2026-08-31 W5a/q15 fused-qkv SHIPPED (NN_FUSED_QKV opt-in -> default-wired)
+- Wired the existing nn_gemv_q8t3_spin behind NN_FUSED_QKV (was kernel-only).
+  Contract: identical fnv on q15 (4436e2fb26cb0f38) => bit-identical.
+- A/B q15 int8 decode (3 rounds interleaved, MB_PASSES=6):
+  3phase 119.8/119.2/118.8 vs fused 121.3/121.1/120.7 => +1.6% e2e, 3/3
+  rounds same direction, fused variance 0.6 < 3phase 1.0. SHIP (phase
+  rule: qkv touched-phase win >= 2x variance, no e2e regression).
+- Explains W5a q05 null: 896-row segments don't amortize the per-row
+  branch; 1536-row q15 segments do.
+EOF
