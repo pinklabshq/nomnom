@@ -321,6 +321,42 @@ static void rope_apply(oracle_t *m, float *v, int pos, int hd,
     }
 }
 
+/* P2 (llama precomputed rope tables): per-position cos/sin cache for the
+ * GEMM-batch prefill. The angle depends only on (pos, i); cos/sin are the
+ * SAME libm calls the inline path makes, computed ONCE per position and
+ * replayed -> bit-identical results, no per-pair trig in the hot loop.
+ * Layout: cs[(pos*2+0)*half + i] = cos, cs[(pos*2+1)*half + i] = sin. */
+static void rope_apply_cs(float *v, int hd, int n_heads, int half,
+                          const float *cs, size_t t) {
+    for (int h = 0; h < n_heads; h++) {
+        float *x = v + (size_t)h * hd;
+        for (int i = 0; i < half; i++) {
+            const float c = cs[(t * 2 + 0) * (size_t)half + i];
+            const float s = cs[(t * 2 + 1) * (size_t)half + i];
+            const float a = x[i], b = x[i + half];
+            x[i]        = a * c - b * s;
+            x[i + half] = b * c + a * s;
+        }
+    }
+}
+static float *rope_cache_build(oracle_t *m, size_t T, int hd, int start,
+                               int half) {
+    float *cs = malloc(T * 2 * (size_t)half * sizeof(float));
+    if (!cs) return NULL;
+    const double *tbl = m->rope_powval;
+    for (size_t t = 0; t < T; t++) {
+        const int pos = start + (int)t;
+        for (int i = 0; i < half; i++) {
+            const double den = tbl ? tbl[i] : pow((double)m->rope_theta,
+                                                  (double)(2 * i) / hd);
+            const double ang = (double)pos / den;
+            cs[(t * 2 + 0) * (size_t)half + i] = (float)cos(ang);
+            cs[(t * 2 + 1) * (size_t)half + i] = (float)sin(ang);
+        }
+    }
+    return cs;
+}
+
 static void act_apply(float *h, int n, float (*fn)(float)) {
     for (int i = 0; i < n; i++) h[i] = fn(h[i]);
 }
@@ -511,6 +547,78 @@ static void prefill_attn_flash(oracle_t *m, const float *Q, float *ATT,
             float *ai = ATT + i * H + hoff;
             for (int d = 0; d < hd; d++) ai[d] *= s;
         }
+    }
+}
+
+/* P2 (llama n_tasks=n_threads for elementwise ops): bit-safe row-sliced
+ * parallel-for over the worker pool. Each worker processes a contiguous
+ * slice of TOKEN rows; every row's work is element-independent with the
+ * exact serial math, so results are byte-identical (pure loop partition).
+ * Serial fallback when no pool / tiny T. */
+typedef struct {
+    oracle_t *m;
+    size_t T, nw;
+    const int32_t *ids;
+    float *X, *XN, *MOE, *HB, *HB3;
+    int H, FF, f3;
+    float (*act)(float);
+    const uint16_t *gamma;
+    float eps;
+} pj_t;
+
+static void pj_run(oracle_t *m, size_t T, pj_t *j, void (*fn)(size_t, void *)) {
+    j->T = T;
+    j->nw = (m->tp && T >= 2 && m->tp_n >= 2 && (size_t)m->tp_n < T)
+                ? (size_t)m->tp_n : T;
+    if (j->nw == T) {
+        for (size_t p = 0; p < T; p++) fn(p, j);
+        return;
+    }
+    nn_tp_run(m->tp, j->nw, fn, j);
+}
+
+static void pj_embed_fn(size_t p, void *arg) {
+    const pj_t *j = arg;
+    const size_t sz = (j->T + j->nw - 1) / j->nw;
+    const size_t t0 = p * sz, t1 = t0 + sz < j->T ? t0 + sz : j->T;
+    oracle_t *m = j->m;
+    for (size_t t = t0; t < t1; t++) {
+        const uint16_t *E = m->embed + (size_t)j->ids[t] * (size_t)j->H;
+        float *row = j->X + t * (size_t)j->H;
+        for (int i = 0; i < j->H; i++) row[i] = b2f(E[i]);
+    }
+}
+static void pj_rms_fn(size_t p, void *arg) {
+    const pj_t *j = arg;
+    const size_t sz = (j->T + j->nw - 1) / j->nw;
+    const size_t t0 = p * sz, t1 = t0 + sz < j->T ? t0 + sz : j->T;
+    for (size_t t = t0; t < t1; t++)
+        rms_g(j->XN + t * (size_t)j->H, j->X + t * (size_t)j->H,
+              j->gamma, j->H, j->eps);
+}
+static void pj_act_fn(size_t p, void *arg) {
+    const pj_t *j = arg;
+    const size_t sz = (j->T + j->nw - 1) / j->nw;
+    const size_t t0 = p * sz, t1 = t0 + sz < j->T ? t0 + sz : j->T;
+    const int FF = j->FF, f3 = j->f3;
+    for (size_t t = t0; t < t1; t++) {
+        float *row = j->HB + t * (size_t)FF;
+        if (f3) {
+            const float *row3 = j->HB3 + t * (size_t)FF;
+            for (int i = 0; i < FF; i++) row[i] = j->act(row[i]) * row3[i];
+        } else {
+            for (int i = 0; i < FF; i++) row[i] = j->act(row[i]);
+        }
+    }
+}
+static void pj_resid_fn(size_t p, void *arg) {
+    const pj_t *j = arg;
+    const size_t sz = (j->T + j->nw - 1) / j->nw;
+    const size_t t0 = p * sz, t1 = t0 + sz < j->T ? t0 + sz : j->T;
+    for (size_t t = t0; t < t1; t++) {
+        const float *s = j->MOE + t * (size_t)j->H;
+        float *d = j->X + t * (size_t)j->H;
+        for (int i = 0; i < j->H; i++) d[i] += s[i];
     }
 }
 
@@ -1045,17 +1153,25 @@ void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T,
 
     /* embed all T tokens */
     PF_START(embed);
-    for (size_t t = 0; t < T; t++) {
-        const uint16_t *E = m->embed + (size_t)tokens[t] * H;
-        for (int i = 0; i < H; i++) X[t * H + i] = b2f(E[i]);
+    {
+        pj_t J = { m, T, 0, tokens, X, NULL, NULL, NULL, NULL,
+                   H, 0, 0, NULL, NULL, 0.0f };
+        pj_run(m, T, &J, pj_embed_fn);
     }
     PF_STOP(embed);
+    float *rope_cs = NULL;
+    const int rope_half = hd / 2;
+    if (m->rope_on)
+        rope_cs = rope_cache_build(m, T, hd, (int)start_pos, rope_half);
 
     for (int L = 0; L < m->n_layers; L++) {
         PF_START(qkv);
         const oracle_layer_t *ly = &m->layers[L];
-        for (size_t t = 0; t < T; t++)
-            rms_g(XN + t * H, X + t * H, ly->in_norm, H, m->eps);
+        {
+            pj_t J = { m, T, 0, NULL, X, XN, NULL, NULL, NULL,
+                       H, 0, 0, NULL, ly->in_norm, m->eps };
+            pj_run(m, T, &J, pj_rms_fn);
+        }
         /* W4: i8mm GEMM on the q8 tiles when enabled (else f32 sgemm). */
         gemm_prefill(m, Q, XN, ly->qqt, ly->qqs, H, H, (int)T,
                      ly->q, ly->qf);
@@ -1082,8 +1198,8 @@ void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T,
             memcpy(kr, K + t * KVROWS, KVROWS * sizeof(float));
             memcpy(vr, VB + t * KVROWS, KVROWS * sizeof(float));
             if (m->rope_on) {
-                rope_apply(m, Q + t * H, p, hd, nh);
-                rope_apply(m, kr, p, hd, kvh);
+                rope_apply_cs(Q + t * H, hd, nh, rope_half, rope_cs, t);
+                rope_apply_cs(kr, hd, kvh, rope_half, rope_cs, t);
             }
             if (m->kv16) {
                 kv_store_row(m, L, p, kr, m->k_cache);
@@ -1153,14 +1269,20 @@ void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T,
                      ly->o, ly->of);
         PF_STOP(attn_scores);
         PF_START(moe);
-        for (size_t t = 0; t < T; t++)
-            for (int i = 0; i < H; i++) X[t * H + i] += MOE[t * H + i];
+        {
+            pj_t J = { m, T, 0, NULL, X, NULL, MOE, NULL, NULL,
+                       H, 0, 0, NULL, NULL, 0.0f };
+            pj_run(m, T, &J, pj_resid_fn);
+        }
 
         /* MoE: dense clamp (single expert, no router) OR routed top-k with
          * per-expert grouped GEMMs over the batch (resident experts only;
          * the streamed ring path falls back to per-token steps). */
-        for (size_t t = 0; t < T; t++)
-            rms_g(XN + t * H, X + t * H, ly->post_norm, H, m->eps);
+        {
+            pj_t J = { m, T, 0, NULL, X, XN, NULL, NULL, NULL,
+                       H, 0, 0, NULL, ly->post_norm, m->eps };
+            pj_run(m, T, &J, pj_rms_fn);
+        }
         if (ly->router == NULL && m->n_experts == 1 && m->top_k == 1) {
             const int f3 = m->ffn_matrices == 3;
             const float *W1e, *W3e, *W2e; const uint16_t *W1b, *W3b, *W2b;
@@ -1171,17 +1293,19 @@ void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T,
             if (f3)
                 gemm_prefill(m, HB3, XN, ly->w3qt, ly->w3qs, H, FF, (int)T,
                              W3b, W3e);
-            for (size_t t = 0; t < T; t++)
-                for (int i = 0; i < FF; i++)
-                    if (f3)
-                        HB[t * FF + i] = m->act_fn(HB[t * FF + i])
-                                         * HB3[t * FF + i];
-                    else
-                        HB[t * FF + i] = m->act_fn(HB[t * FF + i]);
+            {
+                pj_t J = { m, T, 0, NULL, NULL, NULL, NULL, HB,
+                           f3 ? HB3 : NULL, H, FF, f3, m->act_fn,
+                           NULL, 0.0f };
+                pj_run(m, T, &J, pj_act_fn);
+            }
             gemm_prefill(m, MOE, HB, ly->w2qt, ly->w2qs, FF, H, (int)T,
                          W2b, W2e);
-            for (size_t t = 0; t < T; t++)
-                for (int i = 0; i < H; i++) X[t * H + i] += MOE[t * H + i];
+            {
+                pj_t J = { m, T, 0, NULL, X, NULL, MOE, NULL, NULL,
+                           H, 0, 0, NULL, NULL, 0.0f };
+                pj_run(m, T, &J, pj_resid_fn);
+            }
         } else {
             /* routed MoE: router GEMM over the batch, per-token top-k */
             if (g_use_cached)
@@ -1247,13 +1371,12 @@ void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T,
                                      H, FF);
                     }
                 }
-                for (size_t g3 = 0; g3 < cnt; g3++)
-                    for (int i = 0; i < FF; i++)
-                        if (f3)
-                            GB2[g3 * FF + i] = m->act_fn(GB2[g3 * FF + i])
-                                               * GB3[g3 * FF + i];
-                        else
-                            GB2[g3 * FF + i] = m->act_fn(GB2[g3 * FF + i]);
+                {
+                    pj_t J = { m, cnt, 0, NULL, NULL, NULL, NULL, GB2,
+                               f3 ? GB3 : NULL, H, FF, f3, m->act_fn,
+                               NULL, 0.0f };
+                    pj_run(m, cnt, &J, pj_act_fn);
+                }
                 if (g_use_cached)
                     nn_matmul_bf16_mac_cached_T(GB1, GB2, W2e, FF, H,
                                                 (int)cnt);
@@ -1268,11 +1391,15 @@ void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T,
                     for (int i = 0; i < H; i++) dst[i] += wk * src[i];
                 }
             }
-            for (size_t t = 0; t < T; t++)
-                for (int i = 0; i < H; i++) X[t * H + i] += MOE[t * H + i];
+            {
+                pj_t J = { m, T, 0, NULL, X, NULL, MOE, NULL, NULL,
+                           H, 0, 0, NULL, NULL, 0.0f };
+                pj_run(m, T, &J, pj_resid_fn);
+            }
         }
         PF_STOP(moe);
     }
+    free(rope_cs);
     PF_START(final);
 
     /* final norm + lm_head (GEMM over T) - last row's logits in place */
