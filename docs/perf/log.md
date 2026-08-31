@@ -423,3 +423,13 @@ EOF
   classes; keep f32-KV for authority runs" - touches smol/q05/q15
   tiled + prefill256 refs (tolerance-class re-pins with sign-off).
 EOF
+## 2026-08-31 W1 staging: kv16 = perf-class LONG-CONTEXT default (NN_TILED + ctx>1024)
+- +43% at smol f16 d1800 (119 f32-KV -> 170 auto-kv16; 166 explicit
+  earlier); prefill 1800 @ 165 tok/s under the same default.
+- Gate impact: smol_tiled_long (decode 1800 NN_TILED) moved f32-KV ->
+  kv16, re-pinned (tolerance-class; captured 2026-08-31, perfgate 15/15
+  + make test green). All short-context refs unchanged (f32-KV).
+- Authority path preserved: NN_KV16=0 forces f32-KV everywhere; default
+  (no NN_TILED) still f32-KV.
+- Corrected cell: smol f16 d1800 0.43x (170 vs llama 385).
+EOF

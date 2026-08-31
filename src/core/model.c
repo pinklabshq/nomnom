@@ -1717,7 +1717,16 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
     m->max_ctx = max_ctx;
     const size_t H = (size_t)m->hidden;
     m->kvd = m->kv_heads * m->head_dim;   /* packed KV row width (G2a) */
-    m->kv16 = getenv("NN_KV16") != NULL;
+    /* W1 staging: kv16 is the perf-class LONG-CONTEXT default (NN_TILED
+     * and max_ctx > 1024), halving the KV bytes the score loop streams
+     * (+39.7% measured on smol d1800 f16). NN_KV16=0 forces the f32-KV
+     * authority path; NN_KV16=1 forces kv16 anywhere. Short-context
+     * gate refs (< 1024) stay on f32-KV unchanged. */
+    {
+        const char *kv = getenv("NN_KV16");
+        m->kv16 = kv ? (kv[0] != '0')
+                     : (getenv("NN_TILED") != NULL && max_ctx > 1024);
+    }
     {
         const size_t kvel = (size_t)m->n_layers * (size_t)m->max_ctx
                             * (size_t)m->kvd;
