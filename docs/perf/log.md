@@ -542,3 +542,14 @@ EOF
   which caps pp256 near ~610 tok/s e2e vs llama 828 without a
   residency fix.
 EOF
+## 2026-08-31 W2 COMPLETION NOTE: rope SHIP (b897e3f); vector-softmax assessed - kept scalar
+- softmax_prefix is scalar (max scan + libm expf + f64-accumulate scale).
+  A NEON max-scan would be bit-safe (identical max + sum order) but the
+  cost is libm expf itself (softmax measured 0.072s/28-layer prefill;
+  decode rows s<=1800 similar scale) - same result as the act-gate
+  dispatch NULL (expf-bound under the bit-identity contract; vectorizing
+  exp needs fast-math which breaks pinned decode refs).
+- => vector softmax is a NULL-in-waiting under contract #1; W2 counts as
+  COMPLETE with the rope-table ship + this documented assessment. No
+  code change for this entry.
+EOF
