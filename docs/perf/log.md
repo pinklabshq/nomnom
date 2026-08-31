@@ -590,3 +590,27 @@ kleidiai/ (SME2, not default), llama-graph.cpp (per-layer build), llama-bench.
   bug). Do NOT hand-derive; copy llama's generic 4x8 loop / asm block.
 EOF
 
+
+## 2026-08-31 P1 SHIP: fused chunked flash attention (prefill) - default-on, fnv-exact
+- llama-dive port 1/6. Prefill attention replaced with a llama
+  flash_attn_ext_tiled clone: per-head chunked scores = Q_h . K_tile^T via
+  cblas (nn_sgemm_abt_stride, KV_TILE=64), online softmax with llama's exact
+  rescale math, output += softmax . V via cblas (beta=1,
+  nn_sgemm_nn_acc_stride), f16 KV tiles widened per tile. Gated NN_PFA:
+  DEFAULT ON (perfgate fnv EXACT below; NN_PFA=0 opts back to the pooled
+  row path). Wrappers added to mac_accel.c/h.
+- Phase profile (attn bucket incl. o-GEMM): smol T=512 0.843->0.219 ms/step
+  (73.3%->40.3% of wall); qwen15 T=512 2.305->0.537 ms/step (51.9%->11.8%).
+- Same-window interleaved A/B (e2e tok/s, 2 rounds): smol T=256 1280/1292 ->
+  1987/2112 (+55-63%); smol T=512 855/857 -> 1863/1930 (+118-125%, the
+  O(T^2) collapse is gone: 0.60s -> 0.26-0.28s); qwen15 T=512 148/234 ->
+  230/439 (R2 +88%, noisy window); qwen15 T=256 noisy (def 104-131).
+- perfgate WITH flash default: 15 ran, 0 FAILED. smol_prefill256 fnv
+  422ca369deb2895c EXACT, q15_prefill256 fnv 730f6aef06a39a64 EXACT;
+  probes max_abs <= 4.0e-05, KL <= 3.7e-11; xprefill |batch-stepwise|
+  max_abs 5.7e-05-2.4e-04 all ok. Contract #8 holds with flash as default.
+- Instrumentation: NN_PROFILE now covers the GEMM-batch prefill path
+  (embed/qkv/attn_scores/moe/final buckets; pf_steps=T).
+- Next: P2 - moe/act bucket is the new dominator (qwen15 moe 68.6% =
+  3.13 ms/step @512): silu expf loop (T x FF x f3) + HB f32 staging +
+  residual; thread/vectorize act + stage HB better.
