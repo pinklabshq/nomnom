@@ -433,3 +433,22 @@ EOF
   (no NN_TILED) still f32-KV.
 - Corrected cell: smol f16 d1800 0.43x (170 vs llama 385).
 EOF
+## 2026-08-31 FINAL SCOREBOARD v5 (corrected configs: fused qkv + kv16 defaults baked in, interleaved same-window)
+  cell         nomnom    llama    ratio   (v4 ratio)
+  smol i8 d128  769       684      1.12x   1.06x   WON
+  q05  i8 d128  337       338      1.00x   0.96x   PARITY
+  q15  i8 d128  122       127      0.96x   0.95x
+  smol f16 d128 489       569      0.86x   0.90x
+  q05  f16 d128 193       203      0.95x   0.96x
+  q15  f16 d128  64        71      0.90x   0.90x
+  smol f16 d1800 170      361      0.47x   0.31x   (kv16 default)
+  q15  i8 d1800  79       110      0.71x   0.72x
+  q15  f16 d1800 48        66      0.73x   0.76x
+  smol pp256    2231     6119      0.36x   0.36x
+  q05  pp256    1084     2713      0.40x   0.40x
+  q15  pp256     ~255     829      0.31x   0.25x   (noisy window)
+SESSION VERDICT: smol i8 WON (1.06->1.12x over the session), q05 i8
+reached 1.00x parity (0.92x at session start), smol d1800 f16 0.31x->
+0.47x (kv16 default), q15 i8 0.95x. Remaining gaps are documented
+below with blockers. Head 09b9ad1; perfgate 15/15 + make test green.
+EOF
