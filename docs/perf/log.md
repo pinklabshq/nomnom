@@ -513,3 +513,16 @@ EOF
   matching that level would put pp256 near parity. No code change for
   this entry; evidence stands in this log.
 EOF
+## 2026-08-31 act-gate monomorphic dispatch - NULL (expf-bound; reverted, tree back to 1b56733)
+- Orchestration attribution: rms ~0.00s (vectorized), softmax_prefix
+  0.072s, act-gate 0.102s (64M fn-ptr calls) + GEMM replay 0.250s
+  => helpers ~0.174s vs 0.59s e2e wall (rest = attention kdot loops +
+  bias/rope/kv + inter-call cache pollution).
+- act-dispatch fix (direct per-kind loops, fnv identical) gave NO speedup
+  (q15 prefill T=256 436-437 vs 435-437 pre; T=512 392 vs 397) - the
+  cost is libm expf itself, and vectorizing it needs fast-math which
+  breaks the bit-identity authority (decode refs pinned). REVERTED.
+- => act-gate expf + softmax expf are irreducible under contract #1;
+  the remaining scoped pp256 orchestration item is the attention kdot
+  loop + bias/rope/kv-setup batching (next workstream).
+EOF
