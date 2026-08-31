@@ -640,3 +640,32 @@ EOF
   stable; in-process per-layer healthy runs hit 14-16 ms/layer). i8mm path
   (NN_GEMM_I8=1) currently 5-10x slower than cblas at these shapes -> P5
   needs the real 4x8 kernel, not the current one.
+
+## 2026-08-31 P3/P4/P5 assessment round (no code shipped; evidence + status)
+- P4 (RMS_NORM x MUL fusion): ALREADY DONE BY DESIGN - rms_g() fuses the
+  learned gamma multiply into the norm, which is exactly llama's
+  ggml_cpu_try_fuse_ops rms_norm_mul fusion (ggml-cpu.c:3043). Marked N/A.
+- P3 (fused single qkv GEMM + bias): cblas blocks along N; concatenating
+  Q|K|V changes per-element accumulation order vs the three separate calls
+  -> argmax flips are likely on the pinned prefill refs. Bit-safety NOT
+  guaranteed; defer unless a non-cblas path is used. (qkv bucket is small:
+  smol 0.028, qwen15 ~0.25 ms/step @512 after the rope cache.)
+- P5 (i8mm 4x8 prefill GEMM): llama's GENERIC ggml_gemm_q8_0_4x8 loop
+  compiled -O3 -mcpu=apple-m4 => 24-25 GMAC/s (0.01-0.02x cblas) - clang
+  does NOT auto-vectorize to smmla. Only llama's HAND-WRITTEN asm reaches
+  their 3.15x/1.48x (smol/qwen15) over their own f32 line. The q4_0 4x8
+  asm (arch/arm/repack.cpp:2307+) confirms the smmla operand assembly
+  pattern (A as 16B row-pairs + tail d-registers; B as nibble-shifted
+  pairs). P5 = port that asm to q8_0 (no nibble shifts) + quantize-A per
+  layer + repack both operands at load. Bigger than one round; queued.
+  Our current nn_gemm_q8t_i8x8/i8mm path measures ~29-87 ms/gemm vs cblas
+  15 ms on qwen15 shapes -> it must be REPLACED, not tuned.
+- Scoreboard pp256 (llama -t 8 f16/q8 vs our prefill, current HEAD, noisy):
+  smol F16: llama 1862 vs us 2333-3216 -> 1.25-1.7x WON (prefill cell green)
+  smol Q8: llama 5864 (no q8 prefill path yet; P5 is the enabler)
+  qwen15 F16: llama 545 vs us 117-176 (0.21-0.32x; variance-dominated, the
+    cblas moe-gemm state + final/logits cost)
+  qwen15 Q8: llama 805 (P5 enabler)
+- Next: P5 hand-asm q8_0 4x8 SMMLA kernel (from arch/arm/repack.cpp) +
+  per-layer activation quantization + load-time repack; A/B vs cblas; then
+  the q8 GGUF prefill cells.
