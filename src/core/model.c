@@ -302,6 +302,17 @@ static void moe_block(oracle_t *m, const oracle_layer_t *ly, size_t layer_i,
                 if (has_w3)
                     W3 = base + (size_t)(m->w3_off[iL] - lo) / sizeof(uint16_t);
             }
+            if (g_use_cached) {
+                /* f32 path for streamed experts too: widens once per token
+                 * so the selected f32 backend (cpu/accelerate/metal) is the
+                 * same one used for resident weights (streamed==resident). */
+                const size_t ffe = (size_t)FF * H;
+                for (size_t i = 0; i < ffe; i++) m->sw1f[i] = b2f(W1[i]);
+                for (size_t i = 0; i < ffe; i++) m->sw2f[i] = b2f(W2[i]);
+                if (has_w3)
+                    for (size_t i = 0; i < ffe; i++) m->sw3f[i] = b2f(W3[i]);
+                F1 = m->sw1f; F2 = m->sw2f; F3 = m->sw3f;
+            }
         } else {
             W1 = ly->w1 + (size_t)e2 * FF * H;
             W2 = ly->w2 + (size_t)e2 * H * FF;
@@ -1356,6 +1367,9 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
     m->hb3_2     = page_alloc((size_t)m->ff, sizeof(float));
     m->hb2x      = page_alloc(H, sizeof(float));
     m->logits2   = page_alloc((size_t)m->vocab, sizeof(float));
+    m->sw1f = page_alloc((size_t)m->ff * m->hidden, sizeof(float));
+    m->sw2f = page_alloc((size_t)m->ff * m->hidden, sizeof(float));
+    m->sw3f = page_alloc((size_t)m->ff * m->hidden, sizeof(float));
     /* teacher_out is LAZY (allocated on first oracle_teacher_logits): an
      * eager max_ctx*vocab*4B alloc is pure waste for decode-only runs and
      * is 1.2GB+ for big-vocab real models (e.g. 151936 vocab @ 2048 ctx). */
@@ -1364,7 +1378,7 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
     if (!m->k_cache || !m->v_cache || !m->x || !m->xn || !m->q || !m->att ||
         !m->attn_out || !m->moe_out || !m->scores ||
         !m->hb || !m->hb3 || !m->hb2 || !m->rlog || !m->sel || !m->selw ||
-        !m->logits) {
+        !m->logits || !m->sw1f || !m->sw2f || !m->sw3f) {
         snprintf(err, errsz, "oracle: oom scratch");
         return -1;
     }
@@ -1707,6 +1721,7 @@ void oracle_free(oracle_t *m) {
     free(m->x2); free(m->xn2); free(m->q2);
     free(m->att2); free(m->attn_out2);
     free(m->hb2_2); free(m->hb3_2); free(m->hb2x); free(m->logits2);
+    free(m->sw1f); free(m->sw2f); free(m->sw3f);
     free(m->teacher_out);
     if (m->ring) {
         if (m->ring->io) m->ring->io->close(m->ring->io);
