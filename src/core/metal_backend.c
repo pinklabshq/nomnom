@@ -1,14 +1,10 @@
-/* Metal backend - skeleton.
+/* Metal backend - portable C stub (non-Apple builds).
  *
- * This is a pure-C stub that compiles on every platform. It registers a
- * backend named "metal" so the dispatcher and command-line selection can
- * be exercised. Operation functions return -1, which makes the dispatcher
- * fall back to the CPU/Accelerate backend.
- *
- * A real Metal implementation will replace this file (or add an Objective-C
- * companion, e.g. metal_backend.m) that creates an MTLDevice, command queue,
- * and compiled Metal compute pipelines.
+ * On Apple platforms the Objective-C implementation in metal_backend.m is
+ * compiled instead. This stub is kept for Linux/CI so the same backend
+ * name and registry path can be exercised without Metal libraries.
  */
+#if !defined(__APPLE__)
 #include "metal.h"
 
 static int metal_available(void) {
@@ -51,3 +47,4 @@ static const nn_backend_t g_metal_backend = {
 void nn_metal_backend_register(void) {
     (void)nn_backend_register(&g_metal_backend);
 }
+#endif /* !__APPLE__ */
