@@ -16,6 +16,11 @@ extern "C" {
 /* Called once during backend initialization. */
 void nn_metal_backend_register(void);
 
+/* 1 when the runtime-compiled simdgroup_float8x8 shader pipeline is online
+ * (Apple builds only); 0 on the portable stub. Lets tests assert the custom
+ * shader path (not just the MPS fallback) actually executed. */
+int nn_metal_shader_ready(void);
+
 #ifdef __cplusplus
 }
 #endif
