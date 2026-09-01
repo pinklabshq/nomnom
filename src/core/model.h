@@ -152,6 +152,11 @@ typedef struct {
                                  path points the projections straight into
                                  the cache, so this is kv16-only) */
 
+    /* Streamed-expert f32 widen scratch: when g_use_cached, fetched bf16
+     * experts are widened once per token so the f32 backend path can be
+     * used for streamed MoE too (matches resident f32 numerics). */
+    float   *sw1f, *sw2f, *sw3f;
+
     /* Streaming mode: experts are NOT resident; their bytes come off disk
      * through a ring at step time. Outputs MUST be bit-identical to the
      * resident mode - that is the whole point of the engine. */
