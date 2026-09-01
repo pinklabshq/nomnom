@@ -13,6 +13,7 @@
 #include "model.h"
 #include "mac_accel.h"
 #include "threadpool.h"
+#include "flashattn.h"
 #include <time.h>
 
 #if defined(__APPLE__)
@@ -443,43 +444,52 @@ static void forward_token(oracle_t *m, int32_t token, int pos) {
             lin_bf16(vr, ly->v, ly->vf, m->xn, H, kvh * hd);
 
         const float inv = 1.0f / sqrtf((float)hd);
-        /* decode attention stays SERIAL: measured, the pool handshake per
-         * layer-step exceeded the work here (pool is used in prefill where
-         * parcels are per-row and large - see oracle_prefill_dense). */
-        PF_START(attn_scores);
-        for (int h = 0; h < nh; h++) {
-            const int g = (h * kvh) / nh;   /* GQA: shared KV group */
-            const float *qh = m->q + (size_t)h * hd;
-            float *sh = scores + (size_t)h * m->max_ctx;
-            for (int j = 0; j <= pos && j < m->max_ctx; j++) {
-                const float *kj = m->k_cache
-                                  + ((size_t)L * m->max_ctx + j) * H
-                                  + (size_t)g * hd;
-                sh[j] = nn_dot4(qh, kj, hd) * inv;
-            }
-            softmax_prefix(sh, pos + 1);
-        }
-        PF_STOP(attn_scores);
-
         PF_START(attn_mix);
-        float *restrict A = att;
-        memset(A, 0, H * sizeof(float));
-        for (int h = 0; h < nh; h++) {
-            const int g = (h * kvh) / nh;   /* GQA: shared KV group */
-            const float *sh = scores + (size_t)h * m->max_ctx;
-            float *Ah = A + (size_t)h * hd;
-            for (int j = 0; j <= pos && j < m->max_ctx; j++) {
-                const float wgt = sh[j];
-                const float *restrict vj = m->v_cache
-                                           + ((size_t)L * m->max_ctx + j) * H
-                                           + (size_t)g * hd;
-                for (int i = 0; i < hd; i++) Ah[i] += wgt * vj[i];
+        /* decode attention: reference loop or optional tiled flash kernel */
+        if (getenv("NN_FLASH_ATTN")) {
+            const float *k_base = m->k_cache + ((size_t)L * m->max_ctx) * H;
+            const float *v_base = m->v_cache + ((size_t)L * m->max_ctx) * H;
+            nn_flash_attention_decode(att, scores, m->q, k_base, v_base,
+                                      pos, nh, kvh, hd, m->max_ctx, H, inv);
+            if (m->fp16_ok && m->pw && ly->oh)
+                nn_gemv_fp16_tiled_spin(attn_out, att, ly->oh, H, H, m->pw);
+            else
+                lin_bf16(attn_out, ly->o, ly->of, att, H, H);
+        } else {
+            PF_START(attn_scores);
+            for (int h = 0; h < nh; h++) {
+                const int g = (h * kvh) / nh;   /* GQA: shared KV group */
+                const float *qh = m->q + (size_t)h * hd;
+                float *sh = scores + (size_t)h * m->max_ctx;
+                for (int j = 0; j <= pos && j < m->max_ctx; j++) {
+                    const float *kj = m->k_cache
+                                      + ((size_t)L * m->max_ctx + j) * H
+                                      + (size_t)g * hd;
+                    sh[j] = nn_dot4(qh, kj, hd) * inv;
+                }
+                softmax_prefix(sh, pos + 1);
             }
+            PF_STOP(attn_scores);
+
+            float *restrict A = att;
+            memset(A, 0, H * sizeof(float));
+            for (int h = 0; h < nh; h++) {
+                const int g = (h * kvh) / nh;   /* GQA: shared KV group */
+                const float *sh = scores + (size_t)h * m->max_ctx;
+                float *Ah = A + (size_t)h * hd;
+                for (int j = 0; j <= pos && j < m->max_ctx; j++) {
+                    const float wgt = sh[j];
+                    const float *restrict vj = m->v_cache
+                                               + ((size_t)L * m->max_ctx + j) * H
+                                               + (size_t)g * hd;
+                    for (int i = 0; i < hd; i++) Ah[i] += wgt * vj[i];
+                }
+            }
+            if (m->fp16_ok && m->pw && ly->oh)
+                nn_gemv_fp16_tiled_spin(attn_out, att, ly->oh, H, H, m->pw);
+            else
+                lin_bf16(attn_out, ly->o, ly->of, att, H, H);
         }
-        if (m->fp16_ok && m->pw && ly->oh)
-            nn_gemv_fp16_tiled_spin(attn_out, att, ly->oh, H, H, m->pw);
-        else
-            lin_bf16(attn_out, ly->o, ly->of, att, H, H);
         for (int i = 0; i < H; i++) m->x[i] += attn_out[i];
         PF_STOP(attn_mix);
 
@@ -664,42 +674,50 @@ void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T,
         memset(ATT, 0, TH * sizeof(float));
         {
             const float inv = 1.0f / sqrtf((float)hd);
-            pfa_t pa = { m, Q, ATT, scores, L, nh, hd, kvh, H, m->tp_n,
-                         start_pos, inv, T, T + (size_t)start_pos };
-            if (m->tp && start_pos == 0 && T <= 512 &&
-                (size_t)nh * T >= 4u * m->tp_n) {
-                nn_tp_run(m->tp, (size_t)m->tp_n, prefill_attn_row_job, &pa);
+            if (getenv("NN_FLASH_ATTN")) {
+                const float *k_base = m->k_cache + ((size_t)L * m->max_ctx) * H;
+                const float *v_base = m->v_cache + ((size_t)L * m->max_ctx) * H;
+                nn_flash_attention_prefill(ATT, scores, Q, k_base, v_base,
+                                           start_pos, (int)T, nh, kvh, hd,
+                                           m->max_ctx, H, inv);
             } else {
-                const size_t SG = T + (size_t)start_pos;
-                for (int h = 0; h < nh; h++) {
-                    const size_t hoff = (size_t)h * hd;
-                    float *sh = scores + (size_t)h * SG * T;
-                    for (size_t i = 0; i < T; i++) {
-                        const float *qi = Q + i * H + hoff;
-                        float *si = sh + i * SG;
-                        const size_t upto = start_pos + i;
-                        for (size_t j = 0; j <= upto; j++) {
-                            const float *kj = m->k_cache
-                                              + ((size_t)L * m->max_ctx + j) * H
-                                              + hoff;
-                            si[j] = nn_dot4(qi, kj, hd) * inv;
+                pfa_t pa = { m, Q, ATT, scores, L, nh, hd, kvh, H, m->tp_n,
+                             start_pos, inv, T, T + (size_t)start_pos };
+                if (m->tp && start_pos == 0 && T <= 512 &&
+                    (size_t)nh * T >= 4u * m->tp_n) {
+                    nn_tp_run(m->tp, (size_t)m->tp_n, prefill_attn_row_job, &pa);
+                } else {
+                    const size_t SG = T + (size_t)start_pos;
+                    for (int h = 0; h < nh; h++) {
+                        const size_t hoff = (size_t)h * hd;
+                        float *sh = scores + (size_t)h * SG * T;
+                        for (size_t i = 0; i < T; i++) {
+                            const float *qi = Q + i * H + hoff;
+                            float *si = sh + i * SG;
+                            const size_t upto = start_pos + i;
+                            for (size_t j = 0; j <= upto; j++) {
+                                const float *kj = m->k_cache
+                                                  + ((size_t)L * m->max_ctx + j) * H
+                                                  + hoff;
+                                si[j] = nn_dot4(qi, kj, hd) * inv;
+                            }
+                            softmax_prefix(si, (int)upto + 1);
                         }
-                        softmax_prefix(si, (int)upto + 1);
                     }
-                }
-                for (int h = 0; h < nh; h++) {
-                    const size_t hoff = (size_t)h * hd;
-                    const float *sh = scores + (size_t)h * SG * T;
-                    for (size_t i = 0; i < T; i++) {
-                        float *Ai = ATT + i * H + hoff;
-                        const int g = (int)((h * kvh) / nh);
-                        const size_t upto = start_pos + i;
-                        for (size_t j = 0; j <= upto; j++) {
-                            const float wgt = sh[i * SG + j];
-                            const float *vj = m->v_cache
-                                              + ((size_t)L * m->max_ctx + j) * H
-                                              + (size_t)g * hd;
-                            for (int d = 0; d < hd; d++) Ai[d] += wgt * vj[d];
+                    for (int h = 0; h < nh; h++) {
+                        const size_t hoff = (size_t)h * hd;
+                        const float *sh = scores + (size_t)h * SG * T;
+                        for (size_t i = 0; i < T; i++) {
+                            float *Ai = ATT + i * H + hoff;
+                            const int g = (int)((h * kvh) / nh);
+                            const size_t upto = start_pos + i;
+                            for (size_t j = 0; j <= upto; j++) {
+                                const float wgt = sh[i * SG + j];
+                                const float *vj = m->v_cache
+                                                  + ((size_t)L * m->max_ctx + j) * H
+                                                  + (size_t)g * hd;
+                                for (int d = 0; d < hd; d++) Ai[d] += wgt * vj[d];
+                            }
                         }
                     }
                 }
