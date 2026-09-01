@@ -70,7 +70,9 @@ static void f2x16(const float *src, nn_f16_t *dst, int n) {
     for (int i = 0; i < n; i++) dst[i] = (nn_f16_t)src[i];
 }
 static int matmul_cpu(float *y, const float *x, const uint16_t *W,
-                          int in, int out) { nn_matmul_bf16(y, x, W, in, out); return 0; }
+                      int in, int out) {
+    return nn_backend_matmul_bf16(y, x, W, in, out);
+}
 static int (*g_model_matmul)(float *, const float *, const uint16_t *,
                             int, int) = matmul_cpu;
 /* set by the load auto-tuner: 1 = Accelerate won AND its pre-widened f32
@@ -464,7 +466,7 @@ static void forward_token(oracle_t *m, int32_t token, int pos) {
             nn_backend_matmul_f32(m->logits, m->xn, m->lm_head_f,
                                   H, m->vocab);
         else
-            nn_matmul_bf16(m->logits, m->xn, m->lm_head, H, m->vocab);
+            nn_backend_matmul_bf16(m->logits, m->xn, m->lm_head, H, m->vocab);
     }
     PF_STOP(final);
 }
@@ -808,8 +810,8 @@ void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T,
                                     H, V, (int)T);
     else
         for (size_t t = 0; t < T; t++)
-            nn_matmul_bf16(m->logits_batch + t * (size_t)V, XN + t * H,
-                           m->lm_head, H, V);
+            nn_backend_matmul_bf16(m->logits_batch + t * (size_t)V,
+                                   XN + t * H, m->lm_head, H, V);
     free(XB);
 }
 
