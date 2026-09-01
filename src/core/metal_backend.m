@@ -76,6 +76,163 @@ static id<MTLBuffer> metal_buf_rw(float *p, size_t bytes, int *copied) {
                                  options:MTLResourceStorageModeShared];
 }
 
+/* ---- Phase 2: custom .metal matmul via simdgroup_float8x8 ----
+ *
+ * C[M x N] = A[M x K] * B[K x N] for row-major f32 (A row stride = K, B row
+ * stride = N), all dims multiples of 8 (caller falls back to MPS otherwise).
+ * B is the TRANSPOSED weight cache Wf^T [in x out], produced once per unique
+ * Wf by a tiny transpose kernel and kept resident on the GPU (weights live on
+ * the device; X and Y stay CPU-shared zero-copy). Requires Apple GPU family
+ * 9+ (M3/M4); library compiled at first use, stub build reports not-ready.
+ */
+static const char *const g_metal_src =
+    "#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "// Wt[j][i] = W[i][j], W row-major [in x out], Wt row-major [out x in]\n"
+    "kernel void nn_transpose_f32(const device float *W [[buffer(0)]],\n"
+    "                             device float *Wt [[buffer(1)]],\n"
+    "                             const device uint2 &dim [[buffer(2)]],\n"
+    "                             uint2 gid [[thread_position_in_grid]])\n"
+    "{\n"
+    "    const uint R = dim.x, C = dim.y;   // R = W rows (= in), C = W cols (= out)\n"
+    "    if (gid.x >= R || gid.y >= C) return;\n"
+    "    Wt[gid.x * C + gid.y] = W[gid.y * R + gid.x];\n"
+    "}\n"
+    "// C[M x N] = A[M x K] * B[K x N], all row-major f32, dims %8==0\n"
+    "kernel void nn_mm_f32(const device float *A [[buffer(0)]],\n"
+    "                      const device float *B [[buffer(1)]],\n"
+    "                      device float *C [[buffer(2)]],\n"
+    "                      const device uint2 &dims [[buffer(3)]],\n"
+    "                      uint2 tg [[threadgroup_position_in_grid]],\n"
+    "                      uint2 tl [[thread_position_in_threadgroup]])\n"
+    "{\n"
+    "    (void)tl;\n"
+    "    const uint K = dims.x, N = dims.y;\n"
+    "    const uint m0 = tg.x * 8, n0 = tg.y * 8;\n"
+    "    simdgroup_float8x8 acc(0.0f);\n"
+    "    for (uint k0 = 0; k0 < K; k0 += 8) {\n"
+    "        simdgroup_float8x8 a, b;\n"
+    "        simdgroup_load(a, A + m0 * K + k0, K);\n"
+    "        simdgroup_load(b, B + k0 * N + n0, N);\n"
+    "        simdgroup_multiply_accumulate(acc, a, b, acc);\n"
+    "    }\n"
+    "    simdgroup_store(acc, C + m0 * N + n0, N);\n"
+    "}\n";
+
+static id<MTLComputePipelineState> g_mm_pipe = nil;
+static id<MTLComputePipelineState> g_tr_pipe = nil;
+static int g_mm_shader_tried = 0;
+static id<MTLBuffer> g_wt_buf = nil;   /* resident Wf^T [in x out] */
+static const void *g_wt_key = NULL;
+static int g_wt_in = 0, g_wt_out = 0;
+
+static int metal_shader_try(void)
+{
+    if (g_mm_shader_tried) return g_mm_pipe != nil;
+    g_mm_shader_tried = 1;
+    if (!metal_init() || !g_available) return 0;
+    NSError *err = nil;
+    NSString *src = [NSString stringWithUTF8String:g_metal_src];
+    id<MTLLibrary> lib = [g_device newLibraryWithSource:src options:nil error:&err];
+    if (!lib) {
+        fprintf(stderr, "[metal] custom shader compile failed: %s\n",
+                err ? [[err localizedDescription] UTF8String] : "?");
+        return 0;
+    }
+    id<MTLFunction> fn = [lib newFunctionWithName:@"nn_mm_f32"];
+    if (!fn) return 0;
+    g_mm_pipe = [g_device newComputePipelineStateWithFunction:fn error:&err];
+    if (!g_mm_pipe) {
+        fprintf(stderr, "[metal] custom shader pipeline failed: %s\n",
+                err ? [[err localizedDescription] UTF8String] : "?");
+        return 0;
+    }
+    fn = [lib newFunctionWithName:@"nn_transpose_f32"];
+    if (!fn) return 0;
+    g_tr_pipe = [g_device newComputePipelineStateWithFunction:fn error:&err];
+    if (!g_tr_pipe) {
+        fprintf(stderr, "[metal] transpose pipeline failed: %s\n",
+                err ? [[err localizedDescription] UTF8String] : "?");
+        return 0;
+    }
+    fprintf(stderr, "[metal] custom simdgroup_float8x8 shader online (f32 nn + transpose)\n");
+    return 1;
+}
+
+int nn_metal_shader_ready(void) { return metal_shader_try() ? 1 : 0; }
+
+/* Refresh the GPU-resident transposed Wf cache when the source changes. */
+static int metal_wt_refresh(const float *Wf, int in, int out)
+{
+    if (Wf == g_wt_key && in == g_wt_in && out == g_wt_out) return 0;
+    const size_t elems = (size_t)in * out;
+    if (!g_wt_buf || (size_t)g_wt_in * g_wt_out < elems) {
+        g_wt_buf = [g_device newBufferWithLength:elems * sizeof(float)
+                                         options:MTLResourceStorageModeShared];
+        if (!g_wt_buf) return -1;
+    }
+    id<MTLBuffer> src = metal_buf_ro(Wf, elems * sizeof(float));
+    if (!src) return -1;
+    @autoreleasepool {
+        id<MTLCommandBuffer> cmd = [g_queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+        [enc setComputePipelineState:g_tr_pipe];
+        [enc setBuffer:src offset:0 atIndex:0];
+        [enc setBuffer:g_wt_buf offset:0 atIndex:1];
+        uint32_t dim[2] = { (uint32_t)in, (uint32_t)out };
+        [enc setBytes:dim length:sizeof(dim) atIndex:2];
+        MTLSize grid = MTLSizeMake((NSUInteger)in, (NSUInteger)out, 1);
+        MTLSize tg = MTLSizeMake(16, 16, 1);
+        [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+        [enc endEncoding];
+        [cmd commit];
+        [cmd waitUntilCompleted];
+        if (cmd.error) return -1;
+    }
+    g_wt_key = Wf;
+    g_wt_in = in;
+    g_wt_out = out;
+    return 0;
+}
+
+static int metal_mm_abt_shader(float *Y, const float *X, const float *Wf,
+                               int in, int out, int T)
+{
+    if (!metal_shader_try()) return -1;
+    if (in <= 0 || out <= 0 || T <= 0) return -1;
+    if ((in & 7) || (out & 7) || (T & 7)) return -1;   /* 8x8 tiles need 8s */
+    if (metal_wt_refresh(Wf, in, out) != 0) return -1;
+
+    const size_t Xsz = (size_t)T * in * sizeof(float);
+    const size_t Ysz = (size_t)T * out * sizeof(float);
+    if (Ysz > (1u << 30)) return -1;
+
+    @autoreleasepool {
+        id<MTLBuffer> bufA = metal_buf_ro(X, Xsz);
+        int y_copied = 0;
+        id<MTLBuffer> bufC = metal_buf_rw(Y, Ysz, &y_copied);
+        if (!bufA || !bufC) return -1;
+
+        id<MTLCommandBuffer> cmd = [g_queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+        [enc setComputePipelineState:g_mm_pipe];
+        [enc setBuffer:bufA offset:0 atIndex:0];
+        [enc setBuffer:g_wt_buf offset:0 atIndex:1];
+        [enc setBuffer:bufC offset:0 atIndex:2];
+        uint32_t dims[2] = { (uint32_t)in, (uint32_t)out };
+        [enc setBytes:dims length:sizeof(dims) atIndex:3];
+        MTLSize grid = MTLSizeMake((NSUInteger)(T / 8), (NSUInteger)(out / 8), 1);
+        MTLSize tg = MTLSizeMake(32, 1, 1);
+        [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+        [enc endEncoding];
+        [cmd commit];
+        [cmd waitUntilCompleted];
+        if (cmd.error) return -1;
+        if (y_copied) memcpy(Y, [bufC contents], Ysz);
+    }
+    return 0;
+}
+
 static int metal_matmul_f32(float *y, const float *x, const float *Wf,
                             int in, int out) {
     if (!metal_init() || !g_available) return -1;
@@ -139,6 +296,10 @@ static int metal_matmul_f32_T(float *Y, const float *X, const float *Wf,
                               int in, int out, int T) {
     if (!metal_init() || !g_available) return -1;
     if (in <= 0 || out <= 0 || T <= 0) return -1;
+
+    /* Phase 2: custom simdgroup_float8x8 shader when tile-friendly; the
+     * MPSMatrixMultiplication path below remains the fallback. */
+    if (metal_mm_abt_shader(Y, X, Wf, in, out, T) == 0) return 0;
 
     const size_t Wsz = (size_t)in * out * sizeof(float);
     const size_t Xsz = (size_t)T * in * sizeof(float);

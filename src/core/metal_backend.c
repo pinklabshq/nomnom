@@ -47,4 +47,6 @@ static const nn_backend_t g_metal_backend = {
 void nn_metal_backend_register(void) {
     (void)nn_backend_register(&g_metal_backend);
 }
+
+int nn_metal_shader_ready(void) { return 0; }
 #endif /* !__APPLE__ */

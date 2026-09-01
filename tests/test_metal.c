@@ -9,6 +9,7 @@
  */
 #include "nomnom/nomnom.h"
 #include "backend.h"
+#include "metal.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -153,6 +154,43 @@ int main(void)
                      maxerr(Ym, Yr, (size_t)T * out));
             chk(name, maxerr(Ym, Yr, (size_t)T * out) < 5e-4f);
             free(W); free(X); free(Yr); free(Ym);
+        }
+    }
+
+    /* --- Phase 2: custom simdgroup_float8x8 shader path ---
+     * matmul_f32_T on dims that are multiples of 8 routes through the
+     * runtime-compiled shader (not MPS). Meta-gate: shader must be online
+     * on an Apple device, and results must still match the reference. */
+    {
+        int shrdy = nn_metal_shader_ready();
+        chk("custom shader online (Apple)", shrdy == 1);
+        if (shrdy) {
+            static const struct { int in, out, T; } sizes[] = {
+                {64, 128, 16}, {896, 4864, 8}, {32, 32, 8}, {512, 256, 32}
+            };
+            size_t si;
+            for (si = 0; si < sizeof(sizes)/sizeof(sizes[0]); si++) {
+                const int in = sizes[si].in, out = sizes[si].out, T = sizes[si].T;
+                float *W = malloc((size_t)in * out * sizeof(float));
+                float *X = malloc((size_t)T * in * sizeof(float));
+                float *Yr = malloc((size_t)T * out * sizeof(float));
+                float *Ys = malloc((size_t)T * out * sizeof(float));
+                int i;
+                for (i = 0; i < in * out; i++) W[i] = frand(&seed);
+                for (i = 0; i < T * in; i++) X[i] = frand(&seed);
+                ref_gemm_T(Yr, X, W, in, out, T);
+                nn_backend_select("metal");
+                int rc = nn_backend_matmul_f32_T(Ys, X, W, in, out, T);
+                char name[128];
+                snprintf(name, sizeof name,
+                         "shader f32_T %dx%dx%d: rc=%d", in, out, T, rc);
+                chk(name, rc == 0);
+                snprintf(name, sizeof name,
+                         "shader f32_T %dx%dx%d: vs ref, maxerr=%.2e", in, out, T,
+                         maxerr(Ys, Yr, (size_t)T * out));
+                chk(name, maxerr(Ys, Yr, (size_t)T * out) < 5e-4f);
+                free(W); free(X); free(Yr); free(Ys);
+            }
         }
     }
 
