@@ -26,7 +26,7 @@ CORE    := src/core/scalar.c src/core/backend.c src/core/neon.c src/core/gates.c
 IOSRC   := src/core/io_mac.c src/core/io_linux.c src/core/io_mmap.c
 INC     := -Iinclude -Isrc/core
 
-all: $(BUILD)/nomnom $(BUILD)/gates $(BUILD)/test_m1 $(BUILD)/test_tok $(BUILD)/test_m2 $(BUILD)/test_m3 $(BUILD)/test_m4 $(BUILD)/test_m5 $(BUILD)/test_m6 $(BUILD)/test_m7 $(BUILD)/test_m8 $(BUILD)/test_m9 $(BUILD)/test_m10 $(BUILD)/test_m12 $(BUILD)/test_m13
+all: $(BUILD)/nomnom $(BUILD)/gates $(BUILD)/test_m1 $(BUILD)/test_tok $(BUILD)/test_m2 $(BUILD)/test_m3 $(BUILD)/test_m4 $(BUILD)/test_m5 $(BUILD)/test_m6 $(BUILD)/test_m7 $(BUILD)/test_m8 $(BUILD)/test_m9 $(BUILD)/test_m10 $(BUILD)/test_m12 $(BUILD)/test_m13 $(BUILD)/test_metal $(BUILD)/test_gguf $(BUILD)/test_flashattn $(BUILD)/test_paged $(BUILD)/test_batch
 
 # F3: incremental object rules - each .o compiles ONCE, every binary links
 # the same objects (old Makefile recompiled all ~22 sources per target and
@@ -101,6 +101,24 @@ $(BUILD)/test_m12: $(OBJS) tests/test_m12.c | $(BUILD)
 
 $(BUILD)/test_m13: $(OBJS) tests/test_m13.c | $(BUILD)
 	$(CC) $(CFLAGS) $(INC) -o $@ $(OBJS) tests/test_m13.c $(LIBS)
+
+# PR41 scaffold gates: backend-registry Metal correctness, GGUF parser +
+# dequantizer, flash-attention skeleton vs naive reference, paged-KV block
+# tables, continuous-batching scheduler. Metal SKIPs cleanly on non-Apple.
+$(BUILD)/test_metal: $(OBJS) tests/test_metal.c | $(BUILD)
+	$(CC) $(CFLAGS) $(INC) -o $@ $(OBJS) tests/test_metal.c $(LIBS)
+
+$(BUILD)/test_gguf: $(OBJS) tests/test_gguf.c | $(BUILD)
+	$(CC) $(CFLAGS) $(INC) -o $@ $(OBJS) tests/test_gguf.c $(LIBS)
+
+$(BUILD)/test_flashattn: $(OBJS) tests/test_flashattn.c | $(BUILD)
+	$(CC) $(CFLAGS) $(INC) -o $@ $(OBJS) tests/test_flashattn.c $(LIBS)
+
+$(BUILD)/test_paged: $(OBJS) tests/test_paged.c | $(BUILD)
+	$(CC) $(CFLAGS) $(INC) -o $@ $(OBJS) tests/test_paged.c $(LIBS)
+
+$(BUILD)/test_batch: $(OBJS) tests/test_batch.c | $(BUILD)
+	$(CC) $(CFLAGS) $(INC) -o $@ $(OBJS) tests/test_batch.c $(LIBS)
 
 # Phase 0 perf-correctness gate (tests/perf/correctness.*): pins greedy
 # token ids EXACTLY + logits within measured thresholds per engine path.
@@ -181,6 +199,11 @@ test: all fixtures
 	./$(BUILD)/test_m10 $(FIX)/real/out_mix_f32 tests/fixtures/llama_src_mix_f32.bin
 	./$(BUILD)/test_m12 $(FIX)/real/out_mix_gqa tests/fixtures/llama_src_mix_gqa.bin
 	./$(BUILD)/test_m13 $(FIX)/m11/out_llama_bpe $(FIX)/m5
+	./$(BUILD)/test_metal
+	./$(BUILD)/test_gguf
+	./$(BUILD)/test_flashattn
+	./$(BUILD)/test_paged
+	./$(BUILD)/test_batch
 
 check-python:
 	python3 -m py_compile tools/gen_st_fixture.py tools/gen_cfg_fixture.py tools/gen_tok_fixtures.py tools/gen_m2_fixture.py tools/pack_trunk.py tools/gen_m3_fixture.py tools/trace_replay.py tools/gen_m4_fixture.py tools/pack_model.py tools/gen_oracle.py tools/real_to_oracle.py tools/gen_real_fixture.py tools/test_real_to_oracle.py tools/gen_m9_fixture.py

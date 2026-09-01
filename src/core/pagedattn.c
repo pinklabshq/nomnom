@@ -35,8 +35,9 @@ int nn_paged_kv_init(nn_paged_kv_t *pv, int block_len, int head_dim,
         pv->meta[i].seq_id = -1;
         pv->meta[i].page_idx = i;
         pv->meta[i].used = 0;
-        pv->meta[i].next = 0;
-        pv->meta[i].prev = 0;
+        pv->meta[i].next = UINT32_MAX;   /* end-of-list sentinel: page
+                                             index 0 is a valid page */
+        pv->meta[i].prev = UINT32_MAX;
         pv->free_stack[i] = (uint32_t)(max_pages - 1 - i);
     }
     pv->free_top = max_pages;
@@ -69,8 +70,8 @@ static int alloc_page(nn_paged_kv_t *pv, int seq_id)
     int p = (int)pv->free_stack[--pv->free_top];
     pv->meta[p].seq_id = seq_id;
     pv->meta[p].used = 0;
-    pv->meta[p].next = 0;
-    pv->meta[p].prev = 0;
+    pv->meta[p].next = UINT32_MAX;
+    pv->meta[p].prev = UINT32_MAX;
     return p;
 }
 
@@ -103,7 +104,8 @@ int nn_paged_kv_append(nn_paged_kv_t *pv, int seq_id,
         int take = n_tokens - written;
         if (take > room) take = room;
 
-        float *pk = pv->pages + (size_t)tail * page_elems;
+        /* k block then v block per page: base = page * 2 * page_elems */
+        float *pk = pv->pages + (size_t)tail * 2 * page_elems;
         float *pv_ = pk + page_elems;
         int tok;
         for (tok = 0; tok < take; tok++) {
@@ -133,7 +135,7 @@ int nn_paged_kv_get_block(nn_paged_kv_t *pv, int seq_id, int block_no,
     for (b = 0; b < block_no && p >= 0; b++)
         p = (int)pv->meta[p].next;
     if (p < 0) return -1;
-    if (k_out) *k_out = pv->pages + (size_t)p * page_elems;
-    if (v_out) *v_out = pv->pages + (size_t)p * page_elems + page_elems;
+    if (k_out) *k_out = pv->pages + (size_t)p * 2 * page_elems;
+    if (v_out) *v_out = pv->pages + (size_t)p * 2 * page_elems + page_elems;
     return pv->meta[p].used;
 }
