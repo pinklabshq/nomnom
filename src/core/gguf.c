@@ -171,9 +171,15 @@ int nn_gguf_open(nn_gguf_t *g, const uint8_t *data, size_t len)
         case NN_GGML_Q4_K: bsz = (n / NN_QK_K) * (4 + NN_K_SCALE_SIZE + NN_QK_K / 2); break;
         case NN_GGML_Q5_K: bsz = (n / NN_QK_K) * (4 + NN_K_SCALE_SIZE + NN_QK_K / 8 + NN_QK_K / 2); break;
         case NN_GGML_Q6_K: bsz = (n / NN_QK_K) * (2 + NN_QK_K / 2 + NN_QK_K / 4 + NN_QK_K / 16); break;
-        case NN_GGML_Q8_K: bsz = (n / NN_QK_K) * (4 + NN_QK_K + NN_QK_K / 16 * (int)sizeof(int16_t)); break;
-        case NN_GGML_Q2_K: bsz = (n / NN_QK_K) * (2 * (int)sizeof(uint16_t) + NN_QK_K / 16 + NN_QK_K / 4); break;
-        case NN_GGML_Q3_K: bsz = (n / NN_QK_K) * ((int)sizeof(uint16_t) + NN_QK_K / 8 + NN_QK_K / 4 + NN_QK_K / 16); break;
+        /* llama.cpp block layouts (ggml-quants.h):
+         * Q8_K: half d, int8 qs[256], half bsums[16]           -> 290 B
+         * Q2_K: half d, half dmin, u8 scales[16], u8 qs[64]    ->  84 B
+         * Q3_K: half d, half mind, u8 hmask[32], u8 qs[64],
+         *        u8 scales[12]                                  -> 112 B
+         * (mind is stored but unused by dequant, like llama.)  */
+        case NN_GGML_Q8_K: bsz = (n / NN_QK_K) * ((int)sizeof(uint16_t) + NN_QK_K + NN_QK_K / 16 * (int)sizeof(int16_t)); break;
+        case NN_GGML_Q2_K: bsz = (n / NN_QK_K) * (4 + NN_QK_K / 16 + NN_QK_K / 4); break;
+        case NN_GGML_Q3_K: bsz = (n / NN_QK_K) * (4 + NN_QK_K / 8 + NN_QK_K / 4 + NN_K_SCALE_SIZE); break;
         default:           bsz = n * 4; break;
         }
         t->size = bsz;
@@ -374,14 +380,12 @@ static int dequant_q8_K(const uint8_t *src, float *out, size_t n)
     size_t nb = n / NN_QK_K;
     size_t b;
     for (b = 0; b < nb; b++) {
-        union { uint32_t u; float f; } c;
-        c.u = (uint32_t)src[0] | ((uint32_t)src[1] << 8) |
-              ((uint32_t)src[2] << 16) | ((uint32_t)src[3] << 24);
-        float d = c.f;
-        const int8_t *qs = (const int8_t *)(src + 4);
+        uint16_t d16 = (uint16_t)(src[0] | (src[1] << 8));
+        float d = f16_to_f32(d16);
+        const int8_t *qs = (const int8_t *)(src + 2);
         int i;
         for (i = 0; i < NN_QK_K; i++) *out++ = d * (float)qs[i];
-        src += 4 + NN_QK_K + NN_QK_K / 16 * (int)sizeof(int16_t);
+        src += 2 * (int)sizeof(uint16_t) + NN_QK_K + NN_QK_K / 16 * (int)sizeof(int16_t);
     }
     return 0;
 }
@@ -392,12 +396,10 @@ static int dequant_q2_K(const uint8_t *src, float *out, size_t n)
     size_t nb = n / NN_QK_K;
     size_t b;
     for (b = 0; b < nb; b++) {
-        const uint8_t *scales = src;
-        const uint8_t *q = src + NN_QK_K / 16;
-        uint16_t d16 = (uint16_t)(src[NN_QK_K / 16 + NN_QK_K / 4] |
-                                  (src[NN_QK_K / 16 + NN_QK_K / 4 + 1] << 8));
-        uint16_t m16 = (uint16_t)(src[NN_QK_K / 16 + NN_QK_K / 4 + 2] |
-                                  (src[NN_QK_K / 16 + NN_QK_K / 4 + 3] << 8));
+        uint16_t d16 = (uint16_t)(src[0] | (src[1] << 8));
+        uint16_t m16 = (uint16_t)(src[2] | (src[3] << 8));
+        const uint8_t *scales = src + 4;
+        const uint8_t *q = src + 4 + NN_QK_K / 16;
         float d = f16_to_f32(d16);
         float min = f16_to_f32(m16);
         int is = 0, n_pos;
@@ -426,12 +428,12 @@ static int dequant_q3_K(const uint8_t *src, float *out, size_t n)
     size_t nb = n / NN_QK_K;
     size_t b;
     for (b = 0; b < nb; b++) {
-        const uint8_t *hm = src;
-        const uint8_t *q = src + NN_QK_K / 8;
-        const uint8_t *scales_raw = src + NN_QK_K / 8 + NN_QK_K / 4;
-        uint16_t d16 = (uint16_t)(src[NN_QK_K / 8 + NN_QK_K / 4 + NN_QK_K / 16] |
-                                  (src[NN_QK_K / 8 + NN_QK_K / 4 + NN_QK_K / 16 + 1] << 8));
+        uint16_t d16 = (uint16_t)(src[0] | (src[1] << 8));
         float d_all = f16_to_f32(d16);
+        /* mind lives at src[2..3]; dequant ignores it (llama does too) */
+        const uint8_t *hm = src + 4;
+        const uint8_t *q = src + 4 + NN_QK_K / 8;
+        const uint8_t *scales_raw = src + 4 + NN_QK_K / 8 + NN_QK_K / 4;
         /* expand 12 packed scale bytes into 16 int8 scales once per block */
         uint32_t aux[4];
         uint32_t tmp;
@@ -464,7 +466,7 @@ static int dequant_q3_K(const uint8_t *src, float *out, size_t n)
             }
             q += 32;
         }
-        src += (int)sizeof(uint16_t) + NN_QK_K / 8 + NN_QK_K / 4 + NN_QK_K / 16;
+        src += 4 + NN_QK_K / 8 + NN_QK_K / 4 + NN_K_SCALE_SIZE;
     }
     return 0;
 }

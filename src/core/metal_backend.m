@@ -173,6 +173,11 @@ static int metal_matmul_f32_T(float *Y, const float *X, const float *Wf,
         MPSMatrix *mX = [[MPSMatrix alloc] initWithBuffer:bufX descriptor:descX];
         MPSMatrix *mY = [[MPSMatrix alloc] initWithBuffer:bufY descriptor:descY];
 
+        /* Y[T x out] = X[T x in] * Wf[out x in]^T: with transposeRight:YES the
+         * LEFT operand is X (M=T, K=in) and the transposed RIGHT operand is
+         * Wf (N=out, K=in). Swapping them once aborted in MPS with "requested
+         * rows in right input matrix exceeds right input matrix size" (the
+         * right matrix must expose N rows, not T). */
         MPSMatrixMultiplication *mm = [[MPSMatrixMultiplication alloc]
             initWithDevice:g_device
              transposeLeft:NO
@@ -183,7 +188,7 @@ static int metal_matmul_f32_T(float *Y, const float *X, const float *Wf,
                    alpha:1.0f
                     beta:0.0f];
 
-        [mm encodeToCommandBuffer:cmd leftMatrix:mW rightMatrix:mX resultMatrix:mY];
+        [mm encodeToCommandBuffer:cmd leftMatrix:mX rightMatrix:mW resultMatrix:mY];
         [cmd commit];
         [cmd waitUntilCompleted];
 

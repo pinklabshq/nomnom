@@ -1,0 +1,191 @@
+/* tests/test_metal.c - PR41 Metal MPS backend correctness gates.
+ *
+ * Verifies the registered "metal" backend computes matmul_f32 / matmul_f32_T
+ * against an independent double-accumulation reference and against the cpu
+ * backend. Tolerance-class (GPU fp32 kernel); SKIPs cleanly on builds where
+ * Metal is unavailable (portable C stub on Linux).
+ *
+ * Run: ./build/test_metal
+ */
+#include "nomnom/nomnom.h"
+#include "backend.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#include <unistd.h>
+
+static int fails = 0, checks = 0;
+
+static void chk(const char *name, int ok)
+{
+    printf("  %-58s %s\n", name, ok ? "PASS" : "FAIL");
+    if (!ok) fails++;
+    checks++;
+}
+
+/* independent reference: double accumulation over exact f32 products */
+static void ref_gemv(float *y, const float *x, const float *W, int in, int out)
+{
+    int o, i;
+    for (o = 0; o < out; o++) {
+        double s = 0.0;
+        for (i = 0; i < in; i++)
+            s += (double)W[(size_t)o * in + i] * (double)x[i];
+        y[o] = (float)s;
+    }
+}
+
+static void ref_gemm_T(float *Y, const float *X, const float *W,
+                       int in, int out, int T)
+{
+    int t, o, i;
+    for (t = 0; t < T; t++)
+        for (o = 0; o < out; o++) {
+            double s = 0.0;
+            for (i = 0; i < in; i++)
+                s += (double)W[(size_t)o * in + i] * (double)X[(size_t)t * in + i];
+            Y[(size_t)t * out + o] = (float)s;
+        }
+}
+
+static float frand(uint32_t *st)
+{
+    *st = *st * 1664525u + 1013904223u;
+    return ((float)((*st >> 8) & 0xFFFF) / 65535.0f) - 0.5f;
+}
+
+static float maxerr(const float *a, const float *b, size_t n)
+{
+    float m = 0.0f;
+    size_t i;
+    for (i = 0; i < n; i++) {
+        float d = fabsf(a[i] - b[i]);
+        if (d > m) m = d;
+    }
+    return m;
+}
+
+int main(void)
+{
+    const nn_backend_t *metal = nn_backend_get("metal");
+    chk("metal backend registered", metal != NULL);
+    if (!metal) return 1;
+    chk("metal reports available on this machine",
+        metal->available && metal->available());
+    if (!(metal->available && metal->available())) {
+        printf("SKIP test_metal: Metal unavailable (portable stub build)\n");
+        printf("test_metal: %d checks, %d FAILED\n", checks, fails);
+        return fails ? 1 : 0;
+    }
+
+    uint32_t seed = 0x1234ABCDu;
+
+    /* --- matmul_f32: y[out] = Wf[out][in] x[in] --- */
+    {
+        static const struct { int in, out; } sizes[] = {
+            {64, 128}, {128, 128}, {7, 3}, {1, 1}, {512, 256}
+        };
+        size_t si;
+        for (si = 0; si < sizeof(sizes)/sizeof(sizes[0]); si++) {
+            const int in = sizes[si].in, out = sizes[si].out;
+            float *W = malloc((size_t)in * out * sizeof(float));
+            float *x = malloc((size_t)in * sizeof(float));
+            float *yr = malloc((size_t)out * sizeof(float));
+            float *yc = malloc((size_t)out * sizeof(float));
+            float *ym = malloc((size_t)out * sizeof(float));
+            int i;
+            for (i = 0; i < in * out; i++) W[i] = frand(&seed);
+            for (i = 0; i < in; i++) x[i] = frand(&seed);
+            ref_gemv(yr, x, W, in, out);
+
+            nn_backend_select("cpu");
+            int rc_c = nn_backend_matmul_f32(yc, x, W, in, out);
+            nn_backend_select("metal");
+            int rc_m = nn_backend_matmul_f32(ym, x, W, in, out);
+
+            char name[128];
+            snprintf(name, sizeof(name),
+                     "matmul_f32 %dx%d: rc ok (cpu=%d metal=%d)", in, out, rc_c, rc_m);
+            chk(name, rc_c == 0 && rc_m == 0);
+            snprintf(name, sizeof(name),
+                     "matmul_f32 %dx%d: metal vs cpu ref, maxerr=%.2e", in, out,
+                     maxerr(ym, yr, (size_t)out));
+            chk(name, maxerr(ym, yr, (size_t)out) < 5e-4f);
+            {
+                int nonzero = 0;
+                for (int zi = 0; zi < out; zi++)
+                    if (fabsf(ym[zi]) > 1e-6f) { nonzero = 1; break; }
+                snprintf(name, sizeof(name),
+                         "matmul_f32 %dx%d: output nonzero", in, out);
+                chk(name, nonzero);
+            }
+            free(W); free(x); free(yr); free(yc); free(ym);
+        }
+    }
+
+    /* --- matmul_f32_T: Y[T][out] = X[T][in] Wf^T --- */
+    {
+        static const struct { int in, out, T; } sizes[] = {
+            {64, 128, 5}, {17, 25, 8}, {1, 1, 3}, {33, 9, 2}
+        };
+        size_t si;
+        for (si = 0; si < sizeof(sizes)/sizeof(sizes[0]); si++) {
+            const int in = sizes[si].in, out = sizes[si].out, T = sizes[si].T;
+            float *W = malloc((size_t)in * out * sizeof(float));
+            float *X = malloc((size_t)T * in * sizeof(float));
+            float *Yr = malloc((size_t)T * out * sizeof(float));
+            float *Ym = malloc((size_t)T * out * sizeof(float));
+            int i;
+            for (i = 0; i < in * out; i++) W[i] = frand(&seed);
+            for (i = 0; i < T * in; i++) X[i] = frand(&seed);
+            ref_gemm_T(Yr, X, W, in, out, T);
+
+            nn_backend_select("metal");
+            int rc_m = nn_backend_matmul_f32_T(Ym, X, W, in, out, T);
+
+            char name[128];
+            snprintf(name, sizeof(name),
+                     "matmul_f32_T %dx%dx%d: rc=%d", in, out, T, rc_m);
+            chk(name, rc_m == 0);
+            snprintf(name, sizeof(name),
+                     "matmul_f32_T %dx%dx%d: vs ref, maxerr=%.2e", in, out, T,
+                     maxerr(Ym, Yr, (size_t)T * out));
+            chk(name, maxerr(Ym, Yr, (size_t)T * out) < 5e-4f);
+            free(W); free(X); free(Yr); free(Ym);
+        }
+    }
+
+    /* --- zero-copy path: page-aligned Wf must give the same result --- */
+    {
+        const int in = 64, out = 32;
+        long ps = sysconf(_SC_PAGESIZE);
+        float *W = malloc((size_t)in * out * sizeof(float));
+        float *x = malloc((size_t)in * sizeof(float));
+        void *wal = NULL;
+        float *yc = malloc((size_t)out * sizeof(float));
+        float *ya = malloc((size_t)out * sizeof(float));
+        int i;
+        for (i = 0; i < in * out; i++) W[i] = frand(&seed);
+        for (i = 0; i < in; i++) x[i] = frand(&seed);
+
+        nn_backend_select("cpu");
+        (void)nn_backend_matmul_f32(yc, x, W, in, out);
+
+        if (posix_memalign(&wal, (size_t)ps, (size_t)in * out * sizeof(float)) == 0) {
+            memcpy(wal, W, (size_t)in * out * sizeof(float));
+            nn_backend_select("metal");
+            int rc = nn_backend_matmul_f32(ya, x, (const float *)wal, in, out);
+            chk("page-aligned zero-copy: rc ok", rc == 0);
+            chk("page-aligned zero-copy: equals cpu result",
+                maxerr(ya, yc, (size_t)out) < 5e-4f);
+            free(wal);
+        } else {
+            chk("page-aligned zero-copy: skipped (posix_memalign)", 1);
+        }
+        free(W); free(x); free(yc); free(ya);
+    }
+
+    printf("test_metal: %d checks, %d FAILED\n", checks, fails);
+    return fails ? 1 : 0;
+}
