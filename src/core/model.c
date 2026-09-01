@@ -56,6 +56,45 @@ static float b2f(uint16_t h) {
     return v.f;
 }
 
+static size_t page_size(void) {
+    static size_t ps = 0;
+    if (!ps) {
+        long r = sysconf(_SC_PAGESIZE);
+        ps = r > 0 ? (size_t)r : 4096;
+    }
+    return ps;
+}
+
+static size_t pad_to_page(size_t n) {
+    size_t ps = page_size();
+    return (n + ps - 1) / ps * ps;
+}
+
+static void *page_alloc(size_t n, size_t sz) {
+    size_t bytes = n * sz;
+    size_t ps = page_size();
+    void *p;
+    if (posix_memalign(&p, ps, pad_to_page(bytes)) != 0) return NULL;
+    return p;
+}
+
+static void *page_calloc(size_t n, size_t sz) {
+    size_t bytes = n * sz;
+    void *p = page_alloc(n, sz);
+    if (p) memset(p, 0, bytes);
+    return p;
+}
+
+static void *page_realloc(void *oldp, size_t old_bytes, size_t new_bytes) {
+    void *p = page_alloc(new_bytes, 1);
+    if (!p) return NULL;
+    if (oldp) {
+        memcpy(p, oldp, old_bytes < new_bytes ? old_bytes : new_bytes);
+        free(oldp);
+    }
+    return p;
+}
+
 static uint16_t bf16_to_f16_bits2(uint16_t b) {
     uint32_t u = (uint32_t)b << 16;
     uint32_t sign = (u >> 16) & 0x8000u;
@@ -93,7 +132,7 @@ static void lin_bf16(float *out, const uint16_t *W, const float *Wf,
 /* T1: widen a bf16 row-major [rows][cols] weight to an f32 buffer
  * (b2f is an exact shift; same values the per-call path would produce). */
 static float *widen_w(const uint16_t *W, size_t n) {
-    float *out = malloc(n * sizeof(float));
+    float *out = page_alloc(n, sizeof(float));
     if (!out) return NULL;
     for (size_t i = 0; i < n; i++) out[i] = b2f(W[i]);
     return out;
@@ -800,7 +839,9 @@ void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T,
     }
     const size_t need_l = T * (size_t)V;
     if (need_l > m->logits_batch_cap) {
-        float *nl = realloc(m->logits_batch, need_l * sizeof(float));
+        float *nl = page_realloc(m->logits_batch,
+                                 m->logits_batch_cap * sizeof(float),
+                                 need_l * sizeof(float));
         if (!nl) { fprintf(stderr, "prefill: oom logits\n"); free(XB); exit(70); }
         m->logits_batch = nl;
         m->logits_batch_cap = need_l;
@@ -1134,7 +1175,7 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
         return -1;
     }
     m->blob_len = (size_t)sb.st_size;
-    m->blob = malloc(m->blob_len);
+    m->blob = page_alloc(m->blob_len, 1);
     if (!m->blob) {
         snprintf(err, errsz, "oracle: alloc %s (%zu bytes)", safetensors_path,
                  (size_t)sb.st_size);
@@ -1164,13 +1205,13 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
 
     const size_t ne = (size_t)m->n_layers * (size_t)m->n_experts;
     if (streamed) {
-        m->w1_off = calloc(ne ? ne : 1, sizeof(uint64_t));
-        m->w2_off = calloc(ne ? ne : 1, sizeof(uint64_t));
+        m->w1_off = page_calloc(ne ? ne : 1, sizeof(uint64_t));
+        m->w2_off = page_calloc(ne ? ne : 1, sizeof(uint64_t));
         m->w1_span = (size_t)m->ff * m->hidden * sizeof(uint16_t);
         m->w2_span = (size_t)m->hidden * m->ff * sizeof(uint16_t);
         m->w3_span = (size_t)m->ff * m->hidden * sizeof(uint16_t);
         if (m->ffn_matrices == 3) {
-            m->w3_off = calloc(ne ? ne : 1, sizeof(uint64_t));
+            m->w3_off = page_calloc(ne ? ne : 1, sizeof(uint64_t));
             if (!m->w3_off) { snprintf(err, errsz, "oom offsets"); return -1; }
         }
         if (!m->w1_off || !m->w2_off) { snprintf(err, errsz, "oom offsets"); return -1; }
@@ -1181,7 +1222,7 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
     m->lm_head    = find_w(&ix, m->blob, "model.lm_head.weight", err, errsz);
     if (!m->embed || !m->final_norm || !m->lm_head) return -1;
 
-    m->layers = calloc((size_t)m->n_layers, sizeof(oracle_layer_t));
+    m->layers = page_calloc((size_t)m->n_layers, sizeof(oracle_layer_t));
     if (!m->layers) { snprintf(err, errsz, "oom layers"); return -1; }
 
     for (int L = 0; L < m->n_layers; L++) {
@@ -1209,13 +1250,13 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
         ly->post_norm = find_w_opt(&ix, m->blob, nm);
 
         if (!streamed) {
-            ly->w1 = malloc((size_t)m->n_experts * m->ff * m->hidden
-                            * sizeof(uint16_t));
-            ly->w2 = malloc((size_t)m->n_experts * m->hidden * m->ff
-                            * sizeof(uint16_t));
+            ly->w1 = page_alloc((size_t)m->n_experts * m->ff * m->hidden,
+                                sizeof(uint16_t));
+            ly->w2 = page_alloc((size_t)m->n_experts * m->hidden * m->ff,
+                                sizeof(uint16_t));
             if (m->ffn_matrices == 3)
-                ly->w3 = malloc((size_t)m->n_experts * m->ff * m->hidden
-                                * sizeof(uint16_t));
+                ly->w3 = page_alloc((size_t)m->n_experts * m->ff * m->hidden,
+                                    sizeof(uint16_t));
             if (!ly->w1 || !ly->w2 ||
                 (m->ffn_matrices == 3 && !ly->w3)) {
                 snprintf(err, errsz, "oom experts"); return -1;
@@ -1289,32 +1330,32 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
 
     m->max_ctx = max_ctx > 0 && max_ctx <= 2048 ? max_ctx : 512;
     const size_t H = (size_t)m->hidden;
-    m->k_cache = calloc((size_t)m->n_layers * m->max_ctx, H * sizeof(float));
-    m->v_cache = calloc((size_t)m->n_layers * m->max_ctx, H * sizeof(float));
-    m->x   = malloc(H * sizeof(float));
-    m->xn  = malloc(H * sizeof(float));
-    m->q   = malloc(H * sizeof(float));
-    m->att = malloc(H * sizeof(float));
-    m->attn_out = malloc(H * sizeof(float));
-    m->moe_out  = malloc(H * sizeof(float));
-    m->scores   = malloc((size_t)m->max_ctx * (size_t)m->n_heads
-                          * sizeof(float));
-    m->hb  = malloc((size_t)m->ff * sizeof(float));
-    m->hb3 = malloc((size_t)m->ff * sizeof(float));
-    m->hb2 = malloc(H * sizeof(float));
-    m->rlog = malloc((size_t)m->n_experts * sizeof(float));
-    m->sel  = malloc((size_t)m->top_k * sizeof(int32_t));
-    m->selw = malloc((size_t)m->top_k * sizeof(float));
-    m->logits = malloc((size_t)m->vocab * sizeof(float));
-    m->x2        = malloc(H * sizeof(float));
-    m->xn2       = malloc(H * sizeof(float));
-    m->q2        = malloc(H * sizeof(float));
-    m->att2      = malloc(H * sizeof(float));
-    m->attn_out2 = malloc(H * sizeof(float));
-    m->hb2_2     = malloc((size_t)m->ff * sizeof(float));
-    m->hb3_2     = malloc((size_t)m->ff * sizeof(float));
-    m->hb2x      = malloc(H * sizeof(float));
-    m->logits2   = malloc((size_t)m->vocab * sizeof(float));
+    m->k_cache = page_calloc((size_t)m->n_layers * m->max_ctx, H * sizeof(float));
+    m->v_cache = page_calloc((size_t)m->n_layers * m->max_ctx, H * sizeof(float));
+    m->x   = page_alloc(H, sizeof(float));
+    m->xn  = page_alloc(H, sizeof(float));
+    m->q   = page_alloc(H, sizeof(float));
+    m->att = page_alloc(H, sizeof(float));
+    m->attn_out = page_alloc(H, sizeof(float));
+    m->moe_out  = page_alloc(H, sizeof(float));
+    m->scores   = page_alloc((size_t)m->max_ctx * (size_t)m->n_heads,
+                             sizeof(float));
+    m->hb  = page_alloc((size_t)m->ff, sizeof(float));
+    m->hb3 = page_alloc((size_t)m->ff, sizeof(float));
+    m->hb2 = page_alloc(H, sizeof(float));
+    m->rlog = page_alloc((size_t)m->n_experts, sizeof(float));
+    m->sel  = page_alloc((size_t)m->top_k, sizeof(int32_t));
+    m->selw = page_alloc((size_t)m->top_k, sizeof(float));
+    m->logits = page_alloc((size_t)m->vocab, sizeof(float));
+    m->x2        = page_alloc(H, sizeof(float));
+    m->xn2       = page_alloc(H, sizeof(float));
+    m->q2        = page_alloc(H, sizeof(float));
+    m->att2      = page_alloc(H, sizeof(float));
+    m->attn_out2 = page_alloc(H, sizeof(float));
+    m->hb2_2     = page_alloc((size_t)m->ff, sizeof(float));
+    m->hb3_2     = page_alloc((size_t)m->ff, sizeof(float));
+    m->hb2x      = page_alloc(H, sizeof(float));
+    m->logits2   = page_alloc((size_t)m->vocab, sizeof(float));
     /* teacher_out is LAZY (allocated on first oracle_teacher_logits): an
      * eager max_ctx*vocab*4B alloc is pure waste for decode-only runs and
      * is 1.2GB+ for big-vocab real models (e.g. 151936 vocab @ 2048 ctx). */
@@ -1340,10 +1381,10 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
         for (int L = 0; L < m->n_layers; L++) {
             oracle_layer_t *ly = &m->layers[L];
             const size_t ffe = (size_t)m->ff * m->hidden;
-            ly->w1h = malloc(ffe * sizeof(uint16_t));
-            ly->w2h = malloc(ffe * sizeof(uint16_t));
+            ly->w1h = page_alloc(ffe, sizeof(uint16_t));
+            ly->w2h = page_alloc(ffe, sizeof(uint16_t));
             if (m->ffn_matrices == 3)
-                ly->w3h = malloc(ffe * sizeof(uint16_t));
+                ly->w3h = page_alloc(ffe, sizeof(uint16_t));
             if (!ly->w1h || !ly->w2h ||
                 (m->ffn_matrices == 3 && !ly->w3h)) { fok = 0; break; }
             (void)ffe;
@@ -1357,18 +1398,18 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
             nn_repack_fp16_tiles(ly->w2, ly->w2h,
                                  m->ff, m->hidden);
             /* tiled o-proj: the attn_mix's cblas N=1 gemv was ~1ms/token */
-            ly->oh = malloc((size_t)m->hidden * m->hidden * sizeof(uint16_t));
+            ly->oh = page_alloc((size_t)m->hidden * m->hidden, sizeof(uint16_t));
             if (ly->oh)
                 nn_repack_fp16_tiles(ly->o, ly->oh,
                                      m->hidden, m->hidden);
             else
                 fok = 0;
             /* tiled q/k/v: the last cblas N=1 calls at H x H per layer */
-            ly->qh = malloc((size_t)m->hidden * m->hidden * sizeof(uint16_t));
-            ly->kh = malloc((size_t)m->hidden * (size_t)m->kv_heads * m->head_dim
-                            * sizeof(uint16_t));
-            ly->vh = malloc((size_t)m->hidden * (size_t)m->kv_heads * m->head_dim
-                            * sizeof(uint16_t));
+            ly->qh = page_alloc((size_t)m->hidden * m->hidden, sizeof(uint16_t));
+            ly->kh = page_alloc((size_t)m->hidden * (size_t)m->kv_heads * m->head_dim,
+                                sizeof(uint16_t));
+            ly->vh = page_alloc((size_t)m->hidden * (size_t)m->kv_heads * m->head_dim,
+                                sizeof(uint16_t));
             if (ly->qh && ly->kh && ly->vh) {
                 nn_repack_fp16_tiles(ly->q, ly->qh, m->hidden, m->hidden);
                 nn_repack_fp16_tiles(ly->k, ly->kh, m->hidden, m->kv_heads * m->head_dim);
@@ -1378,8 +1419,8 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
             }
             (void)kb64; (void)nkb;
         }
-        m->lm_head_h = malloc((size_t)m->vocab * (size_t)m->hidden
-                              * sizeof(uint16_t));
+        m->lm_head_h = page_alloc((size_t)m->vocab * (size_t)m->hidden,
+                                  sizeof(uint16_t));
         if (fok && m->lm_head_h && !(m->hidden % NN_F16_KB)) {
             nn_repack_fp16_tiles(m->lm_head, m->lm_head_h,
                                  m->hidden, m->vocab);
@@ -1401,9 +1442,9 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
      * Tolerance-correct backend; deterministic; NOT the default path. */
     if (getenv("NN_Q8")) {
         m->q8ok = 1;
-        m->lm_head_q8 = malloc((size_t)m->vocab * m->hidden * 33 / 32);
-        m->lm_head_ws = malloc((size_t)m->vocab * ((size_t)m->hidden / 32)
-                               * sizeof(float));
+        m->lm_head_q8 = page_alloc((size_t)m->vocab * m->hidden * 33 / 32, 1);
+        m->lm_head_ws = page_alloc((size_t)m->vocab * ((size_t)m->hidden / 32),
+                                   sizeof(float));
         if (!m->lm_head_q8 || !m->lm_head_ws ||
             nn_quant_q8_0(m->lm_head, m->hidden, m->vocab,
                           m->lm_head_q8, m->lm_head_ws) != 0) {
@@ -1415,13 +1456,13 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
             for (int L = 0; L < m->n_layers; L++) {
                 oracle_layer_t *ly = &m->layers[L];
                 const size_t ffe = (size_t)m->ff * m->hidden;
-                ly->w1q = malloc(ffe * 33 / 32);
-                ly->w1s = malloc(ffe / 32 * sizeof(float));
-                ly->w2q = malloc(ffe * 33 / 32);
-                ly->w2s = malloc(ffe / 32 * sizeof(float));
+                ly->w1q = page_alloc(ffe * 33 / 32, 1);
+                ly->w1s = page_alloc(ffe / 32, sizeof(float));
+                ly->w2q = page_alloc(ffe * 33 / 32, 1);
+                ly->w2s = page_alloc(ffe / 32, sizeof(float));
                 if (m->ffn_matrices == 3) {
-                    ly->w3q = malloc(ffe * 33 / 32);
-                    ly->w3s = malloc(ffe / 32 * sizeof(float));
+                    ly->w3q = page_alloc(ffe * 33 / 32, 1);
+                    ly->w3s = page_alloc(ffe / 32, sizeof(float));
                 }
                 if (!ly->w1q || !ly->w1s || !ly->w2q || !ly->w2s ||
                     (m->ffn_matrices == 3 &&
@@ -1472,10 +1513,10 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
             /* x16 must hold max(H, FF): the w2 conversion writes FF
              * entries (iter 37: sized H only -> heap overflow, the 0.5B
              * F16MAC crash) */
-            m->x16 = malloc((size_t)(m->hidden > m->ff ? m->hidden : m->ff)
-                            * sizeof(nn_f16_t));
-            m->x162 = malloc((size_t)(m->hidden > m->ff ? m->hidden : m->ff)
-                             * sizeof(nn_f16_t));
+            m->x16 = page_alloc((size_t)(m->hidden > m->ff ? m->hidden : m->ff),
+                                sizeof(nn_f16_t));
+            m->x162 = page_alloc((size_t)(m->hidden > m->ff ? m->hidden : m->ff),
+                                 sizeof(nn_f16_t));
             m->f16mac = 1;
         }
         if (!m->pw) {
@@ -1489,7 +1530,7 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
     }
 
     if (streamed) {
-        m->ring = calloc(1, sizeof(nn_ring_t));
+        m->ring = page_calloc(1, sizeof(nn_ring_t));
         /* mmap mover: zero syscalls per expert fetch once mapped; bytes are
          * identical, so outputs stay bit-exact (proven by test_m5 ladder).
          * Falls back to buffered where mmap is unavailable. */
@@ -1503,19 +1544,18 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
     }
 
     /* ---- automatic highest-throughput matmul selection ---- */
-    /* Benchmark Accelerate (AMX/threaded) vs the CPU kernel on THIS model's
-     * dims with warmup + best-of-3 (single-shot reads after model load are
-     * dominated by cold-cache / BLAS thread spin-up and mislead). Verified by
-     * tools/size-bench: Accelerate wins on Apple Silicon down to small sizes. */
+    /* Benchmark f32 matmul candidates (cpu / accelerate / metal) on THIS
+     * model's dims with warmup + best-of-3. The pre-widened f32 path matches
+     * what the load code already builds (ly->qf, ly->w1f, lm_head_f). */
     {
         const int ITERS = 200;             /* warmup+timed reps */
         const int k1 = m->hidden, k2 = m->ff > 0 ? m->ff : m->hidden;
-        /* dynamic: hidden*ff overflows the old static cap (Qwen ff=4864:
-         * 896*4864 > 1<<22) - was a global-buffer-overflow caught by ASAN */
         const int kmax = k1 > k2 ? k1 : k2;
-        static float *xin = NULL, *ya_cpu = NULL, *ya_mac = NULL;
+        static float *xin = NULL, *ya = NULL;
         static uint16_t *Wb = NULL;
+        static float *Wf = NULL;
         static int xin_cap = 0, ya_cap = 0;
+        static size_t Wb_cap = 0, Wf_cap = 0;
         if (k1 > xin_cap) {
             float *nx = realloc(xin, (size_t)k1 * sizeof(float));
             if (!nx) return -1;
@@ -1523,15 +1563,12 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
             xin_cap = k1;
         }
         if (kmax > ya_cap) {
-            float *n1 = realloc(ya_cpu, (size_t)kmax * sizeof(float));
-            float *n2 = realloc(ya_mac, (size_t)kmax * sizeof(float));
-            if (!n1 || !n2) return -1;
-            ya_cpu = n1;
-            ya_mac = n2;
+            float *n1 = realloc(ya, (size_t)kmax * sizeof(float));
+            if (!n1) return -1;
+            ya = n1;
             ya_cap = kmax;
         }
         {
-            static size_t Wb_cap = 0;
             const size_t need = (size_t)k1 * k2;
             if (need > Wb_cap) {
                 uint16_t *nw = realloc(Wb, need * sizeof(uint16_t));
@@ -1539,56 +1576,59 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
                 Wb = nw;
                 Wb_cap = need;
             }
+            if (need > Wf_cap) {
+                float *nf = page_realloc(Wf, Wf_cap * sizeof(float),
+                                         need * sizeof(float));
+                if (!nf) return -1;
+                Wf = nf;
+                Wf_cap = need;
+            }
             for (size_t i = 0; i < need; i++) {
                 uint16_t h = (uint16_t)((i * 2654435761u) >> 16);
                 if ((h & 0x7F80) == 0x7F80) h ^= 0x4000;
                 Wb[i] = h;
             }
+            for (size_t i = 0; i < need; i++) Wf[i] = b2f(Wb[i]);
         }
         for (int i = 0; i < k1; i++) xin[i] = (float)(i % 7) / 7.0f - 0.5f;
-        double best_cpu = 1e30, best_mac = 1e30;
+        double best = 1e30;
+        const char *best_name = NULL;
         struct timespec ta, tb;
         const nn_backend_t *cpu_backend   = nn_backend_get("cpu");
         const nn_backend_t *accel_backend = nn_backend_get("accelerate");
-        /* warm both backends, then take best of 3 timed samples each */
-        if (cpu_backend)
+        const nn_backend_t *metal_backend = nn_backend_get("metal");
+        const nn_backend_t *cands[3] = {cpu_backend, accel_backend, metal_backend};
+        const char *cand_names[3] = {"cpu", "accelerate", "metal"};
+        for (size_t ci = 0; ci < 3; ci++) {
+            const nn_backend_t *b = cands[ci];
+            if (!b || !b->matmul_f32) continue;
+            if (b->available && !b->available()) continue;
+            /* warmup */
             for (int r = 0; r < 50; r++)
-                (void)cpu_backend->matmul_bf16(ya_cpu, xin, Wb, k1, k2);
-        if (accel_backend)
-            for (int r = 0; r < 50; r++)
-                (void)accel_backend->matmul_bf16(ya_mac, xin, Wb, k1, k2);
-        for (int s = 0; s < 3; s++) {
-            if (cpu_backend) {
-                clock_gettime(CLOCK_MONOTONIC, &ta);
-                for (int r = 0; r < ITERS; r++)
-                    (void)cpu_backend->matmul_bf16(ya_cpu, xin, Wb, k1, k2);
-                clock_gettime(CLOCK_MONOTONIC, &tb);
-                { double d = (double)(tb.tv_sec - ta.tv_sec) + 1e-9*(tb.tv_nsec-ta.tv_nsec); if (d < best_cpu) best_cpu = d; }
-            }
-            if (accel_backend) {
+                (void)b->matmul_f32(ya, xin, Wf, k1, k2);
+            for (int s = 0; s < 3; s++) {
                 clock_gettime(CLOCK_MONOTONIC, &ta);
                 int rc = 0;
                 for (int r = 0; r < ITERS; r++)
-                    rc |= accel_backend->matmul_bf16(ya_mac, xin, Wb, k1, k2);
+                    rc |= b->matmul_f32(ya, xin, Wf, k1, k2);
                 clock_gettime(CLOCK_MONOTONIC, &tb);
-                { double d = (double)(tb.tv_sec-ta.tv_sec)+1e-9*(tb.tv_nsec-ta.tv_nsec); if (rc==0 && d < best_mac) best_mac = d; }
+                if (rc != 0) continue;
+                double d = (double)(tb.tv_sec - ta.tv_sec)
+                         + 1e-9 * (tb.tv_nsec - ta.tv_nsec);
+                if (d < best) { best = d; best_name = cand_names[ci]; }
             }
         }
-        /* FULLY DETERMINISTIC: pick Accelerate when available, always.
-         * The timing was advisory only - under load the mac path could time
-         * worse and flip the pick, silently changing every decode (different
-         * reduction order) - the TPS contract needs ONE stable back end.
-         * g_model_matmul now always dispatches through the backend registry. */
         g_model_matmul = matmul_cpu;
-        if (best_mac < 1e29) {
-            g_use_cached = 1;   /* Accelerate f32 path is usable */
+        if (best_name && nn_backend_select(best_name) == 0) {
+            g_use_cached = 1;   /* f32 cached path is usable */
         } else {
-            g_use_cached = 0;   /* No fast f32 path; keep bf16 path everywhere */
+            g_use_cached = 0;   /* keep bf16 path */
+            best_name = "cpu";
+            (void)nn_backend_select("cpu");
         }
         fprintf(stderr,
-                "[auto-tune] matmul backend: %s (best cpu %.3fms mac %.3fms per %d, dims %dx%d)\n",
-                g_use_cached ? "accelerate-cblas" : "cpu-kernel",
-                best_cpu * 1e3, best_mac * 1e3, ITERS, k1, k2);
+                "[auto-tune] matmul backend: %s (best %.3fms per %d, dims %dx%d)\n",
+                best_name, best < 1e29 ? best * 1e3 : -1.0, ITERS, k1, k2);
     }
     /* gap B: forward-pass thread pool (default: all cores, capped 12;
      * NN_THREADS=N overrides, NN_THREADS=0 keeps the serial fallback). */
