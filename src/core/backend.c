@@ -228,5 +228,6 @@ const char *nn_backend(void) { return nn_backend_name(); }
 
 void nn_matmul_bf16(float *y, const float *x, const uint16_t *W,
                     int in, int out) {
-    (void)nn_backend_matmul_bf16(y, x, W, in, out);
+    /* Public legacy API: the CPU-exact path is the reference/authority. */
+    (void)g_cpu_backend.matmul_bf16(y, x, W, in, out);
 }
