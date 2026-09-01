@@ -12,7 +12,8 @@ FIX     := $(BUILD)/fixtures
 CORE    := src/core/scalar.c src/core/backend.c src/core/neon.c src/core/gates.c \
            src/core/jsonlite.c src/core/st.c src/core/iofile.c src/core/config.c \
            src/core/bpe.c src/core/io.c src/core/trunk.c src/core/ring.c \
-           src/core/ecache.c src/core/quant.c src/core/model.c src/core/backend_het.c src/core/mac_accel.c src/core/threadpool.c src/core/pipeline.c
+           src/core/ecache.c src/core/quant.c src/core/model.c src/core/backend_het.c \
+           src/core/mac_accel.c src/core/metal_backend.c src/core/threadpool.c src/core/pipeline.c
 IOSRC   := src/core/io_mac.c src/core/io_linux.c src/core/io_mmap.c
 
 all: $(BUILD)/nomnom $(BUILD)/gates $(BUILD)/test_m1 $(BUILD)/test_tok $(BUILD)/test_m2 $(BUILD)/test_m3 $(BUILD)/test_m4 $(BUILD)/test_m5 $(BUILD)/test_m6 $(BUILD)/test_m7 $(BUILD)/test_m8 $(BUILD)/test_m9 $(BUILD)/test_m10 $(BUILD)/test_m12 $(BUILD)/test_m13
@@ -133,7 +134,7 @@ bench: $(BUILD)/nomnom
 	./$(BUILD)/nomnom bench
 
 sizebench: $(CORE) $(IOSRC)
-	$(CC) $(CFLAGS) -Iinclude -Isrc/core -o $(BUILD)/size_bench tools/size_bench.c src/core/scalar.c src/core/backend.c src/core/neon.c src/core/mac_accel.c $(LDLIBS) $(ACCEL_LIBS)
+	$(CC) $(CFLAGS) -Iinclude -Isrc/core -o $(BUILD)/size_bench tools/size_bench.c src/core/scalar.c src/core/backend.c src/core/neon.c src/core/mac_accel.c src/core/metal_backend.c $(LDLIBS) $(ACCEL_LIBS)
 	./$(BUILD)/size_bench
 
 clean:

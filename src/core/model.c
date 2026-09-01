@@ -8,6 +8,7 @@
 #include <sys/stat.h>
 
 #include "nomnom/nomnom.h"
+#include "backend.h"
 #include "ring.h"
 #include "model.h"
 #include "mac_accel.h"
@@ -79,10 +80,12 @@ static int g_use_cached = 0;
 
 static void lin_bf16(float *out, const uint16_t *W, const float *Wf,
                      const float *x, int in, int out_n) {
-    if (Wf && g_use_cached)   /* T1: pre-widened f32 copy; no per-token widen */
-        nn_matmul_bf16_mac_cached(out, x, Wf, in, out_n);
-    else                      /* per-call widen (ring bytes, or CPU pick) */
+    if (Wf && g_use_cached) { /* T1: pre-widened f32 copy; no per-token widen */
+        if (nn_backend_matmul_f32(out, x, Wf, in, out_n) != 0)
+            nn_matmul_bf16_mac_cached(out, x, Wf, in, out_n);
+    } else {                  /* per-call widen (ring bytes, or backend pick) */
         g_model_matmul(out, x, W, in, out_n);
+    }
 }
 
 /* T1: widen a bf16 row-major [rows][cols] weight to an f32 buffer
@@ -458,8 +461,8 @@ static void forward_token(oracle_t *m, int32_t token, int pos) {
             nn_gemv_q8_pooled(m->logits, m->xn, m->lm_head_q8,
                               m->lm_head_ws, H, m->vocab, m->tp);
         else if (m->lm_head_f && g_use_cached)
-            nn_matmul_bf16_mac_cached(m->logits, m->xn, m->lm_head_f,
-                                      H, m->vocab);
+            nn_backend_matmul_f32(m->logits, m->xn, m->lm_head_f,
+                                  H, m->vocab);
         else
             nn_matmul_bf16(m->logits, m->xn, m->lm_head, H, m->vocab);
     }
@@ -581,9 +584,9 @@ void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T,
         for (size_t t = 0; t < T; t++)
             rms_g(XN + t * H, X + t * H, ly->in_norm, H, m->eps);
         if (g_use_cached) {
-            nn_matmul_bf16_mac_cached_T(Q, XN, ly->qf, H, H, (int)T);
-            nn_matmul_bf16_mac_cached_T(K, XN, ly->kf, H, (int)KVROWS, (int)T);
-            nn_matmul_bf16_mac_cached_T(VB, XN, ly->vf, H, (int)KVROWS, (int)T);
+            nn_backend_matmul_f32_T(Q, XN, ly->qf, H, H, (int)T);
+            nn_backend_matmul_f32_T(K, XN, ly->kf, H, (int)KVROWS, (int)T);
+            nn_backend_matmul_f32_T(VB, XN, ly->vf, H, (int)KVROWS, (int)T);
         } else {
             for (size_t t = 0; t < T; t++) {
                 lin_bf16(Q + t * H, ly->q, ly->qf, XN + t * H, H, H);
@@ -651,7 +654,7 @@ void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T,
             }
         }
         if (g_use_cached)
-            nn_matmul_bf16_mac_cached_T(MOE, ATT, ly->of, H, H, (int)T);
+            nn_backend_matmul_f32_T(MOE, ATT, ly->of, H, H, (int)T);
         else
             for (size_t t = 0; t < T; t++) lin_bf16(MOE + t * H, ly->o, ly->of,
                                                     ATT + t * H, H, H);
@@ -669,9 +672,9 @@ void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T,
             if (!fetch_expert_fp(m, ly, (size_t)L, 0, f3, RB, EF1, EF3, EF2,
                                  &W1e, &W3e, &W2e, &W1b, &W3b, &W2b)) continue;
             if (g_use_cached) {
-                nn_matmul_bf16_mac_cached_T(HB, XN, W1e, H, FF, (int)T);
+                nn_backend_matmul_f32_T(HB, XN, W1e, H, FF, (int)T);
                 if (f3)
-                    nn_matmul_bf16_mac_cached_T(HB3, XN, W3e, H, FF, (int)T);
+                    nn_backend_matmul_f32_T(HB3, XN, W3e, H, FF, (int)T);
             } else {
                 for (size_t t = 0; t < T; t++) {
                     lin_bf16(HB + t * FF, W1b, W1e, XN + t * H, H, FF);
@@ -687,7 +690,7 @@ void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T,
                     else
                         HB[t * FF + i] = m->act_fn(HB[t * FF + i]);
             if (g_use_cached)
-                nn_matmul_bf16_mac_cached_T(MOE, HB, W2e, FF, H, (int)T);
+                nn_backend_matmul_f32_T(MOE, HB, W2e, FF, H, (int)T);
             else
                 for (size_t t = 0; t < T; t++) lin_bf16(MOE + t * H, W2b,
                                                         W2e, HB + t * FF,
@@ -697,7 +700,7 @@ void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T,
         } else {
             /* routed MoE: router GEMM over the batch, per-token top-k */
             if (g_use_cached)
-                nn_matmul_bf16_mac_cached_T(rlog, XN, ly->router_f,
+                nn_backend_matmul_f32_T(rlog, XN, ly->router_f,
                                             H, (int)NL, (int)T);
             else
                 for (size_t t = 0; t < T; t++)
@@ -745,10 +748,10 @@ void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T,
                                      &W1e, &W3e, &W2e,
                                      &W1b, &W3b, &W2b)) continue;
                 if (g_use_cached) {
-                    nn_matmul_bf16_mac_cached_T(GB2, GB1, W1e, H, FF,
+                    nn_backend_matmul_f32_T(GB2, GB1, W1e, H, FF,
                                                 (int)cnt);
                     if (f3)
-                        nn_matmul_bf16_mac_cached_T(GB3, GB1, W3e, H, FF,
+                        nn_backend_matmul_f32_T(GB3, GB1, W3e, H, FF,
                                                     (int)cnt);
                 } else {
                     for (size_t g3 = 0; g3 < cnt; g3++) {
@@ -767,7 +770,7 @@ void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T,
                         else
                             GB2[g3 * FF + i] = m->act_fn(GB2[g3 * FF + i]);
                 if (g_use_cached)
-                    nn_matmul_bf16_mac_cached_T(GB1, GB2, W2e, FF, H,
+                    nn_backend_matmul_f32_T(GB1, GB2, W2e, FF, H,
                                                 (int)cnt);
                 else
                     for (size_t g3 = 0; g3 < cnt; g3++)
@@ -801,7 +804,7 @@ void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T,
         m->logits_batch_cap = need_l;
     }
     if (g_use_cached)
-        nn_matmul_bf16_mac_cached_T(m->logits_batch, XN, m->lm_head_f,
+        nn_backend_matmul_f32_T(m->logits_batch, XN, m->lm_head_f,
                                     H, V, (int)T);
     else
         for (size_t t = 0; t < T; t++)
@@ -1543,33 +1546,46 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
         for (int i = 0; i < k1; i++) xin[i] = (float)(i % 7) / 7.0f - 0.5f;
         double best_cpu = 1e30, best_mac = 1e30;
         struct timespec ta, tb;
+        const nn_backend_t *cpu_backend   = nn_backend_get("cpu");
+        const nn_backend_t *accel_backend = nn_backend_get("accelerate");
         /* warm both backends, then take best of 3 timed samples each */
-        for (int r = 0; r < 50; r++) { nn_matmul_bf16(ya_cpu, xin, Wb, k1, k2); }
-        for (int r = 0; r < 50; r++) { nn_matmul_bf16_mac(ya_mac, xin, Wb, k1, k2); }
+        if (cpu_backend)
+            for (int r = 0; r < 50; r++)
+                (void)cpu_backend->matmul_bf16(ya_cpu, xin, Wb, k1, k2);
+        if (accel_backend)
+            for (int r = 0; r < 50; r++)
+                (void)accel_backend->matmul_bf16(ya_mac, xin, Wb, k1, k2);
         for (int s = 0; s < 3; s++) {
-            clock_gettime(CLOCK_MONOTONIC, &ta);
-            for (int r = 0; r < ITERS; r++) nn_matmul_bf16(ya_cpu, xin, Wb, k1, k2);
-            clock_gettime(CLOCK_MONOTONIC, &tb);
-            { double d = (double)(tb.tv_sec - ta.tv_sec) + 1e-9*(tb.tv_nsec-ta.tv_nsec); if (d < best_cpu) best_cpu = d; }
-            clock_gettime(CLOCK_MONOTONIC, &ta);
-            int rc = 0;
-            for (int r = 0; r < ITERS; r++) rc |= nn_matmul_bf16_mac(ya_mac, xin, Wb, k1, k2);
-            clock_gettime(CLOCK_MONOTONIC, &tb);
-            { double d = (double)(tb.tv_sec-ta.tv_sec)+1e-9*(tb.tv_nsec-ta.tv_nsec); if (rc==0 && d < best_mac) best_mac = d; }
+            if (cpu_backend) {
+                clock_gettime(CLOCK_MONOTONIC, &ta);
+                for (int r = 0; r < ITERS; r++)
+                    (void)cpu_backend->matmul_bf16(ya_cpu, xin, Wb, k1, k2);
+                clock_gettime(CLOCK_MONOTONIC, &tb);
+                { double d = (double)(tb.tv_sec - ta.tv_sec) + 1e-9*(tb.tv_nsec-ta.tv_nsec); if (d < best_cpu) best_cpu = d; }
+            }
+            if (accel_backend) {
+                clock_gettime(CLOCK_MONOTONIC, &ta);
+                int rc = 0;
+                for (int r = 0; r < ITERS; r++)
+                    rc |= accel_backend->matmul_bf16(ya_mac, xin, Wb, k1, k2);
+                clock_gettime(CLOCK_MONOTONIC, &tb);
+                { double d = (double)(tb.tv_sec-ta.tv_sec)+1e-9*(tb.tv_nsec-ta.tv_nsec); if (rc==0 && d < best_mac) best_mac = d; }
+            }
         }
         /* FULLY DETERMINISTIC: pick Accelerate when available, always.
          * The timing was advisory only - under load the mac path could time
          * worse and flip the pick, silently changing every decode (different
-         * reduction order) - the fnv contract needs ONE stable back end. */
+         * reduction order) - the TPS contract needs ONE stable back end.
+         * g_model_matmul now always dispatches through the backend registry. */
+        g_model_matmul = matmul_cpu;
         if (best_mac < 1e29) {
-            g_model_matmul = nn_matmul_bf16_mac;
-            g_use_cached = 1;   /* Accelerate won: use its pre-widened f32s */
+            g_use_cached = 1;   /* Accelerate f32 path is usable */
         } else {
-            g_use_cached = 0;   /* CPU kernel won: keep bf16 path everywhere */
+            g_use_cached = 0;   /* No fast f32 path; keep bf16 path everywhere */
         }
         fprintf(stderr,
                 "[auto-tune] matmul backend: %s (best cpu %.3fms mac %.3fms per %d, dims %dx%d)\n",
-                g_model_matmul == nn_matmul_bf16_mac ? "accelerate-cblas" : "cpu-kernel",
+                g_use_cached ? "accelerate-cblas" : "cpu-kernel",
                 best_cpu * 1e3, best_mac * 1e3, ITERS, k1, k2);
     }
     /* gap B: forward-pass thread pool (default: all cores, capped 12;
