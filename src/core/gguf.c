@@ -172,6 +172,8 @@ int nn_gguf_open(nn_gguf_t *g, const uint8_t *data, size_t len)
         case NN_GGML_Q5_K: bsz = (n / NN_QK_K) * (4 + NN_K_SCALE_SIZE + NN_QK_K / 8 + NN_QK_K / 2); break;
         case NN_GGML_Q6_K: bsz = (n / NN_QK_K) * (2 + NN_QK_K / 2 + NN_QK_K / 4 + NN_QK_K / 16); break;
         case NN_GGML_Q8_K: bsz = (n / NN_QK_K) * (4 + NN_QK_K + NN_QK_K / 16 * (int)sizeof(int16_t)); break;
+        case NN_GGML_Q2_K: bsz = (n / NN_QK_K) * (2 * (int)sizeof(uint16_t) + NN_QK_K / 16 + NN_QK_K / 4); break;
+        case NN_GGML_Q3_K: bsz = (n / NN_QK_K) * ((int)sizeof(uint16_t) + NN_QK_K / 8 + NN_QK_K / 4 + NN_QK_K / 16); break;
         default:           bsz = n * 4; break;
         }
         t->size = bsz;
@@ -384,6 +386,89 @@ static int dequant_q8_K(const uint8_t *src, float *out, size_t n)
     return 0;
 }
 
+static int dequant_q2_K(const uint8_t *src, float *out, size_t n)
+{
+    if (n % NN_QK_K != 0) return -1;
+    size_t nb = n / NN_QK_K;
+    size_t b;
+    for (b = 0; b < nb; b++) {
+        const uint8_t *scales = src;
+        const uint8_t *q = src + NN_QK_K / 16;
+        uint16_t d16 = (uint16_t)(src[NN_QK_K / 16 + NN_QK_K / 4] |
+                                  (src[NN_QK_K / 16 + NN_QK_K / 4 + 1] << 8));
+        uint16_t m16 = (uint16_t)(src[NN_QK_K / 16 + NN_QK_K / 4 + 2] |
+                                  (src[NN_QK_K / 16 + NN_QK_K / 4 + 3] << 8));
+        float d = f16_to_f32(d16);
+        float min = f16_to_f32(m16);
+        int is = 0, n_pos;
+        for (n_pos = 0; n_pos < NN_QK_K; n_pos += 128) {
+            int shift = 0, j;
+            for (j = 0; j < 4; ++j) {
+                uint8_t sc = scales[is++];
+                float dl = d * (sc & 0xF), ml = min * (sc >> 4);
+                int l;
+                for (l = 0; l < 16; ++l) *out++ = dl * (int8_t)((q[l] >> shift) & 3) - ml;
+                sc = scales[is++];
+                dl = d * (sc & 0xF); ml = min * (sc >> 4);
+                for (l = 0; l < 16; ++l) *out++ = dl * (int8_t)((q[l + 16] >> shift) & 3) - ml;
+                shift += 2;
+            }
+            q += 32;
+        }
+        src += 2 * (int)sizeof(uint16_t) + NN_QK_K / 16 + NN_QK_K / 4;
+    }
+    return 0;
+}
+
+static int dequant_q3_K(const uint8_t *src, float *out, size_t n)
+{
+    if (n % NN_QK_K != 0) return -1;
+    size_t nb = n / NN_QK_K;
+    size_t b;
+    for (b = 0; b < nb; b++) {
+        const uint8_t *hm = src;
+        const uint8_t *q = src + NN_QK_K / 8;
+        const uint8_t *scales_raw = src + NN_QK_K / 8 + NN_QK_K / 4;
+        uint16_t d16 = (uint16_t)(src[NN_QK_K / 8 + NN_QK_K / 4 + NN_QK_K / 16] |
+                                  (src[NN_QK_K / 8 + NN_QK_K / 4 + NN_QK_K / 16 + 1] << 8));
+        float d_all = f16_to_f32(d16);
+        /* expand 12 packed scale bytes into 16 int8 scales once per block */
+        uint32_t aux[4];
+        uint32_t tmp;
+        const int8_t *scales;
+        int n_pos, is;
+        uint8_t m;
+        memcpy(aux, scales_raw, 12);
+        tmp = aux[2];
+        aux[2] = ((aux[0] >> 4) & 0x0F0F0F0F) | (((tmp >> 4) & 0x03030303) << 4);
+        aux[3] = ((aux[1] >> 4) & 0x0F0F0F0F) | (((tmp >> 6) & 0x03030303) << 4);
+        aux[0] = (aux[0] & 0x0F0F0F0F) | (((tmp >> 0) & 0x03030303) << 4);
+        aux[1] = (aux[1] & 0x0F0F0F0F) | (((tmp >> 2) & 0x03030303) << 4);
+        scales = (const int8_t *)aux;
+
+        for (n_pos = 0, m = 1, is = 0; n_pos < NN_QK_K; n_pos += 128) {
+            int shift = 0, j;
+            for (j = 0; j < 4; ++j) {
+                int l;
+                float dl;
+                dl = d_all * (scales[is++] - 32);
+                for (l = 0; l < 16; ++l) {
+                    *out++ = dl * ((int8_t)((q[l + 0] >> shift) & 3) - ((hm[l + 0] & m) ? 0 : 4));
+                }
+                dl = d_all * (scales[is++] - 32);
+                for (l = 0; l < 16; ++l) {
+                    *out++ = dl * ((int8_t)((q[l + 16] >> shift) & 3) - ((hm[l + 16] & m) ? 0 : 4));
+                }
+                m <<= 1;
+                shift += 2;
+            }
+            q += 32;
+        }
+        src += (int)sizeof(uint16_t) + NN_QK_K / 8 + NN_QK_K / 4 + NN_QK_K / 16;
+    }
+    return 0;
+}
+
 int nn_gguf_dequant_tensor(const nn_gguf_tensor_t *t, float *out, size_t out_n)
 {
     if (!t || !out) return -1;
@@ -424,6 +509,10 @@ int nn_gguf_dequant_tensor(const nn_gguf_tensor_t *t, float *out, size_t out_n)
         return dequant_q6_K(p, out, n);
     case NN_GGML_Q8_K:
         return dequant_q8_K(p, out, n);
+    case NN_GGML_Q2_K:
+        return dequant_q2_K(p, out, n);
+    case NN_GGML_Q3_K:
+        return dequant_q3_K(p, out, n);
     default:
         return -1;
     }
