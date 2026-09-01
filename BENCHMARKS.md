@@ -1,5 +1,13 @@
 # BENCHMARKS.md — honest, reproducible numbers (M4 Pro, macOS arm64)
 
+> **CORRECTION (2026-08-29, perf program Phase 0):** every "DUAL /
+> continuous decode / SYSTEM" row below is **retracted**: (a) the bench
+> counted 3·tokens steps for 2·tokens of dual work (+50% inflation; fixed in
+> `src/cli/main.c`), and (b) NN_DUAL's two streams share one KV cache, so
+> the A-stream is NOT byte-identical to single decode as claimed (defect D1,
+> `tests/perf/correctness.md`). Honest post-fix numbers live in
+> `docs/perf/goal.md` §3. Single-stream and prefill rows are unaffected.
+
 Author: the nomnom loop, measured (not assumed). Every number meets the
 project's measurement discipline: >=3 reps, noise floor published, and claims
 only above 2x floor. Machine: Apple M4 Pro, 24 GB, macOS; CPU-only decode.

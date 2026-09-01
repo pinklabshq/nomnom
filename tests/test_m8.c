@@ -22,6 +22,7 @@
 
 #include "nomnom/nomnom.h"
 #include "model.h"
+#include "mac_accel.h"
 
 static int g_pass = 0, g_fail = 0;
 
@@ -149,6 +150,109 @@ int main(int argc, char **argv) {
                  chk1 == chk2);
             oracle_free(&mh);
         }
+    }
+
+    /* ---------- A4/A5: NN_Q8 refuses dims the q8 kernels cannot serve ---- */
+    {
+        /* hidden=68 is not %%32==0 (block grid) - the loader must refuse
+         * LOUDLY under NN_Q8 (defect A4 silent no-write / A5 stack smash),
+         * while the same fixture loads FINE on the default (bf16) path. */
+        char npath[4096], ncpath[4096];
+        snprintf(npath, sizeof npath, "%s/negq8/oracle.safetensors", dir);
+        snprintf(ncpath, sizeof ncpath, "%s/negq8/oracle_cfg.json", dir);
+        oracle_t mn;
+        /* default path: must load (dims are fine for bf16) */
+        err[0] = 0;
+        int rc = oracle_load(&mn, npath, ncpath, 64, err, sizeof err);
+        gate("m8 negq8 loads on the DEFAULT path (H=68 non-%%32 is bf16-legal)",
+             rc == 0 && mn.hidden == 68);
+        if (rc == 0) oracle_free(&mn);
+        /* NN_Q8 path: must refuse loudly (A4/A5 dim guard) */
+        setenv("NN_Q8", "1", 1);
+        err[0] = 0;
+        rc = oracle_load(&mn, npath, ncpath, 64, err, sizeof err);
+        unsetenv("NN_Q8");
+        printf("      err=%s\n", err);
+        gate("m8 NN_Q8 refuses H=68 %%32!=0 loudly (A4/A5 guard)", rc != 0);
+        if (rc == 0) oracle_free(&mn);
+    }
+
+    /* ---------- A5: q8t gemv HEAP path for in > 16384 (no stack smash) --- */
+    {
+        /* Direct kernel check: in=32768 exceeds the fixed x8[16384] stack
+         * buffer; the A5 heap path must compute the SAME result as the
+         * serial reference (block-32 arithmetic, f32 acc, row order). */
+        const int INB = 32768, OUTB = 9;
+        float *xb = malloc((size_t)INB * sizeof(float));
+        float *yb = malloc((size_t)OUTB * sizeof(float));
+        float *yref = malloc((size_t)OUTB * sizeof(float));
+        uint16_t *wbf = malloc((size_t)OUTB * (size_t)INB * 2);
+        int8_t *tq = malloc((size_t)OUTB * (size_t)INB);
+        float *qs = malloc((size_t)OUTB * ((size_t)INB / 32) * sizeof(float));
+        if (xb && yb && yref && wbf && tq && qs) {
+            /* deterministic pseudo-random inputs */
+            uint32_t seed = 0x51A5u;
+            for (int i = 0; i < INB; i++) {
+                seed = seed * 1664525u + 1013904223u;
+                xb[i] = (float)((int32_t)(seed >> 16) % 2001 - 1000) / 1000.0f;
+            }
+            for (int r = 0; r < OUTB; r++)
+                for (int i = 0; i < INB; i++) {
+                    seed = seed * 1664525u + 1013904223u;
+                    wbf[r * (size_t)INB + i] =
+                        (uint16_t)((seed >> 16) & 0xFFFF);
+                }
+            int ok = 0;
+            if (nn_repack_q8_tiles(wbf, tq, qs, INB, OUTB) == 0) {
+                int rc = nn_gemv_q8t_spin(yb, xb, tq, qs, INB, OUTB, NULL);
+                /* ref: quantize x with the SAME f32_to_q8block contract,
+                 * then tile-accumulate in kernel order */
+                ok = (rc == 0);
+                int8_t *xq = malloc((size_t)INB);
+                float *xsc = malloc((size_t)(INB / 32) * sizeof(float));
+                if (!xq || !xsc) ok = 0;
+                if (ok) {
+                    const int nb = INB / 32;
+                    for (int b = 0; b < nb; b++) {
+                        float amax = 0.0f;
+                        for (int i = 0; i < 32; i++) {
+                            float f = fabsf(xb[b * 32 + i]);
+                            if (f > amax) amax = f;
+                        }
+                        float d = amax / 127.0f;
+                        if (d == 0) d = 1e-12f;
+                        xsc[b] = d;
+                        for (int i = 0; i < 32; i++) {
+                            float v = xb[b * 32 + i] / d;
+                            int q = (int)lrintf(v);
+                            if (q > 127) q = 127;
+                            if (q < -128) q = -128;
+                            xq[b * 32 + i] = (int8_t)q;
+                        }
+                    }
+                    for (int r = 0; r < OUTB && ok; r++) {
+                        float acc = 0.0f;
+                        for (int b = 0; b < nb; b++) {
+                            const int8_t *t = tq + ((size_t)(r / 4) * nb + b) * 128;
+                            const float *s4 = qs + ((size_t)(r / 4) * nb + b) * 4;
+                            const int8_t *wr = t + (r % 4) * 32;
+                            int32_t s = 0;
+                            for (int i = 0; i < 32; i++)
+                                s += (int)wr[i] * (int)xq[b * 32 + i];
+                            acc += s4[r % 4] * xsc[b] * (float)s;
+                        }
+                        yref[r] = acc;
+                        if (fabsf(acc - yb[r]) > 1e-2f * (fabsf(acc) + 1.0f))
+                            ok = 0;
+                    }
+                    free(xq); free(xsc);
+                }
+            }
+            gate("m8 A5 heap path (in=32768 > 16384) computes correctly", ok);
+        } else {
+            gate("m8 A5 heap path alloc", 0);
+        }
+        free(xb); free(yb); free(yref); free(wbf); free(tq); free(qs);
     }
 
     printf("%d passed, %d failed\n", g_pass, g_fail);
