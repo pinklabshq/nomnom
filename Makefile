@@ -3,16 +3,26 @@ CC      ?= cc
 # glibc+C99: pread/off_t/sysconf/strdup all hide without it.
 CFLAGS  ?= -O2 -std=c99 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Wshadow -Wvla -ffp-contract=off
 LDLIBS  ?= -lm
-# Accelerate (vDSP) is linked only where it exists
+# Accelerate (vDSP) is linked only where it exists; Metal backend too (PR41).
 ifeq ($(shell uname -s),Darwin)
 ACCEL_LIBS := -framework Accelerate
+METAL_SRC  := src/core/metal_backend.m
+METAL_LIBS := -framework Metal -framework MetalPerformanceShaders -framework Foundation
+CFLAGS     += -fobjc-arc
+else
+METAL_SRC  := src/core/metal_backend.c
+METAL_LIBS :=
 endif
+LIBS    := $(LDLIBS) $(ACCEL_LIBS) $(METAL_LIBS)
 BUILD   := build
 FIX     := $(BUILD)/fixtures
 CORE    := src/core/scalar.c src/core/backend.c src/core/neon.c src/core/gates.c \
            src/core/jsonlite.c src/core/st.c src/core/iofile.c src/core/config.c \
            src/core/bpe.c src/core/io.c src/core/trunk.c src/core/ring.c \
-           src/core/ecache.c src/core/quant.c src/core/model.c src/core/backend_het.c src/core/mac_accel.c src/core/threadpool.c src/core/pipeline.c
+           src/core/ecache.c src/core/quant.c src/core/repack.c src/core/model.c \
+           src/core/backend_het.c src/core/mac_accel.c $(METAL_SRC) \
+           src/core/threadpool.c src/core/pipeline.c src/core/flashattn.c \
+           src/core/pagedattn.c src/core/batch.c src/core/gguf.c
 IOSRC   := src/core/io_mac.c src/core/io_linux.c src/core/io_mmap.c
 INC     := -Iinclude -Isrc/core
 
@@ -22,7 +32,9 @@ all: $(BUILD)/nomnom $(BUILD)/gates $(BUILD)/test_m1 $(BUILD)/test_tok $(BUILD)/
 # the same objects (old Makefile recompiled all ~22 sources per target and
 # duplicated $(ACCEL_LIBS)). Tolerance-class kernels can later get per-file
 # -O3/ffp-contract flags via CFLAGS_x.o (C12 enabler).
-OBJS := $(patsubst src/core/%.c,$(BUILD)/%.o,$(CORE)) $(patsubst src/core/%.c,$(BUILD)/%.o,$(IOSRC))
+# $(METAL_SRC) (.m on macOS) is exempt from the %.c pattern (patsubst leaves
+# it verbatim); append its dedicated object instead.
+OBJS := $(filter-out $(METAL_SRC),$(patsubst src/core/%.c,$(BUILD)/%.o,$(CORE))) $(patsubst src/core/%.c,$(BUILD)/%.o,$(IOSRC)) $(BUILD)/metal_backend.o
 
 $(BUILD):
 	@mkdir -p $(BUILD)
@@ -30,63 +42,70 @@ $(BUILD):
 $(BUILD)/%.o: src/core/%.c | $(BUILD)
 	$(CC) $(CFLAGS) $(INC) $(CFLAGS_$*) -c -o $@ $<
 
+# Metal backend object: src/core/metal_backend.m on macOS (ARC; -fobjc-arc is
+# in $(CFLAGS) on Darwin), the portable src/core/metal_backend.c stub
+# elsewhere (generic %.o rule above). $(METAL_SRC) in $(CORE) cannot feed the
+# %.o pattern, so it is appended to OBJS and built from the .m here.
+ifeq ($(shell uname -s),Darwin)
+$(BUILD)/metal_backend.o: src/core/metal_backend.m | $(BUILD)
+	$(CC) $(CFLAGS) $(INC) -c -o $@ $<
+
 # W4: i8mm (vmmlaq_s32) micro-kernels need MATMUL_INT8; the file's other
 # kernels need dotprod+fullfp16, so enable the full M4 feature set.
 # (M4 has all three; x86 fallback keeps the stub.) Linux-aarch64 can add
 # its own CFLAGS_mac_accel override.
-ifeq ($(shell uname -s),Darwin)
 CFLAGS_mac_accel := -march=armv8.2-a+dotprod+i8mm+fp16
 endif
 
 $(BUILD)/nomnom: $(OBJS) src/cli/main.c | $(BUILD)
-	$(CC) $(CFLAGS) $(INC) -o $@ $(OBJS) src/cli/main.c $(LDLIBS) $(ACCEL_LIBS)
+	$(CC) $(CFLAGS) $(INC) -o $@ $(OBJS) src/cli/main.c $(LIBS)
 
 $(BUILD)/gates: $(OBJS) tests/test_gates.c | $(BUILD)
-	$(CC) $(CFLAGS) $(INC) -o $@ $(OBJS) tests/test_gates.c $(LDLIBS) $(ACCEL_LIBS)
+	$(CC) $(CFLAGS) $(INC) -o $@ $(OBJS) tests/test_gates.c $(LIBS)
 
 $(BUILD)/test_m1: $(OBJS) tests/test_m1.c | $(BUILD)
-	$(CC) $(CFLAGS) $(INC) -o $@ $(OBJS) tests/test_m1.c $(LDLIBS) $(ACCEL_LIBS)
+	$(CC) $(CFLAGS) $(INC) -o $@ $(OBJS) tests/test_m1.c $(LIBS)
 
 $(BUILD)/test_tok: $(OBJS) tests/test_tok.c | $(BUILD)
-	$(CC) $(CFLAGS) $(INC) -o $@ $(OBJS) tests/test_tok.c $(LDLIBS) $(ACCEL_LIBS)
+	$(CC) $(CFLAGS) $(INC) -o $@ $(OBJS) tests/test_tok.c $(LIBS)
 
 $(BUILD)/test_m2: $(OBJS) tests/test_m2.c | $(BUILD)
-	$(CC) $(CFLAGS) $(INC) -o $@ $(OBJS) tests/test_m2.c $(LDLIBS) $(ACCEL_LIBS)
+	$(CC) $(CFLAGS) $(INC) -o $@ $(OBJS) tests/test_m2.c $(LIBS)
 
 $(BUILD)/test_m3: $(OBJS) tests/test_m3.c | $(BUILD)
-	$(CC) $(CFLAGS) $(INC) -o $@ $(OBJS) tests/test_m3.c $(LDLIBS) $(ACCEL_LIBS)
+	$(CC) $(CFLAGS) $(INC) -o $@ $(OBJS) tests/test_m3.c $(LIBS)
 
 $(BUILD)/test_m4: $(OBJS) tests/test_m4.c | $(BUILD)
-	$(CC) $(CFLAGS) $(INC) -o $@ $(OBJS) tests/test_m4.c $(LDLIBS) $(ACCEL_LIBS)
+	$(CC) $(CFLAGS) $(INC) -o $@ $(OBJS) tests/test_m4.c $(LIBS)
 
 $(BUILD)/test_m5: $(OBJS) tests/test_m5.c | $(BUILD)
-	$(CC) $(CFLAGS) $(INC) -o $@ $(OBJS) tests/test_m5.c $(LDLIBS) $(ACCEL_LIBS)
+	$(CC) $(CFLAGS) $(INC) -o $@ $(OBJS) tests/test_m5.c $(LIBS)
 
 $(BUILD)/test_m7: $(OBJS) tests/test_m7.c | $(BUILD)
-	$(CC) $(CFLAGS) $(INC) -o $@ $(OBJS) tests/test_m7.c $(LDLIBS) $(ACCEL_LIBS)
+	$(CC) $(CFLAGS) $(INC) -o $@ $(OBJS) tests/test_m7.c $(LIBS)
 
 $(BUILD)/test_m6: $(OBJS) tests/test_m6.c | $(BUILD)
-	$(CC) $(CFLAGS) $(INC) -o $@ $(OBJS) tests/test_m6.c $(LDLIBS) $(ACCEL_LIBS)
+	$(CC) $(CFLAGS) $(INC) -o $@ $(OBJS) tests/test_m6.c $(LIBS)
 
 $(BUILD)/test_m8: $(OBJS) tests/test_m8.c | $(BUILD)
-	$(CC) $(CFLAGS) $(INC) -o $@ $(OBJS) tests/test_m8.c $(LDLIBS) $(ACCEL_LIBS)
+	$(CC) $(CFLAGS) $(INC) -o $@ $(OBJS) tests/test_m8.c $(LIBS)
 
 $(BUILD)/test_m9: $(OBJS) tests/test_m9.c | $(BUILD)
-	$(CC) $(CFLAGS) $(INC) -o $@ $(OBJS) tests/test_m9.c $(LDLIBS) $(ACCEL_LIBS)
+	$(CC) $(CFLAGS) $(INC) -o $@ $(OBJS) tests/test_m9.c $(LIBS)
 
 $(BUILD)/test_m10: $(OBJS) tests/test_m10.c | $(BUILD)
-	$(CC) $(CFLAGS) $(INC) -o $@ $(OBJS) tests/test_m10.c $(LDLIBS) $(ACCEL_LIBS)
+	$(CC) $(CFLAGS) $(INC) -o $@ $(OBJS) tests/test_m10.c $(LIBS)
 
 $(BUILD)/test_m12: $(OBJS) tests/test_m12.c | $(BUILD)
-	$(CC) $(CFLAGS) $(INC) -o $@ $(OBJS) tests/test_m12.c $(LDLIBS) $(ACCEL_LIBS)
+	$(CC) $(CFLAGS) $(INC) -o $@ $(OBJS) tests/test_m12.c $(LIBS)
 
 $(BUILD)/test_m13: $(OBJS) tests/test_m13.c | $(BUILD)
-	$(CC) $(CFLAGS) $(INC) -o $@ $(OBJS) tests/test_m13.c $(LDLIBS) $(ACCEL_LIBS)
+	$(CC) $(CFLAGS) $(INC) -o $@ $(OBJS) tests/test_m13.c $(LIBS)
 
 # Phase 0 perf-correctness gate (tests/perf/correctness.*): pins greedy
 # token ids EXACTLY + logits within measured thresholds per engine path.
 $(BUILD)/test_perf_correctness: $(OBJS) tests/perf/correctness.c | $(BUILD)
-	$(CC) $(CFLAGS) $(INC) -o $@ $(OBJS) tests/perf/correctness.c $(LDLIBS) $(ACCEL_LIBS)
+	$(CC) $(CFLAGS) $(INC) -o $@ $(OBJS) tests/perf/correctness.c $(LIBS)
 
 perfgate: $(BUILD)/test_perf_correctness
 	sh tests/perf/correctness.sh check
@@ -96,7 +115,7 @@ $(BUILD)/membw: tools/membw.c | $(BUILD)
 
 UBENCH_OBJS := $(BUILD)/mac_accel.o $(BUILD)/pipeline.o $(BUILD)/threadpool.o
 $(BUILD)/ubench: tools/ubench.c $(UBENCH_OBJS) | $(BUILD)
-	$(CC) $(CFLAGS) -O3 $(INC) -o $@ tools/ubench.c $(UBENCH_OBJS) $(LDLIBS) $(ACCEL_LIBS)
+	$(CC) $(CFLAGS) -O3 $(INC) -o $@ tools/ubench.c $(UBENCH_OBJS) $(LIBS)
 
 membw: $(BUILD)/membw
 	./$(BUILD)/membw
@@ -170,7 +189,7 @@ bench: $(BUILD)/nomnom
 	./$(BUILD)/nomnom bench
 
 sizebench: $(CORE) $(IOSRC)
-	$(CC) $(CFLAGS) -Iinclude -Isrc/core -o $(BUILD)/size_bench tools/size_bench.c src/core/scalar.c src/core/backend.c src/core/neon.c src/core/mac_accel.c $(LDLIBS) $(ACCEL_LIBS)
+	$(CC) $(CFLAGS) -Iinclude -Isrc/core -o $(BUILD)/size_bench tools/size_bench.c src/core/scalar.c src/core/backend.c src/core/neon.c src/core/mac_accel.c $(METAL_SRC) $(LIBS)
 	./$(BUILD)/size_bench
 
 clean:
