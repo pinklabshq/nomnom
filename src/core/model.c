@@ -37,6 +37,12 @@ static void *page_alloc(size_t n, size_t sz) {
     if (posix_memalign(&p, ps, pad_to_page(bytes)) != 0) return NULL;
     return p;
 }
+static void *page_calloc(size_t n, size_t sz) {
+    size_t bytes = n * sz;
+    void *p = page_alloc(n, sz);
+    if (p) memset(p, 0, bytes);
+    return p;
+}
 static void *page_realloc(void *oldp, size_t old_bytes, size_t new_bytes) {
     void *p = page_alloc(new_bytes, 1);
     if (!p) return NULL;
@@ -2122,8 +2128,11 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
     {
         const size_t kvel = (size_t)m->n_layers * (size_t)m->max_ctx
                             * (size_t)m->kvd;
-        m->k_cache = calloc(kvel, m->kv16 ? sizeof(uint16_t) : sizeof(float));
-        m->v_cache = calloc(kvel, m->kv16 ? sizeof(uint16_t) : sizeof(float));
+        /* PR41: KV caches page-aligned so the Metal backend can wrap them
+         * zero-copy later (newBufferWithBytesNoCopy). Content identical to
+         * calloc (zeroed), so numerics are unchanged. */
+        m->k_cache = page_calloc(kvel, m->kv16 ? sizeof(uint16_t) : sizeof(float));
+        m->v_cache = page_calloc(kvel, m->kv16 ? sizeof(uint16_t) : sizeof(float));
     }
     m->x   = malloc(H * sizeof(float));
     m->xn  = malloc(H * sizeof(float));
