@@ -56,6 +56,12 @@ static float frand(uint32_t *st)
     return ((float)((*st >> 8) & 0xFFFF) / 65535.0f) - 0.5f;
 }
 
+static uint32_t fru32(uint32_t *st)   /* raw random bits (for bf16 weights) */
+{
+    *st = *st * 1664525u + 1013904223u;
+    return *st;
+}
+
 static float maxerr(const float *a, const float *b, size_t n)
 {
     float m = 0.0f;
@@ -158,6 +164,89 @@ int main(void)
                      maxerr(Ym, Yr, (size_t)T * out));
             chk(name, maxerr(Ym, Yr, (size_t)T * out) < 5e-4f);
             free(W); free(X); free(Yr); free(Ym);
+        }
+    }
+
+    /* --- Phase 2b: custom bf16-widening GEMV shader (-matmul_bf16) ---
+     * bf16 -> f32 is an EXACT left shift; per-row f32 accumulation on GPU
+     * is deterministic and tolerance-class vs the double reference. Covers
+     * the fallback for tiny rows (metal returns -1 -> CPU path used). */
+    {
+        int shrdy = nn_metal_shader_ready();
+        if (shrdy) {
+            static const struct { int in, out; } sizes[] = {
+                {64, 32}, {1536, 64}, {896, 128}, {512, 512}
+            };
+            size_t si;
+            for (si = 0; si < sizeof(sizes)/sizeof(sizes[0]); si++) {
+                const int in = sizes[si].in, out = sizes[si].out;
+                uint16_t *Wb = malloc((size_t)in * out * sizeof(uint16_t));
+                float *Wf = malloc((size_t)in * out * sizeof(float));
+                float *x = malloc((size_t)in * sizeof(float));
+                float *yr = malloc((size_t)out * sizeof(float));
+                float *ym = malloc((size_t)out * sizeof(float));
+                int i;
+                for (i = 0; i < in * out; i++) {
+                    /* realistic magnitudes: exponent ~2^-7, random mantissa +
+                     * random sign; widening is exact so Wf == kernel value */
+                    uint16_t h = (uint16_t)(0x3800 | (fru32(&seed) & 0x07FF));
+                    if (fru32(&seed) & 1) h |= 0x8000;
+                    Wb[i] = h;
+                    union { uint32_t u; float f; } cv;
+                    cv.u = (uint32_t)h << 16;
+                    Wf[i] = cv.f;
+                }
+                for (i = 0; i < in; i++) x[i] = frand(&seed);
+                ref_gemv(yr, x, Wf, in, out);
+
+                nn_backend_select("metal");
+                const nn_backend_t *meb = nn_backend_get("metal");
+                int rc = meb->matmul_bf16(ym, x, Wb, in, out);   /* real GPU */
+                char name[128];
+                snprintf(name, sizeof name, "bf16 shader %dx%d: rc=%d", in, out, rc);
+                chk(name, rc == 0);
+                snprintf(name, sizeof name,
+                         "bf16 shader %dx%d: vs ref, maxerr=%.2e", in, out,
+                         maxerr(ym, yr, (size_t)out));
+                chk(name, maxerr(ym, yr, (size_t)out) < 5e-4f);
+                if (maxerr(ym, yr, (size_t)out) >= 5e-4f) {
+                    for (i = 0; i < 4; i++)
+                        fprintf(stderr, "B16 %dx%d got[%d]=%g ref[%d]=%g h=%04x x[%d]=%g\n",
+                                in, out, i, ym[i], i, yr[i],
+                                Wb[i], i, x[i]);
+                }
+                free(Wb); free(Wf); free(x); free(yr); free(ym);
+            }
+            /* tiny rows fall back through dispatch to the CPU backend */
+            {
+                const int in = 8, out = 4;
+                float *Wf = malloc((size_t)in * out * sizeof(float));
+                float *x = malloc((size_t)in * sizeof(float));
+                float *yr = malloc((size_t)out * sizeof(float));
+                float *ym = malloc((size_t)out * sizeof(float));
+                uint16_t *Wb = malloc((size_t)in * out * sizeof(uint16_t));
+                int i;
+                for (i = 0; i < in * out; i++) {
+                    uint16_t h = (uint16_t)(0x3800 | (fru32(&seed) & 0x07FF));
+                    if (fru32(&seed) & 1) h |= 0x8000;
+                    Wb[i] = h;
+                    union { uint32_t u; float f; } cv;
+                    cv.u = (uint32_t)h << 16;
+                    Wf[i] = cv.f;
+                }
+                for (i = 0; i < in; i++) x[i] = frand(&seed);
+                ref_gemv(yr, x, Wf, in, out);
+                nn_backend_select("metal");
+                const nn_backend_t *meb2 = nn_backend_get("metal");
+                int rc = meb2->matmul_bf16(ym, x, Wb, in, out);
+                chk("bf16 tiny rc==-1 (GPU skipped)", rc == -1);
+                nn_backend_select("cpu");
+                const nn_backend_t *cpb = nn_backend_get("cpu");
+                (void)cpb->matmul_bf16(ym, x, Wb, in, out);
+                chk("bf16 tiny CPU fallback correct",
+                    maxerr(ym, yr, (size_t)out) < 5e-4f);
+                free(Wf); free(x); free(yr); free(ym); free(Wb);
+            }
         }
     }
 

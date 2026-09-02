@@ -13,6 +13,7 @@
  * Run: ./build/test_gguf
  */
 #include "gguf.h"
+#include "iq_tables.h"   /* nn_kvalues_iq4nl etc.: reference for IQ checks */
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -77,6 +78,12 @@ static size_t gsize(uint32_t type, size_t nelem)
     case NN_GGML_Q8_0: return (nelem / 32) * 34;
     case NN_GGML_Q2_K: return (nelem / 256) * 84;    /* d,dmin,16sc,64qs */
     case NN_GGML_Q3_K: return (nelem / 256) * 112;   /* d,mind,hm,64qs,12sc */
+    case NN_GGML_IQ1_S:   return (nelem / 256) * 50;    /* d, 32qs, 16qh */
+    case NN_GGML_IQ2_XXS: return (nelem / 256) * 66;    /* d, u16qs[32] */
+    case NN_GGML_IQ2_XS:  return (nelem / 256) * 74;    /* d, u16qs[32], 8sc */
+    case NN_GGML_IQ3_XXS: return (nelem / 256) * 98;    /* d, 96qs */
+    case NN_GGML_IQ4_NL:  return (nelem / 32) * 18;     /* d, 16qs */
+    case NN_GGML_IQ4_XS:  return (nelem / 256) * 136;   /* d, scl_h, scl_l[4], 128qs */
     case NN_GGML_Q4_K: return (nelem / 256) * 144;   /* d,dmin,12sc,128qs */
     case NN_GGML_Q5_K: return (nelem / 256) * 176;   /* d,dmin,12sc,32qh,128ql */
     case NN_GGML_Q6_K: return (nelem / 256) * 210;   /* d,128ql,64qh,16sc */
@@ -192,6 +199,53 @@ static uint64_t put_data(blob_t *z, tinfo_t *ti)
         for (i = 0; i < 128; i++) blk[i] = (uint8_t)(i & 0xF);
         for (i = 0; i < 16; i++)  blk[192 + i] = 1;
         bpush(z, blk, 210);
+        break;
+    }
+    /* ---- IQ (classic llama block layouts; zero-block + controlled values) */
+    case NN_GGML_IQ2_XXS: {  /* d=1, aux32[0]=0, aux32[1]=0x90000000:
+        scale 9 -> db=1*(0.5+9)*0.25=2.375; grid idx 0 = all bytes 8; signs 0
+        -> out = 2.375*8 = 19.0 for all 32 in the first ib32 block. */
+        memset(blk, 0, 66);
+        memcpy(blk, &(uint16_t){ f16bits(1.0f) }, 2);
+        blk[2+7] = 0x10;
+        bpush(z, blk, 66);
+        break;
+    }
+    case NN_GGML_IQ2_XS: {   /* d=2, scales[0]=0x01: db0=2*(0.5+1)*0.25=0.75,
+        db1=2*(0.5+0)*0.25=0.25; qs idx 0 -> grid 8s. l=0,1->6.0; l=2,3->2.0 */
+        memset(blk, 0, 74);
+        memcpy(blk, &(uint16_t){ f16bits(2.0f) }, 2);
+        blk[2] = 0x01;
+        bpush(z, blk, 74);
+        break;
+    }
+    case NN_GGML_IQ3_XXS: {  /* zero block -> exact 0 (d=0) */
+        memset(blk, 0, 98);
+        bpush(z, blk, 98);
+        break;
+    }
+    case NN_GGML_IQ1_S: {    /* zero block -> exact 0 (d=0 kills dl) */
+        memset(blk, 0, 50);
+        bpush(z, blk, 50);
+        break;
+    }
+    case NN_GGML_IQ4_NL: {   /* d=1, qs[j]=j&0xf -> out = kvalues[qs] exact */
+        memset(blk, 0, 18);
+        memcpy(blk, &(uint16_t){ f16bits(1.0f) }, 2);
+        int i;
+        for (i = 0; i < 16; i++) blk[2 + i] = (uint8_t)(i & 0xF);
+        bpush(z, blk, 18);
+        break;
+    }
+    case NN_GGML_IQ4_XS: {   /* d=1; per-ib ls: 5,3,7,10,1,0,0,0 */
+        memset(blk, 0, 136);
+        memcpy(blk, &(uint16_t){ f16bits(1.0f) }, 2);
+        blk[4] = 0x35;        /* scales_l[0]: ib0 low=5, ib1 high=3 */
+        blk[5] = 0xA7;        /* scales_l[1]: ib2 low=7, ib3 high=10 */
+        blk[6] = 0x01;        /* scales_l[2]: ib4 low=1, ib5 high=0 */
+        int i;
+        for (i = 0; i < 128; i++) blk[8 + i] = (uint8_t)(i & 0xF);
+        bpush(z, blk, 136);
         break;
     }
     default: {
@@ -368,7 +422,7 @@ int main(void)
         nn_gguf_close(&g);
     }
 
-    tinfo_t tis[11];
+    tinfo_t tis[17];
     memset(tis, 0, sizeof tis);
     tis[0] = (tinfo_t){"w.f32", NN_GGML_F32, 2, {3, 2, 0, 0}, 0, 0};
     tis[1] = (tinfo_t){"w.f16", NN_GGML_F16, 1, {4, 0, 0, 0}, 0, 0};
@@ -381,20 +435,26 @@ int main(void)
     tis[8] = (tinfo_t){"w.q5_k", NN_GGML_Q5_K, 2, {256, 1, 0, 0}, 0, 0};
     tis[9] = (tinfo_t){"w.q6_k", NN_GGML_Q6_K, 2, {256, 1, 0, 0}, 0, 0};
     tis[10] = (tinfo_t){"w.q8_k", NN_GGML_Q8_K, 2, {256, 1, 0, 0}, 0, 0};
-    for (size_t i = 0; i < 11; i++)
+    tis[11] = (tinfo_t){"w.iq2_xxs", NN_GGML_IQ2_XXS, 2, {256, 1, 0, 0}, 0, 0};
+    tis[12] = (tinfo_t){"w.iq2_xs",  NN_GGML_IQ2_XS,  2, {256, 1, 0, 0}, 0, 0};
+    tis[13] = (tinfo_t){"w.iq3_xxs", NN_GGML_IQ3_XXS, 2, {256, 1, 0, 0}, 0, 0};
+    tis[14] = (tinfo_t){"w.iq1_s",   NN_GGML_IQ1_S,   2, {256, 1, 0, 0}, 0, 0};
+    tis[15] = (tinfo_t){"w.iq4_nl",  NN_GGML_IQ4_NL,  1, {32, 0, 0, 0}, 0, 0};
+    tis[16] = (tinfo_t){"w.iq4_xs",  NN_GGML_IQ4_XS,  2, {256, 1, 0, 0}, 0, 0};
+    for (size_t i = 0; i < 17; i++)
         tis[i].bsz = gsize(tis[i].type,
                            (size_t)tis[i].dim[0] *
                            (tis[i].dim[1] ? tis[i].dim[1] : 1));
 
     size_t len = 0;
-    uint8_t *buf = build(tis, 11, &len, 0, 0, 0, 0);
+    uint8_t *buf = build(tis, 17, &len, 0, 0, 0, 0);
     chk("synthetic GGUF built (bytes>0)", buf != NULL && len > 0);
 
     nn_gguf_t g = {0};
     int opened = nn_gguf_open(&g, buf, len) == 0;
     chk("open ok", opened);
     if (opened) {
-        chk("n_tensors == 11", g.n_tensors == 11);
+        chk("n_tensors == 17", g.n_tensors == 17);
         chk("version == 3", g.version == 3);
         chk("data_offset >= header", g.data_offset > 0 && g.data_offset <= len);
         uint64_t i;
@@ -410,7 +470,7 @@ int main(void)
 
         size_t n = 0;
         for (nn_gguf_tensor_t *p = g.tensors; p; p = p->next) n++;
-        chk("linked tensor list has 11", n == 11);
+        chk("linked tensor list has 17", n == 17);
 
         float out[256], ref[256];
         int exact, rc;
@@ -509,17 +569,111 @@ int main(void)
         for (i = 0; i < 256; i++) if (out[i] != ref[i]) exact = 0;
         chk("Q6_K dequant exact vs llama reference", rc == 0 && exact);
 
+        /* ---- IQ quants -------------------------------------------------- */
+        /* IQ2_XXS controlled: d=1, aux32[1]=0x90000000 -> db=2.375, grid[0]
+         * (all bytes 8), signs 0 -> every weight exactly 19.0                */
+        /* IQ2_XXS: replay the llama algorithm against the shared tables and
+         * the same block bytes (catches offsets/window overlap, scale and
+         * sign decode; the tables themselves are verbatim llama data). */
+        t = nn_gguf_find(&g, "w.iq2_xxs");
+        rc = nn_gguf_dequant_tensor(t, out, 256);
+        exact = 1;
+        {
+            const uint8_t *d8 = t->data;
+            const float d = 1.0f;               /* f16 1.0 */
+            uint32_t a32[2];
+            uint32_t ib32, l, j;
+            float *rp = ref;
+            for (ib32 = 0; ib32 < 8; ib32++) {
+                a32[0] = (uint32_t)d8[2+4*ib32+0] | ((uint32_t)d8[2+4*ib32+1] << 8) |
+                         ((uint32_t)d8[2+4*ib32+2] << 16) | ((uint32_t)d8[2+4*ib32+3] << 24);
+                a32[1] = (uint32_t)d8[2+4*ib32+4] | ((uint32_t)d8[2+4*ib32+5] << 8) |
+                         ((uint32_t)d8[2+4*ib32+6] << 16) | ((uint32_t)d8[2+4*ib32+7] << 24);
+                const float db = d * (0.5f + (a32[1] >> 28)) * 0.25f;
+                for (l = 0; l < 4; l++) {
+                    const uint8_t *g2 = (const uint8_t *)(nn_iq2xxs_grid + ((const uint8_t *)a32)[l]);
+                    const uint8_t sg = nn_ksigns_iq2xs[(a32[1] >> 7*l) & 127];
+                    for (j = 0; j < 8; j++)
+                        *rp++ = db * (float)g2[j] *
+                                (sg & nn_kmask_iq2xs[j] ? -1.0f : 1.0f);
+                }
+            }
+            for (i = 0; i < 256; i++) if (out[i] != ref[i]) exact = 0;
+        }
+        chk("IQ2_XXS dequant exact (replay reference)", rc == 0 && exact);
+
+        /* IQ2_XS controlled: d=2, scales[0]=0x01 -> db0=0.75 (l 0,1),
+         * db1=0.25 (l 2,3); grid0 all-8 -> 6.0 then 2.0 halves               */
+        t = nn_gguf_find(&g, "w.iq2_xs");
+        rc = nn_gguf_dequant_tensor(t, out, 256);
+        exact = 1;
+        for (i = 0; i < 256; i++) {
+            int ib32 = (int)(i / 32);
+            /* ib32=0: scales[0]=0x01 -> db0=0.75 (l0,1) db1=0.25 (l2,3);
+             * ib32>0: scales=0 -> both db=0.25 -> 2.0 */
+            float want = (ib32 == 0 && (i % 32) < 16) ? 6.0f : 2.0f;
+            if (out[i] != want) exact = 0;
+        }
+        chk("IQ2_XS dequant exact (dual-scale block)", rc == 0 && exact);
+
+        /* IQ3_XXS zero block -> exact 0                                      */
+        t = nn_gguf_find(&g, "w.iq3_xxs");
+        rc = nn_gguf_dequant_tensor(t, out, 256);
+        exact = 1;
+        for (i = 0; i < 256; i++) if (out[i] != 0.0f || !isfinite(out[i])) exact = 0;
+        chk("IQ3_XXS zero-block -> exact 0", rc == 0 && exact);
+
+        /* IQ1_S zero block -> exact 0 (d=0 kills dl despite +-0.125 delta)  */
+        t = nn_gguf_find(&g, "w.iq1_s");
+        rc = nn_gguf_dequant_tensor(t, out, 256);
+        exact = 1;
+        for (i = 0; i < 256; i++) if (out[i] != 0.0f || !isfinite(out[i])) exact = 0;
+        chk("IQ1_S zero-block -> exact 0", rc == 0 && exact);
+
+        /* IQ4_NL exact codebook: d=1, qs[j]=j -> kvalues[qs]                */
+        t = nn_gguf_find(&g, "w.iq4_nl");
+        rc = nn_gguf_dequant_tensor(t, out, 32);
+        exact = 1;
+        for (i = 0; i < 32; i++) {
+            int qs = (int)i < 16 ? (int)i & 0xF : 0;
+            float want = (i < 16) ? nn_kvalues_iq4nl[i & 0xF]
+                                  : nn_kvalues_iq4nl[0];
+            if (out[i] != want) exact = 0;
+            (void)qs;
+        }
+        chk("IQ4_NL dequant exact (codebook)", rc == 0 && exact);
+
+        /* IQ4_XS controlled: ib0 ls=5 -> dl=-27; ib3 ls=10 -> dl=-22; qs
+         * nibbles i&0xF -> out = dl*kvalues[nib]                            */
+        t = nn_gguf_find(&g, "w.iq4_xs");
+        rc = nn_gguf_dequant_tensor(t, out, 256);
+        exact = 1;
+        for (i = 0; i < 256; i++) {
+            int ib = (int)(i / 32), j = (int)(i % 32);
+            static const int ls_tab[8] = {5, 3, 7, 10, 1, 0, 0, 0};
+            int dl = ls_tab[ib] - 32;
+            int nib = j < 16 ? j : 0;   /* qs[j]>>4 = 0 for all j<16 */
+            float want = (float)dl * nn_kvalues_iq4nl[nib];
+            if (out[i] != want) exact = 0;
+        }
+        chk("IQ4_XS dequant exact (scale-l nibble decode)", rc == 0 && exact);
+
+        /* off-by-one table guards: dequant nelem mismatch refused           */
+        t = nn_gguf_find(&g, "w.iq2_xxs");
+        chk("IQ n%256!=0 refused", nn_gguf_dequant_tensor(t, ref, 255) == -1);
+        t = nn_gguf_find(&g, "w.iq4_nl");
+        chk("IQ4_NL n%32!=0 refused", nn_gguf_dequant_tensor(t, ref, 31) == -1);
+
         nn_gguf_close(&g);
     }
-
     /* ---- truncated file: the tensor whose data got cut is rejected ---- */
     {
         size_t tlen = 0;
-        uint8_t *tb = build(tis, 11, &tlen, 0, 0, 0, 1);
+        uint8_t *tb = build(tis, 17, &tlen, 0, 0, 0, 1);
         nn_gguf_t gt = {0};
         chk("truncated open ok", nn_gguf_open(&gt, tb, tlen) == 0);
         if (nn_gguf_open(&gt, tb, tlen) == 0) {
-            nn_gguf_tensor_t *t = nn_gguf_find(&gt, "w.q8_k");  /* last data */
+            nn_gguf_tensor_t *t = nn_gguf_find(&gt, "w.iq4_xs");  /* last data */
             float o[256];
             int rc = t && t->data ? nn_gguf_dequant_tensor(t, o, 256) : -1;
             chk("truncated cut tensor refused", rc == -1);
@@ -531,7 +685,7 @@ int main(void)
     /* ---- 5 dims refused ---- */
     {
         size_t l5 = 0;
-        uint8_t *b5 = build(tis, 11, &l5, 0, 0, 1, 0);
+        uint8_t *b5 = build(tis, 17, &l5, 0, 0, 1, 0);
         nn_gguf_t g5;
         chk("5-dim tensor refused (n_dims>4)", nn_gguf_open(&g5, b5, l5) == -1);
         free(b5);
