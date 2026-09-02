@@ -29,17 +29,19 @@ Legend: ✅ done & gated · 🟡 scaffolded/partial · ⬜ open.
 
 | Item | Status | Notes |
 |---|---|---|
-| G3: lm_head takes the bf16 branch under NN_Q8 (branch-order bug) | ⬜ | trivial reorder; ~+5 t/s on the spearhead; re-pin q15_q8 ref |
+| G3: lm_head takes the bf16 branch under NN_Q8 (branch-order bug) | ✅ (perf commit 3203241) | q8 lm_head reachable under NN_Q8; q15_q8 ref re-pinned at that commit |
 | G1: q/k/v projections widened f32 + Accelerate per-call pool handshake | 🟡 | fused qkv (W5a) shipped; cblas pool handshake still noisy at short ctx |
 | G2/G7 etc. (packed KV rows, threaded per-head decode) | ✅ | shipped in perf branch |
 | P2 rope position cache / threaded elementwise | ✅ | shipped |
 
-## Currently OPEN but cheap (do next)
+## Currently OPEN (work-in-progress, updated in session)
 
-1. G3 branch-order fix + q15_q8 re-pin (spearhead t/s).
-2. Page-aligned KV cache + remaining resident blobs (Metal zero-copy finish).
-3. .metal shader GEMM perf measurement on the prefill batch (matmul_f32_T at
-   T=256/512 vs Accelerate) and decide default-on for NN_BACKEND=metal.
-4. IQ-quant dequant (grid layouts) — follow gguf.c K-quant style.
+1. ~~G3 branch-order fix~~ ✅ done (perf 3203241); re-pinned.
+2. Page-aligned KV cache → ✅ done (page_calloc, merge branch); remaining
+   resident blobs (q8 tiles etc.) still malloc - Metal zero-copy finish.
+3. .metal shader GEMM perf (batched encode per forward + larger T) - open.
+4. IQ-quant dequant (grid layouts) - in progress (gguf.c).
+5. Metal bf16-widening matmul shader (matmul_bf16 on GPU, in-GPU widening) -
+   in progress.
 
 ^ This file is the living pipeline; update it as items ship.
