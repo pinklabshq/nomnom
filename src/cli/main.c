@@ -295,7 +295,7 @@ static int cmd_generate(const char *dir, const char *prompt_s, int n_gen) {
         }
         free(ids);
         for (int32_t gi = 0; gi < n_gen; gi++) {
-            const int32_t nxt = nn_argmax(m.logits, m.vocab);
+            const int32_t nxt = nn_argmax_dispatch(&m);
             if (nxt < 0 || nxt >= m.vocab) {
                 fprintf(stderr, "generate: model id %d out of vocab\n",
                         nxt);
@@ -338,7 +338,7 @@ static int cmd_generate(const char *dir, const char *prompt_s, int n_gen) {
         oracle_step(&m, (int32_t)(unsigned char)prompt_s[i], pos++);
     fwrite(prompt_s, 1, (size_t)plen, stdout);
     for (int gi = 0; gi < n_gen; gi++) {
-        const int32_t nxt = nn_argmax(m.logits, m.vocab);
+        const int32_t nxt = nn_argmax_dispatch(&m);
         fputc((char)nxt, stdout);
         oracle_step(&m, nxt, pos++);
     }
@@ -533,7 +533,7 @@ static int cmd_modelbench(const char *dir, int tokens) {
             total_steps += steps2;
         } else {
         for (int gi = 0; gi < tokens; gi++) {
-            const int32_t nxt = nn_argmax(m.logits, m.vocab);
+            const int32_t nxt = nn_argmax_dispatch(&m);
             chk = chk * 1099511628211ull + (unsigned long long)(uint32_t)nxt;
             oracle_step(&m, nxt, pos++);
         }

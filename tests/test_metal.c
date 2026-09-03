@@ -801,10 +801,11 @@ int main(void)
             /* C99: encode the three scenarios explicitly */
             int Lc, startc, Sc, k16c;
             float werr = 0.0f;
-            for (int run = 0; run < 3; run++) {
+            for (int run = 0; run < 4; run++) {
                 if (run == 0) { Lc = 1; startc = 0; Sc = AT; k16c = 0; }
                 else if (run == 1) { Lc = 3; startc = AST; Sc = AS; k16c = 0; }
-                else { Lc = 2; startc = 0; Sc = AT; k16c = 1; }
+                else if (run == 2) { Lc = 2; startc = 0; Sc = AT; k16c = 1; }
+                else { Lc = 1; startc = 100; Sc = 101; k16c = 0; }   /* B4 decode shape */
                 /* wided arrays the reference reads (f16 widened exactly) */
                 for (int i = 0; i < AT; i++)
                     for (int h = 0; h < ANH; h++) {
@@ -854,19 +855,26 @@ int main(void)
                 int rb = nn_metal_seq_begin(&sa);
                 int rf = rb == 0 ? nn_metal_seq_flash_attn(sa, YF, QF,
                                    k16c ? regK16 : regK, k16c ? regV16 : regV,
-                                   Lc, AT, Sc, startc, ANH, AHD, AKVH, AH,
-                                   AKVD, AMC, k16c, INV) : -1;
+                                   Lc, run == 3 ? 1 : AT, Sc, startc,
+                                   ANH, AHD, AKVH, AH, AKVD, AMC, k16c, INV) : -1;
                 int re = nn_metal_seq_end(sa);
                 char nm[96];
                 snprintf(nm, sizeof nm, "flash attn: rc (L=%d start=%d S=%d %s)",
                          Lc, startc, Sc, k16c ? "kv16" : "f32");
                 chk(nm, rb == 0 && rf == 0 && re == 0);
-                float e = rb == 0 && rf == 0 && re == 0
-                    ? maxerr(gres, ref, (size_t)AT * AH) : 1e30f;
-                snprintf(nm, sizeof nm, "flash attn: L=%d start=%d S=%d %s vs serial ref (%.2e)",
-                         Lc, startc, Sc, k16c ? "kv16" : "f32", e);
-                chk(nm, e < 5e-5f);
-                if (e > werr) werr = e;
+                {
+                    float e = rb == 0 && rf == 0 && re == 0
+                        ? maxerr(gres, ref, (size_t)AT * AH) : 1e30f;
+                    if (run < 3) {
+                        snprintf(nm, sizeof nm, "flash attn: L=%d start=%d S=%d %s vs serial ref (%.2e)",
+                                 Lc, startc, Sc, k16c ? "kv16" : "f32", e);
+                        chk(nm, e < 5e-5f);
+                        if (e > werr) werr = e;
+                    } else {
+                        chk("flash attn: T=1 decode shape (S=101 start=100) no-crash",
+                            rb == 0 && rf == 0 && re == 0);
+                    }
+                }
                 if (run == 0) {
                     if (!snap) { snap = malloc(qsz); memcpy(snap, gres, qsz); }
                 }
@@ -895,6 +903,66 @@ int main(void)
         }
     } else {
         chk("flash attn: skipped (pipeline not online)", 1);
+    }
+
+    /* --- B4 argmax: the GPU kernel must reproduce the CPU nn_argmax total
+     * order (strict > per slice, exact ties -> smallest index) on identical
+     * logits; deterministic. */
+    if (nn_metal_seq_available()) {
+        const int AN = 4096;
+        long ps = sysconf(_SC_PAGESIZE);
+        size_t lb = ((size_t)AN * sizeof(float) + (size_t)ps - 1) / (size_t)ps * (size_t)ps;
+        char *regA = NULL;
+        if (posix_memalign((void **)&regA, (size_t)ps, lb + 3 * (size_t)ps) != 0) {
+            chk("argmax: skipped (posix_memalign)", 1);
+        } else {
+            float *Lg = (float *)regA;
+            uint32_t *idx = (uint32_t *)(Lg + AN);
+            /* poison idx so an unwritten slot fails loudly */
+            idx[0] = 0xDEADBEEFu;
+            nn_metal_register_region(regA, lb + 3 * (size_t)ps);
+            uint32_t sd2 = 0xA15E5E30u;
+            for (int i = 0; i < AN; i++) Lg[i] = frand(&sd2) * 8.0f;
+            /* plant an exact tie above the current max: indices 7 and 2048 */
+            Lg[7] = 42.0f; Lg[2048] = 42.0f;
+            Lg[3] = 1.0f;
+            int32_t cpu = 0;
+            for (int i = 1; i < AN; i++) if (Lg[i] > Lg[cpu]) cpu = i;
+            nn_metal_seq_t *sa = NULL;
+            int rb = nn_metal_seq_begin(&sa);
+            int ra = rb == 0 ? nn_metal_seq_argmax(sa, idx, Lg, AN) : -1;
+            int re = nn_metal_seq_end(sa);
+            chk("argmax: rc==0", rb == 0 && ra == 0 && re == 0);
+            chk("argmax: equals CPU nn_argmax (tie -> smallest idx)",
+                ra == 0 && idx[0] == (uint32_t)cpu && (int32_t)idx[0] == 7);
+            /* determinism: rerun into the same slot */
+            {
+                idx[0] = 0xDEADBEEFu;
+                nn_metal_seq_t *sb = NULL;
+                int b1 = nn_metal_seq_begin(&sb);
+                int b2 = b1 == 0 ? nn_metal_seq_argmax(sb, idx, Lg, AN) : -1;
+                int b3 = nn_metal_seq_end(sb);
+                chk("argmax: deterministic", b1 == 0 && b2 == 0 && b3 == 0 && idx[0] == (uint32_t)cpu);
+            }
+            /* tiny vector */
+            {
+                const int TN = 64;
+                for (int i = 0; i < TN; i++) Lg[i] = frand(&sd2);
+                Lg[63] = 3.0f; Lg[0] = 2.5f;
+                int32_t tcpu = 0;
+                for (int i = 1; i < TN; i++) if (Lg[i] > Lg[tcpu]) tcpu = i;
+                nn_metal_seq_t *sc = NULL;
+                int c1 = nn_metal_seq_begin(&sc);
+                int c2 = c1 == 0 ? nn_metal_seq_argmax(sc, idx, Lg, TN) : -1;
+                int c3 = nn_metal_seq_end(sc);
+                chk("argmax: tiny N=64 equals CPU", c1 == 0 && c2 == 0 && c3 == 0
+                    && idx[0] == (uint32_t)tcpu);
+            }
+            nn_metal_unregister_region(regA);
+            free(regA);
+        }
+    } else {
+        chk("argmax: skipped (pipeline not online)", 1);
     }
 
     printf("test_metal: %d checks, %d FAILED\n", checks, fails);
