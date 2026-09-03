@@ -445,6 +445,110 @@ static const char *const g_metal_gemm_src =
     "        }\n"
     "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
     "    }\n"
+    "}\n"
+    "// ---- B2: whole-layer elementwise/reduction kernels (one command buffer per\n"
+    "// layer; CPU stays the bit-exact authority for these via the gates) ----\n"
+    "struct nn_rms_params { ulong x_off; ulong y_off; ulong g_off; uint H; uint rrows; uint wg; float eps; };\n"
+    "// XN[t] = rms(X[t]) then * gamma (bf16 widened exactly) - TWO rounding steps,\n"
+    "// mirroring the CPU rms_g order (out = x*inv; out *= b2f(gamma)). The row sum\n"
+    "// of squares is f32 here (CPU uses double) - a ~1e-6 relative drift, tolerance\n"
+    "// class, far inside the metal prefill probe bar. One 256-thread threadgroup\n"
+    "// per row, workgroup reduction for the sum.\n"
+    "kernel void nn_rms_bf16_g(const device float *Xb [[buffer(0)]],\n"
+    "                          device float *Yb [[buffer(1)]],\n"
+    "                          const device bfloat *Gb [[buffer(2)]],\n"
+    "                          constant nn_rms_params &p [[buffer(3)]],\n"
+    "                          uint2 tg [[threadgroup_position_in_grid]],\n"
+    "                          uint tid [[thread_index_in_threadgroup]])\n"
+    "{\n"
+    "    const device float *x = Xb + p.x_off + (ulong)tg.x * p.H;\n"
+    "    float acc = 0.0f;\n"
+    "    for (uint i = tid; i < p.H; i += 256u) acc += x[i] * x[i];\n"
+    "    threadgroup float sp[256];\n"
+    "    sp[tid] = acc;\n"
+    "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "    for (uint s = 128u; s > 0; s >>= 1) {\n"
+    "        if (tid < s) sp[tid] += sp[tid + s];\n"
+    "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "    }\n"
+    "    /* f32 throughout (MSL has no double here); ~1e-7 relative drift vs the\n"
+    "     * CPU's double sum, far inside the metal prefill probe bar */\n"
+    "    const float inv = 1.0f / sqrt(sp[0] / (float)p.H + p.eps);\n"
+    "    device float *y = Yb + p.y_off + (ulong)tg.x * p.H;\n"
+    "    for (uint i = tid; i < p.H; i += 256u) {\n"
+    "        float o = x[i] * inv;\n"
+    "        if (p.wg) o = o * float(Gb[p.g_off + i]);\n"
+    "        y[i] = o;\n"
+    "    }\n"
+    "}\n"
+    "struct nn_rope_params { ulong v_off; ulong cs_off; uint H; uint n_heads; uint head_dim; uint hhalf; uint rrows; uint padf; };\n"
+    "// RoPE (HF half-split): x[i],x[i+half] rotated per head per position with the\n"
+    "// SAME cos/sin table and the SAME f32 expression order as the CPU rope_apply_cs\n"
+    "// -> bit-identical output. One thread per (t, head, pair).\n"
+    "kernel void nn_rope(device float *Vb [[buffer(0)]],\n"
+    "                     const device float *Cs [[buffer(1)]],\n"
+    "                     constant nn_rope_params &p [[buffer(2)]],\n"
+    "                     uint gid [[thread_position_in_grid]])\n"
+    "{\n"
+    "    if (!p.n_heads) return;\n"
+    "    const uint nhp = p.n_heads * p.hhalf;\n"
+    "    const uint t = gid / nhp, hp = gid - t * nhp;\n"
+    "    if (t >= p.rrows) return;\n"
+    "    const uint h = hp / p.hhalf, i = hp - h * p.hhalf;\n"
+    "    device float *x = Vb + p.v_off + (ulong)t * p.H + h * p.head_dim;\n"
+    "    const float c = Cs[p.cs_off + ((ulong)t * 2u + 0u) * p.hhalf + i];\n"
+    "    const float s = Cs[p.cs_off + ((ulong)t * 2u + 1u) * p.hhalf + i];\n"
+    "    const float a = x[i], b = x[i + p.hhalf];\n"
+    "    const float ac = a * c, bs = b * s, bc = b * c, as2 = a * s;\n"
+    "    x[i]          = ac - bs;\n"
+    "    x[i + p.hhalf] = bc + as2;\n"
+    "}\n"
+    "struct nn_act_params { ulong a_off; ulong b_off; ulong y_off; uint FF; uint rrows; uint f3; uint silu; uint pad2; };\n"
+    "// in-place act: hb[i] = silu(hb[i]) [* hb3[i]]; 4 elements per thread. The\n"
+    "// exp/division may differ from libm expf in the last bits (tolerance class).\n"
+    "kernel void nn_act_silu_mul(const device float *Ab [[buffer(0)]],\n"
+    "                            const device float *Bb [[buffer(1)]],\n"
+    "                            device float *Yb [[buffer(2)]],\n"
+    "                            constant nn_act_params &p [[buffer(3)]],\n"
+    "                            uint gid [[thread_position_in_grid]])\n"
+    "{\n"
+    "    const ulong e4 = (ulong)gid * 4u, n = (ulong)p.rrows * p.FF;\n"
+    "    if (e4 >= n) return;\n"
+    "    float4 a = *reinterpret_cast<const device float4 *>(Ab + p.a_off + e4);\n"
+    "    if (p.silu) a = a / (1.0f + exp(-a));\n"
+    "    else a = select(0.0f, a, a > 0.0f);\n"
+    "    if (p.f3) {\n"
+    "        const float4 b3 = *reinterpret_cast<const device float4 *>(Bb + p.b_off + e4);\n"
+    "        a = a * b3;\n"
+    "    }\n"
+    "    *reinterpret_cast<device float4 *>(Yb + p.y_off + e4) = a;\n"
+    "}\n"
+    "struct nn_resid_params { ulong d_off; ulong s_off; uint n; uint padf; };\n"
+    "struct nn_bias_params { ulong y_off; ulong b_off; uint n; uint padf; };\n"
+    "// y[t*n + i] += b2f(bias[i]), bias vector (bf16) broadcast per row, one\n"
+    "// exact add with the EXACT bits<<16 widen - bit-identical to add_attn_bias.\n"
+    "kernel void nn_add_bias(const device ushort *Bb [[buffer(0)]],\n"
+    "                        device float *Yb [[buffer(1)]],\n"
+    "                        constant nn_bias_params &p [[buffer(2)]],\n"
+    "                        uint gid [[thread_position_in_grid]])\n"
+    "{\n"
+    "    const ulong e4 = (ulong)gid * 4u;\n"
+    "    if (e4 >= (ulong)p.padf) return;\n"
+    "    const ushort4 b16 = *reinterpret_cast<const device ushort4 *>(Bb + p.b_off + (e4 % p.n));\n"
+    "    const float4 b4 = as_type<float4>(((uint4)b16) << 16);\n"
+    "    float4 y4 = *reinterpret_cast<const device float4 *>(Yb + p.y_off + e4);\n"
+    "    *reinterpret_cast<device float4 *>(Yb + p.y_off + e4) = y4 + b4;\n"
+    "}\n"
+    "kernel void nn_resid_add(const device float *Sb [[buffer(0)]],\n"
+    "                         device float *Db [[buffer(1)]],\n"
+    "                         constant nn_resid_params &p [[buffer(2)]],\n"
+    "                         uint gid [[thread_position_in_grid]])\n"
+    "{\n"
+    "    const ulong e4 = (ulong)gid * 4u;\n"
+    "    if (e4 >= p.n) return;\n"
+    "    const float4 s = *reinterpret_cast<const device float4 *>(Sb + p.s_off + e4);\n"
+    "    float4 d = *reinterpret_cast<const device float4 *>(Db + p.d_off + e4);\n"
+    "    *reinterpret_cast<device float4 *>(Db + p.d_off + e4) = d + s;\n"
     "}\n";
 
 static id<MTLComputePipelineState> g_mm_pipe = nil;
@@ -453,6 +557,11 @@ static id<MTLComputePipelineState> g_b16_pipe = nil;
 static id<MTLComputePipelineState> g_gemm_pipe = nil;    /* double-buffered 32 KB (A/B retainer) */
 static id<MTLComputePipelineState> g_gemm_S_pipe = nil;  /* single-buffer 16 KB (default) */
 static id<MTLComputePipelineState> g_stage_pipe = nil;
+static id<MTLComputePipelineState> g_rms_pipe = nil;    /* B2 layer kernels */
+static id<MTLComputePipelineState> g_rope_pipe = nil;
+static id<MTLComputePipelineState> g_act_pipe = nil;
+static id<MTLComputePipelineState> g_resid_pipe = nil;
+static id<MTLComputePipelineState> g_bias_pipe = nil;
 /* B1: persistent staged-activation scratch. The stage kernel converts the
  * caller's f32 X to bf16 hi (+lo residual when split) ONCE per GEMM; the size
  * grows to the largest request seen. One command queue serializes all uses, so
@@ -508,11 +617,25 @@ static int metal_shader_try(void)
         id<MTLFunction> gfn = glib ? [glib newFunctionWithName:@"nn_gemm_bf16_T"] : nil;
         id<MTLFunction> gs2 = glib ? [glib newFunctionWithName:@"nn_gemm_bf16_S"] : nil;
         id<MTLFunction> sfn = glib ? [glib newFunctionWithName:@"nn_stage_bf16"] : nil;
+        id<MTLFunction> rfn = glib ? [glib newFunctionWithName:@"nn_rms_bf16_g"] : nil;
+        id<MTLFunction> pfn = glib ? [glib newFunctionWithName:@"nn_rope"] : nil;
+        id<MTLFunction> afn = glib ? [glib newFunctionWithName:@"nn_act_silu_mul"] : nil;
+        id<MTLFunction> dfn = glib ? [glib newFunctionWithName:@"nn_resid_add"] : nil;
+        id<MTLFunction> bfn = glib ? [glib newFunctionWithName:@"nn_add_bias"] : nil;
         g_gemm_pipe = gfn ? [g_device newComputePipelineStateWithFunction:gfn error:&gerr] : nil;
         g_gemm_S_pipe = gs2 ? [g_device newComputePipelineStateWithFunction:gs2 error:&gerr] : nil;
         g_stage_pipe = sfn ? [g_device newComputePipelineStateWithFunction:sfn error:&gerr] : nil;
-        if (!g_gemm_pipe || !g_gemm_S_pipe || !g_stage_pipe) {
-            g_gemm_pipe = nil; g_gemm_S_pipe = nil; g_stage_pipe = nil;   /* all-or-nothing */
+        g_rms_pipe = rfn ? [g_device newComputePipelineStateWithFunction:rfn error:&gerr] : nil;
+        g_rope_pipe = pfn ? [g_device newComputePipelineStateWithFunction:pfn error:&gerr] : nil;
+        g_act_pipe = afn ? [g_device newComputePipelineStateWithFunction:afn error:&gerr] : nil;
+        g_resid_pipe = dfn ? [g_device newComputePipelineStateWithFunction:dfn error:&gerr] : nil;
+        g_bias_pipe = bfn ? [g_device newComputePipelineStateWithFunction:bfn error:&gerr] : nil;
+        if (!g_gemm_pipe || !g_gemm_S_pipe || !g_stage_pipe ||
+            !g_rms_pipe || !g_rope_pipe || !g_act_pipe || !g_resid_pipe ||
+            !g_bias_pipe) {
+            g_gemm_pipe = nil; g_gemm_S_pipe = nil; g_stage_pipe = nil;  /* all-or-nothing */
+            g_rms_pipe = nil; g_rope_pipe = nil; g_act_pipe = nil; g_resid_pipe = nil;
+            g_bias_pipe = nil;
             fprintf(stderr, "[metal] bf16 GEMM pipeline unavailable: %s\n",
                     gerr ? [[gerr localizedDescription] UTF8String] : "?");
         }
@@ -791,6 +914,11 @@ static int metal_matmul_bf16(float *y, const float *x, const uint16_t *W,
  * the other output columns of the same Y meanwhile (heterogeneous split). */
 typedef struct { uint64_t x_off, w_off, y_off; uint32_t K, N, T, split, ldy, vec; } nn_gemm_params_t;
 typedef struct { uint64_t x_off; uint32_t T, K, split, vec, gx; } nn_stage_params_t;
+typedef struct { uint64_t x_off, y_off, g_off; uint32_t H, T, wg; float eps; } nn_rms_params_t;
+typedef struct { uint64_t v_off, cs_off; uint32_t H, n_heads, head_dim, half, T, pad; } nn_rope_params_t;
+typedef struct { uint64_t a_off, b_off, y_off; uint32_t FF, T, f3, silu, pad2; } nn_act_params_t;
+typedef struct { uint64_t d_off, s_off; uint32_t n, pad; } nn_resid_params_t;
+typedef struct { uint64_t y_off, b_off; uint32_t n, pad; } nn_bias_params_t;
 typedef struct { void *cmd; void *bufY; float *Y; size_t Ysz; int copied; } metal_gemm_handle_t;
 
 /* NN_METAL_GEMM selects the activation class and the scheduler variant
@@ -939,6 +1067,280 @@ static int metal_gemm_begin(float *Y, int ldy, const float *X, const uint16_t *W
 static int metal_gemm_end(void *handle)
 {
     @autoreleasepool { return metal_gemm_finish((metal_gemm_handle_t *)handle); }
+}
+
+/* ---------------- B2: one command buffer per layer (sequence) --------------
+ * A sequence collects every GPU op of a layer chunk into ONE command buffer:
+ * encoded in order, a single commit+wait at seq_end. Each op opens its own
+ * encoder (encoder boundaries within a command buffer are ordered), so the
+ * stage->GEMM dependencies hold without explicit barriers. */
+struct nn_metal_seq {
+    id<MTLCommandBuffer> cmd;
+    /* stage cache: consecutive rmsnorm->GEMM groups share one staged X;
+     * queue order makes reuse safe (nothing rewrites X mid-sequence). */
+    const float *st_x;
+    int st_T, st_K, st_split, st_ok;
+};
+
+static int metal_seq_stage(nn_metal_seq_t *s, const float *X, int in, int T,
+                           int split)
+{
+    if (s->st_ok && s->st_x == X && s->st_T == T && s->st_K == in &&
+        s->st_split == split)
+        return 0;
+    const size_t Xsz = (size_t)T * in * sizeof(float);
+    size_t xo; int xc;
+    id<MTLBuffer> bX = metal_locate(X, Xsz, 0, &xo, &xc);
+    if (!bX || (xo & 3)) return -1;
+    const uint32_t srow = (((uint32_t)T + 63u) / 64u) * 64u;
+    const size_t bplane = (size_t)srow * (size_t)in;
+    const size_t need = bplane * (size_t)(split ? 2u : 1u) * sizeof(uint16_t);
+    if (!g_stage_buf || g_stage_bytes < need) {
+        g_stage_buf = [g_device newBufferWithLength:need options:MTLResourceStorageModeShared];
+        if (!g_stage_buf) return -1;
+        g_stage_bytes = need;
+    }
+    const size_t lo_off = split ? bplane * sizeof(uint16_t) : 0;
+    nn_stage_params_t sp;
+    sp.x_off = xo / sizeof(float);
+    sp.T = (uint32_t)T; sp.K = (uint32_t)in;
+    sp.split = (uint32_t)split;
+    sp.vec = ((xo & 15) == 0) ? 1u : 0u;
+    const uint32_t n4 = ((uint32_t)T * (uint32_t)in) >> 2;
+    sp.gx = (n4 + 255u) / 256u;
+    id<MTLComputeCommandEncoder> enc = [s->cmd computeCommandEncoder];
+    [enc setComputePipelineState:g_stage_pipe];
+    [enc setBuffer:bX offset:0 atIndex:0];
+    [enc setBuffer:g_stage_buf offset:0 atIndex:1];
+    [enc setBuffer:g_stage_buf offset:lo_off atIndex:2];
+    [enc setBytes:&sp length:sizeof sp atIndex:3];
+    MTLSize sg = MTLSizeMake((NSUInteger)sp.gx, 1, 1);
+    MTLSize st = MTLSizeMake(256, 1, 1);
+    [enc dispatchThreadgroups:sg threadsPerThreadgroup:st];
+    [enc endEncoding];
+    s->st_x = X; s->st_T = T; s->st_K = in; s->st_split = split; s->st_ok = 1;
+    return 0;
+}
+
+int nn_metal_seq_available(void)
+{
+    return (metal_shader_try() && g_gemm_pipe && g_gemm_S_pipe && g_stage_pipe &&
+            g_rms_pipe && g_rope_pipe && g_act_pipe && g_resid_pipe &&
+            g_bias_pipe) ? 1 : 0;
+}
+
+int nn_metal_seq_begin(nn_metal_seq_t **out)
+{
+    if (!nn_metal_seq_available()) return -1;
+    nn_metal_seq_t *s = calloc(1, sizeof *s);
+    if (!s) return -1;
+    s->cmd = [g_queue commandBuffer];
+    *out = s;
+    return 0;
+}
+
+int nn_metal_seq_end(nn_metal_seq_t *s)
+{
+    if (!s || !s->cmd) return -1;
+    id<MTLCommandBuffer> cmd = s->cmd;
+    [cmd commit];
+    [cmd waitUntilCompleted];
+    const int rc = cmd.error ? -1 : 0;
+    s->cmd = nil;
+    free(s);
+    return rc;
+}
+
+int nn_metal_seq_stage_gemm(nn_metal_seq_t *s, float *Y, int ldy,
+                            const float *X, const uint16_t *W,
+                            int in, int out, int T)
+{
+    if (!s || !s->cmd || in <= 0 || out <= 0 || T <= 0 || ldy < out) return -1;
+    if ((in & 31) || (out & 63)) return -1;
+    const size_t Wsz = (size_t)in * out * sizeof(uint16_t);
+    const size_t Ysz = ((size_t)(T - 1) * (size_t)ldy + (size_t)out) * sizeof(float);
+    size_t wo, yo; int wc, yc;
+    id<MTLBuffer> bW = metal_locate(W, Wsz, 0, &wo, &wc);
+    id<MTLBuffer> bY = metal_locate(Y, Ysz, 1, &yo, &yc);
+    if (!bW || !bY || (wo & 1) || (yo & 3)) return -1;
+    if (yc && ldy != out) return -1;
+    const int mode = metal_gemm_mode(), split = mode & 1;
+    if (metal_seq_stage(s, X, in, T, split) != 0) return -1;
+    const size_t bplane = (size_t)((((uint32_t)T + 63u) / 64u) * 64u) * (size_t)in;
+    const size_t lo_off = split ? bplane * sizeof(uint16_t) : 0;
+    nn_gemm_params_t prm;
+    prm.x_off = 0;
+    prm.w_off = wo / sizeof(uint16_t);
+    prm.y_off = yo / sizeof(float);
+    prm.K = (uint32_t)in; prm.N = (uint32_t)out; prm.T = (uint32_t)T;
+    prm.split = (uint32_t)split;
+    prm.ldy = (uint32_t)ldy;
+    prm.vec = ((wo & 7) == 0) ? 1u : 0u;
+    id<MTLComputeCommandEncoder> enc = [s->cmd computeCommandEncoder];
+    [enc setComputePipelineState:(mode & 2) ? g_gemm_pipe : g_gemm_S_pipe];
+    [enc setBuffer:g_stage_buf offset:0 atIndex:0];
+    [enc setBuffer:g_stage_buf offset:lo_off atIndex:1];
+    [enc setBuffer:bW offset:0 atIndex:2];
+    [enc setBuffer:bY offset:0 atIndex:3];
+    [enc setBytes:&prm length:sizeof prm atIndex:4];
+    MTLSize grid = MTLSizeMake((NSUInteger)((out + 127) / 128), (NSUInteger)((T + 63) / 64), 1);
+    MTLSize tg = MTLSizeMake(256, 1, 1);
+    [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+    [enc endEncoding];
+    return 0;
+}
+
+int nn_metal_seq_rmsnorm(nn_metal_seq_t *s, float *Y, const float *X,
+                         const uint16_t *gamma, int T, int H, float eps)
+{
+    if (!s || !s->cmd || T <= 0 || H <= 0) return -1;
+    const size_t sz = (size_t)T * H * sizeof(float);
+    size_t xo, yo, go; int xc, yc, gc;
+    id<MTLBuffer> bX = metal_locate(X, sz, 0, &xo, &xc);
+    id<MTLBuffer> bY = metal_locate(Y, sz, 1, &yo, &yc);
+    if (!bX || !bY || (xo & 3) || (yo & 3)) return -1;
+    if (yc) return -1;   /* in-place friendly; registered Y expected */
+    id<MTLBuffer> bG = gamma ? metal_locate(gamma, (size_t)H * 2, 0, &go, &gc) : bY;
+    if (!bG) return -1;
+    nn_rms_params_t prm;
+    prm.x_off = xo / sizeof(float);
+    prm.y_off = yo / sizeof(float);
+    prm.g_off = go / sizeof(uint16_t);
+    prm.H = (uint32_t)H; prm.T = (uint32_t)T;
+    prm.wg = gamma ? 1u : 0u;
+    prm.eps = eps;
+    id<MTLComputeCommandEncoder> enc = [s->cmd computeCommandEncoder];
+    [enc setComputePipelineState:g_rms_pipe];
+    [enc setBuffer:bX offset:0 atIndex:0];
+    [enc setBuffer:bY offset:0 atIndex:1];
+    [enc setBuffer:bG offset:0 atIndex:2];
+    [enc setBytes:&prm length:sizeof prm atIndex:3];
+    MTLSize grid = MTLSizeMake((NSUInteger)T, 1, 1);
+    MTLSize tg = MTLSizeMake(256, 1, 1);
+    [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+    [enc endEncoding];
+    return 0;
+}
+
+int nn_metal_seq_rope(nn_metal_seq_t *s, float *v, const float *cs,
+                      int n_heads, int head_dim, int half, int T)
+{
+    if (!s || !s->cmd || n_heads <= 0 || head_dim <= 0 || half <= 0 || T <= 0)
+        return -1;
+    const size_t vsz = (size_t)T * n_heads * head_dim * sizeof(float);
+    const size_t csz = (size_t)T * 2 * half * sizeof(float);
+    size_t vo, co; int vc, cc;
+    id<MTLBuffer> bV = metal_locate(v, vsz, 1, &vo, &vc);
+    id<MTLBuffer> bC = metal_locate(cs, csz, 0, &co, &cc);
+    if (!bV || !bC || (vo & 3) || (co & 3)) return -1;
+    if (vc) return -1;              /* in-place: registered v expected */
+    nn_rope_params_t prm;
+    prm.v_off = vo / sizeof(float);
+    prm.cs_off = co / sizeof(float);
+    prm.H = (uint32_t)(n_heads * head_dim);
+    prm.n_heads = (uint32_t)n_heads;
+    prm.head_dim = (uint32_t)head_dim;
+    prm.half = (uint32_t)half;
+    prm.T = (uint32_t)T;
+    prm.pad = 0;
+    id<MTLComputeCommandEncoder> enc = [s->cmd computeCommandEncoder];
+    [enc setComputePipelineState:g_rope_pipe];
+    [enc setBuffer:bV offset:0 atIndex:0];
+    [enc setBuffer:bC offset:0 atIndex:1];
+    [enc setBytes:&prm length:sizeof prm atIndex:2];
+    const NSUInteger n = (NSUInteger)T * n_heads * half;
+    MTLSize grid = MTLSizeMake((n + 255) / 256, 1, 1);
+    MTLSize tg = MTLSizeMake(256, 1, 1);
+    [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+    [enc endEncoding];
+    return 0;
+}
+
+int nn_metal_seq_act(nn_metal_seq_t *s, float *hb, const float *hb3,
+                     int T, int FF, int silu, int f3)
+{
+    if (!s || !s->cmd || T <= 0 || FF <= 0) return -1;
+    const size_t sz = (size_t)T * FF * sizeof(float);
+    size_t ao, bo; int ac, bc;
+    id<MTLBuffer> bA = metal_locate(hb, sz, 1, &ao, &ac);
+    if (!bA || (ao & 15) || ac) return -1;
+    id<MTLBuffer> bB = f3 ? metal_locate(hb3, sz, 0, &bo, &bc) : bA;
+    if (!bB || (bo & 15)) return -1;   /* float4 element offsets */
+    nn_act_params_t prm;
+    prm.a_off = ao / sizeof(float);
+    prm.b_off = bo / sizeof(float);
+    prm.y_off = ao / sizeof(float);
+    prm.FF = (uint32_t)FF; prm.T = (uint32_t)T;
+    prm.f3 = (uint32_t)f3; prm.silu = (uint32_t)silu;
+    prm.pad2 = 0;
+    id<MTLComputeCommandEncoder> enc = [s->cmd computeCommandEncoder];
+    [enc setComputePipelineState:g_act_pipe];
+    [enc setBuffer:bA offset:0 atIndex:0];
+    [enc setBuffer:bB offset:0 atIndex:1];
+    [enc setBuffer:bA offset:0 atIndex:2];
+    [enc setBytes:&prm length:sizeof prm atIndex:3];
+    const NSUInteger n4 = ((size_t)T * FF + 3) / 4;
+    MTLSize grid = MTLSizeMake((n4 + 255) / 256, 1, 1);
+    MTLSize tg = MTLSizeMake(256, 1, 1);
+    [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+    [enc endEncoding];
+    return 0;
+}
+
+int nn_metal_seq_addbias(nn_metal_seq_t *s, float *Y, const uint16_t *bias,
+                        int T, int n)
+{
+    if (!s || !s->cmd || T <= 0 || n <= 0 || (n & 3)) return -1;
+    const size_t ysz = (size_t)T * n * sizeof(float);
+    const size_t bsz = (size_t)n * sizeof(uint16_t);
+    size_t yo, bo; int yc, bc;
+    id<MTLBuffer> bY = metal_locate(Y, ysz, 1, &yo, &yc);
+    id<MTLBuffer> bB = metal_locate(bias, bsz, 0, &bo, &bc);
+    if (!bY || !bB || (yo & 15) || (bo & 7) || yc) return -1;
+    nn_bias_params_t prm;
+    prm.y_off = yo / sizeof(float);
+    prm.b_off = bo / sizeof(uint16_t);
+    prm.n = (uint32_t)n;
+    prm.pad = (uint32_t)((size_t)T * n);
+    id<MTLComputeCommandEncoder> enc = [s->cmd computeCommandEncoder];
+    [enc setComputePipelineState:g_bias_pipe];
+    [enc setBuffer:bB offset:0 atIndex:0];
+    [enc setBuffer:bY offset:0 atIndex:1];
+    [enc setBytes:&prm length:sizeof prm atIndex:2];
+    const NSUInteger n4 = ((size_t)T * n) / 4;
+    MTLSize grid = MTLSizeMake((n4 + 255) / 256, 1, 1);
+    MTLSize tg = MTLSizeMake(256, 1, 1);
+    [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+    [enc endEncoding];
+    return 0;
+}
+
+int nn_metal_seq_resid(nn_metal_seq_t *s, float *dest, const float *src,
+                       int T, int n)
+{
+    if (!s || !s->cmd || T <= 0 || n <= 0) return -1;
+    const size_t sz = (size_t)T * n * sizeof(float);
+    size_t do_, so; int dc, sc;
+    id<MTLBuffer> bD = metal_locate(dest, sz, 1, &do_, &dc);
+    id<MTLBuffer> bS = metal_locate(src, sz, 0, &so, &sc);
+    if (!bD || !bS || (do_ & 15) || (so & 15) || dc) return -1;  /* float4 */
+    nn_resid_params_t prm;
+    prm.d_off = do_ / sizeof(float);
+    prm.s_off = so / sizeof(float);
+    prm.n = (uint32_t)((size_t)T * n);
+    prm.pad = 0;
+    id<MTLComputeCommandEncoder> enc = [s->cmd computeCommandEncoder];
+    [enc setComputePipelineState:g_resid_pipe];
+    [enc setBuffer:bS offset:0 atIndex:0];
+    [enc setBuffer:bD offset:0 atIndex:1];
+    [enc setBytes:&prm length:sizeof prm atIndex:2];
+    if ((T * n) % 4) return -1;      /* float4 path contract */
+    const NSUInteger n4 = ((size_t)T * n) / 4;
+    MTLSize grid = MTLSizeMake((n4 + 255) / 256, 1, 1);
+    MTLSize tg = MTLSizeMake(256, 1, 1);
+    [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+    [enc endEncoding];
+    return 0;
 }
 
 void nn_metal_backend_register(void) {

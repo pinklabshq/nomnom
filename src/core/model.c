@@ -1481,21 +1481,79 @@ void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T,
     if (m->rope_on)
         rope_cs = rope_cache_build(m, T, hd, (int)start_pos, rope_half);
 
+    /* B2: whole-layer GPU sequence (NN_BACKEND=metal). Feasibility is probed
+     * ONCE per prefill from the model dims: dense-clamp layers, silu act,
+     * GEMM shapes inside the kernel contracts (K%32, N%64), and the seq
+     * library online. Under the sequence each layer becomes TWO command
+     * buffers (pre/post the CPU attention) instead of per-GEMM round trips:
+     * [norm, q/k/v GEMMs, RoPE] and [o GEMM, resid, norm, w1/w3 GEMMs,
+     * silu*mul, w2 GEMM, resid]; the final norm+lm_head become a third. */
+    int seq_on = 0;
+    {
+        const nn_backend_t *sb = nn_backend_current();
+        const int kvr = (int)KVROWS;
+        seq_on = nn_metal_seq_available() && sb &&
+                 strcmp(sb->name, "metal") == 0 &&
+                 m->n_experts == 1 && m->top_k == 1 &&
+                 m->ffn_matrices == 3 && m->act_fn == act_silu &&
+                 !m->gemm_i8 && !m->streamed &&
+                 2.0 * 512.0 * (double)H * (double)m->ff >= 1.0e9 &&
+                 (H & 63) == 0 && (H & 31) == 0 &&
+                 (m->ff & 63) == 0 && (m->ff & 31) == 0 &&
+                 (m->vocab & 63) == 0 && (kvr & 63) == 0 &&
+                 (!m->rope_on || rope_cs != NULL);
+        if (seq_on && m->rope_on)
+            nn_metal_register_region(rope_cs,
+                                     T * 2 * (size_t)rope_half * sizeof(float));
+    }
+
+
     for (int L = 0; L < m->n_layers; L++) {
         PF_START(qkv);
         const oracle_layer_t *ly = &m->layers[L];
-        {
-            pj_t J = { m, T, 0, NULL, X, XN, NULL, NULL, NULL,
-                       H, 0, 0, NULL, ly->in_norm, m->eps };
-            pj_run(m, T, &J, pj_rms_fn);
+        if (seq_on) {
+            /* B2: one command buffer for [norm, q/k/v GEMMs, RoPE]; the GQA
+             * k-rows rotate on the GPU (same expression order as the CPU
+             * rope), biases and KV cache rows stay CPU per-token work. */
+            nn_metal_seq_t *s1 = NULL;
+            const int ok1 =
+                nn_metal_seq_begin(&s1) == 0 &&
+                nn_metal_seq_rmsnorm(s1, XN, X, ly->in_norm, (int)T, H,
+                                     m->eps) == 0 &&
+                nn_metal_seq_stage_gemm(s1, Q, H, XN, ly->q, H, H,
+                                        (int)T) == 0 &&
+                nn_metal_seq_stage_gemm(s1, K, (int)KVROWS, XN, ly->k, H,
+                                        (int)KVROWS, (int)T) == 0 &&
+                nn_metal_seq_stage_gemm(s1, VB, (int)KVROWS, XN, ly->v, H,
+                                        (int)KVROWS, (int)T) == 0 &&
+                (!ly->qb || nn_metal_seq_addbias(s1, Q, ly->qb, (int)T, H) == 0) &&
+                (!ly->kb || nn_metal_seq_addbias(s1, K, ly->kb, (int)T,
+                                                 (int)KVROWS) == 0) &&
+                (!ly->vb || nn_metal_seq_addbias(s1, VB, ly->vb, (int)T,
+                                                 (int)KVROWS) == 0) &&
+                nn_metal_seq_rope(s1, Q, rope_cs, nh, hd, rope_half,
+                                  (int)T) == 0 &&
+                nn_metal_seq_rope(s1, K, rope_cs, kvh, hd, rope_half,
+                                  (int)T) == 0 &&
+                nn_metal_seq_end(s1) == 0;
+            if (!ok1) {
+                fprintf(stderr, "prefill: GPU sequence qkv failed\n");
+                exit(70);
+            }
+        } else {
+            {
+                pj_t J = { m, T, 0, NULL, X, XN, NULL, NULL, NULL,
+                           H, 0, 0, NULL, ly->in_norm, m->eps };
+                pj_run(m, T, &J, pj_rms_fn);
+            }
+            /* W4: i8mm GEMM on the q8 tiles when enabled (else f32 sgemm). */
+            gemm_prefill(m, Q, XN, ly->qqt, ly->qqs, H, H, (int)T,
+                         ly->q, ly->qf);
+            gemm_prefill(m, K, XN, ly->kqt, ly->kqs, H, (int)KVROWS, (int)T,
+                         ly->k, ly->kf);
+            gemm_prefill(m, VB, XN, ly->vqt, ly->vqs, H, (int)KVROWS, (int)T,
+                         ly->v, ly->vf);
         }
-        /* W4: i8mm GEMM on the q8 tiles when enabled (else f32 sgemm). */
-        gemm_prefill(m, Q, XN, ly->qqt, ly->qqs, H, H, (int)T,
-                     ly->q, ly->qf);
-        gemm_prefill(m, K, XN, ly->kqt, ly->kqs, H, (int)KVROWS, (int)T,
-                     ly->k, ly->kf);
-        gemm_prefill(m, VB, XN, ly->vqt, ly->vqs, H, (int)KVROWS, (int)T,
-                     ly->v, ly->vf);
         for (size_t t = 0; t < T; t++) {
             const int p = start_pos + (int)t;
             /* W1: under kv16, k/v rows are built in the f32 scratch then
@@ -1508,16 +1566,21 @@ void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T,
                 ? m->kvscratch + (size_t)m->kvd
                 : (float *)m->v_cache
                   + ((size_t)L * m->max_ctx + p) * m->kvd;
-            /* A6: attention projection biases (llama applies these). */
-            add_attn_bias(Q + t * H, ly->qb, H);
-            add_attn_bias(K + t * KVROWS, ly->kb, (int)KVROWS);
-            add_attn_bias(VB + t * KVROWS, ly->vb, (int)KVROWS);
+            /* A6: attention projection biases (llama applies these);
+             * under the GPU sequence they were added inside the command
+             * buffer BEFORE the RoPE, matching the CPU order. */
+            if (!seq_on) {
+                add_attn_bias(Q + t * H, ly->qb, H);
+                add_attn_bias(K + t * KVROWS, ly->kb, (int)KVROWS);
+                add_attn_bias(VB + t * KVROWS, ly->vb, (int)KVROWS);
+            }
             memcpy(kr, K + t * KVROWS, KVROWS * sizeof(float));
             memcpy(vr, VB + t * KVROWS, KVROWS * sizeof(float));
-            if (m->rope_on) {
+            if (m->rope_on && !seq_on) {
                 rope_apply_cs(Q + t * H, hd, nh, rope_half, rope_cs, t);
                 rope_apply_cs(kr, hd, kvh, rope_half, rope_cs, t);
             }
+            /* under the GPU sequence the Q/K blocks arrived pre-rotated */
             if (m->kv16) {
                 kv_store_row(m, L, p, kr, m->k_cache);
                 kv_store_row(m, L, p, vr, m->v_cache);
@@ -1526,6 +1589,7 @@ void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T,
         PF_STOP(qkv);
         /* per-head causal attention over the batch: row parcels via the
          * thread pool (big self-contained rows -> handshake amortized). */
+
         PF_START(attn_scores);
         memset(ATT, 0, TH * sizeof(float));
         {
@@ -1587,51 +1651,87 @@ void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T,
             }
             }
         }
-        gemm_prefill(m, MOE, ATT, ly->oqt, ly->oqs, H, H, (int)T,
-                     ly->o, ly->of);
         PF_STOP(attn_scores);
         PF_START(moe);
-        {
-            pj_t J = { m, T, 0, NULL, X, NULL, MOE, NULL, NULL,
-                       H, 0, 0, NULL, NULL, 0.0f };
-            pj_run(m, T, &J, pj_resid_fn);
-        }
-
-        /* MoE: dense clamp (single expert, no router) OR routed top-k with
-         * per-expert grouped GEMMs over the batch (resident experts only;
-         * the streamed ring path falls back to per-token steps). */
-        {
-            pj_t J = { m, T, 0, NULL, X, XN, NULL, NULL, NULL,
-                       H, 0, 0, NULL, ly->post_norm, m->eps };
-            pj_run(m, T, &J, pj_rms_fn);
-        }
-        if (ly->router == NULL && m->n_experts == 1 && m->top_k == 1) {
+        if (seq_on) {
+            /* B2: [o GEMM, resid1, post-norm, w1/w3 GEMMs, silu*mul,
+             * w2 GEMM, resid2] in ONE command buffer. The CPU attention
+             * wrote ATT just above; the same queue orders it. */
             const int f3 = m->ffn_matrices == 3;
             const float *W1e, *W3e, *W2e; const uint16_t *W1b, *W3b, *W2b;
             if (!fetch_expert_fp(m, ly, (size_t)L, 0, f3, RB, EF1, EF3, EF2,
                                  &W1e, &W3e, &W2e, &W1b, &W3b, &W2b)) continue;
-            /* iteration 47: w1 and w3 share X - queue both GPU GEMMs before
-             * any wait (no idle gap); falls back to the per-matrix path */
-            if (m->gemm_i8 || !f3 ||
-                gemm_hetero2(m, HB, HB3, XN, W1b, W3b, W1e, W3e, H, FF, (int)T) != 0) {
-                gemm_prefill(m, HB, XN, ly->w1qt, ly->w1qs, H, FF, (int)T,
-                             W1b, W1e);
-                if (f3)
-                    gemm_prefill(m, HB3, XN, ly->w3qt, ly->w3qs, H, FF, (int)T,
-                                 W3b, W3e);
+            (void)W1e; (void)W3e; (void)W2e;   /* seq reads the bf16 blob */
+            nn_metal_seq_t *s2 = NULL;
+            nn_metal_seq_t *s2b = NULL;
+            const int ok2 =
+                nn_metal_seq_begin(&s2) == 0 &&
+                nn_metal_seq_stage_gemm(s2, MOE, H, ATT, ly->o, H, H,
+                                        (int)T) == 0 &&
+                nn_metal_seq_resid(s2, X, MOE, (int)T, H) == 0 &&
+                nn_metal_seq_end(s2) == 0;
+            const int ok2b =
+                ok2 &&
+                nn_metal_seq_begin(&s2b) == 0 &&
+                nn_metal_seq_rmsnorm(s2b, XN, X, ly->post_norm, (int)T, H,
+                                     m->eps) == 0 &&
+                nn_metal_seq_stage_gemm(s2b, HB, FF, XN, W1b, H, FF,
+                                        (int)T) == 0 &&
+                nn_metal_seq_stage_gemm(s2b, HB3, FF, XN, W3b, H, FF,
+                                        (int)T) == 0 &&
+                nn_metal_seq_act(s2b, HB, HB3, (int)T, FF, 1, f3) == 0 &&
+                nn_metal_seq_stage_gemm(s2b, MOE, H, HB, W2b, FF, H,
+                                        (int)T) == 0 &&
+                nn_metal_seq_resid(s2b, X, MOE, (int)T, H) == 0 &&
+                nn_metal_seq_end(s2b) == 0;
+            if (!ok2b) {
+                fprintf(stderr, "prefill: GPU sequence ffn failed\n");
+                exit(70);
             }
-            {
-                pj_t J = { m, T, 0, NULL, NULL, NULL, NULL, HB,
-                           f3 ? HB3 : NULL, H, FF, f3, m->act_fn,
-                           NULL, 0.0f };
-                pj_run(m, T, &J, pj_act_fn);
-            }
-            gemm_prefill(m, MOE, HB, ly->w2qt, ly->w2qs, FF, H, (int)T,
-                         W2b, W2e);
+        } else {
+            gemm_prefill(m, MOE, ATT, ly->oqt, ly->oqs, H, H, (int)T,
+                         ly->o, ly->of);
             {
                 pj_t J = { m, T, 0, NULL, X, NULL, MOE, NULL, NULL,
                            H, 0, 0, NULL, NULL, 0.0f };
                 pj_run(m, T, &J, pj_resid_fn);
+            }
+
+            /* MoE: dense clamp (single expert, no router) OR routed top-k with
+             * per-expert grouped GEMMs over the batch (resident experts only;
+             * the streamed ring path falls back to per-token steps). */
+            {
+                pj_t J = { m, T, 0, NULL, X, XN, NULL, NULL, NULL,
+                           H, 0, 0, NULL, ly->post_norm, m->eps };
+                pj_run(m, T, &J, pj_rms_fn);
+            }
+            if (ly->router == NULL && m->n_experts == 1 && m->top_k == 1) {
+                const int f3 = m->ffn_matrices == 3;
+                const float *W1e, *W3e, *W2e; const uint16_t *W1b, *W3b, *W2b;
+                if (!fetch_expert_fp(m, ly, (size_t)L, 0, f3, RB, EF1, EF3, EF2,
+                                     &W1e, &W3e, &W2e, &W1b, &W3b, &W2b)) continue;
+                /* iteration 47: w1 and w3 share X - queue both GPU GEMMs before
+                 * any wait (no idle gap); falls back to the per-matrix path */
+                if (m->gemm_i8 || !f3 ||
+                    gemm_hetero2(m, HB, HB3, XN, W1b, W3b, W1e, W3e, H, FF, (int)T) != 0) {
+                    gemm_prefill(m, HB, XN, ly->w1qt, ly->w1qs, H, FF, (int)T,
+                                 W1b, W1e);
+                    if (f3)
+                        gemm_prefill(m, HB3, XN, ly->w3qt, ly->w3qs, H, FF, (int)T,
+                                     W3b, W3e);
+                }
+                {
+                    pj_t J = { m, T, 0, NULL, NULL, NULL, NULL, HB,
+                               f3 ? HB3 : NULL, H, FF, f3, m->act_fn,
+                               NULL, 0.0f };
+                    pj_run(m, T, &J, pj_act_fn);
+                }
+                gemm_prefill(m, MOE, HB, ly->w2qt, ly->w2qs, FF, H, (int)T,
+                             W2b, W2e);
+                {
+                    pj_t J = { m, T, 0, NULL, X, NULL, MOE, NULL, NULL,
+                               H, 0, 0, NULL, NULL, 0.0f };
+                    pj_run(m, T, &J, pj_resid_fn);
             }
         } else {
             /* routed MoE: router GEMM over the batch, per-token top-k */
@@ -1730,19 +1830,24 @@ void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T,
                 pj_run(m, T, &J, pj_resid_fn);
             }
         }
+        }
         PF_STOP(moe);
     }
+    if (seq_on && m->rope_on)
+        nn_metal_unregister_region(rope_cs);
     free(rope_cs);
     PF_START(final);
 
-    /* final norm + lm_head (GEMM over T) - last row's logits in place */
-    for (size_t t = 0; t < T; t++) {
-        double ss = 0.0;
-        for (int i = 0; i < H; i++) ss += (double)X[t * H + i] * (double)X[t * H + i];
-        const float inv = (float)(1.0 / sqrt(ss / (double)H + (double)m->eps));
-        for (int i = 0; i < H; i++)
-            XN[t * H + i] = X[t * H + i] * inv * b2f(m->final_norm[i]);
-    }
+    /* final norm + lm_head (GEMM over T) - last row's logits in place;
+     * under the GPU sequence the final norm becomes a seq op (below) */
+    if (!seq_on)
+        for (size_t t = 0; t < T; t++) {
+            double ss = 0.0;
+            for (int i = 0; i < H; i++) ss += (double)X[t * H + i] * (double)X[t * H + i];
+            const float inv = (float)(1.0 / sqrt(ss / (double)H + (double)m->eps));
+            for (int i = 0; i < H; i++)
+                XN[t * H + i] = X[t * H + i] * inv * b2f(m->final_norm[i]);
+        }
     const size_t need_l = T * (size_t)V;
     if (need_l > m->logits_batch_cap) {
         nn_metal_unregister_region(m->logits_batch);
@@ -1754,7 +1859,22 @@ void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T,
         m->logits_batch_cap = need_l;
         nn_metal_register_region(m->logits_batch, need_l * sizeof(float));
     }
-    if (m->gemm_i8 && m->lm_head_qt && H % 32 == 0 && V % 4 == 0) {
+    if (seq_on) {
+        /* B2: final norm + lm_head in ONE command buffer */
+        nn_metal_seq_t *s3 = NULL;
+        const int ok3 =
+            nn_metal_seq_begin(&s3) == 0 &&
+            nn_metal_seq_rmsnorm(s3, XN, X, m->final_norm, (int)T, H,
+                                 m->eps) == 0 &&
+            nn_metal_seq_stage_gemm(s3, m->logits_batch, V, XN, m->lm_head,
+                                    H, V, (int)T) == 0 &&
+            nn_metal_seq_end(s3) == 0;
+        if (!ok3) {
+            fprintf(stderr, "prefill: GPU sequence final failed\n");
+            exit(70);
+        }
+    }
+    else if (m->gemm_i8 && m->lm_head_qt && H % 32 == 0 && V % 4 == 0) {
         if (getenv("NN_GEMM_SDOT") && T % 4 == 0)
             nn_gemm_q8t_sdot4x4(m->logits_batch, XN, m->lm_head_qt,
                                 m->lm_head_qs, H, V, (int)T);
