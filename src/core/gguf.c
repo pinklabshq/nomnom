@@ -1,4 +1,5 @@
 #include "gguf.h"
+#include "iq_tables.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -180,6 +181,13 @@ int nn_gguf_open(nn_gguf_t *g, const uint8_t *data, size_t len)
         case NN_GGML_Q8_K: bsz = (n / NN_QK_K) * ((int)sizeof(uint16_t) + NN_QK_K + NN_QK_K / 16 * (int)sizeof(int16_t)); break;
         case NN_GGML_Q2_K: bsz = (n / NN_QK_K) * (4 + NN_QK_K / 16 + NN_QK_K / 4); break;
         case NN_GGML_Q3_K: bsz = (n / NN_QK_K) * (4 + NN_QK_K / 8 + NN_QK_K / 4 + NN_K_SCALE_SIZE); break;
+        /* non-linear IQ quants (llama.cpp block layouts; classic gguf ids) */
+        case NN_GGML_IQ2_XXS: bsz = (n / NN_QK_K) * (2 + NN_QK_K / 8 * 2); break;
+        case NN_GGML_IQ2_XS:  bsz = (n / NN_QK_K) * (2 + NN_QK_K / 8 * 2 + NN_QK_K / 32); break;
+        case NN_GGML_IQ3_XXS: bsz = (n / NN_QK_K) * (2 + 3 * (NN_QK_K / 8)); break;
+        case NN_GGML_IQ1_S:   bsz = (n / NN_QK_K) * (2 + NN_QK_K / 8 + NN_QK_K / 32 * 2); break;
+        case NN_GGML_IQ4_NL:  bsz = (n / 32) * (2 + 16); break;
+        case NN_GGML_IQ4_XS:  bsz = (n / NN_QK_K) * (2 + 2 + NN_QK_K / 64 + NN_QK_K / 2); break;
         default:           bsz = n * 4; break;
         }
         t->size = bsz;
@@ -471,6 +479,159 @@ static int dequant_q3_K(const uint8_t *src, float *out, size_t n)
     return 0;
 }
 
+/* ---- IQ dequants (see iq_tables.h + block layouts above) ---- */
+/* ---- non-linear IQ dequant (llama.cpp ggml-quants.c dequantize_row_iq*;
+ * classic gguf ids + block layouts). Grid codebooks are format-stable and
+ * kept verbatim in iq_tables.h (shared with tests as the reference). ---- */
+
+static int dequant_iq2_xxs(const uint8_t *src, float *out, size_t n) {
+    if (n % NN_QK_K != 0) return -1;
+    size_t nb = n / NN_QK_K;
+    uint32_t aux32[2];
+    const uint8_t *aux8 = (const uint8_t *)aux32;
+    for (size_t b = 0; b < nb; b++) {
+        const float d = f16_to_f32((uint16_t)(src[0] | (src[1] << 8)));
+        const uint8_t *qs = src + 2;
+        for (int ib32 = 0; ib32 < 8; ++ib32) {
+            aux32[0] = (uint32_t)qs[4*ib32+0] | ((uint32_t)qs[4*ib32+1] << 8) |
+                       ((uint32_t)qs[4*ib32+2] << 16) | ((uint32_t)qs[4*ib32+3] << 24);
+            aux32[1] = (uint32_t)qs[4*ib32+4] | ((uint32_t)qs[4*ib32+5] << 8) |
+                       ((uint32_t)qs[4*ib32+6] << 16) | ((uint32_t)qs[4*ib32+7] << 24);
+            const float db = d * (0.5f + (aux32[1] >> 28)) * 0.25f;
+            for (int l = 0; l < 4; ++l) {
+                const uint8_t *grid = (const uint8_t *)(nn_iq2xxs_grid + aux8[l]);
+                const uint8_t  signs = nn_ksigns_iq2xs[(aux32[1] >> 7*l) & 127];
+                for (int j = 0; j < 8; ++j)
+                    out[j] = db * (float)grid[j] *
+                             (signs & nn_kmask_iq2xs[j] ? -1.0f : 1.0f);
+                out += 8;
+            }
+        }
+        src += 2 + NN_QK_K / 8 * 2;
+    }
+    return 0;
+}
+
+static int dequant_iq2_xs(const uint8_t *src, float *out, size_t n) {
+    if (n % NN_QK_K != 0) return -1;
+    size_t nb = n / NN_QK_K;
+    for (size_t b = 0; b < nb; b++) {
+        const float d = f16_to_f32((uint16_t)(src[0] | (src[1] << 8)));
+        const uint8_t *scales = src + 2;
+        const uint8_t *qs = src + 2 + NN_QK_K / 8 * 2;
+        for (int ib32 = 0; ib32 < 8; ++ib32) {
+            float db[2];
+            db[0] = d * (0.5f + (scales[ib32] & 0xf)) * 0.25f;
+            db[1] = d * (0.5f + (scales[ib32] >>  4)) * 0.25f;
+            for (int l = 0; l < 4; ++l) {
+                const uint16_t qidx = (uint16_t)(qs[2*(4*ib32+l)] | (qs[2*(4*ib32+l)+1] << 8));
+                const uint8_t *grid = (const uint8_t *)(nn_iq2xs_grid + (qidx & 511));
+                const uint8_t  signs = nn_ksigns_iq2xs[qidx >> 9];
+                for (int j = 0; j < 8; ++j)
+                    out[j] = db[l/2] * (float)grid[j] *
+                             (signs & nn_kmask_iq2xs[j] ? -1.0f : 1.0f);
+                out += 8;
+            }
+        }
+        src += 2 + NN_QK_K / 8 * 2 + NN_QK_K / 32;
+    }
+    return 0;
+}
+
+static int dequant_iq3_xxs(const uint8_t *src, float *out, size_t n) {
+    if (n % NN_QK_K != 0) return -1;
+    size_t nb = n / NN_QK_K;
+    for (size_t b = 0; b < nb; b++) {
+        const float d = f16_to_f32((uint16_t)(src[0] | (src[1] << 8)));
+        const uint8_t *qs = src + 2;
+        const uint8_t *sas = qs + NN_QK_K / 4;   /* scales_and_signs */
+        for (int ib32 = 0; ib32 < 8; ++ib32) {
+            uint32_t aux32 = (uint32_t)sas[4*ib32+0] | ((uint32_t)sas[4*ib32+1] << 8) |
+                             ((uint32_t)sas[4*ib32+2] << 16) | ((uint32_t)sas[4*ib32+3] << 24);
+            const float db = d * (0.5f + (aux32 >> 28)) * 0.5f;
+            for (int l = 0; l < 4; ++l) {
+                const uint8_t  signs = nn_ksigns_iq2xs[(aux32 >> 7*l) & 127];
+                const uint8_t *grid1 = (const uint8_t *)(nn_iq3xxs_grid + qs[2*l+0]);
+                const uint8_t *grid2 = (const uint8_t *)(nn_iq3xxs_grid + qs[2*l+1]);
+                for (int j = 0; j < 4; ++j) {
+                    out[j+0] = db * (float)grid1[j] *
+                               (signs & nn_kmask_iq2xs[j+0] ? -1.0f : 1.0f);
+                    out[j+4] = db * (float)grid2[j] *
+                               (signs & nn_kmask_iq2xs[j+4] ? -1.0f : 1.0f);
+                }
+                out += 8;
+            }
+            qs += 8;
+        }
+        src += 2 + 3 * (NN_QK_K / 8);
+    }
+    return 0;
+}
+
+static int dequant_iq1_s(const uint8_t *src, float *out, size_t n) {
+    if (n % NN_QK_K != 0) return -1;
+    size_t nb = n / NN_QK_K;
+    for (size_t b = 0; b < nb; b++) {
+        const float d = f16_to_f32((uint16_t)(src[0] | (src[1] << 8)));
+        const uint8_t *qs = src + 2;
+        const uint8_t *qh = src + 2 + NN_QK_K / 8;
+        for (int ib = 0; ib < 8; ++ib) {
+            const uint16_t qhb = (uint16_t)(qh[2*ib] | (qh[2*ib+1] << 8));
+            const float dl = d * (2*((qhb >> 12) & 7) + 1);
+            const float delta = qhb & 0x8000 ? -NN_IQ1S_DELTA : NN_IQ1S_DELTA;
+            for (int l = 0; l < 4; ++l) {
+                const int8_t *grid = (const int8_t *)(nn_iq1s_grid +
+                    ((uint64_t)(qs[l] | (((qhb >> 3*l) & 7) << 8))));
+                for (int j = 0; j < 8; ++j) out[j] = dl * (grid[j] + delta);
+                out += 8;
+            }
+            qs += 4;
+        }
+        src += 2 + NN_QK_K / 8 + NN_QK_K / 32 * 2;
+    }
+    return 0;
+}
+
+static int dequant_iq4_nl(const uint8_t *src, float *out, size_t n) {
+    if (n % 32 != 0) return -1;
+    size_t nb = n / 32;
+    for (size_t b = 0; b < nb; b++) {
+        const float d = f16_to_f32((uint16_t)(src[0] | (src[1] << 8)));
+        const uint8_t *qs = src + 2;
+        for (int j = 0; j < 16; ++j) {
+            out[j+ 0] = d * nn_kvalues_iq4nl[qs[j] & 0xf];
+            out[j+16] = d * nn_kvalues_iq4nl[qs[j] >>  4];
+        }
+        out += 32;
+        src += 18;
+    }
+    return 0;
+}
+
+static int dequant_iq4_xs(const uint8_t *src, float *out, size_t n) {
+    if (n % NN_QK_K != 0) return -1;
+    size_t nb = n / NN_QK_K;
+    for (size_t b = 0; b < nb; b++) {
+        const float d = f16_to_f32((uint16_t)(src[0] | (src[1] << 8)));
+        const uint16_t scales_h = (uint16_t)(src[2] | (src[3] << 8));
+        const uint8_t *scales_l = src + 4;
+        const uint8_t *qs = src + 8;
+        for (int ib = 0; ib < 8; ++ib) {
+            const int ls = ((scales_l[ib/2] >> 4*(ib%2)) & 0xf) |
+                           (((scales_h >> 2*ib) & 3) << 4);
+            const float dl = d * (ls - 32);
+            for (int j = 0; j < 16; ++j) {
+                out[j+ 0] = dl * nn_kvalues_iq4nl[qs[j] & 0xf];
+                out[j+16] = dl * nn_kvalues_iq4nl[qs[j] >>  4];
+            }
+            out += 32;
+            qs += 16;
+        }
+        src += 2 + 2 + NN_QK_K / 64 + NN_QK_K / 2;
+    }
+    return 0;
+}
+
 int nn_gguf_dequant_tensor(const nn_gguf_tensor_t *t, float *out, size_t out_n)
 {
     if (!t || !out) return -1;
@@ -515,6 +676,18 @@ int nn_gguf_dequant_tensor(const nn_gguf_tensor_t *t, float *out, size_t out_n)
         return dequant_q2_K(p, out, n);
     case NN_GGML_Q3_K:
         return dequant_q3_K(p, out, n);
+    case NN_GGML_IQ2_XXS:
+        return dequant_iq2_xxs(p, out, n);
+    case NN_GGML_IQ2_XS:
+        return dequant_iq2_xs(p, out, n);
+    case NN_GGML_IQ3_XXS:
+        return dequant_iq3_xxs(p, out, n);
+    case NN_GGML_IQ1_S:
+        return dequant_iq1_s(p, out, n);
+    case NN_GGML_IQ4_NL:
+        return dequant_iq4_nl(p, out, n);
+    case NN_GGML_IQ4_XS:
+        return dequant_iq4_xs(p, out, n);
     default:
         return -1;
     }

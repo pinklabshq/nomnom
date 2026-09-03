@@ -74,6 +74,21 @@ Khan's *"Building Kimi K3 in C"* engineering writeup.
   - Runtime probe classifies every accelerator EXACT or LOSSY vs the CPU
     authority (vDSP measured LOSSY on macOS; AVX2 mirror exact-by-
     construction on x86). Production dispatch never silently substitutes.
+- [x] Mac TPS foundation (PR #42): backend registry (cpu/accelerate/metal),
+  Metal MPS bootstrap with page-aligned zero-copy, GGUF reader (K-quants
+  exact llama layouts, plus IQ1_S/IQ2_XXS/IQ2_XS/IQ3_XXS/IQ4_NL/IQ4_XS
+  dequant), custom simdgroup_float8x8 .metal GEMM + bf16-widening GEMV
+  shader, page-aligned KV caches.
+  - On Linux x86_64 the default-path kernels are portable scalar ports
+    (f16 dot bit-identical, f32 dot tolerance-class); the Apple-M4
+    sdot/i8mm fast paths refuse loudly there instead of substituting.
+- [x] Perf stream (gate-and-goal): fused chunked flash attention
+  (default-on), sdot/i8mm Q8 GEMMs, fused q/k/v, f16 KV cache, f16mac
+  kernels + spin pools, RoPE caches; 15-case perf-correctness gate.
+  - Measured vs previous main: decode int8-class ~80-96 vs ~22 t/s (~3.6x),
+    prefill ~660-690 vs ~230 (~2.9x). vs llama.cpp Q8_0 -t 8 CPU: decode
+    ~95 vs 103-115 (llama ~1.1x ahead), prefill parity/ahead (single-
+    machine runs; caveats in the PR verification section).
 - [x] M7 speculative decoding
   - 3-layer draft proposes k tokens; target verifies in ONE sweep;
     appended tokens come only from target argmax - outputs BYTE-IDENTICAL

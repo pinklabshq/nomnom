@@ -49,7 +49,7 @@ static int metal_init(void) {
 
 /* Wrap a read-only CPU region in an MTLBuffer. Zero-copy when page-aligned
  * and page-padded; otherwise copy to a GPU-private/shared buffer. */
-static id<MTLBuffer> metal_buf_ro(const float *p, size_t bytes) {
+static id<MTLBuffer> metal_buf_ro(const void *p, size_t bytes) {
     if (metal_page_aligned(p)) {
         return [g_device newBufferWithBytesNoCopy:(void *)p
                                            length:(NSUInteger)metal_pad_size(bytes)
@@ -117,10 +117,27 @@ static const char *const g_metal_src =
     "        simdgroup_multiply_accumulate(acc, a, b, acc);\n"
     "    }\n"
     "    simdgroup_store(acc, C + m0 * N + n0, N);\n"
+    "}\n"
+    "// y[out] = W_bf16[out x in] * x[in]; bf16->f32 is an EXACT left shift,\n"
+    "// f32 products accumulated per row (deterministic per thread;\n"
+    "// summation-order class differs from the NEON reference).\n"
+    "kernel void nn_gemv_bf16(const device uint16_t *W [[buffer(0)]],\n"
+    "                         const device float *x [[buffer(1)]],\n"
+    "                         device float *y [[buffer(2)]],\n"
+    "                         const device uint2 &dims [[buffer(3)]],\n"
+    "                         uint gid [[thread_position_in_grid]])\n"
+    "{\n"
+    "    const uint in = dims.x, out = dims.y;\n"
+    "    if (gid >= out) return;\n"
+    "    float acc = 0.0f;\n"
+    "    for (uint k = 0; k < in; k++)\n"
+    "        acc += as_type<float>(((uint32_t)W[gid * in + k]) << 16) * x[k];\n"
+    "    y[gid] = acc;\n"
     "}\n";
 
 static id<MTLComputePipelineState> g_mm_pipe = nil;
 static id<MTLComputePipelineState> g_tr_pipe = nil;
+static id<MTLComputePipelineState> g_b16_pipe = nil;
 static int g_mm_shader_tried = 0;
 static id<MTLBuffer> g_wt_buf = nil;   /* resident Wf^T [in x out] */
 static const void *g_wt_key = NULL;
@@ -155,7 +172,15 @@ static int metal_shader_try(void)
                 err ? [[err localizedDescription] UTF8String] : "?");
         return 0;
     }
-    fprintf(stderr, "[metal] custom simdgroup_float8x8 shader online (f32 nn + transpose)\n");
+    fn = [lib newFunctionWithName:@"nn_gemv_bf16"];
+    if (!fn) return 0;
+    g_b16_pipe = [g_device newComputePipelineStateWithFunction:fn error:&err];
+    if (!g_b16_pipe) {
+        fprintf(stderr, "[metal] bf16 gemv pipeline failed: %s\n",
+                err ? [[err localizedDescription] UTF8String] : "?");
+        return 0;
+    }
+    fprintf(stderr, "[metal] custom shader online (f32 nn + transpose + bf16 gemv)\n");
     return 1;
 }
 
@@ -360,11 +385,51 @@ static int metal_matmul_f32_T(float *Y, const float *X, const float *Wf,
     return 0;
 }
 
+/* matmul_bf16 on GPU: exact bf16->f32 widening (left shift), one thread per
+ * output row, f32 accumulation in row-k order (deterministic, tolerance-class
+ * vs the NEON reference). Falls back to the CPU backend for tiny rows where a
+ * GPU round-trip costs more than the dot. */
+static int metal_matmul_bf16(float *y, const float *x, const uint16_t *W,
+                             int in, int out) {
+    if (!metal_shader_try()) return -1;
+    if (in < 64 || out < 16) return -1;          /* GPU round-trip threshold */
+    const size_t Wsz = (size_t)in * out * sizeof(uint16_t);
+    const size_t Xsz = (size_t)in * sizeof(float);
+    const size_t Ysz = (size_t)out * sizeof(float);
+    if (Ysz > (1u << 30)) return -1;
+
+    @autoreleasepool {
+        id<MTLBuffer> bufW = metal_buf_ro(W, Wsz);
+        id<MTLBuffer> bufX = metal_buf_ro(x, Xsz);
+        int y_copied = 0;
+        id<MTLBuffer> bufY = metal_buf_rw(y, Ysz, &y_copied);
+        if (!bufW || !bufX || !bufY) return -1;
+
+        id<MTLCommandBuffer> cmd = [g_queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+        [enc setComputePipelineState:g_b16_pipe];
+        [enc setBuffer:bufW offset:0 atIndex:0];
+        [enc setBuffer:bufX offset:0 atIndex:1];
+        [enc setBuffer:bufY offset:0 atIndex:2];
+        uint32_t dims[2] = { (uint32_t)in, (uint32_t)out };
+        [enc setBytes:dims length:sizeof(dims) atIndex:3];
+        MTLSize grid = MTLSizeMake((NSUInteger)out, 1, 1);
+        MTLSize tg = MTLSizeMake(128, 1, 1);
+        [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+        [enc endEncoding];
+        [cmd commit];
+        [cmd waitUntilCompleted];
+        if (cmd.error) return -1;
+        if (y_copied) memcpy(y, [bufY contents], Ysz);
+    }
+    return 0;
+}
+
 void nn_metal_backend_register(void) {
     static const nn_backend_t metal_backend = {
         .name         = "metal",
         .available    = metal_init,
-        .matmul_bf16  = NULL,  /* fallback to CPU/Accelerate for now */
+        .matmul_bf16  = metal_matmul_bf16,
         .matmul_f32   = metal_matmul_f32,
         .matmul_f32_T = metal_matmul_f32_T,
         .rmsnorm      = NULL,

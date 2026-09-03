@@ -21,7 +21,19 @@ typedef enum {
     NN_GGML_Q4_K = 16,
     NN_GGML_Q5_K = 17,
     NN_GGML_Q6_K = 18,
-    NN_GGML_Q8_K = 19
+    NN_GGML_Q8_K = 19,
+    /* non-linear IQ quants (classic gguf type bytes, stable) */
+    NN_GGML_IQ2_XXS = 20,
+    NN_GGML_IQ2_XS  = 21,
+    NN_GGML_IQ3_XXS = 22,
+    NN_GGML_IQ1_S   = 23,
+    NN_GGML_IQ4_NL  = 24,
+    NN_GGML_IQ3_S   = 25,
+    NN_GGML_IQ3_M   = 26,
+    NN_GGML_IQ4_XS  = 27,
+    NN_GGML_IQ3_XS  = 28,
+    NN_GGML_IQ2_S   = 29,
+    NN_GGML_IQ1_M   = 30
 } nn_ggml_type_t;
 
 typedef struct nn_gguf_tensor nn_gguf_tensor_t;
