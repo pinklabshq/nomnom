@@ -332,7 +332,8 @@ int main(void)
     }
 
     /* --- Phase 3: tiled bf16-weight GEMM (matmul_bf16_T) ---
-     * W in its natural [out][in] bf16 layout, X f32, 64x64 output tiles.
+     * W in its natural [out][in] bf16 layout, X f32 staged to bf16 once per
+     * GEMM, 64x128 output tiles on 256-thread threadgroups (B1).
      * Default (split hi+lo activations) must be REFERENCE-class: agree with
      * the double-accumulation reference to f32-reorder scale. NN_METAL_GEMM=bf16
      * (single-pass bf16 activations) is tolerance-class. Shapes cover full
@@ -372,11 +373,25 @@ int main(void)
                 int rc_s = meb->matmul_bf16_T(Ys, X, Wb, in, out, T);
                 setenv("NN_METAL_GEMM", "bf16", 1);
                 int rc_f = meb->matmul_bf16_T(Yf, X, Wb, in, out, T);
+                /* B1: the default scheduler is the single-buffer kernel; the
+                 * double-buffered retainer runs the SAME math (same staged
+                 * values, same sums) -> it must be BIT-IDENTICAL to it */
+                setenv("NN_METAL_GEMM", "dbsplit", 1);
+                float *Yss = malloc((size_t)T * out * sizeof(float));
+                float *Ysb = malloc((size_t)T * out * sizeof(float));
+                int rc_ss = meb->matmul_bf16_T(Yss, X, Wb, in, out, T);
+                setenv("NN_METAL_GEMM", "dbbf16", 1);
+                int rc_sb = meb->matmul_bf16_T(Ysb, X, Wb, in, out, T);
                 unsetenv("NN_METAL_GEMM");
                 char name[160];
-                snprintf(name, sizeof name, "bf16 gemm %dx%dx%d: rc split=%d bf16=%d",
-                         in, out, T, rc_s, rc_f);
-                chk(name, rc_s == 0 && rc_f == 0);
+                snprintf(name, sizeof name, "bf16 gemm %dx%dx%d: rc split=%d bf16=%d dbsplit=%d dbbf16=%d",
+                         in, out, T, rc_s, rc_f, rc_ss, rc_sb);
+                chk(name, rc_s == 0 && rc_f == 0 && rc_ss == 0 && rc_sb == 0);
+                chk("bf16 gemm dbsplit: bit-identical to default (single-buffer) split",
+                    rc_ss == 0 && maxerr(Yss, Ys, (size_t)T * out) == 0.0f);
+                chk("bf16 gemm dbbf16: bit-identical to default (single-buffer) bf16",
+                    rc_sb == 0 && maxerr(Ysb, Yf, (size_t)T * out) == 0.0f);
+                free(Yss); free(Ysb);
                 snprintf(name, sizeof name,
                          "bf16 gemm %dx%dx%d: split vs ref rel=%.2e (<2e-4)", in, out, T,
                          maxerr(Ys, Yr, (size_t)T * out) / ymax);

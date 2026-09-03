@@ -1,9 +1,14 @@
-/* tools/gemm_bench.c - GEMM engine rates on THIS machine (iteration 47).
+/* tools/gemm_bench.c - GEMM engine rates on THIS machine (iteration 47;
+ * B1 = iteration 49 added the scheduler variants).
  *
- * Times Y[T x out] = X[T x in] . W[out x in]^T on real model shapes for:
- *   gpu-split : metal matmul_bf16_T, split hi+lo activations (reference class)
- *   gpu-bf16  : metal matmul_bf16_T, NN_METAL_GEMM=bf16 (single pass)
- *   cpu-cblas : accelerate matmul_f32_T on the pre-widened f32 weights
+ * Times Y[T x out] = X[T x in] . W[out x in]^T on real model shapes, 5 modes
+ * INTERLEAVED per shape so comparisons share thermal state:
+ *   gpu-split   : default (split hi+lo activations, reference class, on the
+ *                 single-buffer 16 KB scheduler that won the B1 A/B)
+ *   gpu-bf16    : NN_METAL_GEMM=bf16 (single pass, tolerance class)
+ *   gpu-dbsplit : NN_METAL_GEMM=dbsplit (double-buffered 32 KB retainer)
+ *   gpu-dbbf16  : NN_METAL_GEMM=dbbf16
+ *   gpu-cblas   : accelerate matmul_f32_T on the pre-widened f32 weights
  * Prints ms per GEMM (best of reps) and effective TFLOP/s. Weights live in a
  * page-aligned registered region (zero-copy), X/Y likewise - the same setup
  * the engine uses. Usage: gemm_bench [T] [reps]   (default T=512, reps=5)
@@ -33,7 +38,9 @@ int main(int argc, char **argv) {
     const nn_backend_t *accel = nn_backend_get("accelerate");
     const int have_gpu = metal && metal->available && metal->available() && metal->matmul_bf16_T;
     printf("gemm_bench: T=%d reps=%d  gpu=%s accelerate=%s\n", T, reps, have_gpu ? "yes" : "no", accel ? "yes" : "no");
-    printf("%-14s %6s %7s | %-22s %-22s %-22s\n", "shape", "in", "out", "gpu-split ms (TF/s)", "gpu-bf16 ms (TF/s)", "cpu-cblas ms (TF/s)");
+    printf("%-14s %6s %7s | %-20s %-20s %-20s %-20s %-20s\n", "shape", "in", "out",
+           "gpu-split ms (TF/s)", "gpu-bf16 ms (TF/s)", "gpu-sb-split ms (TF/s)",
+           "gpu-sbbf16 ms (TF/s)", "gpu-cblas ms (TF/s)");
     uint32_t seed = 0xC0FFEEu;
     for (size_t si = 0; si < sizeof shapes / sizeof shapes[0]; si++) {
         const int in = shapes[si].in, out = shapes[si].out;
@@ -49,26 +56,38 @@ int main(int argc, char **argv) {
         nn_metal_register_region(X, (size_t)T * in * sizeof(float));
         nn_metal_register_region(Y, (size_t)T * out * sizeof(float));
         const double flop = 2.0 * T * (double)in * out;
-        double best[3] = {1e30, 1e30, 1e30};
-        for (int mode = 0; mode < 3; mode++) {
+        /* 4 engine variants interleaved so they share thermal state:
+           0 = split hi+lo double-buffered (reference class, default)
+           1 = single-pass bf16 double-buffered (NN_METAL_GEMM=bf16)
+           2 = split hi+lo single-buffer 16 KB (NN_METAL_GEMM=sbsplit)
+           3 = single-pass single-buffer (NN_METAL_GEMM=sbbf16) */
+        double best[5] = {1e30, 1e30, 1e30, 1e30, 1e30};
+        const char *ge[4] = { NULL, "bf16", "dbsplit", "dbbf16" };
+        for (int mode = 0; mode < 5; mode++) {
             for (int r = 0; r < reps + 1; r++) {   /* first = warm-up */
                 int rc;
                 double t0 = now();
-                if (mode == 0) { if (!have_gpu) break; unsetenv("NN_METAL_GEMM"); rc = metal->matmul_bf16_T(Y, X, Wb, in, out, T); }
-                else if (mode == 1) { if (!have_gpu) break; setenv("NN_METAL_GEMM", "bf16", 1); rc = metal->matmul_bf16_T(Y, X, Wb, in, out, T); unsetenv("NN_METAL_GEMM"); }
-                else { if (!accel) break; rc = accel->matmul_f32_T(Y, X, Wf, in, out, T); }
+                if (!have_gpu) break;
+                if (mode == 4) {
+                    if (!accel) break;
+                    rc = accel->matmul_f32_T(Y, X, Wf, in, out, T);
+                } else {
+                    if (ge[mode]) setenv("NN_METAL_GEMM", ge[mode], 1); else unsetenv("NN_METAL_GEMM");
+                    rc = metal->matmul_bf16_T(Y, X, Wb, in, out, T);
+                    unsetenv("NN_METAL_GEMM");
+                }
                 double dt = now() - t0;
                 if (rc != 0) { best[mode] = -1; break; }
                 if (r > 0 && dt < best[mode]) best[mode] = dt;
             }
         }
-        char c0[32], c1[32], c2[32];
-        for (int mode = 0; mode < 3; mode++) {
-            char *dst = mode == 0 ? c0 : mode == 1 ? c1 : c2;
-            if (best[mode] < 0) snprintf(dst, 32, "declined"); else if (best[mode] > 1e29) snprintf(dst, 32, "n/a");
-            else snprintf(dst, 32, "%7.2f (%5.2f)", best[mode] * 1e3, flop / best[mode] * 1e-12);
+        char cs[5][32];
+        for (int mode = 0; mode < 5; mode++) {
+            if (best[mode] < 0) snprintf(cs[mode], 32, "declined"); else if (best[mode] > 1e29) snprintf(cs[mode], 32, "n/a");
+            else snprintf(cs[mode], 32, "%7.2f (%5.2f)", best[mode] * 1e3, flop / best[mode] * 1e-12);
         }
-        printf("%-14s %6d %7d | %-22s %-22s %-22s\n", shapes[si].model, in, out, c0, c1, c2);
+        printf("%-14s %6d %7d | %-20s %-20s %-20s %-20s %-20s\n", shapes[si].model, in, out,
+               cs[0], cs[1], cs[2], cs[3], cs[4]);
         nn_metal_unregister_region(Wb); nn_metal_unregister_region(X); nn_metal_unregister_region(Y);
         free(Wb); free(Wf); free(X); free(Y);
     }

@@ -44,9 +44,19 @@ Legend: ✅ done & gated · 🟡 scaffolded/partial · ⬜ open.
    no f32 widen), zero-copy regions, async strided begin/end, single-copy
    mode. q15 pp512 in the NN_TILED+Q8 config: 242-261 → **614-615 tok/s at
    8.9 GB** (was 11.5-12.5 GB); gate 15/15 under `NN_BACKEND=metal`. The old
-   f32 shader/MPS paths stay behind `NN_METAL_MM=shader|mps`. Remaining vs
-   llama Metal (2390): kernel to ≥5 TF/s (stage X→bf16 once, 64×128 tiles),
-   one command buffer per layer, GPU flash attention — goal.md §5f.
+   f32 shader/MPS paths stay behind `NN_METAL_MM=shader|mps`.
+   → **iteration 49 (perf/b1-staged-gemm)**: EXPLAINER B1 done - X staged to
+   bf16 hi/lo ONCE per GEMM (nn_stage_bf16, same command buffer), 64×128
+   tiles / 256 threads, double-buffered 32 KB + single-buffer 16 KB scheduler
+   variants; the single-buffer two-tg-per-core scheduler WON the 5-mode
+   interleaved A/B (+12-20% on every shape, bit-identical math) and is the
+   default. NULL, stated loud: staging/tiles/double-buffering are kernel-rate
+   neutral vs iteration 47 (3.15 vs 3.26 TF/s split; 5.45 vs 5.48 single-pass)
+   - the kernel sits on a bf16-MMA issue wall; also null: f16-exact MMA
+   variant, untransposed B load. Single-pass mode gate-evaluated e2e: FAILS
+   the pinned refs (argmax flips on q15/smol prefill) → stays the tolerance-
+   class A/B knob, default stays split. Remaining vs llama Metal (2390): one
+   command buffer per layer (B2), GPU flash attention (B3).
 4. ~~IQ-quant dequant~~ ✅ 6 types (IQ1_S, IQ2_XXS, IQ2_XS, IQ3_XXS, IQ4_NL,
    IQ4_XS) + iq_tables.h reference header.
 5. Metal bf16-widening GEMV shader ✅ (exact bits<<16 widen on GPU,

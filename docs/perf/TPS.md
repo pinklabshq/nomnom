@@ -50,3 +50,4 @@ harness run in flight. `make tpsbench CHANGE="what changed"` (or
 | 2026-09-03 | 318b646+ | bench v2 full matrix, main 318b646 (PR #48) + e2e | q15 | metal_tiled_q8 | 118.4 | 618.9 | 7.7 GB | harness: prefill_pp1800 454.1 · decode_d1800 88.6 · e2e_512_128 315.7 |
 | 2026-09-03 | 318b646+ | bench v2 full matrix, main 318b646 (PR #48) + e2e | smol | cpu_tiled_q8 | 774.0 | 2885.0 | 1.2 GB | harness: prefill_pp1800 1335.2 · decode_d1800 198.2 · e2e_512_128 1341.0 |
 | 2026-09-03 | 318b646+ | bench v2 full matrix, main 318b646 (PR #48) + e2e | smol | metal_tiled_q8 | 787.6 | 2153.6 | 0.8 GB | harness: prefill_pp1800 1075.3 · decode_d1800 185.4 · e2e_512_128 1264.5 |
+| 2026-09-03 | d8d0204+ | B1: staged bf16 activations once per GEMM + 64x128 tiles + single-buffer scheduler default (occupancy win, bit-identical math); single-pass mode gate-evaluated = FAILS pinned refs, stays opt-in | q15 | metal_tiled_q8 | 119.6 | 595.4 | 7.7 GB | harness: prefill_pp1800 447.3 |
