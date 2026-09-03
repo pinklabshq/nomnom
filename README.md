@@ -97,7 +97,10 @@ Khan's *"Building Kimi K3 in C"* engineering writeup.
     the pinned CPU refs; decode untouched. Per-change tok/s ledger:
     docs/perf/TPS.md; live dashboard `make tps` (per model x metric graphs
     of tok/s per change against the best llama.cpp configuration and the
-    best of all engines), fed by `make tpsbench CHANGE="what changed"`.
+    best of all engines), fed by `make tpsbench CHANGE="what changed"` /
+    `make tpsbench-all` (full matrix + anchors + gate; tools/tps/README.md).
+  - **Read docs/perf/EXPLAINER.md** for what nomnom is, what exists, why the
+    gaps to llama.cpp/MLX are what they are, and the ordered optimization plan.
 - [x] M7 speculative decoding
   - 3-layer draft proposes k tokens; target verifies in ONE sweep;
     appended tokens come only from target argmax - outputs BYTE-IDENTICAL

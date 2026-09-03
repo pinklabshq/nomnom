@@ -407,6 +407,21 @@ static int gemm_hetero2(oracle_t *m, float *Y, float *Y2, const float *X,
     if (in % 32 || out % 64) return -1;
     const int small = 2.0 * (double)T * (double)in * (double)out < 1.0e9;
     if (small && Wf) return -1;            /* tiny + f32 rows exist: cblas wins */
+    if (small) {
+        /* tiny GEMM, single-copy mode (no resident f32): the GPU round trip
+         * costs more than the work (smol prefill 2885 -> 2154 tok/s when the
+         * GPU took these). Widen the rows into the reusable scratch and run
+         * Accelerate - same reference-class f32 math, still no resident copy. */
+        const float *R = het_cpu_rows(m, Wb, in, 0, out);
+        if (!R) return -1;
+        nn_sgemm_abt_stride_ldc(Y, out, X, in, R, in, T, out, in);
+        if (Y2 && Wb2) {
+            const float *R2 = het_cpu_rows(m, Wb2, in, 0, out);
+            if (!R2) return -1;
+            nn_sgemm_abt_stride_ldc(Y2, out, X, in, R2, in, T, out, in);
+        }
+        return 0;
+    }
     const float share = het_share(in, out);
     int ng = (int)((double)share * (double)out / 64.0 + 0.5) * 64;
     if (ng > out) ng = out;
@@ -1364,20 +1379,31 @@ static void ensure_f32(oracle_t *m) {
          * widens its own rows on the fly), so the resident f32 copies -
          * 6 GB at 1.5B, the memory-pressure source under NN_TILED - are
          * not built. q/k/v/o stay f32 (the attention path still uses them). */
-        if (!het_active()) {
+        /* Single-copy rule with the GPU path active: skip the resident f32
+         * expert cache when the expert GEMMs are big enough for the GPU at
+         * the standard chunk (2*512*H*FF >= 1 GFLOP - the gemm_hetero
+         * threshold): 6 GB saved at 1.5B, 1.2 GB at 0.5B. Models whose
+         * expert GEMMs stay sub-GFLOP (SmolLM2: 0.9 GFLOP) keep the cache
+         * (0.3 GB) so Accelerate runs them at full speed instead of the
+         * per-call widen (smol prefill 2885 vs 2373 tok/s). */
+        const int gpu_takes_experts =
+            2.0 * 512.0 * (double)m->hidden * (double)m->ff >= 1.0e9;
+        const int skip_experts = het_active() && gpu_takes_experts;
+        if (!skip_experts) {
             if (!ly->w1f) ly->w1f = widen_w(ly->w1, (size_t)m->n_experts * ffe);
             if (!ly->w2f) ly->w2f = widen_w(ly->w2, (size_t)m->n_experts * ffe);
             if (m->ffn_matrices == 3 && !ly->w3f)
                 ly->w3f = widen_w(ly->w3, (size_t)m->n_experts * ffe);
         }
         if (!ly->qf || !ly->kf || !ly->vf || !ly->of ||
-            (!het_active() && (!ly->w1f || !ly->w2f ||
+            (!skip_experts && (!ly->w1f || !ly->w2f ||
                                (m->ffn_matrices == 3 && !ly->w3f)))) {
             fprintf(stderr, "oracle: oom lazy widen (prefill)\n");
             exit(70);
         }
     }
-    if (!m->lm_head_f && !het_active()) {
+    if (!m->lm_head_f &&
+        !(het_active() && 2.0 * 512.0 * (double)m->hidden * (double)m->vocab >= 1.0e9)) {
         m->lm_head_f = widen_w(m->lm_head,
                                (size_t)m->vocab * (size_t)m->hidden);
         if (!m->lm_head_f) { fprintf(stderr, "oracle: oom lm_head widen\n"); exit(70); }

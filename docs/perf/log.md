@@ -804,3 +804,17 @@ EOF
   under NN_BACKEND=metal NN_TILED=1.
 - modelbench NN_MB_DEPTH (PR #46) prefills once and rewinds per pass; the
   harness gained prefill1800 (nomnom `prefill 1800`, llama `-p 1800`).
+
+## 2026-09-03 BENCH v2 (tools/tps/run.py) + EXPLAINER.md; PR #48 dashboard redesign merged
+- Harness v2: machine-state preflight (load, memory free %, swap, foreign CPU
+  hogs; --strict refuses), NN_PROFILE phase split + GPU/CPU wall of the split
+  GEMMs on every nomnom record, median/min/max/spread%, engine interleaving
+  per model x metric, e2e_512_128 measured directly for all three engines
+  (modelbench NN_MB_E2E: every pass re-prefills 512 and times prefill+decode;
+  llama-bench -pg 512,128; MLX prompt+gen), MLX prefill on a ~512-token
+  prompt, --gate attaches the perf-correctness summary to every record,
+  --all preset (86 jobs), per-run report (tools/tps/last_report.md,
+  --report-only), tools/tps/README.md methodology. make tpsbench-all.
+- docs/perf/EXPLAINER.md: what we build / what exists / why the gaps
+  (bytes-per-token vs 4-bit formats; GPU pipeline maturity; per-op sync;
+  memory copies) / the ordered optimization plan with expected gains.

@@ -17,3 +17,4 @@ tests/perf/ref/generate_bpe/err.txt
 tools/tps/live.json
 tools/tps/live.json.tmp
 .claude/
+tools/tps/last_report.md
