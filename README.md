@@ -89,6 +89,13 @@ Khan's *"Building Kimi K3 in C"* engineering writeup.
     prefill ~660-690 vs ~230 (~2.9x). vs llama.cpp Q8_0 -t 8 CPU: decode
     ~95 vs 103-115 (llama ~1.1x ahead), prefill parity/ahead (single-
     machine runs; caveats in the PR verification section).
+  - GPU prefill (2026-09-03, iteration 47): `NN_BACKEND=metal` runs the
+    linear layers' prefill GEMMs on a tiled bf16 Metal kernel straight from
+    the single bf16 weight copy (zero-copy unified memory, no f32 expert
+    cache). Qwen2.5-1.5B pp512 in the NN_TILED+NN_Q8 config: 242-261 ->
+    614-615 tok/s at 8.9 GB peak RSS (was 11.5-12.5 GB); gate-exact against
+    the pinned CPU refs; decode untouched. Per-change tok/s ledger:
+    docs/perf/TPS.md.
 - [x] M7 speculative decoding
   - 3-layer draft proposes k tokens; target verifies in ONE sweep;
     appended tokens come only from target argmax - outputs BYTE-IDENTICAL

@@ -407,3 +407,89 @@ it is a 2.5× prefill lever with zero kernel work if it can be pinned.
 3. Long-context decode @d1800 (0.46× vs llama Metal): the attention path.
 4. Small-phase overhead on the 1.5B int8 decode cell (0.89× vs Metal,
    0.95× vs CPU): the remaining ~10%.
+
+## 5f. ITERATION 47 (2026-09-03, branch perf/metal-gemm) — single-copy GPU prefill: 2.4× in the spearhead config, −3 GB
+
+Per-change numbers live in **docs/perf/TPS.md** (the one-table ledger, added
+this iteration at the user's request). Summary:
+
+**Shipped (behind `NN_BACKEND=metal`; the default path and its pinned refs are
+untouched — `make perfgate` 15/15, and 15/15 again under `NN_BACKEND=metal`
+and under `NN_BACKEND=metal NN_TILED=1`):**
+1. `nn_gemm_bf16_T` — a threadgroup-tiled Metal GEMM on the NATURAL bf16
+   weight layout: 64×64 output tile per 128-thread threadgroup (4 simdgroups ×
+   4×4 `simdgroup_float8x8` accumulators), K-step 32 through 12 KB of
+   threadgroup memory, vectorized (float4/ushort4) tile loads, transposed
+   `simdgroup_load` of W (no transpose pass, no f32 widen), partial-T tiles
+   via a staged copy-out. Activations are split into bf16 hi+lo (two MMAs) →
+   **reference-class** numerics (2.5e-6 relative vs the f64 reference; gate
+   probes ≤1.0e-3 max|Δlogit|, KL ≤5e-9 vs the pinned f32 refs; argmax exact
+   on all 256 rows). `NN_METAL_GEMM=bf16` = single-pass activations (5.4 vs
+   3.2 TFLOP/s standalone) — tolerance-class, not yet gate-evaluated end-to-end.
+2. Zero-copy regions (`nn_metal_register_region`): the resident weight blob
+   and the prefill scratch block are page-aligned allocations wrapped ONCE as
+   Metal buffers; every tensor/matrix inside is (buffer, offset) — unified
+   memory used as unified memory, no copies, no per-call buffer objects.
+3. Async strided GEMM API (`gemm_bf16_T_begin/end`, `ldy`) + `gemm_hetero2`:
+   GPU columns [0,ng) and an optional CPU (Accelerate) share [ng,out) written
+   concurrently into one Y; w1 and w3 are queued back-to-back before any wait.
+   `NN_METAL_SPLIT=<0..1>` (default **1.0**), `NN_AUTOTUNE=1` re-balances per
+   shape, `NN_HET_SERIAL=1` diagnostic. A CPU share widens ITS rows on the fly
+   (parallel on the condvar pool) — no resident f32 copy needed.
+4. **Single-copy mode:** under the metal backend `ensure_f32` no longer builds
+   the f32 expert/lm_head caches (6 GB at 1.5B). Every f32 entry point of the
+   metal backend runs Accelerate (the GPU f32 shader/MPS lose at every shape:
+   0.42× / 0.93× of cblas; `NN_METAL_MM=shader|mps` keeps them for A/B).
+5. `tools/gemm_bench.c` (`make gemmbench`): engine rates on the real shapes.
+
+**Measured (q15, T=512, interleaved, `/usr/bin/time -l` RSS):**
+
+| config | prefill tok/s | peak RSS |
+|---|---|---|
+| CPU, NN_TILED+Q8 (spearhead, before) | 242-261 (bimodal: 598-663 when not swapping) | 11.5-12.5 GB |
+| **metal, NN_TILED+Q8 (spearhead, now)** | **614-615** | **8.9 GB** |
+| metal, no tiles (eager f32 still built at load) | 636-637 | 11.3 GB |
+| metal, NN_TILED, split 0.35 (CPU slice widened on the fly) | 626-631 | 9.6 GB |
+| CPU, no tiles (fast state) | 641-650 | 11.3 GB |
+| smol: CPU / metal | 2496-2723 / 2584-2615 | — |
+| llama.cpp Metal Q8_0 pp512 (anchor) | 2390 | — |
+
+Decode: unchanged and bit-exact under `NN_BACKEND=metal` (118.0 vs 118.4 t/s,
+same fnv) — the GPU is only used where it pays.
+
+**The concurrency result (answering "use CPU and GPU together"):** with the
+split at 0.5, the GPU half of each GEMM takes 0.28 s of GPU-busy time when
+run serially (exactly half of the 0.50 s full GEMM) but 0.49-0.60 s when the
+CPU's Accelerate half runs at the same time, and the CPU half slows from
+0.34-0.39 s to 0.59-0.99 s. Both engines lose ~1.7-2× together → the split
+nets 0-5% (0.35 share: 626-638 vs GPU-only 613-637). Compute-bound GEMMs on
+this SoC share a budget (memory fabric and/or package power — which one is an
+open question; `powermetrics` needs root). So heterogeneous = *partition the
+work by kind* (GPU: GEMMs; CPU: attention, activations, norms, decode) rather
+than *split one GEMM*. Concurrency that CAN pay: CPU attention/act phases
+overlapped with GPU GEMMs of independent work — none exists inside one
+dense layer today; it would need a second sequence (D1 fix) or chunked-T
+pipelining across layers.
+
+**The cblas "fast state" (§5e open lead) is explained:** memory pressure.
+NN_TILED at 1.5B held blob 3 GB + bf16 tiles 3 GB + f32 expert cache 6 GB and
+the box was 3-5.6 GB into swap all day; cblas then reads compressed/swapped
+pages. q05 (fits) shows only ~10% NN_TILED penalty; the no-tiles 1.5B run
+flips fast/slow with swap state. Single-copy mode removes the 6 GB and the
+bimodality for the metal path; CPU-only NN_TILED prefill still carries it.
+
+**Where the 0.83 s (615 tok/s) goes now:** GPU GEMM busy 0.50 s (kernel at
+~3.2 TFLOP/s reference-class), GPU queue/sync gaps ~0.08 s (141 command
+buffers), CPU attention + act + norms ~0.25 s.
+
+**Iteration 48 ranking (speedup ÷ effort):**
+1. Kernel: stage X→bf16 hi/lo ONCE per GEMM (today every one of the N/64
+   threadgroups re-reads and re-converts the f32 X tile: 140× for w1), then
+   64×128 tiles / 256 threads for arithmetic intensity; target ≥5 TFLOP/s
+   reference-class (the single-pass mode already shows 5.4).
+2. One command buffer per layer: act (silu·mul) and residual on the GPU
+   between the GEMMs → removes 0.08 s of sync gaps and ~0.1 s of CPU phases.
+3. Flash attention on the GPU (the 0.1-0.15 s scores bucket at T=512).
+4. Evaluate `NN_METAL_GEMM=bf16` end-to-end against the gate (argmax exactness
+   on 256 rows is the risk); if it passes, it is a free 1.7× on the GEMM.
+5. Drop the q/k/v/o f32 caches too (−1 GB) once attention is GPU-side.

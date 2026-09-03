@@ -184,6 +184,28 @@ int nn_backend_matmul_f32_T(float *Y, const float *X, const float *Wf,
     return g_cpu_backend.matmul_f32_T(Y, X, Wf, in, out, T);
 }
 
+int nn_backend_matmul_bf16_T(float *Y, const float *X, const uint16_t *W,
+                             int in, int out, int T) {
+    const nn_backend_t *b = nn_backend_current();
+    if (b && b->matmul_bf16_T) return b->matmul_bf16_T(Y, X, W, in, out, T);
+    return -1;
+}
+
+int nn_backend_gemm_bf16_T_begin(float *Y, int ldy, const float *X,
+                                 const uint16_t *W, int in, int out, int T,
+                                 void *handle) {
+    const nn_backend_t *b = nn_backend_current();
+    if (b && b->gemm_bf16_T_begin && b->gemm_bf16_T_end)
+        return b->gemm_bf16_T_begin(Y, ldy, X, W, in, out, T, handle);
+    return -1;
+}
+
+int nn_backend_gemm_bf16_T_end(void *handle) {
+    const nn_backend_t *b = nn_backend_current();
+    if (b && b->gemm_bf16_T_end) return b->gemm_bf16_T_end(handle);
+    return -1;
+}
+
 int nn_backend_rmsnorm(float *out, const float *x, const float *w,
                        int n, float eps) {
     const nn_backend_t *b = nn_backend_current();

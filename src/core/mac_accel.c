@@ -77,6 +77,11 @@ void nn_sgemm_abt_stride(float *Y, const float *A, int lda,
     cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
                 M, N, K, 1.0f, A, lda, B, ldb, 0.0f, Y, N);
 }
+void nn_sgemm_abt_stride_ldc(float *Y, int ldc, const float *A, int lda,
+                             const float *B, int ldb, int M, int N, int K) {
+    cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
+                M, N, K, 1.0f, A, lda, B, ldb, 0.0f, Y, ldc);
+}
 /* Y[M x Nldc] += A[M x Klda] . B[Kldb x N]  (beta=1 accumulate) — used for
  * softmax(KQ) . V_tile accumulation into per-head output rows. */
 void nn_sgemm_nn_acc_stride(float *Y, int ldc, const float *A, int lda,
@@ -1413,6 +1418,16 @@ void nn_sgemm_abt_stride(float *Y, const float *A, int lda,
             for (int k = 0; k < K; k++)
                 s += A[(size_t)m * lda + k] * B[(size_t)n * ldb + k];
             Y[(size_t)m * N + n] = s;
+        }
+}
+void nn_sgemm_abt_stride_ldc(float *Y, int ldc, const float *A, int lda,
+                             const float *B, int ldb, int M, int N, int K) {
+    for (int m = 0; m < M; m++)
+        for (int n = 0; n < N; n++) {
+            float s = 0.0f;
+            for (int k = 0; k < K; k++)
+                s += A[(size_t)m * lda + k] * B[(size_t)n * ldb + k];
+            Y[(size_t)m * ldc + n] = s;
         }
 }
 
