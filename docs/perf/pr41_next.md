@@ -39,19 +39,14 @@ Legend: ✅ done & gated · 🟡 scaffolded/partial · ⬜ open.
 1. ~~G3 branch-order fix~~ ✅ done (perf 3203241); re-pinned.
 2. Page-aligned KV cache → ✅ done (page_calloc, merge branch); remaining
    resident blobs (q8 tiles etc.) still malloc - Metal zero-copy finish.
-3. .metal shader GEMM perf — **measured 2026-09-03 (goal.md §5e)**: q15
-   pp512 under NN_BACKEND=metal = 94.5-105.6 tok/s vs cblas 230-280 (598 in
-   its fast state) vs llama Metal 2390. Root causes: `nn_mm_f32` streams one
-   8×8 tile per simdgroup over the whole K with no threadgroup reuse (DRAM
-   traffic = T·in·out bytes = 7 GB per moe GEMM), the single-slot Wᵀ cache
-   re-transposes the full f32 weight on every call (84 weights rotate per
-   forward), and each GEMM is its own commit+wait (90-99 µs). The MPS
-   fallback (new knob `NN_METAL_MM=mps`) is 3× faster than the shader
-   (237-354 tok/s) but still below cblas. **Plan = iteration 47:**
-   threadgroup-tiled bf16 GEMM (simdgroup_bfloat8x8 inputs, float8x8 acc —
-   verified exact on M4 Pro), weights read in natural bf16 [out×in] layout
-   with transposed simdgroup_load (no transpose pass, no f32 widen cache),
-   X→bf16 on load, K-step 32, one command buffer per w1/w3/w2 group.
+3. ~~.metal shader GEMM perf~~ ✅ **iteration 47 (perf/metal-gemm)**: new
+   `nn_gemm_bf16_T` tiled bf16 GEMM on the natural weight layout (no transpose,
+   no f32 widen), zero-copy regions, async strided begin/end, single-copy
+   mode. q15 pp512 in the NN_TILED+Q8 config: 242-261 → **614-615 tok/s at
+   8.9 GB** (was 11.5-12.5 GB); gate 15/15 under `NN_BACKEND=metal`. The old
+   f32 shader/MPS paths stay behind `NN_METAL_MM=shader|mps`. Remaining vs
+   llama Metal (2390): kernel to ≥5 TF/s (stage X→bf16 once, 64×128 tiles),
+   one command buffer per layer, GPU flash attention — goal.md §5f.
 4. ~~IQ-quant dequant~~ ✅ 6 types (IQ1_S, IQ2_XXS, IQ2_XS, IQ3_XXS, IQ4_NL,
    IQ4_XS) + iq_tables.h reference header.
 5. Metal bf16-widening GEMV shader ✅ (exact bits<<16 widen on GPU,
@@ -63,8 +58,13 @@ Legend: ✅ done & gated · 🟡 scaffolded/partial · ⬜ open.
    command buffers alone would cap GPU decode at ~50 t/s. Decode stays on
    CPU; revisit only with in-shader quantized GEMV + one command buffer per
    token.
-6. `NN_METAL_MM=mps` A/B knob ✅ (2026-09-03, branch perf/metal-anchors):
-   forces the MPS GEMM path; both GPU paths gate-checked (q15_prefill256
-   PASS, probes ≤3e-5) and cross-checked in test_metal.
+6. `NN_METAL_MM` knob ✅: under the metal backend the f32 GEMM/GEMV run
+   Accelerate by default (iteration 47); `=shader` / `=mps` re-route them to
+   the GPU for A/B; all three gate-checked and cross-checked in test_metal.
+7. Heterogeneous CPU+GPU GEMM split ✅ built (`gemm_hetero2`, `NN_METAL_SPLIT`,
+   `NN_AUTOTUNE=1`) and **measured a null**: concurrent halves slow both
+   engines ~1.7-2× (goal.md §5f) → default 1.0 (GPU-only). Keep for
+   re-testing when the kernel is less bandwidth-heavy.
+8. Per-change tok/s ledger: docs/perf/TPS.md (add a row with every change).
 
 ^ This file is the living pipeline; update it as items ship.

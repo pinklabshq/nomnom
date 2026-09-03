@@ -37,6 +37,10 @@ int nn_matmul_bf16_mac_cached_T(float *Y, const float *X, const float *Wf,
  * NN_acc: Y[M x ldc] += A[M x lda] . B[ldb x N] (beta=1). */
 void nn_sgemm_abt_stride(float *Y, const float *A, int lda,
                          const float *B, int ldb, int M, int N, int K);
+/* iteration 47: same GEMM with an explicit Y row stride ldc (column-slice
+ * output - the CPU half of a heterogeneous GPU+CPU split writes Y[:, ng:]) */
+void nn_sgemm_abt_stride_ldc(float *Y, int ldc, const float *A, int lda,
+                             const float *B, int ldb, int M, int N, int K);
 void nn_sgemm_nn_acc_stride(float *Y, int ldc, const float *A, int lda,
                             const float *B, int ldb, int M, int N, int K);
 

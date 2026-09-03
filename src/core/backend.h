@@ -18,6 +18,8 @@ extern "C" {
 struct nn_tp;
 struct nn_pw;
 
+#define NN_GEMM_HANDLE_BYTES 64
+
 typedef struct nn_backend_t {
     const char *name;
 
@@ -35,6 +37,22 @@ typedef struct nn_backend_t {
     /* Y[T][out] = X[T][in] * Wf[out][in]^T. X is row-major [T][in]. */
     int (*matmul_f32_T)(float *Y, const float *X, const float *Wf,
                         int in, int out, int T);
+
+    /* Optional: Y[T][out] = X[T][in] * W[out][in]^T with W as row-major
+     * bf16 bit patterns (the natural weight layout - no widened copy).
+     * NULL, or -1 for a declined shape -> the caller keeps its own path. */
+    int (*matmul_bf16_T)(float *Y, const float *X, const uint16_t *W,
+                         int in, int out, int T);
+
+    /* Optional ASYNC strided form of matmul_bf16_T (heterogeneous splits):
+     * begin encodes+commits Y[T][0..out) with row stride ldy and returns at
+     * once; end waits (and copies back when Y was not zero-copy). handle is
+     * an opaque NN_GEMM_HANDLE_BYTES-byte caller-owned buffer. Between begin
+     * and end the caller must not touch X, W, or the written Y columns. */
+    int (*gemm_bf16_T_begin)(float *Y, int ldy, const float *X,
+                             const uint16_t *W, int in, int out, int T,
+                             void *handle);
+    int (*gemm_bf16_T_end)(void *handle);
 
     /* Optional: rmsnorm(out, x, w, n, eps). NULL -> use reference. */
     int (*rmsnorm)(float *out, const float *x, const float *w,
@@ -65,6 +83,14 @@ int nn_backend_matmul_f32(float *y, const float *x, const float *Wf,
                           int in, int out);
 int nn_backend_matmul_f32_T(float *Y, const float *X, const float *Wf,
                             int in, int out, int T);
+/* bf16-weight GEMM: NO CPU fallback - returns -1 when the selected backend
+ * has no such kernel or declines the shape; callers keep their own path. */
+int nn_backend_matmul_bf16_T(float *Y, const float *X, const uint16_t *W,
+                             int in, int out, int T);
+int nn_backend_gemm_bf16_T_begin(float *Y, int ldy, const float *X,
+                                 const uint16_t *W, int in, int out, int T,
+                                 void *handle);
+int nn_backend_gemm_bf16_T_end(void *handle);
 int nn_backend_rmsnorm(float *out, const float *x, const float *w,
                        int n, float eps);
 int nn_backend_softmax(float *s, int n);
