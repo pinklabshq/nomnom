@@ -49,6 +49,25 @@ single bf16 copy, CPU int8 decode), `cpu_default`, `cpu_tiled_bf16`, `metal_defa
 5. **Depth**: the dashboard shows `phases` so a change is judged on the bucket it
    touched, not only on the end-to-end number.
 
+## Fairness (same weights in, same work measured)
+* **One source checkpoint per model** (`models.json: models.<k>.source`, the HF
+  safetensors dir). nomnom converts it with `tools/real_to_oracle.py`; llama.cpp gets
+  `convert_hf_to_gguf` + `llama-quantize` (F16 / Q8_0 / Q4_K_M); MLX gets
+  `mlx_lm convert -q --q-bits 4|8` into `~/models/mlx/`. No engine runs a different
+  fine-tune (the earlier `mlx-community/*-Instruct` rows were a different checkpoint;
+  they were replaced).
+* **Same token counts**: prompts are exactly 512 (or 1800) tokens under the model's
+  own tokenizer; generation is 128 (32 at depth 1800). Throughput depends on counts,
+  not on which tokens - but the counts are pinned.
+* **Same decoding**: greedy everywhere (nomnom argmax; llama-bench and mlx_lm.generate
+  default sampling off for timing).
+* **Correctness travels with the number**: nomnom records carry the argmax stream
+  hash (`fnv`) and the gate summary; a new format gets its own pinned case and a
+  KL-vs-bf16 trail before its numbers count.
+* Quantization classes differ by design (that is the point of the "best config"
+  baseline); rows are labeled by class so like-for-like (Q8_0 vs int8) is one filter
+  away.
+
 ## Baselines
 llama.cpp rows are the line to beat: the dashboard draws the **most optimized
 llama.cpp configuration** for each model x metric (e.g. Q4_K_M Metal for 1.5B decode,
