@@ -334,6 +334,23 @@ int main(int argc, char **argv) {
         printf("  xprefill P=%d: |batch - stepwise| max_abs=%.3e KL=%.3e  %s\n",
                P, ma, kl, ok ? "ok" : "OVER THRESHOLD");
         if (!ok) fails++;
+        /* iteration 48a: CHUNKED prefill (two chunks, the second at
+         * start_pos = P/2) must agree with stepwise too - this is the path
+         * every prompt longer than one chunk takes, and the one the flash /
+         * pooled attention now serve for start_pos > 0. */
+        {
+            const int P1 = P / 2, P2 = P - P1;
+            oracle_reset(&m);
+            oracle_prefill_dense(&m, ids, (size_t)P1, 0);
+            oracle_prefill_dense(&m, ids + P1, (size_t)P2, P1);
+            double ma2, kl2;
+            logit_metrics(stepw, m.logits_batch + (size_t)(P2 - 1) * m.vocab,
+                          m.vocab, &ma2, &kl2);
+            const int ok2 = ma2 <= th_x;
+            printf("  xprefill P=%d chunked %d+%d: |chunked - stepwise| max_abs=%.3e KL=%.3e  %s\n",
+                   P, P1, P2, ma2, kl2, ok2 ? "ok" : "OVER THRESHOLD");
+            if (!ok2) fails++;
+        }
         free(ids); free(stepw);
         oracle_free(&m);
         if (capture) { printf("(xprefill is a self-check; nothing captured)\n"); }
