@@ -454,11 +454,20 @@ static int cmd_modelbench(const char *dir, int tokens) {
     long total_steps = 0;
     unsigned long long chk = 0;
     long pass_steps0 = 0;   /* per-pass step count (for per-pass tok/s) */
+    float *depth_logits = NULL;   /* last prefill row: re-seeded every pass */
     for (int pass = 0; pass < passes; pass++) {
         oracle_reset(&m);
         int pos = 0;
-        if (depth > 0) {
-            /* fill the context to the requested depth (untimed) */
+        if (depth > 0 && pass > 0) {
+            /* iter 47b: the KV rows [0, depth) written by pass 0 are still
+             * valid (decode only appends at pos >= depth and attention only
+             * reads rows <= pos), so later passes rewind the position and
+             * re-seed the logits instead of re-prefilling depth tokens - an
+             * 1800-token chunked re-prefill cost ~80 s PER PASS before. */
+            memcpy(m.logits, depth_logits, (size_t)m.vocab * sizeof(float));
+            pos = depth;
+        } else if (depth > 0) {
+            /* fill the context to the requested depth (untimed, pass 0) */
             int32_t *pid = malloc((size_t)depth * sizeof(int32_t));
             if (!pid) { oracle_free(&m); return 1; }
             for (int i = 0; i < depth; i++)
@@ -487,9 +496,11 @@ static int cmd_modelbench(const char *dir, int tokens) {
             }
             pos = depth;
             free(pid);
-            if (pass == 0)
-                fprintf(stderr, "modelbench: decode at depth %d (%s prefill)\n",
-                        depth, batched ? "GEMM" : "stepwise");
+            depth_logits = malloc((size_t)m.vocab * sizeof(float));
+            if (!depth_logits) { oracle_free(&m); return 1; }
+            memcpy(depth_logits, m.logits, (size_t)m.vocab * sizeof(float));
+            fprintf(stderr, "modelbench: decode at depth %d (%s prefill, once)\n",
+                    depth, batched ? "GEMM" : "stepwise");
         } else {
         const char *warm = "warm";
         for (int i = 0; i < 4; i++)
@@ -536,6 +547,7 @@ static int cmd_modelbench(const char *dir, int tokens) {
            dir, total_steps, dt, total_steps / dt,
            (unsigned long long)chk);
     printf("(fnv over argmax ids must be identical across builds - contract #8)\n");
+    free(depth_logits);
     oracle_free(&m);
     return 0;
 }

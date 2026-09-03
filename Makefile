@@ -152,6 +152,16 @@ $(BUILD)/gemm_bench: tools/gemm_bench.c $(OBJS) | $(BUILD)
 gemmbench: $(BUILD)/gemm_bench
 	./$(BUILD)/gemm_bench 512 5
 
+# Live TPS dashboard (tools/tps): `make tps` serves http://127.0.0.1:8787;
+# `make tpsbench CHANGE="..."` measures and appends to tools/tps/runs.jsonl
+# (+ docs/perf/TPS.md) while the page shows the run live.
+tps:
+	python3 tools/tps/server.py
+
+tpsbench: $(BUILD)/nomnom
+	@[ -n "$(CHANGE)" ] || { echo 'usage: make tpsbench CHANGE="what changed" [MODELS=q15,smol,q05] [CONFIGS=cpu_tiled_q8,metal_tiled_q8] [METRICS=decode,prefill,d1800] [REPS=3] [LLAMA=1]'; exit 2; }
+	python3 tools/tps/run.py --change "$(CHANGE)" --models "$(or $(MODELS),q15)" --configs "$(or $(CONFIGS),cpu_tiled_q8,metal_tiled_q8)" --metrics "$(or $(METRICS),decode,prefill)" --reps $(or $(REPS),3) $(if $(LLAMA),--llama,)
+
 # Fixtures are generated, deterministic, and stdlib-only for CI. The real
 # tiktoken set is added when the package is available (acceptance evidence).
 fixtures: $(FIX)/m1 $(FIX)/cfg $(FIX)/tok $(FIX)/m2 $(FIX)/m3 $(FIX)/m4 $(FIX)/m5 $(FIX)/m7/draft/oracle_cfg.json $(FIX)/m8 $(FIX)/real $(FIX)/m9 $(FIX)/m11
@@ -232,4 +242,4 @@ sizebench: $(CORE) $(IOSRC)
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: all test check-python bench sizebench clean fixtures bigfix perfgate membw gemmbench
+.PHONY: all test check-python bench sizebench clean fixtures bigfix perfgate membw gemmbench tps tpsbench

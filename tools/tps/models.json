@@ -1,0 +1,26 @@
+{
+  "host": "MacBook Pro, Apple M4 Pro 14-core (10P+4E), 24 GB, macOS 26.4",
+  "models": {
+    "q15":  { "name": "Qwen2.5-1.5B",  "dir": "~/models/nomnom/qwen15_out",
+              "gguf": { "q8_0": "~/models/gguf/qwen15_q8.gguf", "q4_k_m": "~/models/gguf/qwen15_q4km.gguf", "f16": "~/models/gguf/qwen15.gguf" },
+              "mlx":  { "4bit": "mlx-community/Qwen2.5-1.5B-Instruct-4bit", "8bit": "mlx-community/Qwen2.5-1.5B-Instruct-8bit" } },
+    "q05":  { "name": "Qwen2.5-0.5B",  "dir": "~/models/nomnom/qwen_out",
+              "gguf": { "q8_0": "~/models/gguf/qwen_q8.gguf", "f16": "~/models/gguf/qwen.gguf" } },
+    "smol": { "name": "SmolLM2-135M",  "dir": "~/models/nomnom/smol_out",
+              "gguf": { "q8_0": "~/models/gguf/smol_q8.gguf", "f16": "~/models/gguf/smol.gguf" } }
+  },
+  "configs": {
+    "cpu_tiled_q8":    { "label": "CPU int8 (NN_TILED+NN_Q8) - spearhead", "env": { "NN_RESIDENT": "1", "NN_TILED": "1", "NN_Q8": "1" } },
+    "cpu_tiled_bf16":  { "label": "CPU bf16 tiles (NN_TILED)",             "env": { "NN_RESIDENT": "1", "NN_TILED": "1" } },
+    "cpu_default":     { "label": "CPU default (Accelerate f32 cache)",     "env": { "NN_RESIDENT": "1" } },
+    "metal_tiled_q8":  { "label": "GPU prefill + CPU int8 decode (NN_BACKEND=metal NN_TILED NN_Q8)", "env": { "NN_RESIDENT": "1", "NN_TILED": "1", "NN_Q8": "1", "NN_BACKEND": "metal" } },
+    "metal_tiled_bf16":{ "label": "GPU prefill + CPU bf16 (NN_BACKEND=metal NN_TILED)", "env": { "NN_RESIDENT": "1", "NN_TILED": "1", "NN_BACKEND": "metal" } },
+    "metal_default":   { "label": "GPU prefill, default decode (NN_BACKEND=metal)", "env": { "NN_RESIDENT": "1", "NN_BACKEND": "metal" } }
+  },
+  "metrics": {
+    "decode_tg128":  { "label": "Decode tg128", "unit": "tok/s" },
+    "prefill_pp512": { "label": "Prefill pp512", "unit": "tok/s" },
+    "prefill_pp256": { "label": "Prefill pp256", "unit": "tok/s" },
+    "decode_d1800":  { "label": "Decode @ depth 1800 (tg32 nomnom / tg128 llama)", "unit": "tok/s" }
+  }
+}
