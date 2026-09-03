@@ -175,14 +175,45 @@ static inline float kdot_pref(const oracle_t *m, const float *q,
     return nn_dot_f32(q, (const float *)row, hd) * inv;
 }
 
-/* W1: f32 -> IEEE f16 bits, round-to-nearest-even (hardware __fp16 on
- * arm64; same value llama stores in its f16 KV). The __fp16 cast is the
- * numeric RNE conversion; copying its 2 bytes is the bit pattern. */
+/* W1: f32 -> IEEE f16 bits, round-to-nearest-even (portable integer
+ * implementation; bit-exact with the arm64 __fp16 hardware cast for every
+ * finite/overflow/underflow input - differential-tested on M4, keeps x64
+ * and arm64 bit-identical). Same value llama stores in its f16 KV. */
+static nn_f16_t f32_to_f16_rne(float f) {
+    uint32_t u;
+    memcpy(&u, &f, sizeof u);
+    const uint32_t sign = (u >> 16) & 0x8000u;
+    const int e32 = (int)((u >> 23) & 0xffu);
+    const uint32_t mant = u & 0x7fffffu;
+    const int e16 = e32 - 112;               /* unbiased -> f16 biased */
+    if (e32 == 0xff) {                       /* inf / NaN -> canonical */
+        return (nn_f16_t)(sign | (mant ? 0x7e00u : 0x7c00u));
+    }
+    if (e16 >= 0x1f)                         /* overflow -> inf */
+        return (nn_f16_t)(sign | 0x7c00u);
+    if (e16 > 0) {                           /* normal f16 (RNE on 13 bits) */
+        uint32_t h = sign | ((uint32_t)e16 << 10) | (mant >> 13);
+        const uint32_t rest = mant & 0x1fffu;
+        if (rest > 0x1000u || (rest == 0x1000u && (h & 1u)))
+            h += 1u;
+        return (nn_f16_t)h;
+    }
+    if (e16 < -10)                           /* underflow -> +/-0 */
+        return (nn_f16_t)sign;
+    {                                        /* subnormal f16 (RNE) */
+        const uint32_t m = mant | 0x800000u;
+        const int sh = 14 - e16;
+        uint32_t h = m >> sh;
+        const uint32_t rest = m & ((1u << sh) - 1u);
+        const uint32_t half = 1u << (sh - 1);
+        if (rest > half || (rest == half && (h & 1u)))
+            h += 1u;
+        return (nn_f16_t)(sign | h);
+    }
+}
+
 static nn_f16_t f32_to_f16_bits(float f) {
-    const __fp16 h = (__fp16)f;
-    nn_f16_t bits;
-    memcpy(&bits, &h, sizeof bits);
-    return bits;
+    return f32_to_f16_rne(f);
 }
 
 /* W1 (NN_KV16): f32 row -> f16 packed store (nn_f16_t = uint16_t);
@@ -208,16 +239,13 @@ static void kv_store_row(oracle_t *m, int L, int pos, const float *src,
 /* A7 fix: bf16 -> fp16 with round-to-nearest-EVEN (the old version
  * TRUNCATED - dropped the low 3 mantissa bits with no rounding, a
  * systematic -1/2 ulp bias per converted weight in the whole NN_F16MAC
- * class). bf16->f32 is an exact shift; the scalar __fp16 cast applies
- * hardware RNE. No FMA intrinsics; load-time only. */
+ * class). bf16->f32 is an exact shift; the portable RNE f32->f16 applies
+ * the hardware-cast rounding. No FMA intrinsics; load-time only. */
 static uint16_t bf16_to_f16_bits2(uint16_t b) {
     uint32_t u = (uint32_t)b << 16;
     float f;
     memcpy(&f, &u, sizeof f);
-    __fp16 h = (__fp16)f;
-    uint16_t out;
-    memcpy(&out, &h, sizeof out);
-    return out;
+    return f32_to_f16_rne(f);
 }
 
 static void f2x16(const float *src, nn_f16_t *dst, int n) {
@@ -729,6 +757,7 @@ static void decode_attn_job(size_t p, void *arg) {
                  * software widen was ~30x slower than the f32 load it
                  * replaced (measured regression at d1800). */
                 const uint16_t *v16 = (const uint16_t *)vj;
+#ifdef __ARM_NEON
                 int i = 0;
                 for (; i + 4 <= a->hd; i += 4) {
                     float32x4_t vf = vcvt_f32_f16(
@@ -738,6 +767,11 @@ static void decode_attn_job(size_t p, void *arg) {
                     vst1q_f32(Ah + i, acc);
                 }
                 for (; i < a->hd; i++) Ah[i] += wgt * half_to_f32(v16[i]);
+#else
+                /* x86: no arm_neon.h (model.h guards it) - scalar mix was
+                 * the pre-NEON path and is the arm64 tail loop verbatim. */
+                for (int i = 0; i < a->hd; i++) Ah[i] += wgt * half_to_f32(v16[i]);
+#endif
             } else {
                 const float *vf32 = (const float *)vj;
                 for (int i = 0; i < a->hd; i++) Ah[i] += wgt * vf32[i];
