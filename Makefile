@@ -34,7 +34,13 @@ all: $(BUILD)/nomnom $(BUILD)/gates $(BUILD)/test_m1 $(BUILD)/test_tok $(BUILD)/
 # -O3/ffp-contract flags via CFLAGS_x.o (C12 enabler).
 # $(METAL_SRC) (.m on macOS) is exempt from the %.c pattern (patsubst leaves
 # it verbatim); append its dedicated object instead.
-OBJS := $(filter-out $(METAL_SRC),$(patsubst src/core/%.c,$(BUILD)/%.o,$(CORE))) $(patsubst src/core/%.c,$(BUILD)/%.o,$(IOSRC)) $(BUILD)/metal_backend.o
+OBJS := $(filter-out $(METAL_SRC),$(patsubst src/core/%.c,$(BUILD)/%.o,$(CORE))) $(patsubst src/core/%.c,$(BUILD)/%.o,$(IOSRC))
+# Portable (Linux) builds pattern-compile metal_backend.c via $(CORE); only
+# the Darwin .m needs the explicit append (it never matches the %.c rule,
+# and appending it on Linux linked the object twice -> duplicate symbols).
+ifeq ($(shell uname -s),Darwin)
+OBJS += $(BUILD)/metal_backend.o
+endif
 
 $(BUILD):
 	@mkdir -p $(BUILD)
