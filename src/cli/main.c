@@ -180,24 +180,16 @@ static int cmd_iobench(const char *path) {
 static int cmd_generate(const char *dir, const char *prompt_s, int n_gen) {
     char path[4096], cpath[4096], err[512];
     oracle_t m;
+    memset(&m, 0, sizeof m);
     snprintf(path, sizeof path, "%s/oracle.safetensors", dir);
     snprintf(cpath, sizeof cpath, "%s/oracle_cfg.json", dir);
     err[0] = 0;
-    {
-        const int resident = getenv("NN_RESIDENT") != NULL;
-        const int lrc = resident
-            ? oracle_load(&m, path, cpath, 256, err, sizeof err)
-            : oracle_load_streamed(&m, path, cpath, 256, err, sizeof err);
-        if (lrc != 0) {
-            fprintf(stderr, "generate: load failed: %s\n", err);
-            return 1;
-        }
-    }
     if (n_gen < 0) n_gen = 0;
     if (n_gen > (1 << 20)) n_gen = (1 << 20);
 
     /* ---- optional byte-level BPE tokenizer from config ---- */
     nn_tok_t *tok = NULL;
+    nn_tok_t *tok_keep = NULL;
     {
         nn_cfg_t *cfg = NULL;
         char terr[512]; terr[0] = 0;
@@ -212,40 +204,77 @@ static int cmd_generate(const char *dir, const char *prompt_s, int n_gen) {
                 if (tp->u.s.len >= sizeof rel) {
                     fprintf(stderr, "generate: tokenizer_path too long\n");
                     nn_cfg_free(cfg);
-                    oracle_free(&m);
                     return 1;
                 }
                 memcpy(rel, tp->u.s.ptr, tp->u.s.len);
                 rel[tp->u.s.len] = '\0';
                 snprintf(tokpath, sizeof tokpath, "%s/%s", dir, rel);
-                if (nn_tok_load(&tok, tokpath, err, sizeof err) != 0) {
+                if (nn_tok_load(&tok_keep, tokpath, err, sizeof err) != 0) {
                     fprintf(stderr, "generate: tokenizer load failed: %s\n",
                             err);
                     nn_cfg_free(cfg);
-                    oracle_free(&m);
                     return 1;
                 }
             }
         }
         nn_cfg_free(cfg);
     }
+    tok = tok_keep;
 
     const int plen = (int)strlen(prompt_s);
+
+    /* ---- A3/A8: size the context from the actual need (prompt + gen),
+     * refusing loudly instead of dying mid-run with exit(70) at pos
+     * max_ctx-1 (the pre-A8 path loaded a fixed 256). The load happens
+     * AFTER encoding so max_ctx >= prompt ids + gen + slack. ---- */
+    size_t preamble = 0;
+    int32_t *ids = NULL;
+    size_t n_ids = 0;
+    if (tok) {
+        if (nn_tok_encode(tok, (const unsigned char *)prompt_s,
+                          (size_t)plen, &ids, &n_ids, err, sizeof err) != 0) {
+            fprintf(stderr, "generate: encode failed: %s\n", err);
+            nn_tok_free(tok);
+            return 1;
+        }
+        preamble = n_ids;
+    } else {
+        preamble = (size_t)plen;
+    }
+    {
+        int mctx = (int)preamble + n_gen + 8;
+        if (mctx < 256) mctx = 256;
+        const int resident = getenv("NN_RESIDENT") != NULL;
+        int lrc;
+        if (mctx > NN_MAX_CTX) {
+            fprintf(stderr,
+                    "generate: prompt (%zu ids) + %d gen needs max_ctx %d "
+                    "> NN_MAX_CTX %d; refusing (A3/A8) - shorten the prompt "
+                    "or raise NN_MAX_CTX\n",
+                    preamble, n_gen, mctx, NN_MAX_CTX);
+            if (tok) nn_tok_free(tok);
+            if (ids) free(ids);
+            return 1;
+        }
+        lrc = resident
+            ? oracle_load(&m, path, cpath, mctx, err, sizeof err)
+            : oracle_load_streamed(&m, path, cpath, mctx, err, sizeof err);
+        if (lrc != 0) {
+            fprintf(stderr, "generate: load failed: %s\n", err);
+            if (tok) nn_tok_free(tok);
+            if (ids) free(ids);
+            oracle_free(&m);
+            return 1;
+        }
+    }
+
     int pos = 0;
     int32_t *seq = NULL;
     size_t n_seq = 0, cap = 0;
 
     if (tok) {
-        /* encode prompt -> ids (byte-level BPE; byte roundtrip is exact) */
-        int32_t *ids = NULL;
-        size_t n_ids = 0;
-        if (nn_tok_encode(tok, (const unsigned char *)prompt_s,
-                          (size_t)plen, &ids, &n_ids, err, sizeof err) != 0) {
-            fprintf(stderr, "generate: encode failed: %s\n", err);
-            nn_tok_free(tok);
-            oracle_free(&m);
-            return 1;
-        }
+        /* ids already encoded above (A3/A8 sizing); feed prompt through
+         * the model FIRST (A1) - generation starts at pos = n_ids. */
         cap = n_ids + (size_t)n_gen;
         seq = malloc(cap * sizeof(int32_t));
         if (!seq) { fprintf(stderr, "generate: oom\n"); free(ids);
@@ -258,6 +287,11 @@ static int cmd_generate(const char *dir, const char *prompt_s, int n_gen) {
                 return 1;
             }
             seq[n_seq++] = ids[i];
+            /* A1: feed the prompt through the model FIRST - generated
+             * tokens must be conditioned on it and start at pos = n_ids
+             * (previously the first nn_argmax read UNINITIALIZED logits
+             * and generation began at pos 0 = unconditioned garbage). */
+            oracle_step(&m, ids[i], (int)i);
         }
         free(ids);
         for (int32_t gi = 0; gi < n_gen; gi++) {
@@ -269,7 +303,7 @@ static int cmd_generate(const char *dir, const char *prompt_s, int n_gen) {
                 return 1;
             }
             seq[n_seq++] = nxt;
-            oracle_step(&m, nxt, pos++);
+            oracle_step(&m, nxt, (int)n_ids + gi);
         }
         unsigned char *dec = NULL;
         size_t dec_len = 0;
@@ -332,8 +366,15 @@ static int cmd_prefill(const char *dir, int n) {
             return 1;
         }
     }
-    if (n < 1) n = 1;
-    if (n > 4096) n = 4096;   /* chunked: 512 per GEMM pass */
+    /* A8: n may not exceed the loaded context (2048) - the old code
+     * silently accepted up to 4096 and guaranteed exit(70) mid-run at
+     * pos 2048. Refuse loudly listing the limit (contract #6). */
+    if (n < 1 || n > NN_MAX_CTX) {
+        fprintf(stderr,
+                "prefill: n=%d out of range (1..%d = NN_MAX_CTX); refusing "
+                "(A8 ctx-refusal)\n", n, NN_MAX_CTX);
+        return 1;
+    }
     int32_t *ids = malloc((size_t)n * sizeof(int32_t));
     if (!ids) { oracle_free(&m); return 1; }
     for (int i = 0; i < n; i++)
@@ -344,6 +385,8 @@ static int cmd_prefill(const char *dir, int n) {
          (m.layers[0].router != NULL));
     if (!batched)
         fprintf(stderr, "prefill: streamed/MoE ring - per-token fallback (no batch)\n");
+    if (batched)
+        oracle_prefill_warm(&m);   /* lazy f32 widen = load work, untimed */
     const double t0 = now_s();
     if (batched) {
         int start = 0;
@@ -385,7 +428,14 @@ static int cmd_modelbench(const char *dir, int tokens) {
     snprintf(path, sizeof path, "%s/oracle.safetensors", dir);
     snprintf(cpath, sizeof cpath, "%s/oracle_cfg.json", dir);
     err[0] = 0;
-    const int mctx = tokens <= 200 ? 256 : 2048;
+    /* NN_MB_DEPTH=D: decode-at-depth mode (mirrors llama-bench -d): the
+     * context is prefilled to D positions first (chunked GEMM when the
+     * model supports the batch path, per-token steps otherwise) and ONLY
+     * the decode steps after D are timed. */
+    int depth = getenv("NN_MB_DEPTH") ? atoi(getenv("NN_MB_DEPTH")) : 0;
+    if (depth < 0) depth = 0;
+    if (depth > 2048 - tokens - 4) depth = 2048 - tokens - 4;
+    const int mctx = (depth > 0 || tokens > 200) ? 2048 : 256;
     const int resident = getenv("NN_RESIDENT") != NULL;
     /* modelbench honored NN_RESIDENT like generate: previously it loaded
      * STREAMED unconditionally, so every resident/fp16 measurement through
@@ -403,12 +453,48 @@ static int cmd_modelbench(const char *dir, int tokens) {
     double total_dt = 0.0;
     long total_steps = 0;
     unsigned long long chk = 0;
+    long pass_steps0 = 0;   /* per-pass step count (for per-pass tok/s) */
     for (int pass = 0; pass < passes; pass++) {
         oracle_reset(&m);
         int pos = 0;
+        if (depth > 0) {
+            /* fill the context to the requested depth (untimed) */
+            int32_t *pid = malloc((size_t)depth * sizeof(int32_t));
+            if (!pid) { oracle_free(&m); return 1; }
+            for (int i = 0; i < depth; i++)
+                pid[i] = (int32_t)(((uint32_t)(i * 2654435761u) >> 12)
+                                   % (uint32_t)m.vocab);
+            const int batched =
+                (m.ffn_matrices == 2 || m.ffn_matrices == 3) && !m.streamed &&
+                ((m.n_experts == 1 && m.top_k == 1) ||
+                 (m.layers[0].router != NULL));
+            if (batched) {
+                int start = 0;
+                int last_chunk = 0;
+                while (start < depth) {
+                    const int chunk = depth - start < 512 ? depth - start : 512;
+                    oracle_prefill_dense(&m, pid + start, (size_t)chunk, start);
+                    last_chunk = chunk;
+                    start += chunk;
+                }
+                /* seed decode logits from the last prefill row (the
+                 * decode loop's first argmax must not read stale memory) */
+                memcpy(m.logits,
+                       m.logits_batch + (size_t)(last_chunk - 1) * m.vocab,
+                       (size_t)m.vocab * sizeof(float));
+            } else {
+                for (int i = 0; i < depth; i++) oracle_step(&m, pid[i], pos + i);
+            }
+            pos = depth;
+            free(pid);
+            if (pass == 0)
+                fprintf(stderr, "modelbench: decode at depth %d (%s prefill)\n",
+                        depth, batched ? "GEMM" : "stepwise");
+        } else {
         const char *warm = "warm";
         for (int i = 0; i < 4; i++)
             oracle_step(&m, (int32_t)(unsigned char)warm[i], pos++);
+        }
         const double t0 = now_s();
         if (getenv("NN_DUAL")) {
             int posa = pos, posb = pos;
@@ -421,6 +507,9 @@ static int cmd_modelbench(const char *dir, int tokens) {
                 oracle_step_dual(&m, nxta, posa++, nxtb, posb++);
                 steps2 += 2;
             }
+            /* D2 fix: dual work is 2*tokens forward steps, nothing more.
+             * The old code ALSO ran the unconditional "+= tokens" below,
+             * inflating every NN_DUAL tok/s print by 1.5x. */
             total_steps += steps2;
         } else {
         for (int gi = 0; gi < tokens; gi++) {
@@ -428,9 +517,19 @@ static int cmd_modelbench(const char *dir, int tokens) {
             chk = chk * 1099511628211ull + (unsigned long long)(uint32_t)nxt;
             oracle_step(&m, nxt, pos++);
         }
-        }
-        total_dt += now_s() - t0;
         total_steps += tokens;
+        }
+        {
+            /* per-pass tok/s: noise floors need >=3 samples without paying
+             * a full model load per sample (bench harness only) */
+            const double pdt = now_s() - t0;
+            total_dt += pdt;
+            const long psteps = total_steps - pass_steps0;
+            pass_steps0 = total_steps;
+            if (passes > 1)
+                printf("  pass %d: %ld steps in %.3fs -> %.1f tok/s\n",
+                       pass, psteps, pdt, (double)psteps / pdt);
+        }
     }
     const double dt = total_dt;
     printf("modelbench %s: %ld steps in %.3fs -> %.1f tok/s | fnv=%llx\n",

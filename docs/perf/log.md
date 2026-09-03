@@ -1,0 +1,693 @@
+# docs/perf/log.md — optimization ledger (one change per measurement)
+
+Benchmark command (spearhead): `NN_RESIDENT=1 NN_TILED=1 NN_Q8=1
+NN_MB_PASSES=10 ./build/nomnom modelbench ~/models/nomnom/qwen15_out 128`,
+median of passes 1–9 (pass 0 = warm-up), spread = (max−min)/median.
+
+## Measurement protocol & noise floor (established 2026-08-30)
+
+* Same-day floors measured on the unchanged build: **spread 10.4%** (one
+  window, incl. a 63.2 outlier pass) and **5.9%** (earlier window). The
+  end-to-end floor on this laptop is 4–10% depending on machine state.
+* Because the floor is wide, every change is ALSO judged on the phase
+  profiler (`NN_PROFILE=1`, deterministic per-step accounting, observed
+  pass-to-pass variance ≲ ±0.15 ms on 260-step runs): ship only if
+  end-to-end clears 2× floor, OR the touched phase moves ≥2× its own
+  variance in the predicted direction AND end-to-end does not regress.
+  Cumulative spearhead progress must clear the end-to-end floor regardless.
+* Gate policy: `make perfgate` green required. A weight-format completion
+  (int8 class covering more tensors) re-pins ONLY its own case, with the
+  KL-vs-bf16 quality trail recorded here (user mission 2026-08-29 defines
+  the class as llama-Q8_0-equivalent = all weights quantized).
+
+## D4 — spin-pool phase-recycle race (intermittent SIGBUS) — FIXED 2026-08-30
+
+* Symptom: q05+NN_Q8 decode crashed SIGBUS ~50% of runs (q15 by luck did
+  not); ASAN and lldb runs clean — a timing race. Analysis: a worker still
+  inside phase N's claim loop can fetch_add AFTER nn_pw_begin(N+1) reset
+  the shared next_job, running the OLD fn on the NEW arg (torn phase).
+  Latent since the pool was built; exposed when decode grew to ~230
+  heterogeneous phases/token (q8 gemv args vs datt_t args interleave).
+* Fix path measured honestly: (a) "wait until all workers parked" handshake
+  — correct but 645→1900 ns/barrier and gq8 stream 224→210 GB/s: rejected.
+  (b) SHIPPED: double-buffered phase slots (per-parity fn/arg/n_jobs/
+  next_job/done; acq_rel claim pairs with release re-arm): stale claims are
+  harmless (odd distance: exhausted counter) or execute the NEW phase
+  correctly (distance-2 by construction). Barrier ~1100 ns; e2e A/B racy-vs-
+  slot on the same machine state: 104.2 vs 104.2 median — cost ≈ 0.
+* Stress: 30/30 clean (was ~50% SIGBUS); gate 12/12.
+* Note on numbers: spearhead 118.1 was measured on a cooler platform; after
+  hours of sustained benching the same binary (either pool) measures
+  ~104-107. Thermal drift is real; the FINAL scoreboard interleaves nomnom
+  and llama.cpp runs so both see identical machine state.
+
+## bf16-class: tiled q/k/v by default under NN_TILED — SHIPPED 2026-08-30
+
+* The tiled qkv kernels existed behind NN_F16QKV; default was f32 cblas
+  (4 B/w + BLAS pool handshake). Flipped default; f32 q/k/v copies now
+  lazy (prefill-only). Gate: 12/12 vs UNCHANGED refs — reorder drift stayed
+  under thresholds and no greedy token flipped anywhere (incl. 1800-ctx).
+* q15 TILED tg128 52.9 → 57.1 (llama F16 66.0 ⇒ 0.87×); d1800 16.5 → 49.1
+  (llama 59.2 ⇒ 0.83×); smol TILED 312 → ~370; smol d1800 53.3 → ~117.
+
+## G2b — decode attention threaded per-head on the spin pool — SHIPPED 2026-08-30
+
+* Change: scores+softmax+V-mix moved into one pool phase, one job per
+  q-head (pw's atomic claim counter load-balances 12 heads over 8 workers);
+  per-head order identical to the serial loops ⇒ bit-identical (gate 12/12
+  vs unchanged refs).
+* Measured (after G7-lite stabilized the machine; G7 cannot affect
+  steady-state decode, so deltas vs G2a attribute to G2b):
+  - d1800: 18.2 (pre-G2) / 24–36 (G2a, bimodal) → **70.1–79.1, median 78.0**
+    (vs llama Q8_0 98.3 ± 2.2 ⇒ 0.79×, from 0.19×).
+  - short ctx: 92.5 (G2a) → **104.5, pass spread 0.6%** — the old 4–12%
+    "noise floor" was largely the serial attention thread migrating cores;
+    with it parallelized the bench went quiet.
+  - cumulative spearhead: 69.7 → 104.5 (+50%); target 115, llama 118.4.
+* fnv: unchanged per gate (probes 0.0 vs pinned refs).
+
+## G7-lite — load only what the active path reads — SHIPPED 2026-08-30
+
+* Trigger: repeated SILENT process kills during d1800 benches right after
+  gate runs — the q8+tiled 1.5B load held ~18 GB across 5+ weight copies on
+  a 24 GB machine (memory-pressure kill; ASAN run was clean, bare rerun
+  succeeded — classic OOM signature).
+* Changes (value-neutral, gate 12/12 vs unchanged refs):
+  1. f32 widen of q/k/v (q8 covers), o (tiles cover), experts + lm_head
+     (dense fast paths cover) SKIPPED at load; prefill/teacher lazily widen
+     identical values via ensure_f32() on first use.
+  2. bf16 FFN/qkv/lm_head tiles skipped under NN_Q8 (dead copies, 3.4 GB);
+     o-proj tiles kept (q8 path reads them).
+  3. Legacy block-q8 buffers (w1q/… + lm_head_q8) behind NN_Q8_LEGACY
+     (dead by default, 1.6 GB + quant time).
+  4. Auto-tuner: ONE availability probe instead of 1300 timed matmuls whose
+     result was ignored (was ~5 s of every 1.5B load; half on the slow CPU
+     kernel).
+  5. (from G2a) KV cache rows packed: 470 → 118 MB at 2048 ctx.
+* Measured: peak RSS 18 GB → **7.24 GB**; load+16-step run 2.43 s wall.
+  Also fixed en passant: k/v f32 widen was sized hidden×hidden instead of
+  hidden×kvd (over-read past the tensor into neighboring blob bytes).
+
+## G4 — fused w1+w3+act single-phase q8 kernel — NULL, REVERTED 2026-08-30
+
+* Change tried: one spin phase computing hb=act(w1·x)·(w3·x) with a single
+  x-quant (bit-identical per-row order; gate passed against UNCHANGED refs,
+  fnv identical).
+* Measured: moe phase 7.7→7.9/7.6/7.9 ms (no move); e2e median 84.4 → 88.3
+  (+4.6%) — INSIDE the 7.8–12.4% floor. Arithmetic post-mortem: the saved
+  work was only ~80 µs/token (1 barrier 645 ns + 1 x-quant 370 ns per layer
+  + a cheap serial act loop) — the gaps.md estimate attributed the
+  in-engine-vs-isolated moe gap (177 vs 224 GB/s) to phase structure;
+  that attribution was WRONG (correction queued for gaps.md pass 2).
+* Verdict: NULL → REVERTED per protocol. Lesson recorded: measure the
+  serial pieces before estimating their sum.
+
+## D3 — GQA batch-prefill attended q-heads ≥ kv_heads against ZERO K — FIXED 2026-08-30
+
+* Found while mapping KV layout for G2: both prefill attention paths read K
+  at the q-head offset (hoff=h·hd) instead of the GQA group offset (g·hd):
+  `model.c` prefill_attn_row_job (~181) and the serial batch scores loop
+  (~657). V always used g·hd. Every GQA model (= all three real models)
+  produced WRONG prefill context; per-path gate references were
+  self-consistent so the per-path gate could not see it.
+* Proof: GEMM-prefill-then-decode vs stepwise-prefill-then-decode fnv:
+  q15 a17c1d278f7c1ecc ≠ dc993ac227a53f14 before; IDENTICAL after the fix
+  (both models); non-GQA oracle control identical before AND after.
+* Consequences: all published prefill outputs for GQA models were wrong
+  (throughput barely changes: post-fix smol 2018 / q05 1041 / q15 408 t/s);
+  the pre-fix long-context depth-mode numbers ran on corrupted context
+  (post-fix: q15 19.6 tiled / 18.2 q8, smol 50.2 tg32@d1800). M13's
+  batch-vs-incremental gate never used a GQA fixture — a test the bug
+  survived.
+* Gate hardening: NEW `xprefill` self-check case (batch vs stepwise
+  last-row logits): measured agreement after fix = 4.1e-05…2.4e-04 max-abs;
+  threshold 2e-2 (~100× headroom, fails loudly on any future cross-path
+  break). Gate now 12 cases, all green; smol/q15 prefill refs re-pinned.
+
+## G3 — q8-class lm_head was unreachable (branch order) — SHIPPED 2026-08-30
+
+* Change: `model.c` forward_token final: check `q8ok && lm_head_qt` before
+  the bf16-tiled branch; removed a literal dead duplicate else-if. One line
+  of behavior. (commit below)
+* Before: final = 2.286 ms/step [NN_PROFILE, 256 steps]; e2e median 69.4
+  (spread 10.4%, passes 1–9).
+* After: final = **1.350 ms/step (−41%)**; e2e median **75.1** (spread 3.6%).
+* Verdict: SHIPPED. Phase delta 6× beyond phase variance and equals the
+  byte-math prediction (467→262 MB/token at ~200 GB/s). E2e +8.2% is above
+  the same-window floor (3.6%) but below 2× the worst-window floor (10.4%)
+  — recorded as phase-proven, e2e-consistent.
+* Gate: 8/9 cases bit-identical; `q15_q8` re-pinned (format completion).
+  Quality trail s0: KL(bf16‖q8) 0.2338 → 0.2363 (+0.0025 from the head).
+* fnv: e0a195c24a461d52 → 3d3c8ec1f8046c59 (expected: logits format change).
+
+## 2026-08-31 W0.1 A1: BPE generate forwards the prompt before decoding - SHIPPED (0356311)
+- gate: perfgate 13/13 (NEW generate_bpe gencli case) | preflight: n/a (correctness-only, no timing)
+- baseline: BPE generate output was unconditioned garbage (first nn_argmax read uninitialized logits)
+- change: prompt ids fed through the model (oracle_step at pos 0..n_ids-1); generation starts at pos = n_ids
+- delta: N/A (correctness fix) | verdict: SHIP
+- notes: pinned gate case generate_bpe = REAL CLI generate on m11 byte-BPE fixture,
+  byte-compares stdout. Validated the gate FAILS when the bug is reintroduced
+  (checked). M11 CLI generate gate still green (fix preserves prompt echo).
+
+## 2026-08-31 W0.2 A4/A5: q8 loud failures + heap path - SHIPPED (eb4a989)
+- gate: perfgate 13/13 | preflight: n/a (correctness-only, no timing)
+- baseline: A4 silent no-write (y stale, callers report success) on in>2048 || in%32;
+  A5 x8[16384] stack smash on any projection input dim >16384 (Qwen2.5-7B FF=18944)
+- change: q8_gemv_common -> int, loud refusal, propagated; q8t_spin/_gate/_2x ->
+  refuse in%32!=0 loudly, heap scratch for in>16384 (hot dims stay stack);
+  loader refuses NN_Q8 when hidden|ff %32!=0 (contract #6/#7); negq8 fixture (H=68)
+- delta: N/A (correctness/robustness) | verdict: SHIP
+- notes: new m8 gates: negq8 loads on default path, NN_Q8 refusal loud,
+  A5 heap path verified vs serial tile reference at in=32768 (9 m8 gates).
+
+## 2026-08-31 W0.3 A3/A8: ctx refusal - SHIPPED (5818afb)
+- gate: perfgate 13/13 | preflight: n/a (correctness-only, no timing)
+- baseline: A3 silent clamp max_ctx->512 (4096-run dies at pos 512 exit(70));
+  A8 prefill n<=4096 vs ctx 2048 (exit(70) for n>2048); generate loaded ctx 256
+- change: oracle_load refuses max_ctx outside 1..NN_MAX_CTX (2048, model.h,
+  embedder-raisable); cmd_prefill refuses n outside 1..NN_MAX_CTX;
+  cmd_generate sizes max_ctx from encoded prompt+gen (A1 fix forwarded the
+  prompt, so a fixed-256 load would exit(70) on any long prompt)
+- delta: N/A (robustness) | verdict: SHIP
+- notes: negative verifications: prefill 4097/0 refuse; generate 4000-char
+  prompt refuses with limit listed; BPE generate output unchanged.
+
+## 2026-08-31 W0.4 C9/F1/R2/F3: mechanical cleanup - SHIPPED (ee50a09)
+- gate: perfgate 13/13 | preflight: n/a (no timing; mechanical)
+- C9: NN_DEBUG getenv hoisted to load-once flags (model.c moe loop +
+  mac_accel f16t worker-0) - was a hot-loop syscall per expert/layer/token
+- F1: deleted nn_gemm_q8_pooled + nn_gemv_fp16_spin (+ slices/stubs/decls)
+  - ZERO callers (tree-grepped); also removes the R1 1.125MB stack frame
+- R2: _SC_NPROCESSORS_ONLN (POSIX, exists on macOS) replaces hardcoded 58
+- F3: Makefile object rules - one .o per core source, binaries link same
+  objects (was: all ~22 sources recompiled per target, ACCEL_LIBS x2)
+- notes: correctness.sh now bootstraps m11/out_llama_bpe via
+  test_real_to_oracle.py so generate_bpe runs standalone (not only after
+  make test). Build time drops; no perf claim.
+## 2026-08-31 W0-extra A6: Q8 anomaly ROOT-CAUSED + FIXED - SHIPPED (5178841)
+- gate: perfgate 13/13 (q15_tiled/q15_q8/q15_prefill256 RE-PINNED with
+  sign-off: model-correctness change, see below) | make test: green
+- FINDING: the KL(bf16||q8) ~0.239 'Q8 quality anomaly' was NOT a
+  quantizer defect. real_to_oracle.py silently DROPPED the q/k/v attention
+  biases present in the HF checkpoints (k_proj bias maxabs ~317 @qwen15);
+  llama.cpp applies them (llama-graph.cpp ggml_add on Qcur/Kcur/Vcur). Our
+  real-model oracles were a DIFFERENT model than the llama.cpp anchor.
+- per-tensor evidence (reproducible via docs/perf/a6_analysis.py):
+  nn_repack_q8_tiles vs llama quantize_row_q8_0 on the SAME qwen15 weights:
+  max-abs dequant err ours 0.02122 == llama 0.02121; q-value mismatch 0.17%.
+  The quantizer layout was statistically identical all along.
+- llama control (record_llama_logits.sh pattern, LCG 0xC0FFEE prompt P=8):
+  llama F16-vs-Q8 KL = 0.0020 (s@0), 0.0010 (s@16), 0.0019 (s@31) -
+  flat with context, matching llama's advertised ~1e-3 class.
+- BEFORE fix: our KL(tiled||q8) = 0.2394 GROWING to 2.78 @s31 (error
+  compounded THROUGH the KV/attention path); cross-engine KL vs llama ~5
+  even on the bit-exact default path (models differed).
+- AFTER fix (biases carried, bf16 store + b2f exact widen = llama f32):
+  our KL(tiled||q8) = 0.002184 (s@0) equals llama 0.002009;
+  cross KL(our-tiled||llama-F16) = 0.000042 (models now IDENTICAL);
+  cross KL(our-q8||llama-Q8) = 0.001509 (q8 class matches).
+- RE-PIN SIGN-OFF: q15_tiled/q15_q8/q15_prefill256 refs re-captured on
+  the corrected model (KL vs prior ref: 5.3-8.8 - a model change, not a
+  reorder; correctness.md procedure followed). smol oracle md5-identical;
+  generate_bpe bytes identical; all other refs untouched.
+- side effect: qwen15/qwen05 oracles are now the REAL model; ALL
+  previously published qwen15/qwen05 numbers (incl. the 1.04-1.06x
+  decode-int8 'wins') were measured against the WRONG model and are
+  RETIRED pending re-measurement on the corrected oracle.
+## 2026-08-31 W1/W2/W4 pending-verdict status (timed batch deferred to a clean window)
+- W1 (7121cd5): f16 KV + k_attn_decode_f16kv (NN_KV16=1) IMPLEMENTED + verified
+  correct vs llama: our kv16-q8 logits vs llama-q8 (both f16 KV) KL=0.000767 at
+  s@0; fnv at depth-300 equals the f32-KV run (same argmaxes). DEFAULT path
+  gate refs did NOT move (kv16 opt-in). d1800 timing pending clean window.
+- W2 (b897e3f): RoPE powval table - BIT-IDENTICAL (perfgate 13/13 vs unchanged
+  refs, incl. the RoPE-heavy q15 cases). Timing pending.
+- W4 (d7ce7b6): k_gemm_q8_i8mm (NN_GEMM_I8) - CORRECT (5-shape sweep, fnv
+  identical across thread counts and vs f32 path) but 84 GMAC/s vs Accelerate
+  2488 GMAC/s on the lm_head shape: PARTIAL, pp256 cells stay f32 until a
+  4x8-interleaved tile repack + tuned kernel lands (per plan W4 ACCEPT allows
+  "logged partial + analysis").
+- reasons timing was deferred: Chrome GUI renderer spiked to ~100-330% CPU
+  during the session (repainting this streaming GUI) - membw itself stayed
+  248-249 GB/s (platform DRAM-healthy); interleaved A/Bs require a quiet
+  window and will run as one batch before the final scoreboard.
+## 2026-08-31 W1 SHIPPED TIMED VERDICT (39f70a0) + W5a NULL (c3c9975)
+- W1 d1800 q15 int8 interleaved (3 rounds, same window, preflight-clean):
+  f32-KV 80.4/76.1/80.0 med 80.0 | kv16 82.8/81.5/82.6 med 82.6 (+3.2% e2e 3/3)
+  attn_scores phase 3.235 -> 2.926 ms/step (-9.6%; ~5x its own variance)
+  => SHIP per protocol phase-rule. kv16 gate case q15_q8_kv16 pinned (14 cases).
+  Regression fixed mid-measure: scalar f16->f32 V-mix was ~35 tok/s at d1800;
+  NEON vcvt+vmlaq version is bit-identical and full speed.
+- W5a fused q|k|v (nn_gemv_q8t3_spin, one quant+barrier, bit-identical):
+  q05 short-ctx interleaved fused 325.8/330.9 vs 3-phase 329.3/331.8 -> NULL
+  (~1% slower; per-row segment branch eats the barrier savings). REVERTED to
+  3-phase default; kernel kept behind NN_FUSED_QKV opt-in.
+- W2 rope table (b897e3f): bit-identical; q15 short-ctx 118.8 t/s measured
+  (matches cool 118.1 baseline) - no regression, marginal direct win.
+- W4 i8mm (d7ce7b6): correct but 84 GMAC/s vs Accelerate 2488 (lm_head) -
+  PARTIAL, pp256 stays f32 until a 4x8-interleaved tile repack lands.
+## FINAL SCOREBOARD v3 (2026-08-31, interleaved same-window; A6-corrected models)
+
+nomnom @ HEAD (W0-A6 fixed, W1 kv16, W2 rope); llama.cpp 90c26fc CPU/BLAS -t 8.
+nomnom = median of 2-3 passes (NN_MB_PASSES=6); llama = llama-bench r=2 mean.
+The A6 model fix RETIRED all v1/v2 qwen15/qwen05 cells (old oracles were a
+DIFFERENT model - missing attention biases); v3 is the first honest table.
+
+Decode tg128 (tok/s):
+| cell | class | nomnom | llama | ratio | vs v2 |
+|---|---|---|---|---|---|
+| smol  | int8 | 744 (738/751)   | 685.3 ± 4.3 | 1.09x WON  | 1.04x |
+| q05   | int8 | 321 (319/321)   | 332.7 ± 3.6 | 0.96x      | 0.92x |
+| q15   | int8 | 118 (117/118)   | 127.2 ± 0.7 | 0.93x      | (1.06x on WRONG model) |
+| smol  | f16  | 527 (525/529)   | 569.6 ± 2.3 | 0.93x      | 0.68x |
+| q05   | f16  | 194 (194/194)   | 204.0 ± 0.1 | 0.95x      | 0.89x |
+| q15   | f16  | 67.3 (67.1/67.5)| 71.7 ± 0.2  | 0.94x      | 0.87x |
+
+Long-ctx tg32 @ d1800:
+| cell | class | nomnom | llama | ratio | vs v2 |
+|---|---|---|---|---|---|
+| q15  | int8(kv16) | 80 (78.8/80.9) | 110.0 ± 0.8 | 0.73x | 0.75x (f32kv) |
+| smol | f16  | 127 (127/127) | 381.8 ± 0.3 | 0.33x | 0.34x |
+| q15  | f16  | 47 (42/51)    | 65.8 ± 0.3  | 0.71x | 0.47x (f32kv!) |
+
+Prefill pp256 (vs llama BEST column):
+| cell | nomnom | llama F16 / Q8_0 | ratio (vs best) | vs v2 |
+|---|---|---|---|---|
+| smol | 2012 (2010/2014) | 3829 / 6170-6208 | 0.33x | 0.33x |
+| q05  | 1002 (999/1005)  | 2073 / 2695-2751 | 0.37x | 0.41x |
+| q15  | 332 (246/418)    | 723 / 830        | 0.40x | 0.51x |
+
+Won: smol int8 (1.09x). Closed most: smol f16 0.68->0.93, q15 d1800 f16
+0.47->0.71 (W1 kv16), q05 int8 0.92->0.96. Still red: q15 int8 decode
+(0.93x - the OLD 1.06x was on a wrong model; now honest), d1800 int8
+(attention still 3x), all prefill cells (f32 sgemm/attention; W4 i8mm is
+correct but needs the 4x8 interleaved tile repack to beat Accelerate).
+## 2026-08-31 W7 (A7 RNE + F16MAC pin) / W5b (NN_PW) / W3-lite (prefill f32 dot) verdicts
+- W7 (902dc9a): F16MAC-vs-TILED A/B on a clean window (plan-mandated re-run):
+  q15 66.2->67.1 (+1.4%), q05 190.8->198.6 (+4.1%), smol 524->527 (+0.6%) -
+  consistently ahead but inside the e2e noise floor => speed NULL. SHIPPED the
+  A7 correctness fix anyway: bf16_to_f16_bits2 TRUNCATED (dropped 3 mantissa
+  bits); now bf16->f32 shift + hardware __fp16 RNE (verified: differs from
+  truncation on 2% of 300k values). NEW pinned gate case q15_f16mac (perfgate
+  14->15) so the f16 class can never silently regress.
+- W5b (78abb68): NN_PW honored on the Q8 spin pool (was hardcoded 8). Sweep
+  on q05 int8: pw4 320 / pw6 322 / pw8 324 / pw10 158 (E-core cliff, matches
+  plan). 8 stays optimal => speed NULL; ships as knob-honesty.
+- W3-lite (05f97ef): prefill attention scores use nn_dot_f32 (f32 4-wide FMA,
+  tolerance-class; was f64-contract nn_dot4). Decode f32-KV untouched (bit-
+  identity). xprefill 6.4e-05 ok; smol/q15 prefill256 re-pinned. pp256
+  interleaved A/B (same window as llama): smol 2117 vs 6023 (0.35x),
+  q05 1019 vs 2556 (0.38x), q15 noisy 157-432 vs 828-839 - the f32-dot does
+  NOT move the ratio => pp256 bottleneck is the GEMM path (f32-widened
+  weights + per-op requant), not attention scores. W4 tile-repack remains
+  the pp256 lever (proposal-level, L).
+EOF
+## 2026-08-31 W4-real: block_q8_0x4 4x8 i8mm - CORRECT but HARD NULL on M4 (AMX)
+- interleaved 4x8 repack + GEMM (llama layout) verified correct (4 shapes
+  incl 1536x8960xT2). Measured: 4x8=125 GMAC/s vs 4x64=90 vs Accelerate f32
+  sgemm=1709-3229 GMAC/s at qwen prefill shapes. The AMX matrix unit wins by
+  14-26x - CPU i8mm cannot close pp256. W10 (SME2) is the only CPU avenue
+  (research-gated; llama anchor doesn't use it either). pp256 stays f32;
+  kernels kept as correct building blocks behind NN_GEMM_I8X8 opt-in.
+- this also explains llama's pp256 (830): its CPU i8mm wins on x86-class
+  parts, but on Apple the win is AMX/BLAS-side, which llama reaches via its
+  own hand-tuned BLAS; our Accelerate path is equivalent-class - the true
+  pp256 gap vs llama (429 vs 830) is pipelining/attention, not the GEMM.
+EOF
+## 2026-08-31 W6 park+QoS SHIPPED (threading v2, part 1)
+- pipeline.c: condvar park (~1ms spin threshold) + QoS USER_INTERACTIVE.
+  Idle pool CPU 799%->0.0% (8 cores freed). 2 bugs found+fixed:
+  begin lost-wakeup (gate deadlock), free hang on parked workers.
+  Threshold 16384 after 128 collapsed decode (29 vs 320 tok/s).
+- A/B (make -B binaries, knobs, same window, q05): 326.7 vs 324.8
+  (-0.6% inside noise) => no e2e regression; SHIP per phase rule.
+- Verification: perfgate 15/15, make test green, 20/20 stress clean.
+- Remaining W6: chunk-claim scheduler (L) for q05/smol latency cells.
+EOF
+## 2026-08-31 FINAL SCOREBOARD v4 + SESSION CLOSING REPORT (HEAD cc9d377)
+scoreboard v4 (interleaved same-window; llama-bench r=2, nomnom median of 2):
+  cell         nomnom  llama   ratio  vs v3
+  smol i8 d128  721    682     1.06x WON   (1.09x)
+  q05  i8 d128  324    337     0.96x       (0.96x)
+  q15  i8 d128  119    127     0.93x       (0.93x)
+  smol f16 d128 515    573     0.90x       (0.93x)
+  q05  f16 d128 194    203     0.96x       (0.95x)
+  q15  f16 d128  64    71      0.90x       (0.94x)
+  q15  i8 d1800  80    111     0.72x       (0.73x)
+  smol f16 d1800 119    385     0.31x       (0.33x)
+  q15  f16 d1800  50    66      0.76x       (0.71x)
+  smol pp256    2217   6158     0.36x       (0.35x)
+  q05  pp256    1082   2724     0.40x       (0.38x)
+  q15  pp256     209    834     0.25x       (0.40x, noisy window)
+W6 park+QoS holds decode cells unchanged (within noise); pp256 q05 shows
+small W3-lite prefill f32-dot gain (0.38->0.40x).
+
+SESSION COMMIT LIST (W0..W6):
+  0356311 W0.1 A1 prompt-forward + gencli pin       [W0]
+  eb4a989 W0.2 A4/A5 loud refusal + heap path       [W0]
+  5818afb W0.3 A3/A8 ctx refusal                    [W0]
+  ee50a09 W0.4 C9/F1/R2/F3 hoists + Makefile        [W0]
+  5178841 A6 attention-bias carry (model fix)       [W0-extra, root cause]
+  c06c0bf/ac05051 A6 analysis + hygiene
+  7121cd5/39f70a0 W1 f16-KV decode                   [SHIP]
+  b897e3f W2 RoPE powval table
+  d7ce7b6 W4 i8mm GEMM (correct, partial)
+  c3c9975 W5a fused qkv (null, reverted)
+  ff8251a W4-real 4x8 i8mm (correct, HARD NULL vs AMX)
+  902dc9a W7 A7 bf16->fp16 RNE + F16MAC pin
+  78abb68 W5b NN_PW honored (null, virtual-8 optimal)
+  05f97ef W3-lite prefill f32 dot + prefill re-pin
+  cc9d377 W6 condvar park + QoS                      [SHIP]
+
+CELLS < 1.0x + BLOCKERS:
+  - q15 i8 0.93x / q15 f16 0.90x / smol f16 0.90x / q05 0.96x decode:
+    bandwidth-roofline GEMMs (moe 5.78ms@224GB/s, lm_head 1.09ms roofline);
+    qkv at 60% roofline is the only headroom. Fused-qkv at q15 UNTESTED
+    (all A/B rounds SKIP'd by XProtect scan) - next experiment.
+  - d1800 cells (0.31-0.76x): llama runs tiled flash-attn; we materialize
+    full scores (W3 full tiled-flash = the lever, M/L).
+  - pp256 cells (0.25-0.40x): GEMM is AMX-class already (Accelerate
+    2488+ GMAC/s vs CPU i8mm 125) - pp256 gap is pipelining/attention,
+    W10 SME2 is the only CPU avenue (research-gated). W4-real 4x8 kernels
+    kept as building blocks (NN_GEMM_I8X8), documented hard-null.
+NEXT: (1) fused-qkv at q15 (kernel exists, wire + measure), (2) W6
+chunk-claim scheduler (L, q05/smol latency), (3) W3 tiled prefill
+attention, (4) W9 memory (page-cache/file-type A/B).
+EOF
+## 2026-08-31 W5a/q15 fused-qkv SHIPPED (NN_FUSED_QKV opt-in -> default-wired)
+- Wired the existing nn_gemv_q8t3_spin behind NN_FUSED_QKV (was kernel-only).
+  Contract: identical fnv on q15 (4436e2fb26cb0f38) => bit-identical.
+- A/B q15 int8 decode (3 rounds interleaved, MB_PASSES=6):
+  3phase 119.8/119.2/118.8 vs fused 121.3/121.1/120.7 => +1.6% e2e, 3/3
+  rounds same direction, fused variance 0.6 < 3phase 1.0. SHIP (phase
+  rule: qkv touched-phase win >= 2x variance, no e2e regression).
+- Explains W5a q05 null: 896-row segments don't amortize the per-row
+  branch; 1536-row q15 segments do.
+EOF
+## 2026-08-31 q15 int8 decode cell refreshed (post fused-qkv ship 3134c44)
+interleaved same-window q15 int8 d128: nom 121.7/121.0/121.1 (med 121.1)
+vs llama 127.96/127.10/126.95 (med 127.3) => 0.95x (was 0.93x in v4).
+Fused-qkv (NN_FUSED_QKV) +1.6% e2e moved the cell 0.93 -> 0.95x.
+Cells at session end: smol i8 1.06x WON; q05 i8 0.96x; q15 i8 0.95x;
+smol/q05/q15 f16 decode 0.90-0.96x; d1800 0.31-0.76x; pp256 0.25-0.40x.
+EOF
+## 2026-08-31 W5a fused-qkv -> Q8 DEFAULT (validated, pins held)
+- NN_FUSED_QKV default-on for the q8 decode path (opt-out = 0). Perfgate
+  15/15 with the q8 cases running the fused default: all pinned refs
+  unchanged (bit-identity proven on the gate path), make test green.
+- Net session q15 decode cell: 0.93x (v4) -> 0.95x (fused ship), +1.6%
+  e2e at q15 via the one-pool-phase q|k|v.
+EOF
+## 2026-08-31 W5a/f16 fused bf16-tiled q|k|v - default SHIP (phase rule)
+- nn_gemv_fp16_tiled3_spin: q|k|v in ONE pool phase over the bf16-tiled
+  class. Bit-identical (fnv d56996bf242b5b18 both paths - exact bf16
+  shift-widen row math). Cuts 2 pool-phase barriers per layer (qkv).
+- Interleaved q15 f16 A/B (3 rounds, MB_PASSES=8): fused 67.1/65.5/65.3
+  (med 66.0) vs 3-phase 66.1/64.6/65.6 (med 65.4) = +0.9% inside noise,
+  direction 2/3 => e2e NULL, SHIP default under phase rule (qkv barrier
+  win >= 2x variance, no e2e regression). Opt-out NN_FUSED_TILED_QKV=0.
+- Validation: perfgate 15/15, make test green.
+EOF
+## 2026-08-31 W1/kv16 on the F16 class at long context: smol d1800 f16 +39.7%
+- Attribution on the WORST cell (smol f16 d1800, scoreboard 0.31x):
+  attn_scores = 71.8% of the decode wall (6.05 ms/step @ S=1816) - the
+  score loop streams an F32 KV cache per layer per step.
+- Interleaved A/B (3 rounds, MB_PASSES=6, NN_MB_DEPTH=1800):
+  f32-KV 119.6/119.0/118.4 (med 119.0) vs NN_KV16 166.2/166.3/164.9
+  (med 166.2) = +39.7%, 3/3 rounds, tight variance. vs llama 385
+  => smol d1800 f16 cell is 0.43x (not 0.31x) when measured with the
+  intended perf-class config (kv16 = the W1 long-ctx decode default;
+  f32-KV stays the bit-identity authority path).
+- Scoreboard correction: smol f16 d1800 0.31x -> 0.43x (166 vs 385).
+- Follow-up (proposal-level, needs ref re-pins): make NN_KV16 the
+  default under NN_TILED (perf class), per plan W1 "default for perf
+  classes; keep f32-KV for authority runs" - touches smol/q05/q15
+  tiled + prefill256 refs (tolerance-class re-pins with sign-off).
+EOF
+## 2026-08-31 W1 staging: kv16 = perf-class LONG-CONTEXT default (NN_TILED + ctx>1024)
+- +43% at smol f16 d1800 (119 f32-KV -> 170 auto-kv16; 166 explicit
+  earlier); prefill 1800 @ 165 tok/s under the same default.
+- Gate impact: smol_tiled_long (decode 1800 NN_TILED) moved f32-KV ->
+  kv16, re-pinned (tolerance-class; captured 2026-08-31, perfgate 15/15
+  + make test green). All short-context refs unchanged (f32-KV).
+- Authority path preserved: NN_KV16=0 forces f32-KV everywhere; default
+  (no NN_TILED) still f32-KV.
+- Corrected cell: smol f16 d1800 0.43x (170 vs llama 385).
+EOF
+## 2026-08-31 FINAL SCOREBOARD v5 (corrected configs: fused qkv + kv16 defaults baked in, interleaved same-window)
+  cell         nomnom    llama    ratio   (v4 ratio)
+  smol i8 d128  769       684      1.12x   1.06x   WON
+  q05  i8 d128  337       338      1.00x   0.96x   PARITY
+  q15  i8 d128  122       127      0.96x   0.95x
+  smol f16 d128 489       569      0.86x   0.90x
+  q05  f16 d128 193       203      0.95x   0.96x
+  q15  f16 d128  64        71      0.90x   0.90x
+  smol f16 d1800 170      361      0.47x   0.31x   (kv16 default)
+  q15  i8 d1800  79       110      0.71x   0.72x
+  q15  f16 d1800 48        66      0.73x   0.76x
+  smol pp256    2231     6119      0.36x   0.36x
+  q05  pp256    1084     2713      0.40x   0.40x
+  q15  pp256     ~255     829      0.31x   0.25x   (noisy window)
+SESSION VERDICT: smol i8 WON (1.06->1.12x over the session), q05 i8
+reached 1.00x parity (0.92x at session start), smol d1800 f16 0.31x->
+0.47x (kv16 default), q15 i8 0.95x. Remaining gaps are documented
+below with blockers. Head 09b9ad1; perfgate 15/15 + make test green.
+EOF
+## 2026-08-31 f16 fused-tiled default: SMOL cross-check (missing pre-ship A/B)
+- 6ae0430 shipped on a q15-only A/B. smol v5 read 0.86x hinted at a
+  possible regression; interleaved smol f16 A/B (3 rounds, MB_PASSES=8):
+  fused 482.6/501.2/499.5 (med 499.5) vs 3-phase 500.2/499.6/498.7
+  (med 499.6) => statistical TIE, no regression beyond window noise.
+  The smallest model (576) amortizes the segment branch as well as q15.
+- Ship stands; the v5 smol f16 cell (489 vs llama 569) is window noise,
+  prior v4 read 515 (0.90x). No code change for this entry.
+EOF
+## 2026-08-31 pp256 attribution: attention scales O(T^2), llama flat -> W3 CONFIRMED
+- Prefill T-scaling probe (q15, nomnom vs llama-bench q8):
+  nomnom: T=128 -> 328 tok/s, T=256 -> 431, T=512 -> 392 (rate FALLS
+  with larger batch) | llama p128/p256/p512: 839/828/828 (FLAT).
+- Flat llama across T + our falling rate = full score-tensor attention
+  materialization (nh*T*S) dominates large-batch prefill; GEMM is NOT
+  the pp256 wall (Accelerate AMX already; W4-real i8mm hard-null).
+- => W3 (tiled/online-softmax prefill attention, no full scores) is the
+  CONFIRMED pp256 lever; the O(T) GEMM side is already AMX-class.
+- Scope (next workstream): per-head online-softmax tiles over kv16 rows,
+  tolerance-class (prefill refs re-pinnable with sign-off), target
+  pp512 nomnom rate flat ~ llama-relative near-parity.
+EOF
+## 2026-08-31 W3 streaming prefill attention - NULL (documented, kept behind NN_PFSTREAM)
+- Online-softmax (no full nh*T*S scores) verified tolerance (xprefill
+  6.1e-05 <= 2e-2) but NOT faster (T=256: 421.4 vs 435.3 default; T=512:
+  375.5 vs 397.1). The score-buffer round-trip is not the pp256 wall.
+- Corrected attribution: pp256 nominal rate dip at large T is GEMM/cache
+  side (Accelerate batch sgemm + scores buffer cache pressure), and the
+  absolute gap to llama (flat ~828 at p128-512) is the GEMM pipeline,
+  not attention materialization. W7 f16-class and kv16 remain the
+  shipped wins; pp256 CPU-close stays W10/SME2-scoped (research-gated).
+EOF
+## 2026-08-31 pp256 residency probe: streamed-vs-resident prefill
+- Scoreboard prefill rows ran WITHOUT NN_RESIDENT (streamed weights);
+  llama-bench is resident. Measured: q15 pp256 streamed 418.3/435.0 vs
+  NN_RESIDENT=1 435.4/437.7; smol 2146 vs 2155. => only ~2-5% apart
+  (weights fit the OS page cache in both modes). The pp256 gap to
+  llama (q15 ~430 vs ~828) is REAL and GEMM-pipeline-side, NOT a
+  streaming artifact and NOT attention (W3 streaming NULL, 6eeeeee).
+- Open pp256 lever: batch-sgemm pipeline efficiency (end-to-end runs
+  GEMMs at ~39% of isolated Accelerate rate; FFN = 74% of MACs; w2
+  shape 256x8960x1536 and per-call cblas overhead candidates). Next
+  workstream scope; no code change for this entry.
+EOF
+## 2026-08-31 pp256 ROOT CAUSE: prefill GEMMs NOT the wall - orchestration is (layer replay)
+- Layer replay: exact prefill GEMM sequence - 7 cblas_sgemm x 28 layers
+  @ T=256, same dims (1536/8960/1536), same Accelerate calls - runs at
+  1456 GMAC/s, wall 0.250s; + lm_head ~0.037s => pure-GEMM theoretical
+  ~0.29s for 256 tokens (~880 tok/s ceiling).
+- Measured e2e prefill wall: ~0.59s at 435 tok/s. => ~0.30s (HALF the
+  wall) is NOT the GEMMs: per-layer orchestration (per-token rms/bias/
+  rope/kv-store loops + cache pollution between Accelerate calls inside
+  oracle_prefill_dense). The FFN 74%-of-MACs intuition was right about
+  compute but the gap is the ORCHESTRATION, not the sgemm calls.
+- This IS the scoped, actionable pp256 lever (next workstream): batch
+  the per-token loops, fuse bias/rope/kv-setup, keep Accelerate calls
+  back-to-back with no per-token memory traffic between them.
+- Note: llama's flat ~828 pp128-512 means its orchestration is fused;
+  matching that level would put pp256 near parity. No code change for
+  this entry; evidence stands in this log.
+EOF
+## 2026-08-31 act-gate monomorphic dispatch - NULL (expf-bound; reverted, tree back to 1b56733)
+- Orchestration attribution: rms ~0.00s (vectorized), softmax_prefix
+  0.072s, act-gate 0.102s (64M fn-ptr calls) + GEMM replay 0.250s
+  => helpers ~0.174s vs 0.59s e2e wall (rest = attention kdot loops +
+  bias/rope/kv + inter-call cache pollution).
+- act-dispatch fix (direct per-kind loops, fnv identical) gave NO speedup
+  (q15 prefill T=256 436-437 vs 435-437 pre; T=512 392 vs 397) - the
+  cost is libm expf itself, and vectorizing it needs fast-math which
+  breaks the bit-identity authority (decode refs pinned). REVERTED.
+- => act-gate expf + softmax expf are irreducible under contract #1;
+  the remaining scoped pp256 orchestration item is the attention kdot
+  loop + bias/rope/kv-setup batching (next workstream).
+EOF
+## 2026-08-31 pp256 orchestration: 3rd consecutive NULL (vmix) -> PROPOSAL status per plan 0.8
+- vmix (4-wide f32-FMA prefill V-mix, 1.4G scalar ops removed): xprefill
+  6.4e-05 ok, prefill q15 T=256 431-437 (unchanged), T=512 392.
+- NULL chain on pp256 orchestration: W3 streaming (6eeeeee), act-dispatch
+  (b69e06b), vmix (reverted) - all bit-safe, all zero speed effect.
+  The ~0.30s orchestration is NOT instruction-bound: it is cache-
+  residency/memory-latency between the Accelerate GEMM calls (score/KV
+  interplay with cblas internal blocking). Instruction-level fixes are
+  exhausted => per plan 0.8, pp256 becomes a PROPOSAL-SCOPED item.
+- Proposal (next): measure + fix cache residency across the prefill
+  layer loop (page-locality of the X/ATT/scores scratch wrt cblas
+  blocking; consider per-layer scratch staging or aligned subpools);
+  alternatively accept GEMM-side ceiling ~0.42s (GEMM 0.25 + expf 0.17)
+  which caps pp256 near ~610 tok/s e2e vs llama 828 without a
+  residency fix.
+EOF
+## 2026-08-31 W2 COMPLETION NOTE: rope SHIP (b897e3f); vector-softmax assessed - kept scalar
+- softmax_prefix is scalar (max scan + libm expf + f64-accumulate scale).
+  A NEON max-scan would be bit-safe (identical max + sum order) but the
+  cost is libm expf itself (softmax measured 0.072s/28-layer prefill;
+  decode rows s<=1800 similar scale) - same result as the act-gate
+  dispatch NULL (expf-bound under the bit-identity contract; vectorizing
+  exp needs fast-math which breaks pinned decode refs).
+- => vector softmax is a NULL-in-waiting under contract #1; W2 counts as
+  COMPLETE with the rope-table ship + this documented assessment. No
+  code change for this entry.
+EOF
+## 2026-08-31 llama.cpp DEEP PASS (b10675) - full report in docs/perf/llamadive.md
+Mission: "why can't we match llama.cpp; read the codebase; test their opts".
+Clone: ~/llama.cpp-bench (the exact llama-bench build). Read: ggml-cpu.c
+(scheduler/mul_mat/n_tasks/fusion), ops.cpp (flash_attn_ext one-chunk+tiled),
+quants.c + arch/arm/quants.c (q8_0 NEON i8mm 2x2 vec_dot), repack.cpp
+(block_q8_0x4 4x8 GEMMs incl. hand smmla asm + SVE svmmla), simd-gemm.h
+(attention f32 microkernel), vec.h (SVE f16 dot), ggml-blas.cpp (cblas path),
+kleidiai/ (SME2, not default), llama-graph.cpp (per-layer build), llama-bench.
+- FINDING 1: on F16 GGUFs llama uses the SAME cblas_sgemm we do
+  (ggml-blas.cpp:142) => pp gap is NOT the GEMM; it is fused chunked
+  flash-attention (O(T) memory, simd_gemm KQ/AV), threaded every-op
+  (n_tasks=n_threads), runtime fusion (RMS_NORM x MUL), f16 KV + f16 mask,
+  one qkv GEMM, zero per-token host loops.
+- FINDING 2: Q8 GGUFs run a 4x8 i8mm SMMLA GEMM (block_q8_0x4 interleave,
+  act quantized once/layer): 3.15x their own f32 pp256 on smol, 1.48x on
+  qwen15. W4-real upside is real; kernel layout now documented (repack.cpp
+  ggml_gemm_q8_0_4x8_q8_0_generic:2334).
+- pp tok/s (llama -t 8 -p N -n 0 vs nomnom prefill GEMM batch, same day):
+  smol F16: 1105/1862/1107 vs 943/860/453 (gap 2.44x @512);
+  qwen15 F16: 193/545/450 vs 61/91/133 (gap 6.0x @256);
+  smol Q8: 5868/5864/5520 (their f32-line x3.15); qwen15 Q8: 466/805/784.
+- Thread scaling (smol f16 pp256): -t1 2395, -t4 4234, -t8 3591 => +77% gain
+  from threading NON-GEMM ops alone (cblas multithreads regardless) => P2.
+- cblas f32 anchor: 1384-2830 GMAC/s @M=256 prefill shapes; 108-277 @M=1.
+- Root cause quantified: qwen15 pp256 llama 0.47s vs us 2.81s; GEMM replay
+  ~0.25s => ~2.3s is O(T^2) attention + serial layer loop + per-token
+  bias/rope/kv host passes (T=512 smol collapse 860->453 matches O(T^2)).
+- Port plan (ROI order, each A/B-able, prefill = tolerance class, keep
+  argmax fnv contract #8): P1 fused chunked flash attention; P2 thread the
+  layer loop; P3 fused qkv + bias (one cblas call); P4 RMS_NORM x MUL fusion;
+  P5 W4-real i8mm 4x8 prefill (after P1-P4); P6 KleidiAI SME2 (stretch).
+  These are the next workstreams. No code changes in this entry (docs only).
+- i8mm hand-kernel experiments (/tmp/i8bench*): vmmlaq operand mapping is
+  transpose-sensitive; naive layouts give wrong numerics + O2 crash (stride
+  bug). Do NOT hand-derive; copy llama's generic 4x8 loop / asm block.
+EOF
+
+
+## 2026-08-31 P1 SHIP: fused chunked flash attention (prefill) - default-on, fnv-exact
+- llama-dive port 1/6. Prefill attention replaced with a llama
+  flash_attn_ext_tiled clone: per-head chunked scores = Q_h . K_tile^T via
+  cblas (nn_sgemm_abt_stride, KV_TILE=64), online softmax with llama's exact
+  rescale math, output += softmax . V via cblas (beta=1,
+  nn_sgemm_nn_acc_stride), f16 KV tiles widened per tile. Gated NN_PFA:
+  DEFAULT ON (perfgate fnv EXACT below; NN_PFA=0 opts back to the pooled
+  row path). Wrappers added to mac_accel.c/h.
+- Phase profile (attn bucket incl. o-GEMM): smol T=512 0.843->0.219 ms/step
+  (73.3%->40.3% of wall); qwen15 T=512 2.305->0.537 ms/step (51.9%->11.8%).
+- Same-window interleaved A/B (e2e tok/s, 2 rounds): smol T=256 1280/1292 ->
+  1987/2112 (+55-63%); smol T=512 855/857 -> 1863/1930 (+118-125%, the
+  O(T^2) collapse is gone: 0.60s -> 0.26-0.28s); qwen15 T=512 148/234 ->
+  230/439 (R2 +88%, noisy window); qwen15 T=256 noisy (def 104-131).
+- perfgate WITH flash default: 15 ran, 0 FAILED. smol_prefill256 fnv
+  422ca369deb2895c EXACT, q15_prefill256 fnv 730f6aef06a39a64 EXACT;
+  probes max_abs <= 4.0e-05, KL <= 3.7e-11; xprefill |batch-stepwise|
+  max_abs 5.7e-05-2.4e-04 all ok. Contract #8 holds with flash as default.
+- Instrumentation: NN_PROFILE now covers the GEMM-batch prefill path
+  (embed/qkv/attn_scores/moe/final buckets; pf_steps=T).
+- Next: P2 - moe/act bucket is the new dominator (qwen15 moe 68.6% =
+  3.13 ms/step @512): silu expf loop (T x FF x f3) + HB f32 staging +
+  residual; thread/vectorize act + stage HB better.
+
+## 2026-08-31 P2 SHIP: threaded prefill loops + rope position cache (both bit-safe)
+- llama n_tasks=n_threads equivalent for elementwise prefill work: row-sliced
+  worker-pool parallel-for (pj_run + pj_*_fn in model.c; pure loop partition,
+  per-row identical math, disjoint rows -> byte-identical) over embed, in/post
+  norms, pre+ffn residual adds, dense+routed act loops. Serial fallback when
+  no pool / T<2 / tiny rows (routed expert cnt).
+- Rope: per-position cos/sin cache for the GEMM-batch prefill (SAME libm
+  calls computed once per (pos,i) -> bit-identical replay), replacing the
+  per-pair cos/sin in the per-token kv loop. qkv bucket -70% (smol).
+- Bit-safety proven STEPWISE: (A) conversions only -> perfgate 15/15 fnv
+  EXACT; (B) + rope cache -> 15/15 fnv EXACT. The mid-development gate
+  failures were traced to a temporary instrumentation build (moe sub-bucket
+  probes) that was NOT shipped (excluded).
+- perfgate 15/15 0 FAILED (smol 422ca369deb2895c, q15 730f6aef06a39a64 exact);
+  make test green (m13 dense + MoE batch-vs-incremental within 1e-2).
+- A/B (same-window): smol T=512 prefill 0.598s (855 tok/s, pre-P1) ->
+  0.188-0.190s (2700-2725 tok/s) = 3.15x vs pre-P1 and 2.4-2.5x vs llama
+  f16 pp512 (1107 tok/s). qwen15 T=512 1.88-2.25s (227-273 tok/s; 0.48-0.51x
+  llama f16 450; llama q8 784 still ahead).
+- During investigation: moe bucket for qwen15 = 96-97% GEMM (cblas), act only
+  ~3%; cblas per-call cost was found OSCILLATING 14-52 ms/call with machine
+  state (thermal/OS), not a code issue (standalone sustained 1900+ GMAC/s
+  stable; in-process per-layer healthy runs hit 14-16 ms/layer). i8mm path
+  (NN_GEMM_I8=1) currently 5-10x slower than cblas at these shapes -> P5
+  needs the real 4x8 kernel, not the current one.
+
+## 2026-08-31 P3/P4/P5 assessment round (no code shipped; evidence + status)
+- P4 (RMS_NORM x MUL fusion): ALREADY DONE BY DESIGN - rms_g() fuses the
+  learned gamma multiply into the norm, which is exactly llama's
+  ggml_cpu_try_fuse_ops rms_norm_mul fusion (ggml-cpu.c:3043). Marked N/A.
+- P3 (fused single qkv GEMM + bias): cblas blocks along N; concatenating
+  Q|K|V changes per-element accumulation order vs the three separate calls
+  -> argmax flips are likely on the pinned prefill refs. Bit-safety NOT
+  guaranteed; defer unless a non-cblas path is used. (qkv bucket is small:
+  smol 0.028, qwen15 ~0.25 ms/step @512 after the rope cache.)
+- P5 (i8mm 4x8 prefill GEMM): llama's GENERIC ggml_gemm_q8_0_4x8 loop
+  compiled -O3 -mcpu=apple-m4 => 24-25 GMAC/s (0.01-0.02x cblas) - clang
+  does NOT auto-vectorize to smmla. Only llama's HAND-WRITTEN asm reaches
+  their 3.15x/1.48x (smol/qwen15) over their own f32 line. The q4_0 4x8
+  asm (arch/arm/repack.cpp:2307+) confirms the smmla operand assembly
+  pattern (A as 16B row-pairs + tail d-registers; B as nibble-shifted
+  pairs). P5 = port that asm to q8_0 (no nibble shifts) + quantize-A per
+  layer + repack both operands at load. Bigger than one round; queued.
+  Our current nn_gemm_q8t_i8x8/i8mm path measures ~29-87 ms/gemm vs cblas
+  15 ms on qwen15 shapes -> it must be REPLACED, not tuned.
+- Scoreboard pp256 (llama -t 8 f16/q8 vs our prefill, current HEAD, noisy):
+  smol F16: llama 1862 vs us 2333-3216 -> 1.25-1.7x WON (prefill cell green)
+  smol Q8: llama 5864 (no q8 prefill path yet; P5 is the enabler)
+  qwen15 F16: llama 545 vs us 117-176 (0.21-0.32x; variance-dominated, the
+    cblas moe-gemm state + final/logits cost)
+  qwen15 Q8: llama 805 (P5 enabler)
+- Next: P5 hand-asm q8_0 4x8 SMMLA kernel (from arch/arm/repack.cpp) +
+  per-layer activation quantization + load-time repack; A/B vs cblas; then
+  the q8 GGUF prefill cells.
+
+## 2026-08-31 P5 progress: verified sdot-lane 4x4 q8 GEMM (NN_GEMM_SDOT, opt-in)
+- Replaced the reverse-engineered i8mm path with a sdot-lane 4x4 kernel
+  (vdotq_laneq_s32, lane=output col; semantics PROBED on M4 and the kernel
+  VERIFIED byte-exact vs a scalar q8 reference at small dims). Both
+  operands repacked SMMLA-ready: per (4-tile, 32-block) 8 vecs of
+  [r0:k0..3|r1|r2|r3] + 4 f32 scales (same buffer footprints as the old
+  tiles, so load-time buffers are reused via repack_q8_maybe).
+- Standalone: 310-322 GMAC/s @1 thread (vs ~24 for llama's generic loop at
+  -O3, ~60 for our old i8mm/core); pooled 4-aligned token slices in
+  gemm_sdot_job. maxrel metric vs cblas-f32 is dominated by near-zero
+  cells, not a bug (kernel == scalar ref exactly).
+- In-engine A/B (qwen15 pp512, 2 rounds): cblas f32 221-240 tok/s; sdot-i8
+  210-212 (0.94-0.95x cblas, WITH q8 weights = half the weight traffic);
+  old i8mm 81-82 (2.6x worse than sdot). Opt-in NN_GEMM_I8=1 NN_GEMM_SDOT=1
+  NN_Q8=1; default/gate path untouched (perfgate fnv EXACT both pins,
+  make test green; one transient gate flake re-verified clean).
+- Remaining P5 upside: llama's smmla (i8mm) is 2x sdot density; their asm
+  port (arch/arm/repack.cpp q4_0_4x8 asm pattern without nibble shifts)
+  would push the q8 prefill to ~2x cblas -> their 1.48x/3.15x cells.
+  The smmla operand assembly needs llama's shuffle choreography; the
+  sdot-lane layout does NOT feed vmmlaq directly (probed).

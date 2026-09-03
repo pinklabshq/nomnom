@@ -25,9 +25,23 @@
 typedef uint16_t nn_f16_t;
 #endif
 
+/* Architecture context cap (A3): the KV cache is sized from the caller's
+ * max_ctx at load; out-of-range requests (<=0 or > NN_MAX_CTX) are a LOAD
+ * ERROR listing the limit - never a silent clamp (contract #6 refuse-to-
+ * guess). 2048 is the default cap (f32 KV @2048 = 118 MB @1.5B); embedders
+ * can raise it by defining NN_MAX_CTX before including this header. */
+#ifndef NN_MAX_CTX
+#define NN_MAX_CTX 2048
+#endif
 
 typedef struct {
     uint16_t *q, *k, *v, *o;   /* [hidden*hidden] row-major */
+    /* A6 fix: attention projection biases (bf16 in the oracle; b2f widen is
+     * an EXACT shift = the f32 the llama.cpp anchor keeps, so both engines
+     * apply the same values). Dropping them silently made real-model
+     * oracles a DIFFERENT model than the llama.cpp anchor. NULL when the
+     * checkpoint has none. */
+    uint16_t *qb, *kb, *vb;    /* [hidden] / [kv_heads*head_dim] / same */
     uint16_t *router;          /* [n_experts*hidden] */
     uint16_t *w1;              /* [n_experts*ff*hidden] gate/SWiGLU-w1 */
     uint16_t *w3;              /* [n_experts*ff*hidden] SWiGLU up (ffn=3) or NULL */
@@ -47,6 +61,16 @@ typedef struct {
     /* NN_Q8: q8_0 int8 + per-block scales (resident; spin-pool decoded) */
     int8_t *w1q, *w3q, *w2q;
     float  *w1s, *w3s, *w2s;
+    /* tiled-q8 (NN_Q8 fast path): int8 4x64 tiles + block scales */
+    int8_t *w1qt, *w3qt, *w2qt;
+    float  *w1qs, *w3qs, *w2qs;
+    /* G1: int8-class attention projections (q/k/v tiles; llama Q8_0
+     * quantizes these too - the f32-cblas path was 4 B/w + a BLAS pool
+     * handshake per call) */
+    int8_t *qqt, *kqt, *vqt;
+    float  *qqs, *kqs, *vqs;
+    int8_t *oqt;              /* G1b: o-proj int8 tiles (class completion) */
+    float  *oqs;
 } oracle_layer_t;
 
 typedef struct {
@@ -60,6 +84,10 @@ typedef struct {
     float (*act_fn)(float);    /* per-model activation (never global) */
     int rope_on;               /* 1 when rope_theta > 0 */
     float rope_theta;
+    /* W2: RoPE powval table (bit-identical: same pow() results in double,
+     * same pos/table divide; the old code recomputed pow per head per i
+     * per token per layer). [half] doubles, filled at load. */
+    double *rope_powval;
     float eps;
 
     unsigned char *blob;      /* whole safetensors file in memory */
@@ -78,6 +106,8 @@ typedef struct {
     int       q8ok;           /* NN_Q8 resident q8 experts armed */
     int       use_cached;     /* 1 when auto-tune picked Accelerate + Wf usable */
     int8_t   *lm_head_q8;     /* NN_Q8 opt-in: Q8_0 lm_head (int8 + f32 scale) */
+    int8_t   *lm_head_qt;     /* tiled-q8 lm_head (fast path) */
+    float    *lm_head_qs;     /* its block scales */
     float    *lm_head_ws;
     float    *logits_batch;   /* [T][vocab] prefill output (lazy, <= 512 T) */
     size_t    logits_batch_cap;
@@ -85,8 +115,19 @@ typedef struct {
     oracle_layer_t *layers;   /* [n_layers] */
 
     int max_ctx;
-    float *k_cache;           /* [n_layers][max_ctx][hidden] */
-    float *v_cache;
+    int kvd;                  /* kv_heads*head_dim: the PACKED KV row width
+                                 (G2a: rows were hidden-wide with a stale
+                                 tail - 6x stride waste at 1.5B GQA) */
+    int    kv16;               /* NN_KV16: KV cache stored f16 (llama's default
+                                 class; halves long-ctx KV traffic). Decode
+                                 attention then uses the tolerance-class
+                                 k_attn_decode_f16kv kernel (f32-acc dot). */
+    int    gemm_i8;            /* W4: NN_GEMM_I8 (with NN_Q8) - prefill mats use
+                                 the i8mm SMMLA GEMM on the resident q8 tiles
+                                 instead of f32 Accelerate sgemm. Tolerance-
+                                 class (same block math as the q8t gemv). */
+    void  *k_cache;            /* [n_layers][max_ctx][kvd] (f16 or f32) */
+    void  *v_cache;
     float *x, *xn, *q, *att, *hb, *hb2, *logits;
     /* continuous-decode (dual) second-sequence buffers */
     float *x2, *xn2, *q2, *att2, *attn_out2;
@@ -106,6 +147,15 @@ typedef struct {
     float   *selw;            /* [top_k] selected-expert weights */
     int32_t *sel;             /* [top_k] selected-expert ids */
     float   *hb3;             /* [ff] SWiGLU up-activation scratch */
+    float   *kvscratch;       /* [kvd] f32 k/v row build area (W1: f16 store
+                                 needs f32 projection output first; f32-KV
+                                 path points the projections straight into
+                                 the cache, so this is kv16-only) */
+
+    /* Streamed-expert f32 widen scratch: when g_use_cached, fetched bf16
+     * experts are widened once per token so the f32 backend path can be
+     * used for streamed MoE too (matches resident f32 numerics). */
+    float   *sw1f, *sw2f, *sw3f;
 
     /* Streaming mode: experts are NOT resident; their bytes come off disk
      * through a ring at step time. Outputs MUST be bit-identical to the
@@ -140,6 +190,10 @@ void oracle_teacher_logits(oracle_t *m, const int32_t *tokens, size_t T);
  * fallback stays selectable). */
 void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T,
                         int start_pos);
+/* G7-lite: the GEMM prefill runs on lazily-widened f32 copies; benchmarks
+ * call this BEFORE their timer so the one-time widen (load-class work)
+ * never pollutes a throughput number. Prefill itself calls it too. */
+void oracle_prefill_warm(oracle_t *m);
 int32_t nn_argmax(const float *logits, int vocab);
 
 #endif /* NN_MODEL_H */

@@ -213,6 +213,15 @@ def build_contract(cfg, names):
     def add(real, rows, cols, emit):
         req.append((real + '.weight', [rows, cols], emit))
 
+    def addb(real, n, emit):
+        """Optional 1-D bias (attention_bias path; A6 fix: q/k/v biases were
+        silently dropped before, making our oracle a DIFFERENT model than
+        llama.cpp's (llama applies attn q/k/v bias; llama-graph.cpp
+        ggml_add on Qcur/Kcur/Vcur). Absent when the checkpoint has no
+        bias tensors (attention_bias=false)."""
+        req.append((real + '.bias', [n], emit))
+
+    has_attn_bias = any('.self_attn.q_proj.bias' in k for k in names)
     add('model.embed_tokens', V, H, 'model.embed_tokens.weight')
     for Lx in range(L):
         p = 'model.layers.%d' % Lx
@@ -222,6 +231,13 @@ def build_contract(cfg, names):
             'model.layers.%d.attn.k_proj.weight' % Lx)
         add(p + '.self_attn.v_proj', kv_rows, H,
             'model.layers.%d.attn.v_proj.weight' % Lx)
+        if has_attn_bias:
+            addb(p + '.self_attn.q_proj', qkv_rows,
+                 'model.layers.%d.attn.q_proj.bias' % Lx)
+            addb(p + '.self_attn.k_proj', kv_rows,
+                 'model.layers.%d.attn.k_proj.bias' % Lx)
+            addb(p + '.self_attn.v_proj', kv_rows,
+                 'model.layers.%d.attn.v_proj.bias' % Lx)
         add(p + '.self_attn.o_proj', H, qkv_rows,
             'model.layers.%d.attn.o_proj.weight' % Lx)
         add(p + '.input_layernorm', H, 1,
@@ -253,7 +269,7 @@ def build_contract(cfg, names):
         req.append(('model.lm_head.weight-aliased', [V, H],
                     'model.lm_head.weight'))
     dims = (H, L, V, heads, kv_heads, head_dim, n_ff, eps, rope_theta, tie,
-            is_moe, n_exp, top_k)
+            is_moe, n_exp, top_k, has_attn_bias)
     return req, dims
 
 
@@ -295,8 +311,13 @@ def convert(src_dir, out_dir, probs):
         n_elem = 1
         for d in rshape:
             n_elem *= d
-        want = shape[0] * shape[1]
-        if n_elem != want or (len(rshape) != 1 and rshape[-1] != shape[1]):
+        # 1-D contract ([n]) = bias tensor; 2-D ([rows, cols]) = weight
+        if len(shape) == 1:
+            want = shape[0]
+        else:
+            want = shape[0] * shape[1]
+        if n_elem != want or (len(shape) == 2 and len(rshape) != 1
+                              and rshape[-1] != shape[1]):
             probs.add('%s shape %s does not match contract %s',
                       real, list(rshape), shape)
         if dtype not in ('BF16', 'F16', 'F32'):
@@ -318,6 +339,10 @@ def convert(src_dir, out_dir, probs):
                          'data_offsets': [lo, hi]}
             continue
         dtype, rshape, off, nbytes = data[real]
+        # A6: attention projection biases are emitted BF16 like every other
+        # tensor (b2f widen at runtime is an EXACT shift, so the bias values
+        # match llama.cpp's f32 storage bit-for-bit). The contract marks
+        # them 1-D; weights are 2-D.
         raw = load_to_bf16(st_path, off, nbytes, dtype)
         if raw is None:
             probs.add('%s: could not read/convert tensor', real)
@@ -329,7 +354,8 @@ def convert(src_dir, out_dir, probs):
         body += raw
     for emit in hdr:
         n = hdr[emit]['data_offsets'][1] - hdr[emit]['data_offsets'][0]
-        hdr[emit]['shape'] = [n // 2]
+        dsz = 4 if hdr[emit]['dtype'] == 'F32' else 2
+        hdr[emit]['shape'] = [n // dsz]
 
     os.makedirs(out_dir, exist_ok=True)
     hb = json.dumps(hdr, sort_keys=True).encode('utf-8')
@@ -339,7 +365,8 @@ def convert(src_dir, out_dir, probs):
         f.write(hb + b' ' * pad)
         f.write(bytes(body))
 
-    H, L, V, heads, kv_heads, head_dim, n_ff, eps, rope_theta, tie,         is_moe, n_exp, top_k = dims
+    (H, L, V, heads, kv_heads, head_dim, n_ff, eps, rope_theta, tie,
+     is_moe, n_exp, top_k, attn_bias) = dims
     moon = {
         'model': {
             'dtype': 'bf16',
@@ -355,6 +382,7 @@ def convert(src_dir, out_dir, probs):
             'activation': 'silu',
             'ffn_matrices': 3,
             'norm': 'rms',
+            'attention_bias': attn_bias,
             'moe': {'n_experts': n_exp, 'top_k': top_k,
                     'expert_hidden': n_ff},
         }
@@ -370,7 +398,7 @@ def convert(src_dir, out_dir, probs):
     return {'src': src_dir, 'out': out_dir, 'arch': 'moe' if is_moe
             else 'dense', 'tensors': len(hdr), 'bytes': len(body),
             'dims': (H, L, V, heads, kv_heads, n_exp, top_k, n_ff),
-            'vocab_kind': vk}
+            'attention_bias': attn_bias, 'vocab_kind': vk}
 
 
 def do_check(src_dir, out_dir):
@@ -456,9 +484,10 @@ def main(argv):
         for m in probs.msgs:
             print('  -', m)
         return 1
-    print('real_to_oracle: %s (%s) -> %s: %d tensors, %d bytes, dims %s'
+    print('real_to_oracle: %s (%s) -> %s: %d tensors, %d bytes, dims %s, '
+          'attention_bias=%s'
           % (res['src'], res['arch'], res['out'], res['tensors'],
-             res['bytes'], res['dims']))
+             res['bytes'], res['dims'], res['attention_bias']))
     if check:
         rc, msg = do_check(src_dir, out_dir)
         if rc != 0:
