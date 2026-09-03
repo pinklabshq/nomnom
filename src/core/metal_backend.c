@@ -94,6 +94,12 @@ int nn_metal_seq_flash_attn(nn_metal_seq_t *s, float *Y, const float *Q,
     (void)kvd; (void)max_ctx; (void)kv16; (void)inv;
     return -1;   /* portable: seq ops are Metal-only */
 }
+
+int nn_metal_seq_argmax(nn_metal_seq_t *s, uint32_t *out_idx,
+                        const float *logits, int N) {
+    (void)s; (void)out_idx; (void)logits; (void)N;
+    return -1;   /* portable: seq ops are Metal-only */
+}
 int nn_metal_seq_addbias(nn_metal_seq_t *s, float *Y, const uint16_t *bias,
                          int T, int n) {
     (void)s; (void)Y; (void)bias; (void)T; (void)n;
