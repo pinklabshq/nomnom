@@ -283,3 +283,127 @@ instruction fixes exhausted - W3 streaming/act/vmix); W3 full tiled-flash
 for d1800 (L); W6 part 2 chunk-claim (L); W8/W9 memory; W10 SME2
 (research-gated). Entry: docs/perf/log.md session entries.
 EOF
+
+## 5e. ANCHOR REFRESH v6 (2026-09-03, post PR #42/#43 = main c46d2ef) — Metal-era anchors
+
+Read-state pass after the Mac TPS foundation merged. Same machine (M4 Pro 24 GB,
+macOS 26.4). New this round: llama.cpp **Metal** rows (`-ngl 99`) and one MLX
+row, because the product goal is "fastest on Apple Silicon" and the GPU path
+now exists in-tree. llama.cpp = Homebrew build b10450 / ggml 0.20.1 (NOT the
+90c26fc CPU build used by v1-v5; CPU rows below were re-run on b10450 in the
+same window, `-ngl 0 -t 8`). MLX = mlx 0.32.2 / mlx_lm 0.31.3, measured once
+as context only (the user's benchmark remains llama.cpp; §0 decision stands).
+nomnom = `NN_RESIDENT=1 NN_TILED=1 [NN_Q8=1] NN_MB_PASSES=n ./build/nomnom
+modelbench <dir> 128`, median of passes; prefill = `prefill <dir> 512`.
+
+### Decode tg128 (tok/s) — CPU nomnom vs llama.cpp CPU / Metal / MLX
+
+| model | class | nomnom (CPU) | llama CPU -t8 | llama Metal | MLX | vs CPU | vs Metal |
+|---|---|---|---|---|---|---|---|
+| Qwen2.5-1.5B | int8 | **114.6** (6-pass median; 117-119 on a cool window) | Q8_0 120.7 | Q8_0 **129.0** | 8-bit 132.9 | 0.95× | **0.89×** |
+| Qwen2.5-1.5B | 4-bit | — (no 4-bit path) | Q4_K_M 118.0 | Q4_K_M 180.4 | 4-bit 213.6 | — | — |
+| Qwen2.5-1.5B | f16/bf16 | 65.4 | (v5: 68.7) | F16 75.9 | — | 0.95× | 0.86× |
+| Qwen2.5-0.5B | int8 | **329** | (v5: 331.6) | Q8_0 298.9 | — | 0.99× | **1.10× ✅** |
+| SmolLM2-135M | int8 | **756** | (v5: 651-666) | Q8_0 460.6 | — | **1.14× ✅** | **1.64× ✅** |
+| SmolLM2-135M | f16/bf16 | (v5: 386) | (v5: 564) | F16 394.6 | — | — | ~0.98× |
+
+Long context, 1.5B int8: nomnom tg32 @d1800 = 56.9 median (56.0 / 56.9 /
+88.7 — the page-cache-churn spread seen in v2) vs llama Metal tg128 @d1800
+125.0 → **0.46×**. llama Metal loses only 3% from d0 to d1800 (129→125); we
+lose 50%: the long-context attention path is still the weak cell.
+
+### Prefill pp512 (tok/s)
+
+| model | nomnom (CPU cblas f32 GEMM) | llama CPU Q8_0 | llama Metal Q8_0 / F16 | vs CPU | vs Metal |
+|---|---|---|---|---|---|
+| Qwen2.5-1.5B | **230-280 typical** (6 runs: 279/236/188/252/230/233); **598-602 in a "fast state"** (see below) | 550 | **2390** / 2519 | 0.42-0.51× (1.09× fast) | **0.10-0.12×** (0.25× fast) |
+| SmolLM2-135M | 2591-2612 | (v5: ~5.9k Q8) | 20562 / 21454 | ~0.44× | **0.13×** |
+
+**Reading:** every decode cell is within ~10% of llama.cpp *including its
+Metal build* at 1.5B, and nomnom's CPU path beats llama's GPU outright on
+the two small models (GPU dispatch/sync overhead dominates there). Decode is
+DRAM-bound on both engines — llama Metal gains only +7% over llama CPU at
+1.5B Q8_0 (129 vs 120.7) because the GPU's stream bandwidth is *lower* than
+the CPU's here (§ceilings). **Prefill is the gap that matters now: 8-10×
+behind llama Metal at 1.5B, 7.5× on smol.** That is a compute gap (GEMM
+FLOP/s), and it is the GPU's job: the CPU AMX path peaks at ~2.5 TFLOP/s
+(fast state) vs the ~7.4 TFLOP/s effective llama Metal demonstrates.
+
+### Measured ceilings this session (roofline denominators)
+
+| quantity | value | tool |
+|---|---|---|
+| CPU DRAM read, 12 threads, cool machine | **247.8 GB/s** (234.9 @6t) | `make membw` |
+| CPU DRAM read, same, after 30 min of benching | 204-215 GB/s | `make membw` (thermal: quote both) |
+| GPU DRAM read, 1 GiB stream-sum, float4, Metal | **225-230 GB/s** avg (best 230.2) | scratch `gpubw2.m` |
+| CPU while GPU streams concurrently (8 s overlap) | 105-107 @12t / 91-94 @6t (**43%** of solo) | membw ×6 back-to-back under gpubw2 |
+| GPU while CPU streams concurrently | avg 190 (min 146) @12t / 205 @6t (**~83%** of solo) | same run |
+| Sum under contention | ≈296 GB/s (spec 273; sum is at/near the pool, within the ±8% of this two-tool method) | — |
+| Metal dispatch, inside ONE command buffer | 4.1-4.4 µs/dispatch (N=300), 7.1-7.6 (N=28) | scratch `gpudispatch.m` |
+| Metal command buffer commit+wait round trip | **90-99 µs** each | same |
+| simdgroup 8×8 mma: float / half / bfloat inputs, float8x8 acc | all **exact** on a 16×32×16 integer probe, incl. transposed simdgroup_load from natural [N×K] layout | scratch `mixprobe.m` |
+
+Consequences (design facts, not opinions):
+1. **CPU+GPU do not add bandwidth.** They share one ~250-270 GB/s pool and
+   the fabric arbitrates ~65/35 toward the GPU under full contention. A
+   heterogeneous split of decode weight streaming is worth ≤ ~1.15× over
+   the best single-engine roofline — not a 2× lever. Decode stays on CPU
+   until in-shader quantized GEMV exists (the GPU int8 roofline, 1.64
+   GB/tok ÷ 230 GB/s = 140 t/s, is *below* the CPU's 150 t/s).
+2. **GPU decode needs one command buffer per token, not per matmul.** ~200
+   matmuls/token as separate command buffers = ~19 ms/token of sync alone
+   (≈50 t/s cap); batched into one buffer ≈1 ms.
+3. **bf16 weights can be consumed zero-copy on the GPU**: `simdgroup_bfloat8x8`
+   inputs with `simdgroup_float8x8` accumulators are exact on M4 Pro, so the
+   GEMM needs neither the f32 widen cache nor a transpose pass.
+
+### State of `NN_BACKEND=metal` at HEAD (measured, gate-checked)
+
+* **Decode: no effect.** The Q8/bf16-tiled decode paths never call the
+  backend f32 matmul (q8 tiles, fused qkv, bf16 lm_head are CPU kernels), so
+  `NN_BACKEND=metal` leaves tok/s, the phase profile and the token stream
+  bit-identical (gate q15_q8 / q15_tiled PASS, probes 0.0). "GPU decode
+  offload" in pr41_next.md is unbuilt, and per (1) above is not the next
+  lever anyway.
+* **Prefill: routed to the GPU, and slower.** q15 T=512: custom shader
+  94.5-105.6 tok/s (moe bucket 6.0-7.05 ms/step vs cblas 0.92-3.0); MPS
+  fallback via the new `NN_METAL_MM=mps` knob 237-354 tok/s (moe 1.8-1.95).
+  Gate `q15_prefill256` PASSES under both (argmax fnv exact, probes
+  ≤3.0e-5 / KL 1.4e-11). Diagnosis of the shader (metal_backend.m
+  `nn_mm_f32`): one 8×8 output tile per simdgroup streamed over the full K
+  with zero on-chip reuse → DRAM traffic per GEMM = T·in·out bytes = 7.05 GB
+  for 512×1536×8960 → 35-40 ms per moe GEMM, memory-bound at ~170-200
+  GB/s; plus the single-slot Wᵀ cache re-transposes the whole f32 weight
+  (110 MB of traffic + a command-buffer round trip) on EVERY call because 84
+  distinct weights rotate through it per forward; plus one commit+wait per
+  GEMM. MPS f32 reaches ~1.2 TFLOP/s at these shapes (per-call sync,
+  MPSMatrix churn) vs cblas 2.5 TFLOP/s in its fast state.
+
+### Open lead: the cblas "fast state" (2.5× free prefill, not understood)
+
+Accelerate sgemm at the 1.5B prefill shapes is bimodal per phase: moe
+0.92-0.98 ms/step (final 0.24, qkv 0.10) in the fast state vs 2.4-4.2 (0.4-1.7,
+0.23-0.37) typical — a 2.5-3.5× swing inside one process, flipping between
+runs and even between phases of one run (one run had moe fast + final slow).
+Seen 3 times in ~25 runs today. NOT controlled by `VECLIB_MAXIMUM_THREADS`
+(1/2/4/6/8/10 swept: 178-288 tok/s, all in the slow band) and not caused by a
+preceding Metal run. Same phenomenon as the 2026-08-31 P2 note ("14-52
+ms/call oscillation"). Whatever selects the fast state (AMX unit placement,
+BLAS worker QoS/core affinity, SLC residency) is worth one dedicated round:
+it is a 2.5× prefill lever with zero kernel work if it can be pinned.
+
+### Direction ranking after v6 (speedup ÷ effort)
+
+1. **GPU prefill GEMM done right** (iteration 47): threadgroup-tiled bf16
+   simdgroup GEMM — 64×64 (or 32×64) output tile per threadgroup, 4
+   simdgroups of 8×8 f32 accumulators, K-step 32 through threadgroup memory,
+   X converted f32→bf16 on load, W read in its natural bf16 [out×in] layout
+   with transposed simdgroup_load (no transpose pass, no f32 widen cache),
+   one command buffer per w1/w3/w2 group or per layer, MPS fallback kept.
+   Target ≥4-5 TFLOP/s effective → 1.5B pp512 ≥1500 tok/s (llama Metal
+   2390). Ships behind `NN_BACKEND=metal`; tolerance-class, pinned by the
+   existing prefill gate cases + test_metal shapes.
+2. The cblas fast-state investigation (above) — CPU prefill 2.5× for free.
+3. Long-context decode @d1800 (0.46× vs llama Metal): the attention path.
+4. Small-phase overhead on the 1.5B int8 decode cell (0.89× vs Metal,
+   0.95× vs CPU): the remaining ~10%.
