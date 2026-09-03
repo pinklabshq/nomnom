@@ -6,6 +6,8 @@
 <meta name="color-scheme" content="dark">
 <title>nomnom TPS — throughput ledger</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect x='2.5' y='13' width='5' height='9' rx='1.5' fill='%235b8def'/%3E%3Crect x='9.5' y='8' width='5' height='14' rx='1.5' fill='%233ddc84'/%3E%3Crect x='16.5' y='2.5' width='5' height='19.5' rx='1.5' fill='%23e8b34a'/%3E%3C/svg%3E">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap">
 <script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.js"></script>
 <style>
 /* ---------- design tokens ---------- */
@@ -15,15 +17,15 @@
   --tx:#e8ecf2; --tx2:#a7b1bd; --tx3:#6e7987;
   --acc:#5b8def; --acc2:#86a8f3;
   --ok:#3ddc84; --bad:#f07070; --warn:#e8b34a; --purple:#b48ce9;
-  --mono:ui-monospace,"SF Mono",SFMono-Regular,Menlo,Consolas,monospace;
-  --sans:-apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",Inter,Roboto,sans-serif;
+  --mono:"JetBrains Mono",ui-monospace,"SF Mono",SFMono-Regular,Menlo,Consolas,monospace;
+  --sans:"Inter",-apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",Roboto,sans-serif;
   --r:12px;
 }
 *{box-sizing:border-box}
 html{-webkit-text-size-adjust:100%}
 body{
   margin:0;color:var(--tx);font:13.5px/1.5 var(--sans);
-  background:radial-gradient(1100px 460px at 75% -12%,rgba(91,141,239,.075),transparent 62%),var(--bg);
+  background:radial-gradient(1100px 460px at 75% -12%,rgba(91,141,239,.08),transparent 62%),var(--bg);
   -webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility;
 }
 ::selection{background:rgba(91,141,239,.32)}
@@ -38,37 +40,48 @@ button{font-family:inherit}
 *::-webkit-scrollbar-track{background:transparent}
 
 /* ---------- top bar ---------- */
-.topbar{position:sticky;top:0;z-index:50;background:rgba(10,12,16,.84);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);border-bottom:1px solid var(--line)}
-.topbar-in{max-width:1240px;margin:0 auto;padding:0 28px;height:58px;display:flex;align-items:center;justify-content:space-between;gap:14px}
-.brand{display:flex;align-items:center;gap:10px;text-decoration:none;color:var(--tx)}
+.topbar{position:sticky;top:0;z-index:50;background:rgba(10,12,16,.85);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);border-bottom:1px solid var(--line)}
+.topbar-in{max-width:1280px;margin:0 auto;padding:0 28px;height:58px;display:flex;align-items:center;gap:16px}
+.brand{display:flex;align-items:center;gap:10px;text-decoration:none;color:var(--tx);flex:none}
 .brand-mark{width:26px;height:26px;border-radius:8px;background:linear-gradient(135deg,#3ddc84,#5b8def);display:grid;place-items:center;box-shadow:0 2px 12px rgba(61,220,132,.16);flex:none}
 .brand-mark svg{width:15px;height:15px;fill:#fff}
 .brand-name{font-weight:700;font-size:14.5px;letter-spacing:-.01em}
 .brand-tag{margin-left:8px;font:600 10px/1 var(--mono);letter-spacing:.16em;color:var(--acc2);border:1px solid rgba(91,141,239,.4);background:rgba(91,141,239,.12);padding:3px 7px;border-radius:999px;vertical-align:2px}
-.topbar-side{display:flex;align-items:center;gap:9px;flex-wrap:wrap;justify-content:flex-end;min-width:0}
+.nav{display:flex;align-items:center;gap:6px;flex:1;min-width:0;overflow-x:auto;scrollbar-width:none}
+.nav::-webkit-scrollbar{display:none}
+.navlink{display:inline-flex;align-items:center;gap:7px;padding:6px 11px;border-radius:999px;text-decoration:none;color:var(--tx2);font-size:12px;font-weight:600;border:1px solid transparent;white-space:nowrap;transition:color .12s,background .12s,border-color .12s}
+.navlink:hover{color:var(--tx);background:var(--surface2)}
+.navlink.active{background:var(--surface2);border-color:var(--line2);color:var(--tx)}
+.navlink .v{font:600 10.5px var(--mono);color:var(--tx3);background:var(--surface3);border-radius:999px;padding:2px 7px;font-variant-numeric:tabular-nums}
+.navlink.active .v{color:var(--acc2)}
+.topbar-side{display:flex;align-items:center;gap:9px;flex-wrap:wrap;justify-content:flex-end;flex:none;min-width:0}
 .chip{display:inline-flex;align-items:center;gap:6px;background:var(--surface2);border:1px solid var(--line);color:var(--tx2);border-radius:999px;padding:3.5px 10px;font-size:11.5px;white-space:nowrap;max-width:100%}
 .chip b{font-weight:600;color:var(--tx)}
 .chip.ok{color:var(--ok);border-color:rgba(61,220,132,.4);background:rgba(61,220,132,.08)}
 .chip.bad{color:var(--bad);border-color:rgba(240,112,112,.4);background:rgba(240,112,112,.08)}
 .chip.warn{color:var(--warn);border-color:rgba(232,179,74,.4);background:rgba(232,179,74,.08)}
-.chip.host{max-width:280px;overflow:hidden;text-overflow:ellipsis}
+.chip.host{max-width:250px;overflow:hidden;text-overflow:ellipsis}
 .dot{width:8px;height:8px;border-radius:50%;background:var(--tx3);flex:none}
 .dot.on{background:var(--ok);animation:pulse 1.6s ease-out infinite}
 @keyframes pulse{0%{box-shadow:0 0 0 0 rgba(61,220,132,.5)}70%{box-shadow:0 0 0 8px rgba(61,220,132,0)}100%{box-shadow:0 0 0 0 rgba(61,220,132,0)}}
 .updated{color:var(--tx3);font-size:11.5px;font-variant-numeric:tabular-nums}
 
 /* ---------- page shell ---------- */
-.page{max-width:1240px;margin:0 auto;padding:30px 28px 72px}
+.page{max-width:1280px;margin:0 auto;padding:28px 28px 48px}
 .eyebrow{font-size:10.5px;font-weight:700;letter-spacing:.14em;text-transform:uppercase;color:var(--tx3);margin:0 0 6px}
 .masthead h1{margin:0;font-size:22px;font-weight:700;letter-spacing:-.02em}
-.mission{margin:9px 0 0;color:var(--tx2);font-size:12.5px;line-height:1.6;max-width:760px}
+.mission{margin:9px 0 0;color:var(--tx2);font-size:12.5px;line-height:1.6;max-width:800px}
 .mission b{color:var(--tx);font-weight:600}
+.back{display:inline-flex;align-items:center;gap:6px;color:var(--tx3);text-decoration:none;font-size:12px;font-weight:600;margin-bottom:14px}
+.back:hover{color:var(--acc2)}
 .card{background:var(--surface);border:1px solid var(--line);border-radius:var(--r);padding:16px 18px}
 .section{margin-top:36px}
+.section h2{margin:0;font-size:17px;font-weight:650;letter-spacing:-.01em}
+.section-head{margin-bottom:12px}
 
 /* ---------- help popover ---------- */
 .help{position:relative}
-.help summary{list-style:none;cursor:pointer;display:inline-flex;align-items:center;gap:8px;background:var(--surface2);border:1px solid var(--line);color:var(--tx);padding:7px 14px;border-radius:999px;font-size:12px;font-weight:600;transition:border-color .15s,background .15s,color .15s}
+.help summary{list-style:none;cursor:pointer;display:inline-flex;align-items:center;gap:8px;background:var(--surface2);border:1px solid var(--line);color:var(--tx);padding:6.5px 13px;border-radius:999px;font-size:12px;font-weight:600;transition:border-color .15s,background .15s,color .15s}
 .help summary::-webkit-details-marker{display:none}
 .help summary:hover{background:var(--surface3);border-color:var(--line2)}
 .help[open] summary{border-color:rgba(91,141,239,.55);color:var(--acc2)}
@@ -83,12 +96,12 @@ button{font-family:inherit}
 .btn{background:var(--surface3);border:1px solid var(--line2);color:var(--tx2);font-size:11.5px;font-weight:600;padding:5px 12px;border-radius:7px;cursor:pointer;white-space:nowrap;transition:color .12s,border-color .12s}
 .btn:hover{color:var(--tx);border-color:var(--acc)}
 
-/* ---------- KPI row ---------- */
-.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:14px;margin-top:28px}
-.kpi{padding:13px 16px 12px;display:flex;flex-direction:column;min-width:0}
-.kpi-v{font:600 26px/1.15 var(--mono);letter-spacing:-.02em;margin:3px 0 5px;font-variant-numeric:tabular-nums}
+/* ---------- KPI hero ---------- */
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:14px;margin-top:26px}
+.kpi{padding:15px 18px 13px;display:flex;flex-direction:column;min-width:0}
+.kpi-v{font:600 30px/1.15 var(--mono);letter-spacing:-.02em;margin:3px 0 5px;font-variant-numeric:tabular-nums}
 .kpi-u{font:500 11.5px/1 var(--sans);color:var(--tx3);margin-left:7px}
-.kpi-sub{font-size:11.5px;color:var(--tx2);margin-bottom:8px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.kpi-sub{font-size:11.5px;color:var(--tx2);margin-bottom:9px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .kpi-chips{display:flex;gap:5px;flex-wrap:wrap;margin-top:auto}
 .skel i{display:block;height:13px;margin:7px 0;border-radius:6px;background:linear-gradient(90deg,var(--surface2) 25%,var(--surface3) 50%,var(--surface2) 75%);background-size:200% 100%;animation:sk 1.3s linear infinite}
 .skel i:first-child{height:26px;width:55%;margin-top:3px}
@@ -110,31 +123,43 @@ pre.log{margin:14px 0 0;background:var(--bg);border:1px solid var(--line);border
 .eng-i{width:7px;height:7px;border-radius:50%;background:var(--c,#8b98a5);flex:none}
 .empty-note{padding-top:6px;font-size:12px}
 
-/* ---------- per-model chart sections ---------- */
-.model-head{display:flex;justify-content:space-between;align-items:flex-end;gap:16px;flex-wrap:wrap}
-.model-head h2{margin:0;font-size:17px;font-weight:650;letter-spacing:-.01em}
+/* ---------- scoreboard model cards ---------- */
+.mcards{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:14px;margin-top:16px}
+.mcard{text-decoration:none;color:inherit;display:flex;flex-direction:column;gap:12px;padding:16px 18px;transition:border-color .15s,transform .15s}
+.mcard:hover{border-color:var(--line2);transform:translateY(-1px)}
+.mcard-top{display:flex;justify-content:space-between;align-items:center;gap:10px}
+.mname{font-weight:650;font-size:14px}
 .model-id{color:var(--tx3);font-size:12px;margin-left:9px;vertical-align:2px;padding:1px 7px}
-.model-sub{margin-top:4px;font-size:12px;color:var(--tx3)}
-.model-chips{display:flex;gap:6px;flex-wrap:wrap}
-.chartcard{margin-top:12px;padding:4px 18px 18px}
-.tabs{display:flex;gap:4px;flex-wrap:wrap;padding:13px 0 5px;border-bottom:1px solid var(--line);margin-bottom:15px}
+.mnums{display:flex;gap:26px}
+.mnums .k{display:block;font-size:10px;font-weight:700;letter-spacing:.1em;text-transform:uppercase;color:var(--tx3);margin-bottom:2px}
+.mnums .v{font:600 20px var(--mono);font-variant-numeric:tabular-nums}
+.mnums .u{font-size:10.5px;color:var(--tx3);margin-left:5px}
+.spark{width:100%;height:34px;display:block}
+.mcard-foot{display:flex;justify-content:space-between;align-items:center;font-size:11px;color:var(--tx3);border-top:1px solid var(--line);padding-top:10px}
+.mcard-foot .arrow{color:var(--acc2);font-weight:700}
+
+/* ---------- detail chart card ---------- */
+.chartcard{margin-top:16px;padding:4px 18px 16px}
+.tabs{display:flex;gap:4px;flex-wrap:wrap;padding:13px 0 5px;border-bottom:1px solid var(--line);margin-bottom:14px}
 .tab{appearance:none;background:none;border:1px solid transparent;color:var(--tx2);font-size:12px;font-weight:600;padding:6px 11px;border-radius:8px;cursor:pointer;display:inline-flex;align-items:center;gap:7px;transition:background .12s,color .12s,border-color .12s}
 .tab:hover{background:var(--surface2);color:var(--tx)}
 .tab.active{background:var(--surface2);color:var(--tx);border-color:var(--line2)}
 .tab .n{font:600 10px var(--mono);color:var(--tx3);background:var(--surface3);border-radius:999px;padding:2px 6px}
 .tab.active .n{color:var(--acc2)}
-.chart-head{display:flex;justify-content:space-between;align-items:baseline;gap:14px;flex-wrap:wrap;margin-bottom:10px}
+.chart-head{display:flex;justify-content:space-between;align-items:flex-start;gap:14px;flex-wrap:wrap;margin-bottom:10px}
 .chart-head h3{margin:0;font-size:13.5px;font-weight:650}
 .chart-head .unit{color:var(--tx3);font:500 11px var(--sans);margin-left:7px}
 .chart-sub{margin-top:3px;font-size:11.5px;color:var(--tx3)}
-.frame{position:relative;height:330px}
+.chart-tools{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.seg{display:inline-flex;border:1px solid var(--line);border-radius:8px;overflow:hidden;background:var(--surface2)}
+.seg button{appearance:none;background:none;border:none;color:var(--tx2);font-size:11px;font-weight:600;padding:5px 11px;cursor:pointer;transition:color .12s,background .12s}
+.seg button.active{background:var(--surface3);color:var(--tx)}
+.frame{position:relative;height:380px}
 .frame canvas{width:100%!important;height:100%!important}
-.chartfallback{color:var(--tx3);font-size:12.5px;text-align:center;padding:90px 0}
+.chartfallback{color:var(--tx3);font-size:12.5px;text-align:center;padding:110px 0}
+.chart-hint{margin:10px 0 0;font-size:11px;color:var(--tx3)}
 
-/* ---------- runs ledger ---------- */
-.section-head{margin-bottom:12px}
-.section-head h2{margin:0;font-size:17px;font-weight:650}
-.count{font:600 11px var(--mono);color:var(--tx3);margin-left:10px;vertical-align:3px}
+/* ---------- tables ---------- */
 .tablecard{padding:0;overflow:hidden}
 .fields{display:flex;gap:12px;flex-wrap:wrap;align-items:flex-end;padding:14px 16px;border-bottom:1px solid var(--line)}
 .fld{display:flex;flex-direction:column;gap:5px}
@@ -145,7 +170,9 @@ pre.log{margin:14px 0 0;background:var(--bg);border:1px solid var(--line);border
 .fld.grow input{width:100%}
 .fld select:focus,.fld input:focus{outline:none;border-color:var(--acc);box-shadow:0 0 0 3px rgba(91,141,239,.16)}
 .tbl{max-height:470px;overflow:auto}
+.tbl-short{max-height:360px}
 table{width:100%;border-collapse:collapse;font-size:12.5px;min-width:1020px}
+table.compact{min-width:680px}
 th{position:sticky;top:0;z-index:1;background:var(--surface2);color:var(--tx3);font-size:10.5px;font-weight:700;letter-spacing:.09em;text-transform:uppercase;text-align:left;padding:9px 12px;border-bottom:1px solid var(--line2)}
 td{padding:9px 12px;border-bottom:1px solid var(--line);vertical-align:top;color:var(--tx2)}
 tbody tr:hover td{background:var(--surface2)}
@@ -162,6 +189,7 @@ td.notes{max-width:320px;color:var(--tx3);font-size:11.5px}
 .eng{display:inline-flex;align-items:center;gap:6px;color:var(--tx2)}
 .eng i{width:7px;height:7px;border-radius:50%;background:var(--c,#8b98a5);flex:none}
 .emptyrow td{text-align:center;color:var(--tx3);padding:30px;font-size:12.5px}
+.count{font:600 11px var(--mono);color:var(--tx3);margin-left:10px;vertical-align:3px}
 
 /* ---------- empty state / footer ---------- */
 .empty{padding:34px 24px;text-align:center}
@@ -170,12 +198,15 @@ td.notes{max-width:320px;color:var(--tx3);font-size:11.5px}
 .footer{margin-top:56px;padding-top:18px;border-top:1px solid var(--line);display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;color:var(--tx3);font-size:11.5px}
 
 /* ---------- responsive ---------- */
+@media(max-width:1100px){
+  .topbar-in{padding:0 16px}
+  .host-chip{display:none}
+}
 @media(max-width:980px){
   .live{grid-template-columns:1fr}
-  .page{padding:24px 16px 60px}
-  .topbar-in{padding:0 16px}
-  .help-body{position:static;width:auto;margin-top:12px;box-shadow:none}
-  .frame{height:290px}
+  .page{padding:24px 16px 48px}
+  .help-body{position:static;width:100%;margin-top:12px;box-shadow:none}
+  .frame{height:300px}
   .live-track{text-align:left;min-width:0}
 }
 @media(prefers-reduced-motion:reduce){
@@ -186,12 +217,13 @@ td.notes{max-width:320px;color:var(--tx3);font-size:11.5px}
 <body>
 <header class="topbar">
   <div class="topbar-in">
-    <a class="brand" href="/" title="nomnom TPS dashboard">
+    <a class="brand" href="#/" title="nomnom TPS dashboard">
       <span class="brand-mark"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2.5" y="13" width="5" height="9" rx="1.5"></rect><rect x="9.5" y="8" width="5" height="14" rx="1.5"></rect><rect x="16.5" y="2.5" width="5" height="19.5" rx="1.5"></rect></svg></span>
       <span class="brand-name">nomnom<span class="brand-tag">TPS</span></span>
     </a>
+    <nav class="nav" id="nav"></nav>
     <div class="topbar-side">
-      <span class="chip host" id="host" title="benchmark host"></span>
+      <span class="chip host host-chip" id="host" title="benchmark host"></span>
       <span class="chip" id="statechip"><span class="dot" id="dot"></span><b id="lstate">idle</b></span>
       <span class="updated" id="updated"></span>
       <details class="help" id="help">
@@ -213,14 +245,8 @@ td.notes{max-width:320px;color:var(--tx3);font-size:11.5px}
 </header>
 
 <main class="page">
-  <section class="masthead">
-    <p class="eyebrow">Nomnom · performance ledger</p>
-    <h1>Tokens per second, per change</h1>
-    <p class="mission">Mission: beat every inference engine on this Mac at the highest tok/s — decode, prefill, end-to-end. <b>Dashed lines</b> mark the most optimized llama.cpp configuration (and the best of all engines) per model × metric: the line to beat. <b>Points</b> are nomnom — one per change.</p>
-  </section>
-
+  <section class="masthead" id="masthead"></section>
   <section class="kpis" id="kpis">
-    <div class="kpi card skel"><i></i><i style="width:55%"></i></div>
     <div class="kpi card skel"><i></i><i style="width:55%"></i></div>
     <div class="kpi card skel"><i></i><i style="width:55%"></i></div>
     <div class="kpi card skel"><i></i><i style="width:55%"></i></div>
@@ -243,10 +269,10 @@ td.notes{max-width:320px;color:var(--tx3);font-size:11.5px}
     </div>
   </section>
 
-  <section id="models"></section>
+  <section id="content"></section>
 
-  <section class="section">
-    <div class="section-head"><p class="eyebrow">Ledger</p><h2>All runs <span class="count" id="nruns"></span></h2></div>
+  <section class="section" id="ledgerwrap">
+    <div class="section-head"><p class="eyebrow">Ledger</p><h2 id="lruns">All runs <span class="count" id="nruns"></span></h2></div>
     <div class="card tablecard">
       <div class="fields">
         <label class="fld"><span>Model</span><select id="fmodel"><option value="">all models</option></select></label>
@@ -273,7 +299,7 @@ td.notes{max-width:320px;color:var(--tx3);font-size:11.5px}
 <script>
 /* ---------- nomnom TPS dashboard ----------
    Data: /api/models, /api/runs, /api/live (tools/tps/server.py).
-   All rendering is derived locally; the ledger in runs.jsonl stays the source of truth. */
+   Routes: #/ overview · #/<model> one page per model. Pure client rendering. */
 (function(){
 'use strict';
 var $=function(id){return document.getElementById(id);};
@@ -281,7 +307,8 @@ var COLORS=['#5b8def','#3ddc84','#e8b34a','#b48ce9','#ff9f68','#4dd0e1','#f48fb1
 var BASE=['#f07070','#e8b34a','#b48ce9'];
 var ENG={nomnom:'#3ddc84','llama.cpp':'#6ea8fe',mlx:'#b48ce9'};
 var METRICS=['decode_tg128','prefill_pp512','prefill_pp256','prefill_pp1800','decode_d1800','e2e_512_128'];
-var S={models:null,runs:[],live:null,sec:{},lastN:-1,lastRunning:false};
+var MON=['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+var S={models:null,runs:[],live:null,route:{model:''},viewMode:'time',chart:null,detail:null,lastN:-1,lastRunning:false,lastRouteModel:null};
 
 var j=function(u){return fetch(u,{cache:'no-store'}).then(function(r){return r.json();});};
 var fmt=function(v){return v==null?'—':(v>=1000?v.toFixed(0):v>=100?v.toFixed(1):v.toFixed(2));};
@@ -290,7 +317,9 @@ var esc=function(s){return String(s==null?'':s).replace(/[&<>"]/g,function(c){re
 function mlabel(m){return ((S.models&&S.models.metrics[m])||{}).label||m;}
 function mname(m){return ((S.models&&S.models.models[m])||{}).name||m;}
 function mshort(m){var map={decode_tg128:'Decode · 128 gen',prefill_pp512:'Prefill · 512 tok',prefill_pp256:'Prefill · 256 tok',prefill_pp1800:'Prefill · 1.8k tok',decode_d1800:'Decode @ 1.8k ctx',e2e_512_128:'End-to-end · 512 + 128'};return map[m]||mlabel(m);}
-function chip(t,cls){return '<span class="chip'+(cls?' '+cls:'')+'">'+t+'</span>';}
+function chip(t,cls,title){return '<span class="chip'+(cls?' '+cls:'')+'"'+(title?' title="'+esc(title)+'"':'')+'>'+t+'</span>';}
+function tsLabel(iso){var d=new Date(iso);return MON[d.getUTCMonth()]+' '+d.getUTCDate();}
+function tsFull(iso){return iso.replace('T',' ').replace('Z',' UTC');}
 
 function modelList(){
   var o=(S.models&&S.models.models)||{};
@@ -299,6 +328,11 @@ function modelList(){
   seen.forEach(function(m){if(out.indexOf(m)<0)out.push(m);});
   return out;
 }
+function extEngines(){
+  var out=[];S.runs.forEach(function(r){if(r.engine!=='nomnom'&&out.indexOf(r.engine)<0)out.push(r.engine);});
+  return out;
+}
+function modelHasRuns(m){return S.runs.some(function(r){return r.model===m;});}
 
 /* e2e_512_128 = 640 / (512/prefill + 128/decode) per (engine,model,config,commit,change) */
 function derive(runs){
@@ -322,51 +356,69 @@ function derive(runs){
   return out;
 }
 
-/* One point per (commit,change) of nomnom; per-config solid lines; per-engine best baselines dashed. */
+/* ---------- chart model: one point per (commit,change); time series per record ---------- */
 function buildChart(model,metric){
-  var runs=S.runs.filter(function(r){return r.model===model&&r.metric===metric;});
+  var runs=S.runs.filter(function(r){return r.model===model&&r.metric===metric&&r.value!=null;});
   var nom=runs.filter(function(r){return r.engine==='nomnom';}).sort(function(a,b){return a.ts.localeCompare(b.ts);});
   var ext=runs.filter(function(r){return r.engine!=='nomnom';});
-  var pts=[],idx={};
-  nom.forEach(function(r){
-    var k=r.commit+'|'+r.change;
-    if(!(k in idx)){idx[k]=pts.length;pts.push({k:k,label:short(r.change),commit:r.commit,ts:r.ts});}
-  });
   var configs=[];
   nom.forEach(function(r){if(configs.indexOf(r.config)<0)configs.push(r.config);});
-  var datasets=configs.map(function(c,i){
-    return {label:c,data:pts.map(function(p){var rs=nom.filter(function(r){return r.config===c&&r.commit+'|'+r.change===p.k;});return rs.length?rs[rs.length-1].value:null;}),
-      borderColor:COLORS[i%COLORS.length],backgroundColor:COLORS[i%COLORS.length],spanGaps:true,tension:.2,
-      pointRadius:2.5,pointHoverRadius:5,pointBackgroundColor:'#10141a',pointBorderWidth:1.5,borderWidth:2};
+  var pts=[],pidx={};
+  nom.forEach(function(r){
+    var k=r.commit+'|'+r.change;
+    if(!(k in pidx)){pidx[k]=pts.length;pts.push({k:k,label:short(r.change),commit:r.commit,ts:r.ts});}
   });
-  var bestAll=null,engines=[];
-  ext.forEach(function(r){if(engines.indexOf(r.engine)<0)engines.push(r.engine);});
-  engines.forEach(function(e,i){
-    var best=ext.filter(function(r){return r.engine===e;}).reduce(function(m,r){return (!m||r.value>m.value)?r:m;},null);
-    if(!best)return;
-    if(!bestAll||best.value>bestAll.value)bestAll=best;
-    datasets.push({label:e+' best · '+best.config+' · '+fmt(best.value),data:pts.map(function(){return best.value;}),
-      borderColor:BASE[i%BASE.length],pointRadius:0,borderDash:[7,5],borderWidth:1.8,fill:false});
+  var tpts=[],tidx={};
+  nom.forEach(function(r){
+    if(!(r.ts in tidx)){tidx[r.ts]=tpts.length;tpts.push({ts:r.ts,label:tsLabel(r.ts),commit:r.commit,change:r.change,full:tsFull(r.ts)});}
   });
-  var nomBest=null;
+  function valAt(config,k){var rs=nom.filter(function(r){return r.config===config&&r.commit+'|'+r.change===k;});return rs.length?rs[rs.length-1].value:null;}
+  function valAtTs(config,ts){var rs=nom.filter(function(r){return r.config===config&&r.ts===ts;});return rs.length?rs[rs.length-1].value:null;}
+  var engs=[];ext.forEach(function(r){if(engs.indexOf(r.engine)<0)engs.push(r.engine);});
+  var perEng={};
+  engs.forEach(function(e){perEng[e]=ext.filter(function(r){return r.engine===e;}).reduce(function(m,r){return (!m||r.value>m.value)?r:m;},null);});
+  var bestAll=null;
+  engs.forEach(function(e){var b=perEng[e];if(!b)return;if(!bestAll||b.value>bestAll.value)bestAll=b;});
+  var nomBest=null,nomBestCfg=null;
   if(pts.length){
-    for(var i=0;i<configs.length;i++){
-      var v=datasets[i].data[pts.length-1];
-      if(v!=null&&(nomBest==null||v>nomBest))nomBest=v;
-    }
+    configs.forEach(function(c){
+      var v=valAt(c,pts[pts.length-1].k);
+      if(v!=null&&(nomBest==null||v>nomBest)){nomBest=v;nomBestCfg=c;}
+    });
   }
-  return {pts:pts,datasets:datasets,bestAll:bestAll,nomBest:nomBest,n:runs.length};
+  function datasets(mode){
+    var labels=mode==='time'?tpts.map(function(p){return p.label;}):pts.map(function(p){return p.label;});
+    var cfgLines=configs.map(function(c,i){
+      var data=mode==='time'?tpts.map(function(p){return valAtTs(c,p.ts);}):pts.map(function(p){return valAt(c,p.k);});
+      return {label:c,data:data,borderColor:COLORS[i%COLORS.length],backgroundColor:COLORS[i%COLORS.length],spanGaps:true,tension:.18,
+        pointRadius:2.5,pointHoverRadius:5,pointBackgroundColor:'#10141a',pointBorderWidth:1.5,borderWidth:2,pointHitRadius:8};
+    });
+    var baseLines=engs.map(function(e,i){
+      if(!perEng[e])return null;
+      return {label:e+' best · '+perEng[e].config+' · '+fmt(perEng[e].value),data:labels.map(function(){return perEng[e].value;}),
+        borderColor:BASE[i%BASE.length],pointRadius:0,borderDash:[7,5],borderWidth:1.8,fill:false};
+    }).filter(Boolean);
+    return {labels:labels,datasets:cfgLines.concat(baseLines)};
+  }
+  return {model:model,metric:metric,configs:configs,n:runs.length,pts:pts,tpts:tpts,
+    perEng:perEng,bestAll:bestAll,nomBest:nomBest,nomBestCfg:nomBestCfg,datasets:datasets};
 }
-
-function chartOpts(b){
+function chartOpts(b,mode){
+  var info=mode==='time'?{}:null;
+  if(mode==='time')b.tpts.forEach(function(p){info[p.label]=p;});
   return {
-    animation:false,responsive:true,maintainAspectRatio:false,
+    animation:{duration:220,easing:'easeOutQuart'},responsive:true,maintainAspectRatio:false,
     interaction:{mode:'index',intersect:false},
     plugins:{
       legend:{position:'top',align:'end',labels:{color:'#a7b1bd',usePointStyle:true,pointStyle:'circle',boxWidth:6,boxHeight:6,padding:14,font:{size:10.5}}},
       tooltip:{backgroundColor:'#161c26',borderColor:'#2c3947',borderWidth:1,padding:12,titleColor:'#e8ecf2',titleFont:{size:12,weight:600},bodyColor:'#c2ccd8',bodyFont:{size:11},
         callbacks:{
-          title:function(its){var p=b.pts[its[0].dataIndex];return p?p.commit+' · '+p.label+'\n'+p.ts.replace('T',' ').replace('Z',' UTC'):'';},
+          title:function(its){
+            var lb=b.datasets(mode).labels[its[0].dataIndex];
+            if(mode==='time'&&info[lb])return info[lb].full+'\n'+short(info[lb].change)+' · '+info[lb].commit;
+            var p=b.pts[its[0].dataIndex];
+            return p?p.commit+' · '+p.label+'\n'+p.ts.replace('T',' ').replace('Z',' UTC'):'';
+          },
           label:function(c){return ' '+c.dataset.label+': '+fmt(c.parsed.y)+' tok/s';}
         }}
     },
@@ -377,17 +429,52 @@ function chartOpts(b){
   };
 }
 
-/* ---------- KPI row ---------- */
-function kpi(eyebrow,value,unit,sub,chips){
-  return '<div class="kpi card"><p class="eyebrow">'+eyebrow+'</p>'
-    +'<div class="kpi-v">'+value+(unit?'<span class="kpi-u">'+unit+'</span>':'')+'</div>'
-    +(sub?'<div class="kpi-sub">'+esc(sub)+'</div>':'')
-    +(chips&&chips.length?'<div class="kpi-chips">'+chips.join('')+'</div>':'')
-    +'</div>';
+/* ---------- summary helpers ---------- */
+function nomLatest(model,metric){var b=buildChart(model,metric);return b.nomBest!=null?{v:b.nomBest,cfg:b.nomBestCfg,b:b}:null;}
+function extBest(model,metric,eng){
+  return S.runs.filter(function(r){return r.model===model&&r.metric===metric&&r.engine===eng&&r.value!=null;})
+    .reduce(function(m,r){return (!m||r.value>m.value)?r:m;},null);
 }
-function comboWins(){
+function vsChips(model,metric,v){
+  var out=[];
+  extEngines().forEach(function(e){
+    var b=extBest(model,metric,e);
+    if(!b||b.value<=0)return;
+    var r=v/b.value;
+    out.push(chip(r.toFixed(2)+'× '+e,r>=1?'ok':'bad','vs '+e+' best: '+b.config+' · '+fmt(b.value)+' tok/s'));
+  });
+  if(!out.length)out.push(chip('no baseline yet'));
+  return out;
+}
+function sparkSeries(model,metric){
+  var rs=S.runs.filter(function(r){return r.model===model&&r.engine==='nomnom'&&r.metric===metric&&r.value!=null;})
+    .sort(function(a,b){return a.ts.localeCompare(b.ts);});
+  var by={},order=[];
+  rs.forEach(function(r){
+    var k=r.commit+'|'+r.change;
+    if(!(k in by)){by[k]={v:r.value,ts:r.ts};order.push(k);}
+    else if(r.value>by[k].v)by[k].v=r.value;
+  });
+  if(order.length>2)order.sort(function(a,b){return by[a].ts.localeCompare(by[b].ts);});
+  return order.map(function(k){return by[k].v;});
+}
+function spark(values){
+  if(values.length<2)return '';
+  var w=240,h=34,pad=3;
+  var min=Math.min.apply(null,values),max=Math.max.apply(null,values);
+  if(max===min)max=min+1;
+  var pts=values.map(function(v,i){return [pad+i*(w-2*pad)/(values.length-1),h-pad-(v-min)*(h-2*pad)/(max-min)];});
+  var d='M'+pts.map(function(p){return p[0].toFixed(1)+' '+p[1].toFixed(1);}).join(' L');
+  var last=pts[pts.length-1];
+  return '<svg class="spark" viewBox="0 0 '+w+' '+h+'" preserveAspectRatio="none" aria-hidden="true">'
+    +'<path d="'+d+'" fill="none" stroke="#5b8def" stroke-width="1.6" vector-effect="non-scaling-stroke"/>'
+    +'<circle cx="'+last[0].toFixed(1)+'" cy="'+last[1].toFixed(1)+'" r="2.4" fill="#86a8f3"/>'
+    +'</svg>';
+}
+function comboWins(model){
   var wins=0,total=0;
-  modelList().forEach(function(m){
+  var models=model?[model]:modelList().filter(function(m){return modelHasRuns(m);});
+  models.forEach(function(m){
     METRICS.forEach(function(me){
       var b=buildChart(m,me);
       if(b.bestAll&&b.nomBest!=null){total++;if(b.nomBest>=b.bestAll.value)wins++;}
@@ -395,111 +482,188 @@ function comboWins(){
   });
   return [wins,total];
 }
-function renderKpis(){
+
+/* ---------- kpi hero ---------- */
+function kpi(eyebrow,value,unit,sub,chips){
+  return '<div class="kpi card"><p class="eyebrow">'+eyebrow+'</p>'
+    +'<div class="kpi-v">'+value+(unit?'<span class="kpi-u">'+unit+'</span>':'')+'</div>'
+    +(sub?'<div class="kpi-sub">'+esc(sub)+'</div>':'')
+    +(chips&&chips.length?'<div class="kpi-chips">'+chips.join('')+'</div>':'')
+    +'</div>';
+}
+function renderKpis(model){
   var root=$('kpis');
-  var rs=S.runs.filter(function(r){return r.value!=null;});
-  if(!rs.length){
+  if(!S.runs.length){
     root.innerHTML='<div class="card empty" style="grid-column:1/-1"><div class="empty-title">No measurements yet</div>'
       +'<p>Start the harness and this page fills itself:</p>'
       +'<div class="cmdb cmdb-center"><pre id="emptycmd">make tpsbench CHANGE="what changed"</pre><button class="btn" data-copy="emptycmd">Copy</button></div></div>';
     return;
   }
-  var best=function(met,eng){
-    return rs.filter(function(r){return r.metric===met&&(!eng||r.engine===eng);})
-             .reduce(function(x,r){return !x||r.value>x.value?r:x;},null);
-  };
-  var bd=best('decode_tg128','nomnom'), bp=best('prefill_pp512','nomnom')||best('prefill_pp256','nomnom'), be=best('e2e_512_128','nomnom');
-  var vs=function(r){if(!r)return null;var b=buildChart(r.model,r.metric);return b.bestAll?{ratio:r.value/b.bestAll.value,e:b.bestAll.engine,bv:b.bestAll.value}:null;};
-  var vsc=function(r){if(!r)return chip('no runs yet');var v=vs(r);return v?chip(v.ratio.toFixed(2)+'× vs '+v.e+' '+fmt(v.bv),v.ratio>=1?'ok':'bad'):chip('no baseline yet');};
-  var sub=function(r){return r?mname(r.model)+' · '+r.config:'no nomnom run yet';};
-  var cw=comboWins();
-  var models=modelList().filter(function(m){return S.runs.some(function(r){return r.model===m;});});
-  var engines=[];S.runs.forEach(function(r){if(engines.indexOf(r.engine)<0)engines.push(r.engine);});
-  var changes=0;(function(){var seen={};S.runs.forEach(function(r){if(r.engine!=='nomnom')return;var k=r.commit+'|'+r.change;if(!seen[k]){seen[k]=1;changes++;}});})();
-  var latest=S.runs.filter(function(r){return r.engine==='nomnom';}).reduce(function(a,r){return !a||r.ts>a.ts?r:a;},null);
   var h='';
-  h+=kpi('Best decode',fmt(bd&&bd.value),'tok/s',sub(bd),[vsc(bd)]);
-  h+=kpi('Best prefill',fmt(bp&&bp.value),'tok/s',sub(bp),[(bp&&bp.metric==='prefill_pp256')?chip('T=256'):vsc(bp)]);
-  h+=kpi('vs best external',cw[0]+' / '+cw[1],'pairs',cw[1]?'model × metric pairs ahead or tied':'no baselines recorded',[chip(models.length+' model'+(models.length!==1?'s':''))]);
-  h+=kpi('End-to-end 512/128',fmt(be&&be.value),'tok/s','derived: 640 tok ÷ (512 ÷ prefill + 128 ÷ decode)',[chip('derived')]);
-  var lc=latest?[chip('latest '+short(latest.commit)),chip((latest.ts||'').slice(0,10))]:[chip('waiting for nomnom')];
-  h+=kpi('Ledger',S.runs.length,'records',models.length+' models · '+engines.length+' engines · '+changes+' changes',lc);
+  if(model){
+    var mk=mname(model);
+    var dv=nomLatest(model,'decode_tg128'),pv=nomLatest(model,'prefill_pp512')||nomLatest(model,'prefill_pp256'),ev=nomLatest(model,'e2e_512_128');
+    var rss=S.runs.filter(function(r){return r.model===model&&r.engine==='nomnom'&&r.rss_gb!=null;})
+      .reduce(function(a,r){return !a||r.ts>a.ts?r:a;},null);
+    h+=kpi('Nomnom · decode',dv?fmt(dv.v):'—','tok/s',dv?mk+' · '+dv.cfg:'no decode runs yet',dv?vsChips(model,'decode_tg128',dv.v):[]);
+    h+=kpi('Nomnom · prefill',pv?fmt(pv.v):'—','tok/s',pv?mk+' · '+pv.cfg:'no prefill runs yet',pv?vsChips(model,pv.b.metric,pv.v):[]);
+    h+=kpi('End-to-end 512/128',ev?fmt(ev.v):'—','tok/s','derived: 640 tok ÷ (512 ÷ prefill + 128 ÷ decode)',ev?vsChips(model,'e2e_512_128',ev.v):[chip('derived')]);
+    h+=kpi('Peak RSS',rss?fmt(rss.rss_gb):'—','GB',rss?'measured: '+tsFull(rss.ts):'no rss measured yet',rss?[chip(rss.metric+' · '+rss.config)]:[]);
+  }else{
+    var best=function(metric){
+      var rec=null;
+      modelList().forEach(function(m){
+        if(!modelHasRuns(m))return;
+        var x=nomLatest(m,metric);
+        if(x&&(!rec||x.v>rec.v))rec={m:m,v:x.v,cfg:x.cfg,b:x.b};
+      });
+      return rec;
+    };
+    var bd=best('decode_tg128'),bp=best('prefill_pp512')||best('prefill_pp256');
+    var be=best('e2e_512_128');
+    var cw=comboWins();
+    var engines=extEngines();
+    h+=kpi('Nomnom · best decode',bd?fmt(bd.v):'—','tok/s',bd?mname(bd.m)+' · '+bd.cfg:'no decode runs yet',bd?vsChips(bd.m,'decode_tg128',bd.v):[]);
+    h+=kpi('Nomnom · best prefill',bp?fmt(bp.v):'—','tok/s',bp?mname(bp.m)+' · '+bp.cfg:'no prefill runs yet',bp?vsChips(bp.m,bp.b.metric,bp.v):[]);
+    h+=kpi('End-to-end 512/128',be?fmt(be.v):'—','tok/s','derived: 640 tok ÷ (512 ÷ prefill + 128 ÷ decode)',[chip('derived')]);
+    h+=kpi('vs the field',cw[0]+' / '+cw[1],'pairs',cw[1]?'model × metric pairs ahead or tied of external best':'no baselines recorded',[chip(engines.length+' engine'+(engines.length!==1?'s':''))]);
+  }
   root.innerHTML=h;
 }
 
-/* ---------- per-model chart sections ---------- */
-function activate(m,me){
-  var sec=S.sec[m]; if(!sec||!sec.charts[me])return;
-  sec.active=me;
-  var tabs=$('tabs_'+m);
-  if(tabs)Array.prototype.forEach.call(tabs.children,function(b){b.classList.toggle('active',b.getAttribute('data-metric')===me);});
-  var b=sec.charts[me];
-  $('ctitle_'+m).innerHTML=esc(mshort(me))+' <span class="unit">tok/s</span>';
-  $('cmeta_'+m).textContent=b.n+' measurements · '+b.pts.length+' changes · external best: '+(b.bestAll?fmt(b.bestAll.value):'—');
-  var badge=chip('no external baseline yet');
+/* ---------- overview: scoreboard + baseline table ---------- */
+function renderOverview(){
+  var root=$('content');
+  var cards=modelList().filter(function(m){return modelHasRuns(m);}).map(function(m){
+    var dv=nomLatest(m,'decode_tg128'),pv=nomLatest(m,'prefill_pp512')||nomLatest(m,'prefill_pp256');
+    var cw=comboWins(m);
+    var wc=cw[1]?chip(cw[0]+'/'+cw[1]+' ahead vs best',cw[0]===cw[1]?'ok':cw[0]>0?'warn':'bad'):chip('no baseline yet');
+    var rs=S.runs.filter(function(r){return r.model===m;});
+    var ncommits=0;(function(){var seen={};rs.forEach(function(r){var k=r.commit+'|'+r.change;if(!seen[k]){seen[k]=1;ncommits++;}});})();
+    var sp=spark(sparkSeries(m,'decode_tg128'));
+    return '<a class="mcard card" href="#/'+m+'">'
+      +'<div class="mcard-top"><span class="mname">'+esc(mname(m))+'<code class="model-id">'+esc(m)+'</code></span>'+wc+'</div>'
+      +'<div class="mnums">'
+      +'<div><span class="k">decode</span><span class="v">'+(dv?fmt(dv.v):'—')+'</span><span class="u">tok/s</span></div>'
+      +'<div><span class="k">prefill</span><span class="v">'+(pv?fmt(pv.v):'—')+'</span><span class="u">tok/s</span></div>'
+      +'</div>'
+      +(sp?'<div>'+sp+'</div>':'')
+      +'<div class="mcard-foot"><span class="mut">'+(dv?dv.cfg+' · '+ncommits+' change'+(ncommits!==1?'s':''):'warming up…')+'</span><span class="arrow">→</span></div>'
+      +'</a>';
+  }).join('');
+  var bases=basesTableHtml(null);
+  root.innerHTML=
+    '<section class="section"><div class="section-head"><p class="eyebrow">At a glance</p><h2>Per model — nomnom vs the field</h2></div>'
+    +'<div class="mcards">'+cards+'</div></section>'
+    +'<section class="section"><div class="section-head"><p class="eyebrow">The lines to beat</p><h2>External best vs nomnom latest <span class="count">'+bases.n+' rows</span></h2></div>'
+    +bases.html+'</section>';
+}
+
+/* ---------- baseline comparison table ---------- */
+function basesTableHtml(model){
+  var rows=[];
+  var models=model?[model]:modelList().filter(function(m){return modelHasRuns(m);});
+  models.forEach(function(m){
+    METRICS.forEach(function(me){
+      var b=buildChart(m,me);
+      if(!b.n||b.nomBest==null)return;
+      extEngines().forEach(function(e){
+        var x=extBest(m,me,e);
+        if(!x)return;
+        rows.push({m:m,me:me,nb:b.nomBest,x:x,r:b.nomBest/x.value});
+      });
+    });
+  });
+  rows.sort(function(a,b){return b.r-a.r;});
+  if(!rows.length){
+    return {n:0,html:'<div class="card empty"><div class="empty-title">No baselines yet</div><p>Run <code class="code">python3 tools/tps/run.py --change "..." --llama</code> to record the anchor lines.</p></div>'};
+  }
+  var html='<div class="card tablecard"><div class="tbl tbl-short"><table class="compact"><thead><tr>'
+    +'<th>model</th><th>metric</th><th class="num">nomnom latest</th><th>external best</th><th class="num">external tok/s</th><th class="num">multiplier</th>'
+    +'</tr></thead><tbody>';
+  rows.forEach(function(r){
+    html+='<tr>'
+      +'<td>'+esc(mname(r.m))+'</td>'
+      +'<td><code class="code">'+esc(mshort(r.me))+'</code></td>'
+      +'<td class="num"><b>'+fmt(r.nb)+'</b></td>'
+      +'<td><span class="eng"><i style="--c:'+(ENG[r.x.engine]||'#8b98a5')+'"></i>'+esc(r.x.engine)+' · '+esc(r.x.config)+'</span></td>'
+      +'<td class="num">'+fmt(r.x.value)+'</td>'
+      +'<td class="num">'+chip((r.r>=1?'▲ ':'▼ ')+r.r.toFixed(2)+'×',r.r>=1?'ok':'bad')+'</td>'
+      +'</tr>';
+  });
+  html+='</tbody></table></div></div>';
+  return {n:rows.length,html:html};
+}
+
+/* ---------- model detail: interactive chart ---------- */
+function renderDetail(model){
+  var root=$('content');
+  var tabs={};
+  METRICS.forEach(function(me){var x=buildChart(model,me);if(x.n)tabs[me]=x;});
+  var keys=Object.keys(tabs);
+  if(!keys.length){
+    root.innerHTML='<section class="section"><div class="card empty"><div class="empty-title">Nothing recorded for this model yet</div>'
+      +'<p>Add it to the harness: <code class="code">MODELS='+esc(model)+'</code></p></div></section>';
+    return;
+  }
+  var def=keys.indexOf('decode_tg128')>=0?'decode_tg128':keys[0];
+  var th='';
+  keys.forEach(function(t){
+    th+='<button class="tab'+(t===def?' active':'')+'" data-metric="'+t+'">'+esc(mshort(t))+'<span class="n">'+tabs[t].n+'</span></button>';
+  });
+  var bases=basesTableHtml(model);
+  root.innerHTML=
+    '<section class="section"><div class="section-head"><p class="eyebrow">Per change</p><h2>Throughput over time</h2></div>'
+    +'<div class="card chartcard">'
+    +'<div class="tabs" id="dtabs">'+th+'</div>'
+    +'<div class="chart-head"><div><h3 id="dtitle"></h3><div class="chart-sub" id="dmeta"></div></div>'
+    +'<div class="chart-tools"><span id="dratio"></span>'
+    +'<div class="seg" id="seg"><button data-mode="time"'+(S.viewMode==='time'?' class="active"':'')+'>Timeline</button><button data-mode="change"'+(S.viewMode==='change'?' class="active"':'')+'>Per change</button></div></div></div>'
+    +'<div class="frame" id="dframe"></div>'
+    +'<p class="chart-hint">Hover to inspect any point · click a legend item to isolate a config</p>'
+    +'</div></section>'
+    +'<section class="section"><div class="section-head"><p class="eyebrow">The lines to beat</p><h2>'+esc(mname(model))+' vs external best <span class="count">'+bases.n+' rows</span></h2></div>'
+    +bases.html+'</section>';
+  S.detail={m:model,tabs:tabs,active:def};
+  drawDetail();
+}
+function drawDetail(){
+  var d=S.detail;if(!d)return;
+  var b=d.tabs[d.active];
+  $('dtitle').innerHTML=esc(mshort(d.active))+' <span class="unit">tok/s</span>';
+  $('dmeta').textContent=b.n+' measurements · '+b.pts.length+' changes · external best: '+(b.bestAll?fmt(b.bestAll.value):'—')
+    +(b.configs.length?' · '+b.configs.length+' config'+(b.configs.length!==1?'s':''):'');
+  var badge='';
   if(b.bestAll&&b.nomBest!=null){
     var r=b.nomBest/b.bestAll.value;
-    badge=chip((r>=1?'✓ ahead':'behind')+' — nomnom '+fmt(b.nomBest)+' vs '+b.bestAll.engine+' '+fmt(b.bestAll.value)+' ('+r.toFixed(2)+'×)',r>=1?'ok':'bad');
+    badge=chip((r>=1?'✓ ahead':'behind')+' — nomnom '+fmt(b.nomBest)+' vs '+b.bestAll.engine+' '+fmt(b.bestAll.value)+' · '+r.toFixed(2)+'×',r>=1?'ok':'bad');
   }else if(b.nomBest!=null){
     badge=chip('nomnom latest '+fmt(b.nomBest));
+  }else{
+    badge=chip('no baseline yet');
   }
-  $('cratio_'+m).innerHTML=badge;
-  var frame=$('cframe_'+m);
+  $('dratio').innerHTML=badge;
+  var frame=$('dframe');
   if(!window.Chart){
     frame.innerHTML='<div class="chartfallback">Chart.js did not load (offline?) — the ledger below still has every number.</div>';
     return;
   }
-  if(sec.chart)sec.chart.destroy();
+  if(S.chart)S.chart.destroy();
   frame.innerHTML='';
   var cv=document.createElement('canvas');
   frame.appendChild(cv);
-  sec.chart=new Chart(cv,{type:'line',data:{labels:b.pts.map(function(p){return p.label;}),datasets:b.datasets},options:chartOpts(b)});
-}
-function renderModels(){
-  var root=$('models');
-  var models=modelList().filter(function(m){return S.runs.some(function(r){return r.model===m;});});
-  S.sec={};
-  if(!models.length){
-    root.innerHTML='<section class="section"><div class="card empty"><div class="empty-title">No runs recorded yet</div>'
-      +'<p>One point per change: every harness run appends to tools/tps/runs.jsonl and this page redraws itself.</p>'
-      +'<div class="cmdb cmdb-center"><pre id="emptycmd2">make tpsbench CHANGE="what changed"</pre><button class="btn" data-copy="emptycmd2">Copy</button></div></div></section>';
-    return;
-  }
-  var h='';
-  models.forEach(function(m){
-    var charts={};
-    METRICS.forEach(function(me){var b=buildChart(m,me);if(b.n)charts[me]=b;});
-    var tabs=Object.keys(charts);
-    if(!tabs.length)return;
-    var def=tabs.indexOf('decode_tg128')>=0?'decode_tg128':tabs[0];
-    var rs=S.runs.filter(function(r){return r.model===m;});
-    var ncommits=0;(function(){var seen={};rs.forEach(function(r){var k=r.commit+'|'+r.change;if(!seen[k]){seen[k]=1;ncommits++;}});})();
-    var last=rs.reduce(function(a,r){return !a||r.ts>a.ts?r:a;},null);
-    var ahead=0,total=0;
-    tabs.forEach(function(me){var b=charts[me];if(b.bestAll&&b.nomBest!=null){total++;if(b.nomBest>=b.bestAll.value)ahead++;}});
-    var wcl=total?chip(ahead+'/'+total+' ahead vs best',ahead===total?'ok':ahead>0?'warn':'bad'):chip('no baseline yet');
-    var th='';
-    tabs.forEach(function(t){
-      th+='<button class="tab'+(t===def?' active':'')+'" data-model="'+m+'" data-metric="'+t+'">'+esc(mshort(t))+'<span class="n">'+charts[t].n+'</span></button>';
-    });
-    h+='<section class="section">'
-      +'<div class="model-head"><div><p class="eyebrow">Model</p><h2>'+esc(mname(m))+' <code class="model-id">'+esc(m)+'</code></h2>'
-      +'<div class="model-sub">'+rs.length+' measurement'+(rs.length!==1?'s':'')+' · '+ncommits+' change'+(ncommits!==1?'s':'')+' · last '+(last.ts||'').replace('T',' ').replace('Z',' UTC')+'</div></div>'
-      +'<div class="model-chips">'+wcl+'</div></div>'
-      +'<div class="card chartcard">'
-      +'<div class="tabs" id="tabs_'+m+'">'+th+'</div>'
-      +'<div class="chart-head"><div><h3 id="ctitle_'+m+'"></h3><div class="chart-sub" id="cmeta_'+m+'"></div></div><span id="cratio_'+m+'"></span></div>'
-      +'<div class="frame" id="cframe_'+m+'"></div>'
-      +'</div></section>';
-    S.sec[m]={charts:charts,active:def,chart:null};
-  });
-  root.innerHTML=h;
-  modelList().forEach(function(m){if(S.sec[m])activate(m,S.sec[m].active);});
+  S.chart=new Chart(cv,{type:'line',data:b.datasets(S.viewMode),options:chartOpts(b,S.viewMode)});
 }
 
-/* ---------- runs ledger table ---------- */
-function renderTable(){
-  var fm=$('fmodel').value,fe=$('fengine').value,fme=$('fmetric').value,fs=$('fsearch').value.toLowerCase();
+/* ---------- ledger table ---------- */
+function renderLedger(model){
+  $('lruns').innerHTML=model?esc(mname(model))+' runs <span class="count" id="nruns"></span>':'All runs <span class="count" id="nruns"></span>';
+  if(model!==S.lastRouteModel){$('fmodel').value=model||'';S.lastRouteModel=model;}
+  renderTable(model);
+}
+function renderTable(routeModel){
+  var fm=routeModel||$('fmodel').value,fe=$('fengine').value,fme=$('fmetric').value,fs=$('fsearch').value.toLowerCase();
+  if(routeModel)$('fmodel').value=routeModel;
   var prev={},deltas=new WeakMap();
   S.runs.slice().sort(function(a,b){return a.ts.localeCompare(b.ts);}).forEach(function(r){
     var k=[r.engine,r.model,r.config,r.metric].join('|');
@@ -511,8 +675,8 @@ function renderTable(){
       &&(!fs||(r.change+' '+r.config+' '+(r.notes||'')+' '+r.commit).toLowerCase().indexOf(fs)>=0);
   });
   var rs=filtered.slice(0,300);
-  $('freset').hidden=!(fm||fe||fme||fs);
-  $('nruns').textContent=S.runs.length+' records'+(filtered.length<S.runs.length?' · '+filtered.length+' shown':'');
+  $('freset').hidden=!((!routeModel&&fm)||fe||fme||fs);
+  $('nruns').textContent=(routeModel?filtered.length:S.runs.length)+' records'+(filtered.length>rs.length?' · '+rs.length+' shown':'');
   if(!rs.length){
     $('rows').innerHTML='<tr class="emptyrow"><td colspan="10">No records match the current filters.</td></tr>';
     return;
@@ -569,14 +733,57 @@ function renderLive(){
   if(L.lines&&L.lines.length)log.textContent=L.lines.slice(-16).join('\n');
   else if(!on)log.textContent='— no harness running. Start one with:  make tpsbench CHANGE="what changed"';
   if(on&&pinned)log.scrollTop=log.scrollHeight;
-  var res=L.results||[];
-  $('lres').innerHTML=res.slice().reverse().map(function(r){
+  var res=(L.results||[]).slice().reverse();
+  var shown=res.slice(0,8);
+  $('lres').innerHTML=shown.map(function(r){
     if(r.skipped)return '<span class="chip">'+esc(r.engine)+' '+esc(r.model)+' '+esc(r.metric)+' <span class="mut">skipped</span></span>';
-    return '<span class="chip"><i class="eng-i" style="--c:'+(ENG[r.engine]||'#8b98a5')+'"></i>'+esc(mname(r.model))
-      +' · <code class="code">'+esc(r.config||'')+'</code> · '+esc(r.metric)
+    return '<span class="chip" title="'+esc(r.metric+' · '+(r.config||'')+(r.notes?' · '+r.notes:''))+'"><i class="eng-i" style="--c:'+(ENG[r.engine]||'#8b98a5')+'"></i>'+esc(mname(r.model))
       +' <b>'+fmt(r.value)+'</b>'+(r.rss_gb!=null?' · '+fmt(r.rss_gb)+' GB':'')+'</span>';
-  }).join('');
+  }).join('')+(res.length>shown.length?chip('+'+(res.length-shown.length)+' more'):'');
   $('lres-empty').style.display=res.length?'none':'block';
+}
+
+/* ---------- router ---------- */
+function renderNav(){
+  var h='<a class="navlink'+(S.route.model===''?' active':'')+'" href="#/">Overview</a>';
+  modelList().forEach(function(m){
+    if(!modelHasRuns(m))return;
+    var x=nomLatest(m,'decode_tg128');
+    h+='<a class="navlink'+(S.route.model===m?' active':'')+'" href="#/'+m+'" title="'+esc(mname(m))+'">'
+      +esc(m)+'<span class="v">'+(x?fmt(x.v):'—')+'</span></a>';
+  });
+  $('nav').innerHTML=h;
+}
+function renderMasthead(){
+  var m=S.route.model;
+  if(m&&modelHasRuns(m)){
+    var cw=comboWins(m);
+    $('masthead').innerHTML='<a class="back" href="#/">← Overview</a>'
+      +'<p class="eyebrow">Model · everything on this page is '+esc(m)+'</p>'
+      +'<h1>'+esc(mname(m))+' <code class="model-id">'+esc(m)+'</code></h1>'
+      +(cw[1]?'<p class="mission"><b>'+cw[0]+' of '+cw[1]+'</b> model × metric pairs ahead of the best external configuration. Latest numbers first, the per-change chart below, runs ledger at the bottom.</p>'
+        :'<p class="mission">Latest numbers first, the per-change chart below, runs ledger at the bottom.</p>');
+  }else{
+    $('masthead').innerHTML='<p class="eyebrow">Nomnom · performance ledger</p>'
+      +'<h1>Tokens per second, per change</h1>'
+      +'<p class="mission">Mission: beat every inference engine on this Mac at the highest tok/s — decode, prefill, end-to-end. <b>Dashed lines</b> mark the best external configuration per model × metric: the line to beat. <b>Points</b> are nomnom — one per change.</p>';
+  }
+}
+function renderPage(){
+  var m=S.route.model;
+  if(m&&!modelHasRuns(m))m='';
+  if(S.chart){S.chart.destroy();S.chart=null;}
+  renderNav();
+  renderMasthead();
+  renderKpis(m);
+  if(m){renderDetail(m);document.title=mname(m)+' · nomnom TPS';}
+  else{renderOverview();document.title='nomnom TPS — throughput ledger';}
+  renderLedger(m);
+}
+function route(){
+  var parts=location.hash.replace(/^#\/?/,'').split('/').filter(Boolean);
+  S.route.model=parts[0]||'';
+  renderPage();
 }
 
 /* ---------- data loading / polling ---------- */
@@ -587,7 +794,7 @@ async function loadRuns(){
   S.runs=raw.concat(derive(raw));
   if(S.runs.length!==S.lastN){
     S.lastN=S.runs.length;
-    fillFilters();renderKpis();renderModels();renderTable();
+    fillFilters();renderPage();
   }
   $('updated').textContent='updated '+new Date().toLocaleTimeString();
 }
@@ -604,16 +811,24 @@ async function tickLive(){
     S.models=mod;
     $('host').textContent=(mod&&mod.host)||'this machine';
     $('host').title=(mod&&mod.host)||'';
+    renderPage();
   }).catch(function(){});
   loadRuns().then(function(){return tickLive();});
-  $('models').addEventListener('click',function(ev){
+  window.addEventListener('hashchange',route);
+  route();
+  $('content').addEventListener('click',function(ev){
     var t=ev.target.closest('.tab');
-    if(t)activate(t.getAttribute('data-model'),t.getAttribute('data-metric'));
+    if(t&&S.detail){S.detail.active=t.getAttribute('data-metric');drawDetail();return;}
+    var s=ev.target.closest('#seg button');
+    if(s){S.viewMode=s.getAttribute('data-mode');
+      Array.prototype.forEach.call($('seg').children,function(b){b.classList.toggle('active',b===s);});
+      drawDetail();}
   });
-  ['fmodel','fengine','fmetric'].forEach(function(id){$(id).onchange=renderTable;});
-  $('fsearch').oninput=renderTable;
+  ['fmodel','fengine','fmetric'].forEach(function(id){$(id).onchange=function(){renderTable();};});
+  $('fsearch').oninput=function(){renderTable();};
   $('freset').onclick=function(){
-    ['fmodel','fengine','fmetric'].forEach(function(id){$(id).value='';});
+    ['fengine','fmetric'].forEach(function(id){$(id).value='';});
+    $('fmodel').value=S.route.model||'';
     $('fsearch').value='';
     renderTable();
   };
