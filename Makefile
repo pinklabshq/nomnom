@@ -144,6 +144,14 @@ $(BUILD)/ubench: tools/ubench.c $(UBENCH_OBJS) | $(BUILD)
 membw: $(BUILD)/membw
 	./$(BUILD)/membw
 
+# iteration 47: GEMM engine rates (GPU bf16 tiled split / single-pass, cblas)
+# on the real model shapes; the numbers that size a GPU/CPU split.
+$(BUILD)/gemm_bench: tools/gemm_bench.c $(OBJS) | $(BUILD)
+	$(CC) $(CFLAGS) $(INC) -o $@ $(OBJS) tools/gemm_bench.c $(LIBS)
+
+gemmbench: $(BUILD)/gemm_bench
+	./$(BUILD)/gemm_bench 512 5
+
 # Fixtures are generated, deterministic, and stdlib-only for CI. The real
 # tiktoken set is added when the package is available (acceptance evidence).
 fixtures: $(FIX)/m1 $(FIX)/cfg $(FIX)/tok $(FIX)/m2 $(FIX)/m3 $(FIX)/m4 $(FIX)/m5 $(FIX)/m7/draft/oracle_cfg.json $(FIX)/m8 $(FIX)/real $(FIX)/m9 $(FIX)/m11
@@ -224,4 +232,4 @@ sizebench: $(CORE) $(IOSRC)
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: all test check-python bench sizebench clean fixtures bigfix perfgate membw
+.PHONY: all test check-python bench sizebench clean fixtures bigfix perfgate membw gemmbench

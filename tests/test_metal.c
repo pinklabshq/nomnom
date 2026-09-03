@@ -273,7 +273,9 @@ int main(void)
                 for (i = 0; i < T * in; i++) X[i] = frand(&seed);
                 ref_gemm_T(Yr, X, W, in, out, T);
                 nn_backend_select("metal");
+                setenv("NN_METAL_MM", "shader", 1);   /* opt into the GPU f32 shader */
                 int rc = nn_backend_matmul_f32_T(Ys, X, W, in, out, T);
+                unsetenv("NN_METAL_MM");
                 char name[128];
                 snprintf(name, sizeof name,
                          "shader f32_T %dx%dx%d: rc=%d", in, out, T, rc);
@@ -287,9 +289,10 @@ int main(void)
         }
     }
 
-    /* --- NN_METAL_MM=mps knob: on a tile-friendly shape the shader and the
-     * MPS fallback must BOTH be reachable and both match the reference (the
-     * knob is read per call, so it can be toggled inside one process). --- */
+    /* --- NN_METAL_MM knob: under NN_BACKEND=metal the f32 GEMM runs
+     * Accelerate by default; =shader and =mps re-route it to the GPU. On a
+     * tile-friendly shape all three must be reachable and match the
+     * reference (the knob is read per call, so it toggles in-process). --- */
     {
         int shrdy = nn_metal_shader_ready();
         if (shrdy) {
@@ -304,11 +307,17 @@ int main(void)
             for (i = 0; i < T * in; i++) X[i] = frand(&seed);
             ref_gemm_T(Yr, X, W, in, out, T);
             nn_backend_select("metal");
+            float *Ya = malloc((size_t)T * out * sizeof(float));
             unsetenv("NN_METAL_MM");
+            int rc_a = nn_backend_matmul_f32_T(Ya, X, W, in, out, T);   /* Accelerate */
+            setenv("NN_METAL_MM", "shader", 1);
             int rc_s = nn_backend_matmul_f32_T(Ys, X, W, in, out, T);
             setenv("NN_METAL_MM", "mps", 1);
             int rc_m = nn_backend_matmul_f32_T(Ym, X, W, in, out, T);
             unsetenv("NN_METAL_MM");
+            chk("NN_METAL_MM knob: default(accelerate) rc==0 and vs ref < 5e-4",
+                rc_a == 0 && maxerr(Ya, Yr, (size_t)T * out) < 5e-4f);
+            free(Ya);
             chk("NN_METAL_MM knob: shader rc==0 and mps rc==0", rc_s == 0 && rc_m == 0);
             chk("NN_METAL_MM knob: shader path vs ref < 5e-4",
                 maxerr(Ys, Yr, (size_t)T * out) < 5e-4f);
@@ -319,6 +328,154 @@ int main(void)
             chk("NN_METAL_MM knob: shader vs mps agree < 5e-4",
                 maxerr(Ys, Ym, (size_t)T * out) < 5e-4f);
             free(W); free(X); free(Yr); free(Ys); free(Ym);
+        }
+    }
+
+    /* --- Phase 3: tiled bf16-weight GEMM (matmul_bf16_T) ---
+     * W in its natural [out][in] bf16 layout, X f32, 64x64 output tiles.
+     * Default (split hi+lo activations) must be REFERENCE-class: agree with
+     * the double-accumulation reference to f32-reorder scale. NN_METAL_GEMM=bf16
+     * (single-pass bf16 activations) is tolerance-class. Shapes cover full
+     * tiles, partial T tiles, T=1, K%32, and the N%64 decline contract. */
+    {
+        const nn_backend_t *meb = nn_backend_get("metal");
+        if (nn_metal_shader_ready() && meb && meb->matmul_bf16_T) {
+            static const struct { int in, out, T; } sizes[] = {
+                {64, 64, 64}, {128, 256, 16}, {896, 128, 100}, {32, 64, 8},
+                {1536, 64, 1}, {64, 128, 65}
+            };
+            size_t si;
+            for (si = 0; si < sizeof(sizes)/sizeof(sizes[0]); si++) {
+                const int in = sizes[si].in, out = sizes[si].out, T = sizes[si].T;
+                uint16_t *Wb = malloc((size_t)in * out * sizeof(uint16_t));
+                float *Wf = malloc((size_t)in * out * sizeof(float));
+                float *X = malloc((size_t)T * in * sizeof(float));
+                float *Yr = malloc((size_t)T * out * sizeof(float));
+                float *Ys = malloc((size_t)T * out * sizeof(float));
+                float *Yf = malloc((size_t)T * out * sizeof(float));
+                int i;
+                for (i = 0; i < in * out; i++) {
+                    /* magnitudes 0.5..1.0, 7-bit mantissa (bf16-exact), random sign */
+                    uint16_t h = (uint16_t)(0x3F00 | (fru32(&seed) & 0x007F));
+                    if (fru32(&seed) & 1) h |= 0x8000;
+                    Wb[i] = h;
+                    union { uint32_t u; float f; } cv;
+                    cv.u = (uint32_t)h << 16;
+                    Wf[i] = cv.f;
+                }
+                for (i = 0; i < T * in; i++) X[i] = frand(&seed);
+                ref_gemm_T(Yr, X, Wf, in, out, T);
+                float ymax = 0.0f;
+                for (i = 0; i < T * out; i++)
+                    if (fabsf(Yr[i]) > ymax) ymax = fabsf(Yr[i]);
+                unsetenv("NN_METAL_GEMM");
+                int rc_s = meb->matmul_bf16_T(Ys, X, Wb, in, out, T);
+                setenv("NN_METAL_GEMM", "bf16", 1);
+                int rc_f = meb->matmul_bf16_T(Yf, X, Wb, in, out, T);
+                unsetenv("NN_METAL_GEMM");
+                char name[160];
+                snprintf(name, sizeof name, "bf16 gemm %dx%dx%d: rc split=%d bf16=%d",
+                         in, out, T, rc_s, rc_f);
+                chk(name, rc_s == 0 && rc_f == 0);
+                snprintf(name, sizeof name,
+                         "bf16 gemm %dx%dx%d: split vs ref rel=%.2e (<2e-4)", in, out, T,
+                         maxerr(Ys, Yr, (size_t)T * out) / ymax);
+                chk(name, maxerr(Ys, Yr, (size_t)T * out) < 2e-4f * ymax);
+                snprintf(name, sizeof name,
+                         "bf16 gemm %dx%dx%d: bf16-act vs ref rel=%.2e (<1e-2)", in, out, T,
+                         maxerr(Yf, Yr, (size_t)T * out) / ymax);
+                chk(name, maxerr(Yf, Yr, (size_t)T * out) < 1e-2f * ymax);
+                if (si == 1) {
+                    /* zero-copy region path: same kernel, W inside a registered
+                     * page-aligned region -> bit-identical to the copy path */
+                    long ps = sysconf(_SC_PAGESIZE);
+                    size_t wbytes = (size_t)in * out * sizeof(uint16_t);
+                    size_t pbytes = ((wbytes + (size_t)ps - 1) / (size_t)ps) * (size_t)ps;
+                    void *reg = NULL;
+                    if (posix_memalign(&reg, (size_t)ps, pbytes) == 0) {
+                        memcpy(reg, Wb, wbytes);
+                        nn_metal_register_region(reg, wbytes);
+                        int rc_z = meb->matmul_bf16_T(Yf, X, (const uint16_t *)reg, in, out, T);
+                        nn_metal_unregister_region(reg);
+                        chk("bf16 gemm region path: rc==0", rc_z == 0);
+                        chk("bf16 gemm region path: bit-identical to copy path",
+                            rc_z == 0 && maxerr(Yf, Ys, (size_t)T * out) == 0.0f);
+                        free(reg);
+                    } else {
+                        chk("bf16 gemm region path: skipped (posix_memalign)", 1);
+                    }
+                }
+                free(Wb); free(Wf); free(X); free(Yr); free(Ys); free(Yf);
+            }
+            {   /* contract: out%64 != 0 or in%32 != 0 must DECLINE, never compute garbage */
+                uint16_t Wb[64 * 48]; float X[8 * 64], Y[8 * 64];
+                memset(Wb, 0, sizeof Wb); memset(X, 0, sizeof X);
+                chk("bf16 gemm declines out%64!=0 (rc==-1)",
+                    meb->matmul_bf16_T(Y, X, Wb, 64, 48, 8) == -1);
+                chk("bf16 gemm declines in%32!=0 (rc==-1)",
+                    meb->matmul_bf16_T(Y, X, Wb, 40, 64, 8) == -1);
+            }
+        }
+    }
+
+    /* --- Phase 3 async strided begin/end: Y row stride ldy > out, Y in a
+     * registered region (zero-copy), X plain malloc (copy path). Columns
+     * [0,out) must match the reference; columns [out,ldy) untouched. --- */
+    {
+        const nn_backend_t *meb = nn_backend_get("metal");
+        if (nn_metal_shader_ready() && meb && meb->gemm_bf16_T_begin) {
+            const int in = 256, out = 128, T = 70, ldy = 192;
+            long ps = sysconf(_SC_PAGESIZE);
+            size_t ybytes = (size_t)T * ldy * sizeof(float);
+            size_t pb = ((ybytes + (size_t)ps - 1) / (size_t)ps) * (size_t)ps;
+            void *Yreg = NULL;
+            uint16_t *Wb = malloc((size_t)in * out * sizeof(uint16_t));
+            float *Wf = malloc((size_t)in * out * sizeof(float));
+            float *X = malloc((size_t)T * in * sizeof(float));
+            float *Yr = malloc((size_t)T * out * sizeof(float));
+            int i, ok_cols = 1, ok_pad = 1;
+            for (i = 0; i < in * out; i++) {
+                uint16_t h = (uint16_t)(0x3F00 | (fru32(&seed) & 0x007F));
+                if (fru32(&seed) & 1) h |= 0x8000;
+                Wb[i] = h;
+                union { uint32_t u; float f; } cv; cv.u = (uint32_t)h << 16; Wf[i] = cv.f;
+            }
+            for (i = 0; i < T * in; i++) X[i] = frand(&seed);
+            ref_gemm_T(Yr, X, Wf, in, out, T);
+            if (posix_memalign(&Yreg, (size_t)ps, pb) == 0) {
+                float *Y = Yreg;
+                for (i = 0; i < T * ldy; i++) Y[i] = -777.0f;
+                nn_metal_register_region(Yreg, ybytes);
+                unsigned char handle[NN_GEMM_HANDLE_BYTES];
+                unsetenv("NN_METAL_GEMM");
+                int rc_b = meb->gemm_bf16_T_begin(Y, ldy, X, Wb, in, out, T, handle);
+                int rc_e = rc_b == 0 ? meb->gemm_bf16_T_end(handle) : -1;
+                nn_metal_unregister_region(Yreg);
+                chk("async gemm begin/end rc==0", rc_b == 0 && rc_e == 0);
+                float ymax = 0.0f, err = 0.0f;
+                for (i = 0; i < T * out; i++) if (fabsf(Yr[i]) > ymax) ymax = fabsf(Yr[i]);
+                for (int t = 0; t < T; t++) {
+                    for (int o = 0; o < out; o++) {
+                        float d = fabsf(Y[(size_t)t * ldy + o] - Yr[(size_t)t * out + o]);
+                        if (d > err) err = d;
+                    }
+                    for (int o = out; o < ldy; o++)
+                        if (Y[(size_t)t * ldy + o] != -777.0f) ok_pad = 0;
+                }
+                ok_cols = err < 2e-4f * ymax;
+                chk("async gemm strided: columns [0,out) match ref (reference-class)", ok_cols);
+                chk("async gemm strided: columns [out,ldy) untouched", ok_pad);
+                /* strided Y that is NOT registered and not dense must decline */
+                float *Yplain = malloc((size_t)T * ldy * sizeof(float) + 64);
+                float *Yun = (float *)((char *)Yplain + 4);   /* deliberately unaligned */
+                chk("async gemm strided: unregistered non-dense Y declines (-1)",
+                    meb->gemm_bf16_T_begin(Yun, ldy, X, Wb, in, out, T, handle) == -1);
+                free(Yplain);
+                free(Yreg);
+            } else {
+                chk("async gemm: skipped (posix_memalign)", 1);
+            }
+            free(Wb); free(Wf); free(X); free(Yr);
         }
     }
 

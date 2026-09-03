@@ -63,7 +63,14 @@ Why these numbers (all measured on this machine, commands in git history):
 make perfgate                     # check mode — the gate
 sh tests/perf/correctness.sh check q15   # subset
 sh tests/perf/correctness.sh capture     # RE-PIN references (sign-off only!)
+NN_BACKEND=metal make perfgate           # the GPU paths against the SAME pinned refs
+NN_BACKEND=metal NN_TILED=1 make perfgate  # ... in single-copy mode (no f32 expert cache)
 ```
+
+The gate inherits the environment: running it under `NN_BACKEND=metal` checks
+that the GPU GEMM paths reproduce the CPU reference class (argmax exact,
+probes at reorder scale) — required green for any Metal change (iteration 47:
+15/15 under both variants).
 
 Real-model cases need `/tmp/smol_out` and `/tmp/qwen15_out` (from
 `tools/real_to_oracle.py`); missing dirs are SKIPPED loudly, the synthetic

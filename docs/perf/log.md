@@ -731,3 +731,34 @@ EOF
   (natural weight layout, no transpose, no f32 widen, one command buffer per
   w1/w3/w2 group), target ≥1500 tok/s at 1.5B pp512; then the cblas
   fast-state lead; then d1800 attention.
+
+## 2026-09-03 ITERATION 47 SHIP: single-copy GPU prefill (branch perf/metal-gemm) - q15 TILED pp512 242-261 -> 614-615, RSS 11.5-12.5 -> 8.9 GB
+- Numbers per change: docs/perf/TPS.md (new ledger). Design + analysis: goal.md §5f.
+- Kernel nn_gemm_bf16_T (metal_backend.m): 64x64 tiles, 4 simdgroups x 4x4
+  float8x8 accs, K-step 32 via 12 KB threadgroup memory, vectorized loads,
+  transposed simdgroup_load of the natural [out x in] bf16 weights, split
+  hi+lo bf16 activations (reference-class: 2.5e-6 rel vs f64; NN_METAL_GEMM=bf16
+  single-pass = tolerance-class). test_metal 50 -> 77 checks (shapes incl.
+  partial tiles/T=1, decline contract, zero-copy region path bit-identical,
+  async strided begin/end, NN_METAL_MM knob incl. the Accelerate default).
+- Zero-copy regions: blob + prefill scratch page_alloc'd and registered once;
+  (buffer, offset) binding for every tensor. Async strided API
+  gemm_bf16_T_begin/end + gemm_hetero2 (w1/w3 queued together; optional CPU
+  column share via nn_sgemm_abt_stride_ldc on rows widened on the fly).
+- Single-copy: under NN_BACKEND=metal ensure_f32 skips the f32 expert/lm_head
+  caches (-6 GB at 1.5B); metal f32 GEMM/GEMV entry points run Accelerate
+  (GPU f32 paths lose at every shape; NN_METAL_MM=shader|mps for A/B).
+- Gate: make test green; perfgate 15/15 default; 15/15 under NN_BACKEND=metal;
+  15/15 under NN_BACKEND=metal NN_TILED=1. Prefill probes under metal:
+  max_abs <= 1.0e-3, KL <= 5e-9, argmax fnv exact. Decode bit-exact/unchanged.
+- Concurrency finding (NN_HET_SERIAL diagnostic + GPUStartTime/GPUEndTime):
+  a 0.5 CPU/GPU column split slows BOTH engines ~1.7-2x when concurrent (GPU
+  busy 0.28 s serial -> 0.49-0.60 s; CPU 0.34-0.39 -> 0.59-0.99 s) -> nets
+  0-5%. Default share therefore 1.0 (GPU-only). "Use the whole machine" =
+  partition by kind (GPU GEMMs, CPU attention/act/decode), not split a GEMM.
+- cblas fast-state lead RESOLVED: memory pressure (swap 3-5.6 GB with the
+  12 GB NN_TILED+f32 footprint; q05 shows ~10% only). Single-copy removes it
+  for the metal path.
+- Next: X->bf16 staged once per GEMM + 64x128 tiles (kernel to >=5 TF/s
+  reference-class); one command buffer per layer (act/resid on GPU); GPU
+  flash attention; gate-evaluate NN_METAL_GEMM=bf16 end-to-end.
