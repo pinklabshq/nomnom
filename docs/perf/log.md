@@ -691,3 +691,43 @@ EOF
   would push the q8 prefill to ~2x cblas -> their 1.48x/3.15x cells.
   The smmla operand assembly needs llama's shuffle choreography; the
   sdot-lane layout does NOT feed vmmlaq directly (probed).
+
+## 2026-09-03 READ-STATE after PR #42/#43 (main c46d2ef): Metal-era anchors + NN_METAL_MM knob
+- Tree at merge: make test green (all suites, 15 perfgate cases 15/15).
+  Spearhead q15 Q8 tg128 = 104.8/111.8/115.5/114.9/114.3/118.0 (median
+  114.6; 117-119 on a cooler window) — the 115 t/s primary target is MET at
+  the median on a cool machine, at the edge on a warm one. q15 bf16 65.4;
+  q05 Q8 329; smol Q8 756; q15 Q8 @d1800 tg32 56.9 (56.0-88.7 spread).
+  Prefill T=512: q15 230-280 typical, 598-602 in a bimodal "fast state"
+  (moe 0.92 vs 2.4-4.2 ms/step; NOT controlled by VECLIB_MAXIMUM_THREADS
+  1..10, not triggered by a prior Metal run — open lead); smol 2591-2612.
+- Anchors (Homebrew llama.cpp b10450, this window): Metal q15 Q8_0 tg128
+  129.0 / pp512 2390 / tg@d1800 125.0; Q4_K_M 180.4 / 2281; F16 75.9 / 2519;
+  smol Q8_0 460.6 / 20562; q05 Q8_0 298.9 / 7874; CPU -t8 q15 Q8_0 120.7 /
+  550. MLX 0.32.2 Qwen2.5-1.5B-Instruct: 4-bit 213.6, 8-bit 132.9 gen t/s
+  (context only). Full table + ratios: docs/perf/goal.md §5e.
+- Ceilings: membw 247.8 GB/s @12t cool (204-215 after 30 min hot); GPU
+  stream-sum 225-230 GB/s; CONTENDED: CPU 105-107 (43% of solo) while GPU
+  avg 190 / min 146 — the two engines share one ~250-270 GB/s pool (sum
+  ≈296 within the method's ±8%), so a CPU+GPU decode split is ≤ ~1.15×.
+  Metal dispatch 4.1-7.6 µs inside one command buffer; commit+wait 90-99 µs.
+  simdgroup mma exact for float/half/bfloat inputs with float8x8 acc
+  (transposed load from natural [N×K] layout) → bf16 weights zero-copy on GPU.
+- NN_BACKEND=metal at HEAD: decode UNCHANGED (Q8/bf16-tiled decode never
+  calls the backend f32 matmul; gates q15_q8/q15_tiled PASS bit-exact —
+  an earlier "fnv differs" read was a pass-count artefact, fnv spans all
+  passes). Prefill IS routed: q15 T=512 custom shader 94.5-105.6 tok/s
+  (moe 6.0-7.05 ms/step) — the nn_mm_f32 kernel has zero on-chip reuse
+  (DRAM traffic = T·in·out bytes = 7.05 GB/GEMM) and the single-slot Wᵀ
+  cache re-transposes 110 MB per call (84 distinct weights/forward).
+- SHIP (this branch): `NN_METAL_MM=mps` knob in metal_backend.m (bypass the
+  custom GEMM shader → MPSMatrixMultiplication; read per call) + 4 new
+  test_metal checks (shader and MPS both vs ref < 5e-4 and vs each other).
+  A/B q15 T=512 NN_BACKEND=metal: shader 94.5-105.6 → MPS 237-354 tok/s
+  (moe 1.79-1.95 ms/step, ≈1.2 TFLOP/s). Gate q15_prefill256 PASS under
+  both (fnv 730f6aef06a39a64 exact; probes ≤3.0e-5 / KL ≤1.4e-11).
+  test_metal 50/50; make test + perfgate green.
+- Next (iteration 47): threadgroup-tiled bf16 simdgroup GEMM for prefill
+  (natural weight layout, no transpose, no f32 widen, one command buffer per
+  w1/w3/w2 group), target ≥1500 tok/s at 1.5B pp512; then the cblas
+  fast-state lead; then d1800 attention.
