@@ -780,3 +780,27 @@ EOF
   2026-08-29..09-03 measurements (50 records).
 - First harness run on main c60f62a: q15 cpu_tiled_q8 decode 119.2 / prefill
   220.4 @ 12.3 GB; metal_tiled_q8 decode 118.7 / prefill 608.2 @ 7.7 GB.
+
+## 2026-09-03 ITERATION 48a: flash attention for EVERY prefill chunk + a latent partial-tile bug fixed (branch perf/flash-chunked)
+- Dispatcher gated the flash and pooled attention paths on start_pos == 0, so
+  every chunk after the first of a long prompt ran the serial O(T*S) loop:
+  q15 1800-token prefill 88 s (~20 tok/s). Both fast paths already bound the
+  causal window by start+i -> gate removed. q15 pp1800: CPU 227 tok/s (7.9 s),
+  metal 454 tok/s (4.0 s); d1800 decode fnv d9dcd19666d58f38 UNCHANGED.
+- xprefill self-check extended: CHUNKED prefill (P/2 + P/2 at start_pos=P/2)
+  vs stepwise. It FAILED on both dense models (max_abs 6-8) and exposed a
+  LATENT BUG in the P1 flash path (shipped 08-31): the score GEMM
+  (nn_sgemm_abt_stride) writes SC with row stride ldc = jj (keys in the
+  tile) while the online softmax and the V GEMM read stride = tile (64). Only
+  FULL tiles coincide - every prefill whose key count was not a multiple of
+  64 (T=100: max_abs 6.44 vs stepwise; T=32: NaN KL) read misaligned scores.
+  The pinned T=256/512 refs and the P=64 xprefill never hit a partial tile.
+  Fix: nn_sgemm_abt_stride_ldc(SC, tile, ...). New gate cases
+  {oracle,smol,q15}_xprefill100 (batch S=100 + chunked 50+50 = partial tiles)
+  -> 18 cases; all P=32/64/100 batch+chunked now within 6e-5 of stepwise.
+- Gates: make test green (test_metal 77); perfgate 18/18 default (one
+  transient 1/18 failure on the first run could not be attributed - run_case
+  now prints "** FAILED case: <name>"), 18/18 under NN_BACKEND=metal and
+  under NN_BACKEND=metal NN_TILED=1.
+- modelbench NN_MB_DEPTH (PR #46) prefills once and rewinds per pass; the
+  harness gained prefill1800 (nomnom `prefill 1800`, llama `-p 1800`).

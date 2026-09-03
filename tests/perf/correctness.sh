@@ -38,11 +38,11 @@ run_case() {   # name mdir env kind a1 a2 a3 a4
     if [ "$kind" = decode ]; then
         # shellcheck disable=SC2086
         env $cenv $BIN "$MODE" "$mdir" "$REF/$name" decode "$a1" "$a2" "$a3" $a4 \
-            || fails=$((fails + 1))
+            || { fails=$((fails + 1)); echo "  ** FAILED case: $name"; }
     elif [ "$kind" = xprefill ]; then
         # shellcheck disable=SC2086
         env $cenv $BIN "$MODE" "$mdir" "$REF/$name" xprefill "$a1" \
-            || fails=$((fails + 1))
+            || { fails=$((fails + 1)); echo "  ** FAILED case: $name"; }
     elif [ "$kind" = gencli ]; then
         # A1 gate: exercises the REAL cmd_generate BPE path (encode ->
         # prompt forward -> greedy gen -> decode => stdout bytes). A
@@ -79,7 +79,7 @@ run_case() {   # name mdir env kind a1 a2 a3 a4
     else
         # shellcheck disable=SC2086
         env $cenv $BIN "$MODE" "$mdir" "$REF/$name" prefill "$a1" "$a2" \
-            || fails=$((fails + 1))
+            || { fails=$((fails + 1)); echo "  ** FAILED case: $name"; }
     fi
     ran=$((ran + 1))
 }
@@ -104,6 +104,12 @@ run_case q15_prefill256  "$MODELS"/qwen15_out   ""                   prefill 256
 run_case oracle_xprefill build/fixtures/m5 ""                   xprefill 64 "" "" ""
 run_case smol_xprefill   "$MODELS"/smol_out     ""                   xprefill 64 "" "" ""
 run_case q15_xprefill    "$MODELS"/qwen15_out   ""                   xprefill 64 "" "" ""
+# iteration 48a: P=100 hits PARTIAL 64-key attention tiles (batch S=100 and
+# the chunked 50+50 variant inside xprefill) - the shape class the flash
+# score-stride bug lived in; P=64 and the pinned T=256/512 refs never did.
+run_case oracle_xprefill100 build/fixtures/m5 ""                xprefill 100 "" "" ""
+run_case smol_xprefill100   "$MODELS"/smol_out     ""                xprefill 100 "" "" ""
+run_case q15_xprefill100    "$MODELS"/qwen15_out   ""                xprefill 100 "" "" ""
 # A1 gate (gencli): the TOKENIZED generate path (byte-level BPE) via the
 # REAL CLI - pins the FIXED semantics (prompt forwarded, gen starts at
 # pos=n_ids) end-to-end: encode -> forward -> argmax -> decode => stdout

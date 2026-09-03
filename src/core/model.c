@@ -756,9 +756,16 @@ static void prefill_attn_flash(oracle_t *m, const float *Q, float *ATT,
                            (size_t)hd * sizeof(float));
                 }
             }
-            /* SC[i][j] = Q[i][hoff..hoff+hd] . KT[j][.]  (M=T, N=jj, K=hd) */
-            nn_sgemm_abt_stride(SC, Q + hoff, H, KT, hd,
-                                (int)T, (int)jj, hd);
+            /* SC[i][j] = Q[i][hoff..hoff+hd] . KT[j][.]  (M=T, N=jj, K=hd).
+             * Row stride MUST be `tile`: the softmax below and the V GEMM
+             * read SC with stride tile. The plain abt_stride helper writes
+             * with ldc = N = jj, which only coincides with tile on FULL
+             * tiles - every prefill whose key count was not a multiple of
+             * 64 (T%64 != 0, or any chunk of a long prompt) read misaligned
+             * scores (found 2026-09-03 by the chunked xprefill self-check;
+             * the pinned T=256/512 refs never hit a partial tile). */
+            nn_sgemm_abt_stride_ldc(SC, (int)tile, Q + hoff, H, KT, hd,
+                                    (int)T, (int)jj, hd);
             /* online softmax per query row (llama tiled math) */
             for (size_t i = 0; i < T; i++) {
                 const size_t upto = start + i;             /* causal bound */
@@ -1497,7 +1504,12 @@ void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T,
         memset(ATT, 0, TH * sizeof(float));
         {
             const float inv = 1.0f / sqrtf((float)hd);
-            if (nn_pfa_en() && m->tp && start_pos == 0 && T <= 512 &&
+            /* iteration 48a: the flash and pooled paths both bound the causal
+             * window by start+i (prefill_attn_flash `start`, pfa_t S-T+i), so
+             * they serve EVERY chunk of a long prompt, not just the first.
+             * Before, chunks with start_pos > 0 fell to the serial O(T*S)
+             * loop below: an 1800-token prompt prefilled at ~20 tok/s. */
+            if (nn_pfa_en() && m->tp && T <= 512 &&
                 /* dense-clamp layers only: flash-attn arithmetic diffs flip
                  * expert selection through the MoE router beyond the 1e-2
                  * batch-vs-incremental tolerance (m13); routed layers keep
@@ -1510,7 +1522,7 @@ void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T,
                              m->tp_n, start_pos, inv, T,
                              T + (size_t)start_pos,
                              getenv("NN_PFSTREAM") != NULL };
-                if (m->tp && start_pos == 0 && T <= 512 &&
+                if (m->tp && T <= 512 &&
                     (size_t)nh * T >= 4u * m->tp_n) {
                     nn_tp_run(m->tp, (size_t)m->tp_n,
                               prefill_attn_row_job, &pa);
