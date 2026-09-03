@@ -234,12 +234,32 @@ def bench_llama(model, quant, backend, metric, live, meta):
                 notes=f"llama-bench {ver} r=3 mean, sd={sd:.2f}" + ("; -d 1800 -n 128" if metric == "decode_d1800" else "") +
                       ("; -pg 512,128" if metric == "e2e_512_128" else ""))
 
+def exact_prompt(model_path, n_tokens):
+    """A prompt that the model's OWN tokenizer encodes to exactly n_tokens (same
+    count every engine measures), built by truncating LONG_PROMPT's token ids."""
+    try:
+        from transformers import AutoTokenizer
+        tok = AutoTokenizer.from_pretrained(expand(model_path))
+        ids = tok.encode(LONG_PROMPT, add_special_tokens=False)
+        while len(ids) < n_tokens: ids = ids + ids
+        text = tok.decode(ids[:n_tokens])
+        # re-encode and trim until the round trip lands on exactly n_tokens
+        for _ in range(8):
+            k = len(tok.encode(text, add_special_tokens=False))
+            if k == n_tokens: break
+            ids = ids[: max(1, len(ids[:n_tokens]) - (k - n_tokens))]; text = tok.decode(ids)
+        return text
+    except Exception:
+        return LONG_PROMPT
+
 def bench_mlx(model, variant, metric, live, meta):
     m = CFG["models"][model]; repo = m.get("mlx", {}).get(variant)
     if not repo: return None
+    if repo.startswith("~") and not os.path.isdir(expand(repo)): return None   # not converted yet
+    repo = expand(repo) if repo.startswith("~") else repo
     if metric == "decode_tg128": prompt, ntok = "Write a long story about a dragon who learns to code in C.", "128"
-    elif metric == "prefill_pp512": prompt, ntok = LONG_PROMPT, "1"
-    elif metric == "e2e_512_128": prompt, ntok = LONG_PROMPT, "128"
+    elif metric == "prefill_pp512": prompt, ntok = exact_prompt(repo, 512), "1"
+    elif metric == "e2e_512_128": prompt, ntok = exact_prompt(repo, 512), "128"
     else: return None
     rc, lines, wall = run_cmd([sys.executable, "-m", "mlx_lm.generate", "--model", repo, "--max-tokens", ntok, "--prompt", prompt], {}, live)
     P = pp = G = tg = None; peak = None
@@ -259,9 +279,9 @@ def bench_mlx(model, variant, metric, live, meta):
         val = 640.0 / (512.0 / pp + 128.0 / tg)
         note = f"640 / (512/{pp:.1f} + 128/{tg:.1f}) from a {P}-token prompt probe and {G} generated"
     if val is None: return None
-    return dict(meta, commit="mlx", engine="mlx", model=model, config=variant, metric=metric, unit="tok/s",
+    return dict(meta, commit=f"mlx-{__import__('importlib.metadata').metadata.version('mlx')}", engine="mlx", model=model, config=variant, metric=metric, unit="tok/s",
                 samples=[round(val, 2)], value=round(val, 2), min=round(val, 2), max=round(val, 2), n=1, spread_pct=None,
-                rss_gb=peak, notes=f"mlx_lm.generate ({repo}); {note}; single run, Instruct variant - context only")
+                rss_gb=peak, notes=f"mlx_lm.generate ({os.path.basename(repo)}); {note}; single run; same base checkpoint (mlx_lm convert -q)")
 
 # ---------------------------------------------------------------- gate
 def run_gate(env, live):
