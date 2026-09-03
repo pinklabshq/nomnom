@@ -1501,10 +1501,19 @@ void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T,
                  (H & 63) == 0 && (H & 31) == 0 &&
                  (m->ff & 63) == 0 && (m->ff & 31) == 0 &&
                  (m->vocab & 63) == 0 && (kvr & 63) == 0 &&
-                 (!m->rope_on || rope_cs != NULL);
+                 (!m->rope_on || rope_cs != NULL) &&
+                 m->head_dim <= 256;
         if (seq_on && m->rope_on)
             nn_metal_register_region(rope_cs,
                                      T * 2 * (size_t)rope_half * sizeof(float));
+        if (seq_on) {
+            const size_t kvel = (size_t)m->n_layers * (size_t)m->max_ctx
+                                * (size_t)m->kvd;
+            const size_t keb = kvel * (m->kv16 ? sizeof(uint16_t)
+                                               : sizeof(float));
+            nn_metal_register_region(m->k_cache, keb);
+            nn_metal_register_region(m->v_cache, keb);
+        }
     }
 
 
@@ -1591,6 +1600,7 @@ void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T,
          * thread pool (big self-contained rows -> handshake amortized). */
 
         PF_START(attn_scores);
+        if (!seq_on) {
         memset(ATT, 0, TH * sizeof(float));
         {
             const float inv = 1.0f / sqrtf((float)hd);
@@ -1651,12 +1661,14 @@ void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T,
             }
             }
         }
+        }   /* !seq_on: CPU attention */
         PF_STOP(attn_scores);
         PF_START(moe);
         if (seq_on) {
-            /* B2: [o GEMM, resid1, post-norm, w1/w3 GEMMs, silu*mul,
-             * w2 GEMM, resid2] in ONE command buffer. The CPU attention
-             * wrote ATT just above; the same queue orders it. */
+            /* B2+B3: [flash attention, o GEMM, resid1, post-norm, w1/w3
+             * GEMMs, silu*mul, w2 GEMM, resid2] in ONE command buffer.
+             * The GPU attention (first op) writes ATT from the shared KV
+             * cache; the o GEMM below reads it via queue order. */
             const int f3 = m->ffn_matrices == 3;
             const float *W1e, *W3e, *W2e; const uint16_t *W1b, *W3b, *W2b;
             if (!fetch_expert_fp(m, ly, (size_t)L, 0, f3, RB, EF1, EF3, EF2,
@@ -1664,8 +1676,14 @@ void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T,
             (void)W1e; (void)W3e; (void)W2e;   /* seq reads the bf16 blob */
             nn_metal_seq_t *s2 = NULL;
             nn_metal_seq_t *s2b = NULL;
+            const float attn_inv = 1.0f / sqrtf((float)hd);
             const int ok2 =
                 nn_metal_seq_begin(&s2) == 0 &&
+                nn_metal_seq_flash_attn(s2, ATT, Q, m->k_cache, m->v_cache,
+                                        L, (int)T, (int)(T + start_pos),
+                                        (int)start_pos, nh, hd, kvh, H,
+                                        m->kvd, m->max_ctx, m->kv16,
+                                        attn_inv) == 0 &&
                 nn_metal_seq_stage_gemm(s2, MOE, H, ATT, ly->o, H, H,
                                         (int)T) == 0 &&
                 nn_metal_seq_resid(s2, X, MOE, (int)T, H) == 0 &&

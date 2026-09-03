@@ -549,6 +549,112 @@ static const char *const g_metal_gemm_src =
     "    const float4 s = *reinterpret_cast<const device float4 *>(Sb + p.s_off + e4);\n"
     "    float4 d = *reinterpret_cast<const device float4 *>(Db + p.d_off + e4);\n"
     "    *reinterpret_cast<device float4 *>(Db + p.d_off + e4) = d + s;\n"
+    "}\n"
+    "struct nn_flash_params { ulong q_off; ulong k_off; ulong v_off; ulong y_off;\n"
+    "                         uint H; uint hd; uint kvh; uint nh; uint T; uint S;\n"
+    "                         uint start; uint kvd; uint kstep; uint kv16; float inv; };\n"
+    "// B3: causal flash attention for the GEMM-batch prefill, one 256-thread\n"
+    "// threadgroup per (query row, head). Reads Q[T][H] and the shared KV cache\n"
+    "// (f16 or f32, zero-copy, byte-addressed) for keys 0..start+i; chunked\n"
+    "// 64-key tiles with ONLINE softmax (llama rescale math: acc *= exp(mold-mnew)\n"
+    "// when the row max grows), weights p = exp(s*inv - m), out = acc * (1/s).\n"
+    "// hd <= 256. Tolerance class (per-thread score dot order, Metal exp).\n"
+    "kernel void nn_flash_attn_pf(const device float *Qb [[buffer(0)]],\n"
+    "                             const device uint8_t *Kb [[buffer(1)]],\n"
+    "                             const device uint8_t *Vb [[buffer(2)]],\n"
+    "                             device float *Yb [[buffer(3)]],\n"
+    "                             constant nn_flash_params &p [[buffer(4)]],\n"
+    "                             uint2 tg [[threadgroup_position_in_grid]],\n"
+    "                             uint tid [[thread_index_in_threadgroup]])\n"
+    "{\n"
+    "    const uint i = tg.x, h = tg.y;\n"
+    "    const uint g = (h * p.kvh) / p.nh;            /* GQA key group */\n"
+    "    const uint hoff = h * p.hd;\n"
+    "    const ulong qbase = p.q_off + (ulong)i * p.H + hoff;\n"
+    "    const ulong kvb = (p.kv16 ? 2u : 4u);\n"
+    "    threadgroup float sb[320];     /* [0..63] weights, [64..319] reduce */\n"
+    "    threadgroup float tacc[256];   /* unnormalized acc, d = 0..hd-1 */\n"
+    "    threadgroup float tms[2];      /* [0]=row max m, [1]=softmax sum s */\n"
+    "    for (uint d = tid; d < p.hd; d += 256u) tacc[d] = 0.0f;\n"
+    "    if (tid == 0) { tms[0] = -INFINITY; tms[1] = 0.0f; }\n"
+    "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "    const uint upto = p.start + i;                /* causal key bound */\n"
+    "    for (uint jb = 0; jb < p.S; jb += 64u) {\n"
+    "        const uint jj = min(64u, p.S - jb);\n"
+    "        if (jb > upto) break;                     /* whole tile masked */\n"
+    "        const uint jv = min(jj, upto - jb + 1u);  /* valid keys in tile */\n"
+    "        for (uint t = tid; t < jj; t += 256u) {   /* scores: q . k[j] * inv */\n"
+    "            const uint j = jb + t;\n"
+    "            float acc = -INFINITY;\n"
+    "            if (j <= upto) {\n"
+    "                acc = 0.0f;\n"
+    "                const ulong kb = p.k_off + ((ulong)j * p.kstep + (ulong)g * p.hd) * kvb;\n"
+    "                if (p.kv16) {\n"
+    "                    const device half *kr = (const device half *)(Kb + kb);\n"
+    "                    for (uint d = 0; d < p.hd; d++) acc += Qb[qbase + d] * (float)kr[d];\n"
+    "                } else {\n"
+    "                    const device float *kr = (const device float *)(Kb + kb);\n"
+    "                    for (uint d = 0; d < p.hd; d++) acc += Qb[qbase + d] * kr[d];\n"
+    "                }\n"
+    "                acc *= p.inv;\n"
+    "            }\n"
+    "            sb[t] = acc;\n"
+    "        }\n"
+    "        /* tile max over valid keys: reduce a COPY so the weight array\n"
+    "         * sb[0..63] keeps the original scores (an in-place tree would\n"
+    "         * destroy them and poison exp(sb[t] - m)) */\n"
+    "        for (uint t = tid; t < jj; t += 256u) sb[64u + t] = sb[t];\n"
+    "        for (uint stp = 1u; stp < 64u; stp <<= 1u) {\n"
+    "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "            if (tid < 64u && (tid & stp) == 0u && tid + stp < jv)\n"
+    "                sb[64u + tid] = max(sb[64u + tid], sb[64u + tid + stp]);\n"
+    "        }\n"
+    "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "        const float tmax = (jv == 0u) ? -INFINITY : sb[64u];\n"
+    "        const float mnew = max(tms[0], tmax);\n"
+    "        if (mnew > tms[0]) {\n"
+    "            const float er = exp(tms[0] - mnew);\n"
+    "            for (uint d = tid; d < p.hd; d += 256u) tacc[d] *= er;\n"
+    "            if (tid == 0) { tms[0] = mnew; tms[1] *= er; }\n"
+    "        } else if (tid == 0) {\n"
+    "            tms[0] = mnew;\n"
+    "        }\n"
+    "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "        /* weights p = exp(s - m) and the chunk sum */\n"
+    "        float ssum = 0.0f;\n"
+    "        for (uint t = tid; t < jv; t += 256u) {\n"
+    "            sb[t] = exp(sb[t] - tms[0]);\n"
+    "            ssum += sb[t];\n"
+    "        }\n"
+    "        sb[64u + tid] = ssum;\n"
+    "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "        for (uint stp = 1u; stp < 256u; stp <<= 1u) {\n"
+    "            if (tid < 256u && (tid & stp) == 0u && tid + stp < 256u)\n"
+    "                sb[64u + tid] += sb[64u + tid + stp];\n"
+    "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "        }\n"
+    "        if (tid == 0) tms[1] += sb[64u];\n"
+    "        /* PV: acc[d] += sum_j p_j * v[j][g][d] */\n"
+    "        for (uint d = tid; d < p.hd; d += 256u) {\n"
+    "            float a = 0.0f;\n"
+    "            for (uint t = 0; t < jv; t++) {\n"
+    "                const uint j = jb + t;\n"
+    "                const ulong vb = p.v_off + ((ulong)j * p.kstep + (ulong)g * p.hd) * kvb;\n"
+    "                if (p.kv16) {\n"
+    "                    const device half *vr = (const device half *)(Vb + vb);\n"
+    "                    a += sb[t] * (float)vr[d];\n"
+    "                } else {\n"
+    "                    const device float *vr = (const device float *)(Vb + vb);\n"
+    "                    a += sb[t] * vr[d];\n"
+    "                }\n"
+    "            }\n"
+    "            tacc[d] += a;\n"
+    "        }\n"
+    "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "    }\n"
+    "    const float nrm = (tms[1] == 0.0f) ? 0.0f : 1.0f / tms[1];\n"
+    "    for (uint d = tid; d < p.hd; d += 256u)\n"
+    "        Yb[p.y_off + (ulong)i * p.H + hoff + d] = tacc[d] * nrm;\n"
     "}\n";
 
 static id<MTLComputePipelineState> g_mm_pipe = nil;
@@ -562,6 +668,7 @@ static id<MTLComputePipelineState> g_rope_pipe = nil;
 static id<MTLComputePipelineState> g_act_pipe = nil;
 static id<MTLComputePipelineState> g_resid_pipe = nil;
 static id<MTLComputePipelineState> g_bias_pipe = nil;
+static id<MTLComputePipelineState> g_flash_pipe = nil;   /* B3 flash attention */
 /* B1: persistent staged-activation scratch. The stage kernel converts the
  * caller's f32 X to bf16 hi (+lo residual when split) ONCE per GEMM; the size
  * grows to the largest request seen. One command queue serializes all uses, so
@@ -622,6 +729,7 @@ static int metal_shader_try(void)
         id<MTLFunction> afn = glib ? [glib newFunctionWithName:@"nn_act_silu_mul"] : nil;
         id<MTLFunction> dfn = glib ? [glib newFunctionWithName:@"nn_resid_add"] : nil;
         id<MTLFunction> bfn = glib ? [glib newFunctionWithName:@"nn_add_bias"] : nil;
+        id<MTLFunction> ffn = glib ? [glib newFunctionWithName:@"nn_flash_attn_pf"] : nil;
         g_gemm_pipe = gfn ? [g_device newComputePipelineStateWithFunction:gfn error:&gerr] : nil;
         g_gemm_S_pipe = gs2 ? [g_device newComputePipelineStateWithFunction:gs2 error:&gerr] : nil;
         g_stage_pipe = sfn ? [g_device newComputePipelineStateWithFunction:sfn error:&gerr] : nil;
@@ -630,12 +738,13 @@ static int metal_shader_try(void)
         g_act_pipe = afn ? [g_device newComputePipelineStateWithFunction:afn error:&gerr] : nil;
         g_resid_pipe = dfn ? [g_device newComputePipelineStateWithFunction:dfn error:&gerr] : nil;
         g_bias_pipe = bfn ? [g_device newComputePipelineStateWithFunction:bfn error:&gerr] : nil;
+        g_flash_pipe = ffn ? [g_device newComputePipelineStateWithFunction:ffn error:&gerr] : nil;
         if (!g_gemm_pipe || !g_gemm_S_pipe || !g_stage_pipe ||
             !g_rms_pipe || !g_rope_pipe || !g_act_pipe || !g_resid_pipe ||
-            !g_bias_pipe) {
+            !g_bias_pipe || !g_flash_pipe) {
             g_gemm_pipe = nil; g_gemm_S_pipe = nil; g_stage_pipe = nil;  /* all-or-nothing */
             g_rms_pipe = nil; g_rope_pipe = nil; g_act_pipe = nil; g_resid_pipe = nil;
-            g_bias_pipe = nil;
+            g_bias_pipe = nil; g_flash_pipe = nil;
             fprintf(stderr, "[metal] bf16 GEMM pipeline unavailable: %s\n",
                     gerr ? [[gerr localizedDescription] UTF8String] : "?");
         }
@@ -919,6 +1028,9 @@ typedef struct { uint64_t v_off, cs_off; uint32_t H, n_heads, head_dim, half, T,
 typedef struct { uint64_t a_off, b_off, y_off; uint32_t FF, T, f3, silu, pad2; } nn_act_params_t;
 typedef struct { uint64_t d_off, s_off; uint32_t n, pad; } nn_resid_params_t;
 typedef struct { uint64_t y_off, b_off; uint32_t n, pad; } nn_bias_params_t;
+typedef struct { uint64_t q_off, k_off, v_off, y_off;
+                 uint32_t H, hd, kvh, nh, T, S, start, kvd, kstep, kv16;
+                 float inv; } nn_flash_params_t;
 typedef struct { void *cmd; void *bufY; float *Y; size_t Ysz; int copied; } metal_gemm_handle_t;
 
 /* NN_METAL_GEMM selects the activation class and the scheduler variant
@@ -1126,7 +1238,7 @@ int nn_metal_seq_available(void)
 {
     return (metal_shader_try() && g_gemm_pipe && g_gemm_S_pipe && g_stage_pipe &&
             g_rms_pipe && g_rope_pipe && g_act_pipe && g_resid_pipe &&
-            g_bias_pipe) ? 1 : 0;
+            g_bias_pipe && g_flash_pipe) ? 1 : 0;
 }
 
 int nn_metal_seq_begin(nn_metal_seq_t **out)
@@ -1337,6 +1449,50 @@ int nn_metal_seq_resid(nn_metal_seq_t *s, float *dest, const float *src,
     if ((T * n) % 4) return -1;      /* float4 path contract */
     const NSUInteger n4 = ((size_t)T * n) / 4;
     MTLSize grid = MTLSizeMake((n4 + 255) / 256, 1, 1);
+    MTLSize tg = MTLSizeMake(256, 1, 1);
+    [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+    [enc endEncoding];
+    return 0;
+}
+
+int nn_metal_seq_flash_attn(nn_metal_seq_t *s, float *Y, const float *Q,
+                            const void *kcache, const void *vcache,
+                            int L, int T, int S, int start,
+                            int nh, int hd, int kvh, int H, int kvd,
+                            int max_ctx, int kv16, float inv)
+{
+    if (!s || !s->cmd || T <= 0 || S <= 0 || nh <= 0 || hd <= 0 || hd > 256 ||
+        kvh <= 0 || H <= 0 || kvd <= 0 || max_ctx <= 0)
+        return -1;
+    const size_t elem = kv16 ? 2u : 4u;
+    const size_t ksz = (size_t)L * (size_t)max_ctx * (size_t)kvd * elem
+                       + ((size_t)max_ctx * (size_t)kvd) * elem;   /* layer slice + 1 stride */
+    size_t ko, vo, qo, yo; int kc, vc, qc, yc;
+    id<MTLBuffer> bK = metal_locate(kcache, ksz, 0, &ko, &kc);
+    id<MTLBuffer> bV = metal_locate(vcache, ksz, 0, &vo, &vc);
+    id<MTLBuffer> bQ = metal_locate(Q, (size_t)T * H * sizeof(float), 0, &qo, &qc);
+    id<MTLBuffer> bY = metal_locate(Y, (size_t)T * H * sizeof(float), 1, &yo, &yc);
+    if (!bK || !bV || !bQ || !bY || yc || (qo & 3) || (yo & 3)) return -1;
+    nn_flash_params_t prm;
+    prm.q_off = qo / sizeof(float);
+    prm.k_off = ko + (size_t)L * (size_t)max_ctx * (size_t)kvd * elem;
+    prm.v_off = vo + (size_t)L * (size_t)max_ctx * (size_t)kvd * elem;
+    prm.y_off = yo / sizeof(float);
+    prm.H = (uint32_t)H; prm.hd = (uint32_t)hd; prm.kvh = (uint32_t)kvh;
+    prm.nh = (uint32_t)nh; prm.T = (uint32_t)T; prm.S = (uint32_t)S;
+    prm.start = (uint32_t)start; prm.kvd = (uint32_t)kvd;
+    prm.kstep = (uint32_t)kvd;   /* position stride within the layer */
+    (void)max_ctx;               /* the layer offset was baked into k_off/v_off */
+    prm.kv16 = (uint32_t)(kv16 ? 1 : 0);
+    prm.inv = inv;
+    id<MTLComputeCommandEncoder> enc = [s->cmd computeCommandEncoder];
+    [enc setComputePipelineState:g_flash_pipe];
+    [enc setBuffer:bQ offset:0 atIndex:0];
+    [enc setBuffer:bK offset:0 atIndex:1];
+    [enc setBuffer:bV offset:0 atIndex:2];
+    [enc setBuffer:bY offset:0 atIndex:3];
+    [enc setBytes:&prm length:sizeof prm atIndex:4];
+    MTLSize grid = MTLSizeMake((NSUInteger)T, (NSUInteger)nh, 1);
     MTLSize tg = MTLSizeMake(256, 1, 1);
     [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
     [enc endEncoding];

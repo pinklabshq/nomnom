@@ -78,6 +78,15 @@ int nn_metal_seq_addbias(nn_metal_seq_t *s, float *Y, const uint16_t *bias,
                          int T, int n);
 /* Commit the whole sequence, wait, release it. -1 on command-buffer error. */
 int nn_metal_seq_end(nn_metal_seq_t *s);
+/* B3: causal flash attention over the shared KV cache (f16 or f32, zero-copy):
+ * Y[T][H] per head = softmax((Q . K[:, g]^T) * inv, causal to start+i) . V[:, g].
+ * kcache/vcache must be registered regions; layer slice taken from L.
+ * -1 on declined shapes / unregistered caches (caller falls back to CPU). */
+int nn_metal_seq_flash_attn(nn_metal_seq_t *s, float *Y, const float *Q,
+                            const void *kcache, const void *vcache,
+                            int L, int T, int S, int start,
+                            int nh, int hd, int kvh, int H, int kvd,
+                            int max_ctx, int kv16, float inv);
 
 #ifdef __cplusplus
 }
