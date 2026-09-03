@@ -1,5 +1,36 @@
 # docs/perf/goal.md — what "fastest" means for nomnom, and the target
 
+## 0. MISSION (restated by the user 2026-09-03 — supersedes the narrower 08-29 scope)
+
+**Beat any and all inference engines on this Mac** — llama.cpp in its MOST
+OPTIMIZED configuration (any quant, Metal), MLX, anything else — at the highest
+tok/s achievable: decode, prefill, end-to-end (prompt + generation), long
+context, cache behaviour. **Use the machine to its full potential**: CPU, GPU,
+ANE where reachable, unified memory as ONE copy of the weights. **No holding
+back at any cost**: weight formats (4-bit and below), memory layouts, kernels
+and pipelines are all in scope. The correctness bar stays: tolerance-class vs
+the reference and argmax-exact gates for a given format; a format change gets
+its own pinned case and a quality trail (KL vs bf16), never a silent pass.
+
+**Baseline in every graph = the best llama.cpp configuration for that model ×
+metric** (dashed), plus the best of all engines. Tracking: `docs/perf/TPS.md`
+(one row per change) and the live dashboard — `make tps` → http://127.0.0.1:8787,
+fed by `make tpsbench CHANGE="..."` (tools/tps/run.py; every record in
+tools/tps/runs.jsonl, the run in flight visible live). The 08-29 "MLX anchor
+skipped" decision is void: all engines count.
+
+Implications for the 1.5B scoreboard today (2026-09-03 anchors):
+* Decode must beat **180.4** (llama.cpp Q4_K_M Metal) and **213.6** (MLX 4-bit).
+  At int8 bytes/token the roofline is 140-150 t/s (≈1.64 GB/token ÷ ~250 GB/s):
+  unbeatable by tuning. **A 4-bit weight path** (Q4_K-class or MXFP4, in-kernel
+  dequant on CPU SDOT and on Metal) is now the top decode lever — a format
+  decision with its own pinned case + quality trail.
+* Prefill must beat **2519** (llama.cpp F16 Metal pp512): the GPU GEMM path
+  needs ~8 TFLOP/s effective (iteration 48+: X staged once, bigger tiles, one
+  command buffer per layer, GPU attention).
+* End-to-end (512-prompt + 128-gen, derived) and long-context rows are on the
+  dashboard with the same baselines.
+
 Status: **CONFIRMED 2026-08-29 by user: "beat llama.cpp on mac in all
 directions."** The mission is therefore a SCOREBOARD (§5b): nomnom ≥
 llama.cpp at matched weight class on every workload row, this machine.

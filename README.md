@@ -95,7 +95,9 @@ Khan's *"Building Kimi K3 in C"* engineering writeup.
     cache). Qwen2.5-1.5B pp512 in the NN_TILED+NN_Q8 config: 242-261 ->
     614-615 tok/s at 8.9 GB peak RSS (was 11.5-12.5 GB); gate-exact against
     the pinned CPU refs; decode untouched. Per-change tok/s ledger:
-    docs/perf/TPS.md.
+    docs/perf/TPS.md; live dashboard `make tps` (per model x metric graphs
+    of tok/s per change against the best llama.cpp configuration and the
+    best of all engines), fed by `make tpsbench CHANGE="what changed"`.
 - [x] M7 speculative decoding
   - 3-layer draft proposes k tokens; target verifies in ONE sweep;
     appended tokens come only from target argmax - outputs BYTE-IDENTICAL
