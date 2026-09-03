@@ -10,6 +10,13 @@ state matters (thermal, swap) - the "notes" column says what else was true.
 Add a row for every change, before it merges. Anchors (llama.cpp / MLX) get rows
 too, tagged in the change column.
 
+**Live dashboard:** `make tps` serves http://127.0.0.1:8787 — per model, per
+metric graphs of tok/s per change with the most optimized llama.cpp
+configuration (and the best of all engines) as the line to beat, plus the
+harness run in flight. `make tpsbench CHANGE="what changed"` (or
+`python3 tools/tps/run.py --change ...`) measures, appends every record to
+`tools/tps/runs.jsonl` (the data behind the graphs) and adds the row(s) below.
+
 | date | commit / branch | change | model | config | decode t/s | prefill t/s | peak RSS | notes |
 |---|---|---|---|---|---|---|---|---|
 | 2026-08-29 | ff07b8a | perf program baseline (goal.md §3) | q15 | TILED+Q8 | 69.7 | 413 (T=256) | — | quiet machine |
@@ -31,3 +38,5 @@ too, tagged in the change column.
 | 2026-09-03 | perf/metal-gemm step 3 | **single-copy GPU prefill** (no f32 expert cache under metal; default split 1.0; w1/w3 queued together) | q15 | **metal + TILED+Q8** | unchanged (gate bit-exact) | **614-615** | **8.9 GB** | vs CPU TILED 242-261 @ 11.5-12.5 GB: **2.4x, -3 GB** |
 | 2026-09-03 | perf/metal-gemm step 3 | same | q15 | metal (no tiled) / split 0.35 widen-on-the-fly | — | 636-637 / 626-631 | 11.3 / 9.6 GB | CPU no-tiled 641-650 (fast state) |
 | 2026-09-03 | tools/gemm_bench | GEMM engine rates, q15 w1 shape T=512 | q15 | — | — | GPU split 3.22 TF/s · GPU single-pass 5.44 · cblas 3.31 | — | lm_head: 3.44 / 6.01 / 3.56 TF/s |
+| 2026-09-03 | c60f62a+ | main c60f62a after PR #45 (harness live check) | q15 | cpu_tiled_q8 | 119.2 | 220.4 | 12.3 GB | harness run (tools/tps/run.py) |
+| 2026-09-03 | c60f62a+ | main c60f62a after PR #45 (harness live check) | q15 | metal_tiled_q8 | 118.7 | 608.2 | 7.7 GB | harness run (tools/tps/run.py) |

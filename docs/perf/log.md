@@ -762,3 +762,21 @@ EOF
 - Next: X->bf16 staged once per GEMM + 64x128 tiles (kernel to >=5 TF/s
   reference-class); one command buffer per layer (act/resid on GPU); GPU
   flash attention; gate-evaluate NN_METAL_GEMM=bf16 end-to-end.
+
+## 2026-09-03 LIVE TPS DASHBOARD + mission restated (tools/tps, goal.md §0)
+- User direction: beat ANY inference engine on this Mac (baseline = llama.cpp's
+  most optimized configuration per model x metric, plus the best of all
+  engines incl. MLX); use CPU+GPU+unified memory fully; no holding back on
+  formats. Recorded in goal.md §0 with the implications (a 4-bit decode path
+  is now the top decode lever: int8 roofline 140-150 vs llama Q4_K_M Metal
+  180.4 / MLX 4-bit 213.6; prefill must beat llama F16 Metal 2519).
+- tools/tps/run.py (harness: nomnom decode/prefill/d1800 per model x config,
+  llama-bench anchors, MLX; appends every record to tools/tps/runs.jsonl,
+  mirrors the job in flight + streaming output to live.json, appends TPS.md
+  rows), tools/tps/server.py (stdlib, localhost:8787), tools/tps/index.html
+  (per model x metric graphs of tok/s per change with baseline lines, gap
+  badges, live panel, derived end-to-end 512+128 metric, filterable table).
+  `make tps` / `make tpsbench CHANGE="..."`. runs.jsonl seeded with the
+  2026-08-29..09-03 measurements (50 records).
+- First harness run on main c60f62a: q15 cpu_tiled_q8 decode 119.2 / prefill
+  220.4 @ 12.3 GB; metal_tiled_q8 decode 118.7 / prefill 608.2 @ 7.7 GB.
