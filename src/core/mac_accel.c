@@ -1331,4 +1331,126 @@ int nn_gemv_f16mac_spin2x(float *y0, float *y1, const nn_f16_t *x0,
 int nn_gemv_q8t_gate_spin(float *y, const float *x, const void *T1, const void *S1,
                           const void *T3, const void *S3, float (*act)(float),
                           int in, int out, void *pw) { (void)y; (void)x; (void)T1; (void)S1; (void)T3; (void)S3; (void)act; (void)in; (void)out; (void)pw; return -1; }
+
+/* ---- portable implementations for non-Apple builds (x86_64 CI parity) ----
+ *
+ * nn_dot_f32 / nn_dot_f32_f16 / nn_sgemm_*_stride sit on the DEFAULT
+ * decode/prefill paths (kv16 and flash-attn), so they are REAL kernels
+ * here: same 4-lane f32 accumulation structure and lane order as the NEON
+ * originals (the NEON lanes use fused FMA; the scalar lanes round per op -
+ * both are tolerance-class kernels and the gates re-pin on this platform).
+ *
+ * The q8t set below is the Apple-M4 sdot/i8mm fast path, reachable only
+ * behind NN_Q8 / NN_GEMM_* opt-in flags. Non-Apple builds refuse loudly
+ * instead of returning success with unwritten outputs (contract #7:
+ * never silent numeric corruption). */
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* exact IEEE half -> single bit expansion (same math as the NEON scalar
+ * tail in the Apple build; copied so this TU stays self-contained) */
+static float mac_half_to_f32(uint16_t h) {
+    const uint32_t sign = (uint32_t)(h & 0x8000u) << 16;
+    const uint32_t exp  = (h >> 10) & 0x1Fu;
+    const uint32_t man  = h & 0x3FFu;
+    uint32_t f;
+    if (exp == 0) {
+        if (man == 0) {
+            f = sign;                                /* +/-0 */
+        } else {                                     /* subnormal */
+            uint32_t m = man;
+            int e = -14;
+            while ((m & 0x400u) == 0) { m <<= 1; e--; }
+            m &= 0x3FFu;
+            f = sign | ((uint32_t)(e + 127) << 23) | (m << 13);
+        }
+    } else if (exp == 0x1F) {
+        f = sign | 0x7F800000u | (man << 13);        /* inf/NaN */
+    } else {
+        f = sign | ((exp + 112u) << 23) | (man << 13);
+    }
+    float v;
+    memcpy(&v, &f, sizeof v);
+    return v;
+}
+
+float nn_dot_f32(const float *x, const float *w, int n) {
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    int i = 0;
+    for (; i + 4 <= n; i += 4) {
+        a0 += x[i + 0] * w[i + 0];
+        a1 += x[i + 1] * w[i + 1];
+        a2 += x[i + 2] * w[i + 2];
+        a3 += x[i + 3] * w[i + 3];
+    }
+    float s = (a0 + a1) + (a2 + a3);
+    for (; i < n; i++) s += x[i] * w[i];
+    return s;
+}
+
+float nn_dot_f32_f16(const float *q, const uint16_t *k, int hd) {
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    int i = 0;
+    for (; i + 4 <= hd; i += 4) {
+        a0 += q[i + 0] * mac_half_to_f32(k[i + 0]);
+        a1 += q[i + 1] * mac_half_to_f32(k[i + 1]);
+        a2 += q[i + 2] * mac_half_to_f32(k[i + 2]);
+        a3 += q[i + 3] * mac_half_to_f32(k[i + 3]);
+    }
+    float s = (a0 + a1) + (a2 + a3);
+    for (; i < hd; i++) s += q[i] * mac_half_to_f32(k[i]);
+    return s;
+}
+
+/* Y[M x N] = A[M x lda] . B[N x ldb]^T (beta = 0): chunked Q.K^T scores */
+void nn_sgemm_abt_stride(float *Y, const float *A, int lda,
+                         const float *B, int ldb, int M, int N, int K) {
+    for (int m = 0; m < M; m++)
+        for (int n = 0; n < N; n++) {
+            float s = 0.0f;
+            for (int k = 0; k < K; k++)
+                s += A[(size_t)m * lda + k] * B[(size_t)n * ldb + k];
+            Y[(size_t)m * N + n] = s;
+        }
+}
+
+/* Y[M x ldc] += A[M x lda] . B[ldb x N] (beta = 1): softmax(QK).V_tile */
+void nn_sgemm_nn_acc_stride(float *Y, int ldc, const float *A, int lda,
+                            const float *B, int ldb, int M, int N, int K) {
+    for (int m = 0; m < M; m++)
+        for (int n = 0; n < N; n++) {
+            float s = 0.0f;
+            for (int k = 0; k < K; k++)
+                s += A[(size_t)m * lda + k] * B[(size_t)k * ldb + n];
+            Y[(size_t)m * ldc + n] += s;
+        }
+}
+
+static void mac_refuse(const char *fn) {
+    fprintf(stderr,
+            "nomnom: %s is an Apple-Silicon M4 sdot/i8mm fast path and is "
+            "not built on this platform. Refusing loudly instead of "
+            "returning unwritten outputs (contract #7). Unset "
+            "NN_Q8/NN_GEMM_* on this build.\n", fn);
+    exit(1);
+}
+
+int nn_repack_q8_tiles(const uint16_t *src, int8_t *tq, float *qs,
+                       int in, int out) { (void)src; (void)tq; (void)qs; (void)in; (void)out; mac_refuse("nn_repack_q8_tiles"); return -1; }
+int nn_repack_q8_tiles_sdot(const uint16_t *src, int8_t *tq, float *qs,
+                            int in, int out) { (void)src; (void)tq; (void)qs; (void)in; (void)out; mac_refuse("nn_repack_q8_tiles_sdot"); return -1; }
+int nn_gemm_q8t_i8mm(float *Y, const float *X, const void *Tq, const void *Sq,
+                     int in, int out, int T) { (void)Y; (void)X; (void)Tq; (void)Sq; (void)in; (void)out; (void)T; mac_refuse("nn_gemm_q8t_i8mm"); return -1; }
+int nn_gemm_q8t_sdot4x4(float *Y, const float *X, const void *Tq,
+                        const void *Sq, int in, int out, int T) { (void)Y; (void)X; (void)Tq; (void)Sq; (void)in; (void)out; (void)T; mac_refuse("nn_gemm_q8t_sdot4x4"); return -1; }
+int nn_gemv_q8t_spin(float *y, const float *x, const void *Tq, const void *Sq,
+                     int in, int out, void *pw) { (void)y; (void)x; (void)Tq; (void)Sq; (void)in; (void)out; (void)pw; mac_refuse("nn_gemv_q8t_spin"); return -1; }
+int nn_gemv_q8t_spin2x(float *y0, float *y1, const float *x0, const float *x1,
+                       const void *Tq, const void *Sq, int in, int out, void *pw) { (void)y0; (void)y1; (void)x0; (void)x1; (void)Tq; (void)Sq; (void)in; (void)out; (void)pw; mac_refuse("nn_gemv_q8t_spin2x"); return -1; }
+int nn_gemv_q8t3_spin(float *y0, float *y1, float *y2, const float *x,
+                      const void *Tq, const void *Sq, const void *Tk,
+                      const void *Sk, const void *Tv, const void *Sv,
+                      int in, int out0, int out1, int out2, void *pw) { (void)y0; (void)y1; (void)y2; (void)x; (void)Tq; (void)Sq; (void)Tk; (void)Sk; (void)Tv; (void)Sv; (void)in; (void)out0; (void)out1; (void)out2; (void)pw; mac_refuse("nn_gemv_q8t3_spin"); return -1; }
 #endif

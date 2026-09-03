@@ -117,9 +117,14 @@ static void run_case(const char *tag, int nh, int kvh, int hd, int H,
 
 int main(void)
 {
-    /* GQA decode + prefill, crossing the BLOCK=64 tile boundary */
-    run_case("nh4 kvh2 hd32", 4, 2, 32, 64, 127, 5, 3);
-    run_case("nh4 kvh2 hd32 bnd", 4, 2, 32, 64, 63, 3, 126);
+    /* GQA decode + prefill, crossing the BLOCK=64 tile boundary.
+     * H is the Q row stride = nh * hd = 128 (NOT kvh * hd = 64): with the
+     * wrong stride, heads h>=2 land inside the NEXT token row and the
+     * maxerr sweep reads heap bytes the flash path never wrote -
+     * allocator-dependent results (CI VM deterministically failed the bnd
+     * case with maxerr=0.554 while this machine passed). */
+    run_case("nh4 kvh2 hd32", 4, 2, 32, 128, 127, 5, 3);
+    run_case("nh4 kvh2 hd32 bnd", 4, 2, 32, 128, 63, 3, 126);
     /* no GQA */
     run_case("nh2 kvh2 hd16", 2, 2, 16, 32, 20, 4, 0);
     /* tiny head_dim */
