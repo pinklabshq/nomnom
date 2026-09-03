@@ -106,19 +106,25 @@ Apple's own team (MLX) of kernel tuning. nomnom is ~6 weeks old and schedules
 each op by hand. The gaps above are the *predictable* consequences of that,
 which is good news: each has a known fix.
 
-## 5. What we have to do (ordered by tok/s gained per unit of work)
+## 5. What we have to do — the GPU-first plan (decided 2026-09-03)
 
-| # | optimization | metric it moves | expected | how we know |
-|---|---|---|---|---|
-| 1 | **GPU prefill kernel**: stage activations to bf16 once per GEMM (today every threadgroup re-converts them), 64×128 tiles, double-buffered loads | pp512, pp1800 | 3.2 → 5–6 TFLOP/s (≈1.7×) | `make gemmbench`; single-pass mode already shows 5.4 |
-| 2 | **Whole layer on the GPU**: silu·mul, residual, RMSNorm kernels; one command buffer per layer (later per forward) | pp512, pp1800, smol prefill | removes ~0.35 s of the 0.83 s forward at 1.5B; 3–5× on smol | `hetero.gpu_busy` vs wall in the harness |
-| 3 | **GPU flash attention for prefill** (Q·Kᵀ + online softmax in one kernel over f16 KV) | pp1800, d1800 | prefill attention off the CPU; enables 2 | phases.scores bucket |
-| 4 | **4-bit decode path** (Q4_K-class or MXFP4; receipts per tensor): CPU `sdot` nibble kernels + Metal in-kernel dequant GEMV; its own pinned gate case + KL trail | decode, d1800, e2e | ceiling ~270 tok/s at 0.9 GB/token; target > 214 (MLX 4-bit) | gate + KL vs bf16 |
-| 5 | **Single-copy weights**: pack-once quantized artifact, mmap, drop the bf16 blob and f32 copies when tiles exist | RSS, load time, swap-induced bimodality | 7.7 GB → ~2 GB at int8 | `rss_gb` on every record |
-| 6 | **Decode scheduling**: chunk-claim scheduler (no per-op barrier), QoS/P-core pinning, int8 q/k/v/o everywhere | decode (int8 118 → ~140), q05/smol | +10–20% | phases + fnv unchanged |
-| 7 | **Long-context decode attention**: KV-range chunking with partial reduce, f16 KV dot kernels | d1800 | 88 → 120+ | d1800 metric |
-| 8 | **Serving**: fix the two-stream KV bug (D1), then continuous batching; speculative decoding on real trunks | aggregate tok/s | measured, not assumed | dual metric (to add) |
+**Decision:** the whole forward moves to the GPU, one command buffer per
+chunk/token, weights read in place from a single pre-packed quantized file.
+The CPU stays the bit-exact authority, the oracle every kernel is gated
+against, and a co-processor for independent work. Reasoning in `goal.md §0`.
+Each phase is measured through `make tpsbench-all` and lands only gate-green.
+
+| phase | work | metric moved | target (1.5B) |
+|---|---|---|---|
+| **A. Fair bench** (done in this PR) | same base checkpoint for every engine (MLX converted from it), exact token counts, provenance recorded, MLX rows replaced | all | apples to apples |
+| **B1. GPU prefill kernel** | stage activations to bf16 once per GEMM (today every threadgroup re-converts them), 64×128 tiles, double-buffered loads; single-pass mode gate-evaluated | pp512, pp1800 | GEMM 3.2 → 5-6 TFLOP/s |
+| **B2. Whole layer on GPU** | RMSNorm, RoPE, silu·mul, residual kernels; one command buffer per layer, then per forward; no CPU round trips | pp512, pp1800, small models | pp512 619 → ~1500; smol prefill 2.6k → 10k+ |
+| **B3. GPU flash attention** | Q·Kᵀ + online softmax + P·V in one kernel over f16 KV, prefill and decode | pp1800, d1800 | pp512 → > 2500 (llama F16 Metal) |
+| **B4. GPU decode** | GEMV kernels with in-kernel dequant (int8 first), KV attention kernel, one command buffer per token, argmax on GPU | decode | parity with llama Q8_0 Metal (123) |
+| **C. 4-bit format with receipts** | Q4-class pack (per-tensor error receipts), in-kernel dequant GEMV/GEMM, its own pinned gate case + KL trail; CPU sdot nibble kernels for the authority/fallback | decode, d1800, e2e | decode > 219 (MLX 4-bit); ceiling ~270 at 0.9 GB/token |
+| **D. Pack once, mmap forever** | `.nnq` artifact: pre-quantized, page-aligned, mmap'd, zero conversion at load; drop the bf16 blob and every derived copy | RSS, cold start | 7.7 GB → ~1 GB (4-bit) |
+| **E. Beyond llama/MLX (heterogeneous)** | speculative decoding with the draft on CPU while the target runs on GPU; second-stream attention on CPU; expert streaming for > RAM MoE models; KV compression | e2e, serving, > RAM | the frontier items - measured, never assumed |
 
 Rules that stay: one change per measurement; gate green before and after;
-record every run through `make tpsbench` so the dashboard and ledger tell the
-story; state a null result as loudly as a win.
+every run through the harness so the dashboard and ledger tell the story;
+null results stated as loudly as wins.
