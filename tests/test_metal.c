@@ -494,6 +494,191 @@ int main(void)
         }
     }
 
+    /* --- B2 sequence: one command buffer per layer ---
+     * Each op gets its own mini-sequence (mid-sequence states are not
+     * observable: one commit at seq_end), then a combined sequence proving
+     * every op + a GEMM encodes into ONE command buffer. rmsnorm/silu are
+     * tolerance-class; rope/resid/seq-GEMM are bit-identical contracts.
+     * rmsnorm grid = one 256-thread threadgroup PER ROW (workgroup reduce). */
+    {
+        const nn_backend_t *meb = nn_backend_get("metal");
+        if (nn_metal_seq_available() && meb) {
+            const int T = 7, H = 128, nhds = 4, hd = 64, half = 32;
+            const int VD = nhds * hd;          /* rope rows: T x VD */
+            const int inn = 128, outt = 256;
+            long ps = sysconf(_SC_PAGESIZE);
+            size_t xsz = (size_t)T * H * sizeof(float);
+            size_t vdsz = (size_t)T * VD * sizeof(float);
+            size_t csz = (size_t)T * 2 * half * sizeof(float);
+            size_t wsz = (size_t)inn * outt * sizeof(uint16_t);
+            size_t ysz = (size_t)T * outt * sizeof(float);
+            size_t pb = ((xsz + vdsz + csz + wsz + ysz + 4 * (size_t)ps) / (size_t)ps + 1) * (size_t)ps;
+            char *reg1 = NULL;
+            if (posix_memalign((void **)&reg1, (size_t)ps, pb) != 0)
+                chk("seq: skipped (posix_memalign)", 1);
+            else {
+                float *X = (float *)reg1;                 /* registered: in-place ops */
+                float *YN = X + T * H;
+                float *V = YN + T * H;                   /* rope area T x VD */
+                float *CS = V + T * VD;
+                uint16_t *Wb = (uint16_t *)(CS + T * 2 * half);
+                float *Yg = (float *)(Wb + inn * outt);
+                uint32_t sd = 0xBEEF0013u;
+                nn_metal_register_region(reg1, pb);
+                for (int i = 0; i < T * H; i++) X[i] = frand(&sd);
+                for (int i = 0; i < T * VD; i++) V[i] = frand(&sd);
+                for (int i = 0; i < T * 2 * half; i++) CS[i] = frand(&sd);
+                for (int i = 0; i < inn * outt; i++) {
+                    uint16_t hsh = (uint16_t)(0x3F00 | (fru32(&sd) & 0x007F));
+                    if (fru32(&sd) & 1) hsh |= 0x8000;
+                    Wb[i] = hsh;
+                }
+                uint16_t *gam = malloc((size_t)H * sizeof(uint16_t));
+                for (int i = 0; i < H; i++) gam[i] = (uint16_t)(0x3F80 | (i & 0x3F));
+                float *ref = malloc(vdsz > xsz ? vdsz : xsz);
+                /* 1) rmsnorm: tolerance vs the two-step CPU contract */
+                {
+                    for (int t = 0; t < T; t++) {
+                        nn_rmsnorm(ref + t * H, X + t * H, NULL, H, 0.00001f);
+                        for (int i = 0; i < H; i++) {
+                            union { uint32_t u; float f; } cv;
+                            cv.u = (uint32_t)gam[i] << 16;
+                            ref[t * H + i] = ref[t * H + i] * cv.f;
+                        }
+                    }
+                    nn_metal_seq_t *s1 = NULL;
+                    int rb = nn_metal_seq_begin(&s1);
+                    int rr = rb == 0 ? nn_metal_seq_rmsnorm(s1, YN, X, gam, T, H, 0.00001f) : -1;
+                    int re = nn_metal_seq_end(s1);
+                    chk("seq rms: rc==0", rb == 0 && rr == 0 && re == 0);
+                    chk("seq rms: within 5e-5 of the CPU two-step ref",
+                        rr == 0 && maxerr(YN, ref, (size_t)T * H) < 5e-5f);
+                }
+                /* 2) rope: tolerance-class vs the CPU order (possible FMA fusion) */
+                {
+                    memcpy(ref, V, vdsz);
+                    for (int t = 0; t < T; t++)
+                        for (int hhh = 0; hhh < nhds; hhh++)
+                            for (int i = 0; i < half; i++) {
+                                const float c = CS[(t * 2 + 0) * half + i];
+                                const float s = CS[(t * 2 + 1) * half + i];
+                                float *xv = ref + t * nhds * hd + hhh * hd;
+                                const float a = xv[i], b = xv[i + half];
+                                xv[i] = a * c - b * s;
+                                xv[i + half] = b * c + a * s;
+                            }
+                    nn_metal_seq_t *s2 = NULL;
+                    nn_metal_seq_begin(&s2);
+                    int rp = nn_metal_seq_rope(s2, V, CS, nhds, hd, half, T);
+                    nn_metal_seq_end(s2);
+                    chk("seq rope: within 1e-6 of the CPU expression order",
+                        rp == 0 && maxerr(V, ref, (size_t)T * VD) < 1e-6f);
+                }
+                /* 3) silu: tolerance-class (Metal exp vs libm expf) */
+                {
+                    for (int i = 0; i < T * H; i++) YN[i] = frand(&sd) * 4.0f;
+                    memcpy(ref, YN, xsz);
+                    for (int i = 0; i < T * H; i++)
+                        ref[i] = ref[i] / (1.0f + expf(-ref[i]));
+                    nn_metal_seq_t *s3 = NULL;
+                    nn_metal_seq_begin(&s3);
+                    int rq = nn_metal_seq_act(s3, YN, NULL, T, H, 1, 0);
+                    nn_metal_seq_end(s3);
+                    chk("seq silu: within 1e-5 of the libm expf form",
+                        rq == 0 && maxerr(YN, ref, (size_t)T * H) < 1e-5f);
+                }
+                /* 4) resid: bit-identical add */
+                {
+                    for (int i = 0; i < T * H; i++) YN[i] = frand(&sd);
+                    memcpy(ref, YN, xsz);
+                    for (int i = 0; i < T * H; i++) ref[i] = ref[i] + X[i];
+                    nn_metal_seq_t *s4 = NULL;
+                    nn_metal_seq_begin(&s4);
+                    int rz = nn_metal_seq_resid(s4, YN, X, T, H);
+                    nn_metal_seq_end(s4);
+                    chk("seq resid: bit-identical add", rz == 0 && memcmp(YN, ref, xsz) == 0);
+                }
+                /* 5) stage+GEMM inside a sequence: bit-identical to the B1
+                 * begin/end path on the same inputs */
+                {
+                    float *Yb2 = malloc(ysz);
+                    unsetenv("NN_METAL_GEMM");
+                    int rc_e2 = meb->matmul_bf16_T(Yb2, X, Wb, inn, outt, T);
+                    nn_metal_seq_t *s5 = NULL;
+                    nn_metal_seq_begin(&s5);
+                    int rg = nn_metal_seq_stage_gemm(s5, Yg, outt, X, Wb, inn, outt, T);
+                    nn_metal_seq_end(s5);
+                    chk("seq gemm: rc==0 and bit-identical to begin/end path",
+                        rg == 0 && rc_e2 == 0 && memcmp(Yg, Yb2, ysz) == 0);
+                    free(Yb2);
+                }
+                /* 6) the whole layer in ONE command buffer: every op encodes,
+                 * one commit, rc==0 - the B2 shape claim */
+                {
+                    nn_metal_seq_t *s6 = NULL;
+                    int rb = nn_metal_seq_begin(&s6);
+                    int r1 = nn_metal_seq_rmsnorm(s6, YN, X, gam, T, H, 0.00001f);
+                    int r2 = nn_metal_seq_rope(s6, V, CS, nhds, hd, half, T);
+                    int r3 = nn_metal_seq_act(s6, YN, NULL, T, H, 1, 0);
+                    int r4 = nn_metal_seq_resid(s6, YN, X, T, H);
+                    int r5 = nn_metal_seq_stage_gemm(s6, Yg, outt, X, Wb, inn, outt, T);
+                    int re = nn_metal_seq_end(s6);
+                    chk("seq whole-layer: all ops + gemm in one CB, rc==0",
+                        rb == 0 && r1 == 0 && r2 == 0 && r3 == 0 && r4 == 0 && r5 == 0 && re == 0);
+                }
+                /* 7) addbias: BIT-IDENTICAL to the CPU per-row bias add for
+                 * every element. Regression for the double-shifted quad index
+                 * ((e4 % (n>>2)) << 2): e4 is already an element offset, so
+                 * that reads bias[16*quad] instead of bias[4*quad], corrupting
+                 * columns >= n/4 and OOB-reading past the bias vector - the
+                 * qwen V-bias bug that failed the metal perfgate cases.
+                 * n=128 (real KVROWS), T=9 > 1, distinct bias per column. */
+                {
+                    const int Bt = 9, Bn = 128;
+                    const size_t bsz = (size_t)Bt * Bn * sizeof(float);
+                    float *Bi = Yg;                                  /* inside region */
+                    uint16_t *bias = (uint16_t *)(Yg + (size_t)Bt * Bn);
+                    float *b2 = NULL;
+                    if ((((uintptr_t)bias) & 7) ||
+                        (((uintptr_t)Bi) & 15) ||
+                        (uintptr_t)(bias + Bn) > (uintptr_t)reg1 + pb ||
+                        (uintptr_t)(Bi + (size_t)Bt * Bn) > (uintptr_t)reg1 + pb) {
+                        chk("seq bias: layout", 0);
+                    } else {
+                        b2 = malloc(bsz);
+                        for (int i = 0; i < Bn; i++) {
+                            uint16_t h = (uint16_t)(0x3F00 | ((i * 7) & 0x7F));
+                            if (fru32(&sd) & 1) h |= 0x8000;
+                            bias[i] = h;
+                        }
+                        for (int i = 0; i < Bt * Bn; i++) Bi[i] = frand(&sd);
+                        memcpy(b2, Bi, bsz);
+                        for (int t = 0; t < Bt; t++)
+                            for (int i = 0; i < Bn; i++) {
+                                union { uint32_t u; float f; } cv;
+                                cv.u = (uint32_t)bias[i] << 16;
+                                b2[(size_t)t * Bn + i] = b2[(size_t)t * Bn + i] + cv.f;
+                            }
+                        nn_metal_seq_t *s7 = NULL;
+                        int rb = nn_metal_seq_begin(&s7);
+                        int rq = rb == 0 ? nn_metal_seq_addbias(s7, Bi, bias, Bt, Bn) : -1;
+                        int re = nn_metal_seq_end(s7);
+                        chk("seq bias: rc==0 (T=9, n=128)",
+                            rb == 0 && rq == 0 && re == 0);
+                        chk("seq bias: bit-identical per-element",
+                            rq == 0 && memcmp(Bi, b2, bsz) == 0);
+                        free(b2);
+                    }
+                }
+                free(ref); free(gam);
+                nn_metal_unregister_region(reg1);
+                free(reg1);
+            }
+        } else {
+            chk("seq: skipped (pipeline not online)", 1);
+        }
+    }
+
     /* --- zero-copy path: page-aligned Wf must give the same result --- */
     {
         const int in = 64, out = 32;
