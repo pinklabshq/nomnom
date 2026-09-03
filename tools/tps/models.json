@@ -21,6 +21,7 @@
     "decode_tg128":  { "label": "Decode tg128", "unit": "tok/s" },
     "prefill_pp512": { "label": "Prefill pp512", "unit": "tok/s" },
     "prefill_pp256": { "label": "Prefill pp256", "unit": "tok/s" },
+    "prefill_pp1800": { "label": "Prefill pp1800 (long prompt, chunked)", "unit": "tok/s" },
     "decode_d1800":  { "label": "Decode @ depth 1800 (tg32 nomnom / tg128 llama)", "unit": "tok/s" }
   }
 }

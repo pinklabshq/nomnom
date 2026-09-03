@@ -40,3 +40,7 @@ harness run in flight. `make tpsbench CHANGE="what changed"` (or
 | 2026-09-03 | tools/gemm_bench | GEMM engine rates, q15 w1 shape T=512 | q15 | — | — | GPU split 3.22 TF/s · GPU single-pass 5.44 · cblas 3.31 | — | lm_head: 3.44 / 6.01 / 3.56 TF/s |
 | 2026-09-03 | c60f62a+ | main c60f62a after PR #45 (harness live check) | q15 | cpu_tiled_q8 | 119.2 | 220.4 | 12.3 GB | harness run (tools/tps/run.py) |
 | 2026-09-03 | c60f62a+ | main c60f62a after PR #45 (harness live check) | q15 | metal_tiled_q8 | 118.7 | 608.2 | 7.7 GB | harness run (tools/tps/run.py) |
+| 2026-09-03 | 8f3cd2f+ | iteration 48a: flash attention for chunked prefill + partial-tile score-stride fix | q15 | cpu_tiled_q8 | 108.0 | 227.2 | 12.3 GB | harness run (tools/tps/run.py) |
+| 2026-09-03 | 8f3cd2f+ | iteration 48a: flash attention for chunked prefill + partial-tile score-stride fix | q15 | metal_tiled_q8 | 116.6 | 620.5 | 7.7 GB | harness run (tools/tps/run.py) |
+| 2026-09-03 | 8f3cd2f+ | iteration 48a: flash attention for chunked prefill + partial-tile score-stride fix | smol | cpu_tiled_q8 | 783.2 | 2772.5 | 1.2 GB | harness run (tools/tps/run.py) |
+| 2026-09-03 | 8f3cd2f+ | iteration 48a: flash attention for chunked prefill + partial-tile score-stride fix | smol | metal_tiled_q8 | 753.3 | 2174.3 | 0.8 GB | harness run (tools/tps/run.py) |
