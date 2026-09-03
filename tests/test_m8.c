@@ -178,6 +178,7 @@ int main(int argc, char **argv) {
     }
 
     /* ---------- A5: q8t gemv HEAP path for in > 16384 (no stack smash) --- */
+#if defined(__APPLE__)
     {
         /* Direct kernel check: in=32768 exceeds the fixed x8[16384] stack
          * buffer; the A5 heap path must compute the SAME result as the
@@ -254,6 +255,12 @@ int main(int argc, char **argv) {
         }
         free(xb); free(yb); free(yref); free(wbf); free(tq); free(qs);
     }
+#else
+    /* Portable subset: the q8t sdot/i8mm kernels exist only in the
+     * Apple-Silicon build; the A5 fixture is a kernel-level check, so it
+     * SKIPs here (the A4/A5 load-time refusal gate above still runs). */
+    printf("  A5 q8t gemv heap-path kernel check                    SKIP (Apple-Silicon kernel only)\n");
+#endif
 
     printf("%d passed, %d failed\n", g_pass, g_fail);
     if (g_fail == 0)
