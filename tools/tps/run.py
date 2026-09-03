@@ -91,8 +91,8 @@ def bench_nomnom(model, config, metric, reps, live, meta):
             mf = re.search(r"fnv=([0-9a-f]+)", ln)
             if mf: fnv = mf.group(1)
         notes = "median of passes 1..%d (pass 0 = warm-up)" % reps + (f"; fnv={fnv}" if fnv else "")
-    elif metric in ("prefill_pp512", "prefill_pp256"):
-        T = "512" if metric == "prefill_pp512" else "256"
+    elif metric in ("prefill_pp512", "prefill_pp256", "prefill_pp1800"):
+        T = {"prefill_pp512": "512", "prefill_pp256": "256", "prefill_pp1800": "1800"}[metric]
         timecmd = ["/usr/bin/time", "-l"] if sys.platform == "darwin" and os.path.exists("/usr/bin/time") else []
         for r in range(reps):
             rc, lines, wall = run_cmd(timecmd + ["./build/nomnom", "prefill", mdir, T], env, live)
@@ -117,6 +117,7 @@ def bench_llama(model, quant, backend, metric, live, meta):
     if metric == "decode_tg128": args = ["-p", "0", "-n", "128"]
     elif metric == "prefill_pp512": args = ["-p", "512", "-n", "0"]
     elif metric == "prefill_pp256": args = ["-p", "256", "-n", "0"]
+    elif metric == "prefill_pp1800": args = ["-p", "1800", "-n", "0"]
     elif metric == "decode_d1800": args = ["-p", "0", "-n", "128", "-d", "1800"]
     else: return None
     rc, lines, wall = run_cmd(["llama-bench", "-m", gguf, *args, "-r", "3", *ngl, "-o", "json"], {}, live)
@@ -166,14 +167,15 @@ def main():
     ap.add_argument("--change", required=True, help="what changed (one phrase; becomes the x-axis label)")
     ap.add_argument("--models", default="q15")
     ap.add_argument("--configs", default="cpu_tiled_q8,metal_tiled_q8")
-    ap.add_argument("--metrics", default="decode,prefill", help="decode,prefill,prefill256,d1800")
+    ap.add_argument("--metrics", default="decode,prefill", help="decode,prefill,prefill256,prefill1800,d1800")
     ap.add_argument("--reps", type=int, default=3)
     ap.add_argument("--llama", action="store_true", help="also run llama.cpp anchors (metal + cpu) for the models")
     ap.add_argument("--mlx", action="store_true")
     ap.add_argument("--no-tpsmd", action="store_true")
     ap.add_argument("--dry", action="store_true")
     a = ap.parse_args()
-    metric_map = {"decode": "decode_tg128", "prefill": "prefill_pp512", "prefill256": "prefill_pp256", "d1800": "decode_d1800"}
+    metric_map = {"decode": "decode_tg128", "prefill": "prefill_pp512", "prefill256": "prefill_pp256",
+                  "prefill1800": "prefill_pp1800", "d1800": "decode_d1800"}
     metrics = [metric_map[x] for x in a.metrics.split(",") if x]
     models = [x for x in a.models.split(",") if x]; configs = [x for x in a.configs.split(",") if x]
     commit, branch = git_info()

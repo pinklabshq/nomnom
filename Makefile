@@ -159,7 +159,7 @@ tps:
 	python3 tools/tps/server.py
 
 tpsbench: $(BUILD)/nomnom
-	@[ -n "$(CHANGE)" ] || { echo 'usage: make tpsbench CHANGE="what changed" [MODELS=q15,smol,q05] [CONFIGS=cpu_tiled_q8,metal_tiled_q8] [METRICS=decode,prefill,d1800] [REPS=3] [LLAMA=1]'; exit 2; }
+	@[ -n "$(CHANGE)" ] || { echo 'usage: make tpsbench CHANGE="what changed" [MODELS=q15,smol,q05] [CONFIGS=cpu_tiled_q8,metal_tiled_q8] [METRICS=decode,prefill,prefill1800,d1800] [REPS=3] [LLAMA=1]'; exit 2; }
 	python3 tools/tps/run.py --change "$(CHANGE)" --models "$(or $(MODELS),q15)" --configs "$(or $(CONFIGS),cpu_tiled_q8,metal_tiled_q8)" --metrics "$(or $(METRICS),decode,prefill)" --reps $(or $(REPS),3) $(if $(LLAMA),--llama,)
 
 # Fixtures are generated, deterministic, and stdlib-only for CI. The real

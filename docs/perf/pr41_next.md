@@ -65,6 +65,11 @@ Legend: ✅ done & gated · 🟡 scaffolded/partial · ⬜ open.
    `NN_AUTOTUNE=1`) and **measured a null**: concurrent halves slow both
    engines ~1.7-2× (goal.md §5f) → default 1.0 (GPU-only). Keep for
    re-testing when the kernel is less bandwidth-heavy.
-8. Per-change tok/s ledger: docs/perf/TPS.md (add a row with every change).
+8. Per-change tok/s ledger: docs/perf/TPS.md (add a row with every change);
+   live dashboard `make tps` + harness `make tpsbench` (PR #46).
+9. ✅ iteration 48a: flash/pooled attention for every prefill chunk
+   (start_pos > 0) - q15 pp1800 20 → 227 (CPU) / 454 (metal) tok/s - and the
+   latent flash partial-tile score-stride bug fixed (any T%64 != 0 prefill was
+   wrong); gate cases *_xprefill100 added (18 cases).
 
 ^ This file is the living pipeline; update it as items ship.
