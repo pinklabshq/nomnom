@@ -818,3 +818,22 @@ EOF
 - docs/perf/EXPLAINER.md: what we build / what exists / why the gaps
   (bytes-per-token vs 4-bit formats; GPU pipeline maturity; per-op sync;
   memory copies) / the ordered optimization plan with expected gains.
+
+## 2026-09-03 DIRECTION: GPU-first engine (owner review) + fair bench (same-source MLX, exact token counts)
+- Owner reviewed the engine map (decode CPU/NEON int8, prefill GEMMs on GPU
+  only when opted in, attention/norms/act on CPU, bf16 blob + tiles at load)
+  and asked why not GPU. Decision recorded in goal.md §0: the whole forward
+  moves to the GPU (one command buffer per chunk/token, pre-packed mmap'd
+  quantized weights with in-kernel dequant, fused kernels); CPU = bit-exact
+  authority + oracle + co-processor. The CPU int8 decode work reached parity
+  with llama.cpp's same class (bandwidth-bound, shared pool) but cannot reach
+  the 4-bit GPU numbers (171 / 219) - half the bytes, cheap GPU dequant.
+- Fair bench: MLX rows were on mlx-community *-Instruct checkpoints (a
+  different fine-tune); replaced by mlx_lm convert -q (4/8-bit) from the SAME
+  base safetensors every engine uses (~/models/mlx/*). MLX prompts are now
+  exactly 512 tokens under the model's own tokenizer (exact_prompt). The
+  Instruct-based records were removed from runs.jsonl. Provenance recorded in
+  models.json; protocol in tools/tps/README.md "Fairness".
+- Plan: EXPLAINER.md §5 (phases A-E: fair bench; GPU prefill kernel; whole
+  layer on GPU; GPU flash attention; GPU decode; 4-bit format with receipts;
+  pack-once mmap; heterogeneous frontier items).

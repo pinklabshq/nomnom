@@ -31,6 +31,30 @@ Implications for the 1.5B scoreboard today (2026-09-03 anchors):
 * End-to-end (512-prompt + 128-gen, derived) and long-context rows are on the
   dashboard with the same baselines.
 
+### Architecture decision (2026-09-03, after the owner's review of the engine map)
+
+**nomnom becomes a GPU-first engine.** The whole forward - prefill and decode -
+runs on the GPU as ONE command buffer per chunk/token (weights read in place
+from a single pre-packed, mmap'd quantized file with in-kernel dequant; fused
+norm/rope/attention/activation kernels), with the CPU as the bit-exact
+authority path, the correctness oracle, and a co-processor for work that is
+independent of the GPU's (draft models, a second stream's attention). Why:
+
+* Decode is bandwidth-bound and CPU and GPU share one ~250 GB/s pool, so the
+  CPU int8 path reached parity with llama.cpp's same class (118 vs 118-123) -
+  that work was not wasted. But the numbers to beat (171 Q4_K_M Metal, 219
+  MLX 4-bit) need HALF the bytes per token, and 4-bit dequant is nearly free
+  on the GPU while it is ALU-heavy on the CPU (llama.cpp CPU Q4_K_M: 118).
+* Prefill is compute-bound: the GPU has ~2.5x the CPU's matmul rate here
+  (7-8 vs 3.3 TFLOP/s), and llama.cpp/MLX keep the entire forward on it with
+  no CPU round trips. Our per-GEMM command buffers and CPU-side attention,
+  norms and activations cost ~30% of the prefill wall on top of a young kernel.
+* Small models are dominated by per-op overhead: only a fused GPU graph
+  removes ~200 sync points per forward.
+
+The CPU work stays as the authority and as the >RAM streaming path; every GPU
+kernel is gated against it. The plan: docs/perf/EXPLAINER.md §5.
+
 Status: **CONFIRMED 2026-08-29 by user: "beat llama.cpp on mac in all
 directions."** The mission is therefore a SCOREBOARD (§5b): nomnom ≥
 llama.cpp at matched weight class on every workload row, this machine.
