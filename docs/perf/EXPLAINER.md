@@ -117,7 +117,7 @@ Each phase is measured through `make tpsbench-all` and lands only gate-green.
 | phase | work | metric moved | target (1.5B) |
 |---|---|---|---|
 | **A. Fair bench** (done in this PR) | same base checkpoint for every engine (MLX converted from it), exact token counts, provenance recorded, MLX rows replaced | all | apples to apples |
-| **B1. GPU prefill kernel** | stage activations to bf16 once per GEMM (today every threadgroup re-converts them), 64×128 tiles, double-buffered loads; single-pass mode gate-evaluated | pp512, pp1800 | GEMM 3.2 → 5-6 TFLOP/s |
+| **B1. GPU prefill kernel** (done, iteration 49) | stage activations to bf16 once per GEMM (today every threadgroup re-converts them), 64×128 tiles, double-buffered loads; single-pass mode gate-evaluated | pp512, pp1800 | GEMM 3.2 → 5-6 TFLOP/s ✗: levers null at kernel level (bf16-MMA wall), single-buffer scheduler won +12-20%; single-pass FAILS pinned refs (argmax flips) → stays opt-in. Details: log.md iter 49. |
 | **B2. Whole layer on GPU** | RMSNorm, RoPE, silu·mul, residual kernels; one command buffer per layer, then per forward; no CPU round trips | pp512, pp1800, small models | pp512 619 → ~1500; smol prefill 2.6k → 10k+ |
 | **B3. GPU flash attention** | Q·Kᵀ + online softmax + P·V in one kernel over f16 KV, prefill and decode | pp1800, d1800 | pp512 → > 2500 (llama F16 Metal) |
 | **B4. GPU decode** | GEMV kernels with in-kernel dequant (int8 first), KV attention kernel, one command buffer per token, argmax on GPU | decode | parity with llama Q8_0 Metal (123) |
