@@ -73,6 +73,44 @@ static float maxerr(const float *a, const float *b, size_t n)
     return m;
 }
 
+/* f32 -> IEEE f16, round-to-nearest-even (portable; mirrors model.c
+ * f32_to_f16_rne) and f16 -> f32 (exact) - the B3 flash-attention fixture
+ * packs real f16 KV like kv_store_row does. */
+static uint16_t f2h_rne(float f) {
+    uint32_t u; memcpy(&u, &f, sizeof u);
+    const uint32_t sgn = (u >> 16) & 0x8000u;
+    const int e32 = (int)((u >> 23) & 0xffu);
+    const uint32_t man = u & 0x7fffffu;
+    if (e32 == 0xFF)
+        return (uint16_t)(sgn | (man ? 0x7e00u : 0x7c00u));
+    {
+        int e = e32 - 127 + 15;
+        uint32_t m = man >> 13;
+        const uint32_t r = man & 0x1FFFu;
+        if (e >= 0x1F) return (uint16_t)(sgn | 0x7c00u);
+        if (e <= 0) {
+            uint32_t t = (man | 0x800000u) >> (13 - e + 1);
+            const uint32_t rr = (man | 0x800000u) & ((1u << (13 - e + 1)) - 1u);
+            const uint32_t hb = 1u << (13 - e);
+            if (rr > hb || (rr == hb && (t & 1u))) t++;
+            return (uint16_t)(sgn | (t > 0x3FFu ? 0u : t));
+        }
+        m += (r > 0x1000u || (r == 0x1000u && (m & 1u))) ? 1u : 0u;
+        if (m > 0x3FFu) { m = 0; e++; }
+        if (e >= 0x1F) return (uint16_t)(sgn | 0x7c00u);
+        return (uint16_t)(sgn | ((uint32_t)e << 10) | m);
+    }
+}
+static float h2f(uint16_t hb) {
+    union { uint32_t u; float f; } cv;
+    const uint32_t u = hb, sgn = (u & 0x8000u) << 16;
+    const int ex = (u >> 10) & 0x1F, mn = (int)(u & 0x3FF);
+    if (ex == 0) cv.u = mn ? ((mn | 0x400) << 13) | sgn : sgn;
+    else if (ex == 31) cv.u = mn ? (sgn | 0x7FC00000u) : (sgn | 0x7F800000u);
+    else cv.u = sgn | ((ex + 112) << 23) | ((uint32_t)mn << 13);
+    return cv.f;
+}
+
 int main(void)
 {
     const nn_backend_t *metal = nn_backend_get("metal");
@@ -707,6 +745,156 @@ int main(void)
             chk("page-aligned zero-copy: skipped (posix_memalign)", 1);
         }
         free(W); free(x); free(yc); free(ya);
+    }
+
+    /* --- B3 flash attention: one threadgroup per (row, head) over the
+     * shared KV cache; tolerance vs the exact serial causal reference.
+     * Covers GQA group mapping, the causal bound, partial last tile,
+     * chunked start>0, f32 AND f16 KV, and a non-zero layer offset. */
+    if (nn_metal_seq_available()) {
+        const int AT = 9, AH = 64, ANH = 4, AHD = 16, AKVH = 2;  /* GQA 4->2 */
+        const int AKVD = AKVH * AHD;          /* 32 */
+        const int AMC = 16, AL = 4;           /* positions/layer, layers */
+        const int AST = 5;                    /* chunked start (keys 0..13) */
+        const int AS = AT + AST;
+        const float INV = 0.25f;
+        long ps = sysconf(_SC_PAGESIZE);
+        size_t qsz = (size_t)AT * AH * sizeof(float);
+        size_t kvsz = (size_t)AL * AMC * AKVD * sizeof(float);
+        char *regQ = NULL, *regK = NULL, *regV = NULL;
+        char *regK16 = NULL, *regV16 = NULL;
+        if (posix_memalign((void **)&regQ, (size_t)ps, qsz * 2 + 4 * (size_t)ps) != 0 ||
+            posix_memalign((void **)&regK, (size_t)ps, kvsz + 4 * (size_t)ps) != 0 ||
+            posix_memalign((void **)&regV, (size_t)ps, kvsz + 4 * (size_t)ps) != 0 ||
+            posix_memalign((void **)&regK16, (size_t)ps, kvsz / 2 + 4 * (size_t)ps) != 0 ||
+            posix_memalign((void **)&regV16, (size_t)ps, kvsz / 2 + 4 * (size_t)ps) != 0) {
+            chk("flash attn: skipped (posix_memalign)", 1);
+        } else {
+            float *QF = (float *)regQ;
+            float *YF = QF + (size_t)AT * AH;
+            float *KF = (float *)regK;
+            float *VF = (float *)regV;
+            float *ref = malloc(qsz);
+            float *gres = YF;             /* kernel writes the registered Y */
+            float *snap = NULL;
+            float *sc = malloc((size_t)AMC * sizeof(float));
+            uint16_t *K16 = NULL, *V16 = NULL;   /* set to the f16 regions below */
+            uint32_t sd = 0xF1A50001u;
+            for (int i = 0; i < AT * AH; i++) QF[i] = frand(&sd);
+            for (size_t z = 0; z < (size_t)AL * AMC * AKVD; z++) {
+                const int l = (int)(z / (AMC * AKVD));
+                KF[z] = frand(&sd) + (float)(l + 1) * 0.7f;  /* distinct layers */
+                VF[z] = frand(&sd) + (float)(l + 1) * 0.4f;
+            }
+            nn_metal_register_region(regQ, qsz * 2 + 4 * (size_t)ps);
+            nn_metal_register_region(regK, kvsz + 4 * (size_t)ps);
+            nn_metal_register_region(regV, kvsz + 4 * (size_t)ps);
+            nn_metal_register_region(regK16, kvsz / 2 + 4 * (size_t)ps);
+            nn_metal_register_region(regV16, kvsz / 2 + 4 * (size_t)ps);
+            for (size_t z = 0; z < kvsz / 2; z++) {
+                ((uint16_t *)regK16)[z] = f2h_rne(KF[z]);
+                ((uint16_t *)regV16)[z] = f2h_rne(VF[z]);
+            }
+            K16 = (uint16_t *)regK16;   /* the reference now reads the packed cache */
+            V16 = (uint16_t *)regV16;
+
+            /* C99: encode the three scenarios explicitly */
+            int Lc, startc, Sc, k16c;
+            float werr = 0.0f;
+            for (int run = 0; run < 3; run++) {
+                if (run == 0) { Lc = 1; startc = 0; Sc = AT; k16c = 0; }
+                else if (run == 1) { Lc = 3; startc = AST; Sc = AS; k16c = 0; }
+                else { Lc = 2; startc = 0; Sc = AT; k16c = 1; }
+                /* wided arrays the reference reads (f16 widened exactly) */
+                for (int i = 0; i < AT; i++)
+                    for (int h = 0; h < ANH; h++) {
+                        const int g = (h * AKVH) / ANH;
+                        const int upto = startc + i;
+                        for (int j = 0; j <= upto && j < AMC; j++) {
+                            const float *krowf = KF + ((size_t)Lc * AMC + j) * AKVD + g * AHD;
+                            float dot = 0.0f;
+                            if (k16c) {
+                                for (int d = 0; d < AHD; d++)
+                                    dot += QF[(size_t)i * AH + h * AHD + d]
+                                           * h2f(K16[((size_t)Lc * AMC + j) * AKVD + g * AHD + d]);
+
+                            } else {
+                                for (int d = 0; d < AHD; d++)
+                                    dot += QF[(size_t)i * AH + h * AHD + d] * krowf[d];
+                            }
+                            sc[j] = dot * INV;
+                        }
+                        /* softmax (one pass) over upto+1 */
+                        {
+                            const int n = upto + 1;
+                            float mx = sc[0];
+                            for (int j = 1; j < n; j++) if (sc[j] > mx) mx = sc[j];
+                            double sm = 0.0;
+                            for (int j = 0; j < n; j++) { sc[j] = expf(sc[j] - mx); sm += sc[j]; }
+                            const float is = (float)(1.0 / sm);
+                            for (int j = 0; j < n; j++) sc[j] *= is;
+                        }
+                        for (int d = 0; d < AHD; d++) {
+                            double a = 0.0;
+                            for (int j = 0; j <= upto && j < AMC; j++) {
+                                float v;
+                                if (k16c) {
+                                    v = h2f(V16[((size_t)Lc * AMC + j) * AKVD + g * AHD + d]);
+                                } else {
+                                    v = VF[((size_t)Lc * AMC + j) * AKVD + g * AHD + d];
+                                }
+                                a += (double)sc[j] * (double)v;
+                            }
+                            ref[(size_t)i * AH + h * AHD + d] = (float)a;
+                        }
+                    }
+                /* GPU run */
+                memset(gres, 0x7F, qsz);    /* poison: every slot must be written */
+                nn_metal_seq_t *sa = NULL;
+                int rb = nn_metal_seq_begin(&sa);
+                int rf = rb == 0 ? nn_metal_seq_flash_attn(sa, YF, QF,
+                                   k16c ? regK16 : regK, k16c ? regV16 : regV,
+                                   Lc, AT, Sc, startc, ANH, AHD, AKVH, AH,
+                                   AKVD, AMC, k16c, INV) : -1;
+                int re = nn_metal_seq_end(sa);
+                char nm[96];
+                snprintf(nm, sizeof nm, "flash attn: rc (L=%d start=%d S=%d %s)",
+                         Lc, startc, Sc, k16c ? "kv16" : "f32");
+                chk(nm, rb == 0 && rf == 0 && re == 0);
+                float e = rb == 0 && rf == 0 && re == 0
+                    ? maxerr(gres, ref, (size_t)AT * AH) : 1e30f;
+                snprintf(nm, sizeof nm, "flash attn: L=%d start=%d S=%d %s vs serial ref (%.2e)",
+                         Lc, startc, Sc, k16c ? "kv16" : "f32", e);
+                chk(nm, e < 5e-5f);
+                if (e > werr) werr = e;
+                if (run == 0) {
+                    if (!snap) { snap = malloc(qsz); memcpy(snap, gres, qsz); }
+                }
+            }
+            /* determinism: re-run the first configuration into the SAME
+             * registered output (a malloc'd target would use the copy path,
+             * which seq ops decline on write) and byte-compare */
+            {
+                memset(YF, 0, qsz);
+                nn_metal_seq_t *sb = NULL;
+                int rb = nn_metal_seq_begin(&sb);
+                int rf = rb == 0 ? nn_metal_seq_flash_attn(sb, YF, QF, regK, regV,
+                                   1, AT, AT, 0, ANH, AHD, AKVH, AH, AKVD, AMC, 0, INV) : -1;
+                int re = nn_metal_seq_end(sb);
+                chk("flash attn: determinism bit-equal", rb == 0 && rf == 0 && re == 0
+                    && memcmp(YF, snap, qsz) == 0);
+            }
+            free(ref); free(sc); free(snap);
+            nn_metal_unregister_region(regQ);
+            nn_metal_unregister_region(regK);
+            nn_metal_unregister_region(regV);
+            nn_metal_unregister_region(regK16);
+            nn_metal_unregister_region(regV16);
+            free(regQ); free(regK); free(regV);
+            free(regK16); free(regV16);
+        }
+    } else {
+        chk("flash attn: skipped (pipeline not online)", 1);
     }
 
     printf("test_metal: %d checks, %d FAILED\n", checks, fails);

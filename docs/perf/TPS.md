@@ -60,3 +60,12 @@ harness run in flight. `make tpsbench CHANGE="what changed"` (or
 | 2026-09-03 | ee4515d+ | B2 whole layer on GPU: seq addbias bias-index fix (metal prefill fnv parity) | smol | cpu_tiled_q8 | 811.4 | 2715.7 | 1.2 GB | harness: decode/prefill |
 | 2026-09-03 | ee4515d+ | B2 whole layer on GPU: seq addbias bias-index fix (metal prefill fnv parity) | smol | metal_tiled_bf16 | 518.6 | 2518.3 | 1.2 GB | harness: decode/prefill |
 | 2026-09-03 | ee4515d+ | B2 whole layer on GPU: seq addbias bias-index fix (metal prefill fnv parity) | smol | metal_tiled_q8 | 807.0 | 2551.4 | 1.1 GB | harness: decode/prefill |
+| 2026-09-03 | cff3441+ | B3 GPU flash attention (Metal kernel in the layer sequence; q15/y05 prefill; fnv-exact gates) | q05 | cpu_tiled_q8 | 335.3 | 1427.1 | 4.3 GB | harness: prefill_pp1800 872.4 |
+| 2026-09-03 | cff3441+ | B3 GPU flash attention (Metal kernel in the layer sequence; q15/y05 prefill; fnv-exact gates) | q05 | metal_tiled_bf16 | 190.9 | 1685.7 | 2.9 GB | harness: prefill_pp1800 1188.6 |
+| 2026-09-03 | cff3441+ | B3 GPU flash attention (Metal kernel in the layer sequence; q15/y05 prefill; fnv-exact gates) | q05 | metal_tiled_q8 | 335.8 | 1667.9 | 2.5 GB | harness: prefill_pp1800 1187.7 |
+| 2026-09-03 | cff3441+ | B3 GPU flash attention (Metal kernel in the layer sequence; q15/y05 prefill; fnv-exact gates) | q15 | cpu_tiled_q8 | 120.5 | 223.6 | 12.5 GB | harness: prefill_pp1800 318.3 |
+| 2026-09-03 | cff3441+ | B3 GPU flash attention (Metal kernel in the layer sequence; q15/y05 prefill; fnv-exact gates) | q15 | metal_tiled_bf16 | 65.6 | 729.8 | 8.9 GB | harness: prefill_pp1800 559.5 |
+| 2026-09-03 | cff3441+ | B3 GPU flash attention (Metal kernel in the layer sequence; q15/y05 prefill; fnv-exact gates) | q15 | metal_tiled_q8 | 119.4 | 733.3 | 7.6 GB | harness: prefill_pp1800 562.1 |
+| 2026-09-03 | cff3441+ | B3 GPU flash attention (Metal kernel in the layer sequence; q15/y05 prefill; fnv-exact gates) | smol | cpu_tiled_q8 | 796.6 | 2705.7 | 1.2 GB | harness: prefill_pp1800 1350.6 |
+| 2026-09-03 | cff3441+ | B3 GPU flash attention (Metal kernel in the layer sequence; q15/y05 prefill; fnv-exact gates) | smol | metal_tiled_bf16 | 512.4 | 2542.7 | 1.2 GB | harness: prefill_pp1800 1279.0 |
+| 2026-09-03 | cff3441+ | B3 GPU flash attention (Metal kernel in the layer sequence; q15/y05 prefill; fnv-exact gates) | smol | metal_tiled_q8 | 800.0 | 2537.3 | 1.1 GB | harness: prefill_pp1800 1282.6 |
