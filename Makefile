@@ -158,8 +158,12 @@ gemmbench: $(BUILD)/gemm_bench
 tps:
 	python3 tools/tps/server.py
 
+tpsbench-all: $(BUILD)/nomnom
+	@[ -n "$(CHANGE)" ] || { echo 'usage: make tpsbench-all CHANGE="what changed"   (full matrix + llama.cpp/MLX anchors + gate)'; exit 2; }
+	python3 tools/tps/run.py --all --gate --change "$(CHANGE)"
+
 tpsbench: $(BUILD)/nomnom
-	@[ -n "$(CHANGE)" ] || { echo 'usage: make tpsbench CHANGE="what changed" [MODELS=q15,smol,q05] [CONFIGS=cpu_tiled_q8,metal_tiled_q8] [METRICS=decode,prefill,prefill1800,d1800] [REPS=3] [LLAMA=1]'; exit 2; }
+	@[ -n "$(CHANGE)" ] || { echo 'usage: make tpsbench CHANGE="what changed" [MODELS=q15,smol,q05] [CONFIGS=cpu_tiled_q8,metal_tiled_q8] [METRICS=decode,prefill,prefill1800,d1800,e2e] [REPS=3] [LLAMA=1]'; exit 2; }
 	python3 tools/tps/run.py --change "$(CHANGE)" --models "$(or $(MODELS),q15)" --configs "$(or $(CONFIGS),cpu_tiled_q8,metal_tiled_q8)" --metrics "$(or $(METRICS),decode,prefill)" --reps $(or $(REPS),3) $(if $(LLAMA),--llama,)
 
 # Fixtures are generated, deterministic, and stdlib-only for CI. The real
@@ -242,4 +246,4 @@ sizebench: $(CORE) $(IOSRC)
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: all test check-python bench sizebench clean fixtures bigfix perfgate membw gemmbench tps tpsbench
+.PHONY: all test check-python bench sizebench clean fixtures bigfix perfgate membw gemmbench tps tpsbench tpsbench-all
