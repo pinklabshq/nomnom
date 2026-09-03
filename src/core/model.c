@@ -12,6 +12,7 @@
 #include "model.h"
 #include "mac_accel.h"
 #include "backend.h"
+#include "metal.h"
 #include "threadpool.h"
 #include <time.h>
 
@@ -314,6 +315,168 @@ static void gemm_sdot_job(size_t p, void *arg) {
                         j->Tq, j->Sq, j->in, j->out, hi - lo);
 }
 
+/* iteration 47: HETEROGENEOUS GEMM - use the whole machine at once.
+ * The GPU (tiled bf16 shader on the natural weight layout, zero-copy
+ * regions) computes output columns [0, ng) while the CPU (Accelerate f32
+ * GEMM on the widened rows) computes [ng, out) CONCURRENTLY; both write
+ * disjoint, 256-byte-aligned column ranges of the same Y. GPU share of the
+ * columns: NN_METAL_SPLIT=<0..1> (default 1.0 = GPU-only: measured 2026-09-03,
+ * a concurrent CPU share slows BOTH engines ~1.7-2x - shared memory fabric /
+ * package power - and nets ~0-5%; it also needs f32 rows, which the GPU-only
+ * mode no longer keeps resident: -6 GB at 1.5B), rounded to the 64-column
+ * tile; NN_AUTOTUNE=1 re-balances per (in,out) shape from the measured rates
+ * (rg / (rg + rc)). Active only when the selected backend offers the async
+ * GEMM (NN_BACKEND=metal); otherwise -1 and the caller's existing path runs
+ * untouched (the pinned default refs never see this code). GEMMs under ~1
+ * GFLOP stay on the CPU when f32 rows exist (GPU round trip > work). */
+static double het_now(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double)t.tv_sec + 1e-9 * (double)t.tv_nsec;
+}
+typedef struct { int in, out; float share; } het_shape_t;
+static het_shape_t g_het[16];
+static int g_het_n = 0;
+static float g_het_default = -1.0f;
+static double g_het_t_gpu = 0.0, g_het_t_cpu = 0.0;   /* NN_PROFILE accounting */
+static long g_het_calls = 0, g_het_gpu_only = 0;
+
+static float het_share(int in, int out) {
+    if (g_het_default < 0.0f) {
+        const char *e = getenv("NN_METAL_SPLIT");
+        g_het_default = e ? (float)atof(e) : 1.0f;
+        if (g_het_default < 0.0f) g_het_default = 0.0f;
+        if (g_het_default > 1.0f) g_het_default = 1.0f;
+    }
+    for (int i = 0; i < g_het_n; i++)
+        if (g_het[i].in == in && g_het[i].out == out) return g_het[i].share;
+    return g_het_default;
+}
+static void het_learn(int in, int out, float share) {
+    for (int i = 0; i < g_het_n; i++)
+        if (g_het[i].in == in && g_het[i].out == out) { g_het[i].share = share; return; }
+    if (g_het_n < 16) {
+        g_het[g_het_n].in = in; g_het[g_het_n].out = out;
+        g_het[g_het_n].share = share; g_het_n++;
+    }
+}
+
+/* Active when the selected backend offers the async bf16 GEMM (metal). */
+static int het_active(void) {
+    const nn_backend_t *b = nn_backend_current();
+    return b && b->gemm_bf16_T_begin && b->gemm_bf16_T_end;
+}
+
+/* CPU slice of a split GEMM: the rows [ng, out) of Wb widened to f32 into a
+ * reusable scratch (parallel on the condvar pool) - so a CPU share never
+ * needs the 6 GB resident f32 copy of the experts. */
+typedef struct { const uint16_t *src; float *dst; size_t n, nth; } het_widen_t;
+static void het_widen_fn(size_t p, void *arg) {
+    const het_widen_t *j = arg;
+    const size_t sz = (j->n + j->nth - 1) / j->nth;
+    const size_t a = p * sz, b = a + sz < j->n ? a + sz : j->n;
+    for (size_t i = a; i < b; i++) j->dst[i] = b2f(j->src[i]);
+}
+static float *g_het_wf = NULL;
+static size_t g_het_wf_cap = 0;
+static const float *het_cpu_rows(oracle_t *m, const uint16_t *Wb, int in,
+                                 int row0, int rows) {
+    const size_t n = (size_t)rows * (size_t)in;
+    if (n > g_het_wf_cap) {
+        float *nf = page_alloc(n, sizeof(float));
+        if (!nf) return NULL;
+        free(g_het_wf);
+        g_het_wf = nf; g_het_wf_cap = n;
+    }
+    het_widen_t j = { Wb + (size_t)row0 * in, g_het_wf, n,
+                      (m->tp && m->tp_n >= 2) ? (size_t)m->tp_n : 1 };
+    if (j.nth > 1) nn_tp_run(m->tp, j.nth, het_widen_fn, &j);
+    else het_widen_fn(0, &j);
+    return g_het_wf;
+}
+
+/* One or two GEMMs sharing X (w1 and w3): the GPU parts are queued
+ * back-to-back before any wait (no idle gap between them), the CPU parts
+ * run meanwhile, then both are joined. Y2/Wb2/Wf2 may be NULL. */
+static int gemm_hetero2(oracle_t *m, float *Y, float *Y2, const float *X,
+                        const uint16_t *Wb, const uint16_t *Wb2,
+                        const float *Wf, const float *Wf2,
+                        int in, int out, int T) {
+    const nn_backend_t *b = nn_backend_current();
+    if (!b || !b->gemm_bf16_T_begin || !Wb) return -1;
+    if (in % 32 || out % 64) return -1;
+    const int small = 2.0 * (double)T * (double)in * (double)out < 1.0e9;
+    if (small && Wf) return -1;            /* tiny + f32 rows exist: cblas wins */
+    const float share = het_share(in, out);
+    int ng = (int)((double)share * (double)out / 64.0 + 0.5) * 64;
+    if (ng > out) ng = out;
+    if (ng <= 0) { if (Wf) return -1; ng = 64; }
+    const int n2 = Y2 && Wb2;
+    unsigned char h1[NN_GEMM_HANDLE_BYTES], h2[NN_GEMM_HANDLE_BYTES];
+    const double t0 = het_now();
+    if (b->gemm_bf16_T_begin(Y, out, X, Wb, in, ng, T, h1) != 0) return -1;
+    int began2 = 0;
+    if (n2) {
+        if (b->gemm_bf16_T_begin(Y2, out, X, Wb2, in, ng, T, h2) != 0) {
+            (void)b->gemm_bf16_T_end(h1);
+            return -1;
+        }
+        began2 = 1;
+    }
+    int ended = 0;
+    if (getenv("NN_HET_SERIAL")) {       /* diagnostic: GPU first, then CPU */
+        int rc = b->gemm_bf16_T_end(h1);
+        if (began2) rc |= b->gemm_bf16_T_end(h2);
+        if (rc) return -1;
+        ended = 1;
+    }
+    const double t1 = het_now();
+    if (ng < out) {
+        const float *R = Wf ? Wf + (size_t)ng * in
+                            : het_cpu_rows(m, Wb, in, ng, out - ng);
+        if (R) nn_sgemm_abt_stride_ldc(Y + ng, out, X, in, R, in, T, out - ng, in);
+        if (n2) {
+            const float *R2 = Wf2 ? Wf2 + (size_t)ng * in
+                                  : het_cpu_rows(m, Wb2, in, ng, out - ng);
+            if (R2) nn_sgemm_abt_stride_ldc(Y2 + ng, out, X, in, R2, in, T, out - ng, in);
+            if (!R2) R = NULL;
+        }
+        if (!R) { fprintf(stderr, "gemm_hetero: oom widening the CPU slice\n"); exit(70); }
+    }
+    const double t2 = het_now();
+    if (!ended) {
+        int rc = b->gemm_bf16_T_end(h1);
+        if (began2) rc |= b->gemm_bf16_T_end(h2);
+        if (rc) {
+            /* GPU failed after the CPU share landed: complete on the CPU and
+             * say so - never a silently partial matrix */
+            fprintf(stderr, "gemm_hetero: GPU GEMM failed (%dx%d T=%d) - CPU recompute\n",
+                    in, out, T);
+            const float *R = Wf ? Wf : het_cpu_rows(m, Wb, in, 0, ng);
+            if (!R) return -1;
+            nn_sgemm_abt_stride_ldc(Y, out, X, in, R, in, T, ng, in);
+            if (n2) {
+                const float *R2 = Wf2 ? Wf2 : het_cpu_rows(m, Wb2, in, 0, ng);
+                if (!R2) return -1;
+                nn_sgemm_abt_stride_ldc(Y2, out, X, in, R2, in, T, ng, in);
+            }
+        }
+    }
+    const double t3 = het_now();
+    g_het_t_gpu += t3 - t0; g_het_t_cpu += t2 - t1; g_het_calls += 1 + n2;
+    if (ng == out) g_het_gpu_only += 1 + n2;
+    if (ng < out && getenv("NN_AUTOTUNE")) {
+        const double rg = (double)ng / (t3 - t0 + 1e-9);
+        const double rc = (double)(out - ng) / (t2 - t1 + 1e-9);
+        het_learn(in, out, 0.5f * share + 0.5f * (float)(rg / (rg + rc)));
+    }
+    return 0;
+}
+static int gemm_hetero(oracle_t *m, float *Y, const float *X, const uint16_t *Wb,
+                       const float *Wf, int in, int out, int T) {
+    return gemm_hetero2(m, Y, NULL, X, Wb, NULL, Wf, NULL, in, out, T);
+}
+
 static void gemm_prefill(oracle_t *m, float *Y, const float *X,
                          const int8_t *Tq, const float *Sq,
                          int in, int out, int T,
@@ -334,7 +497,9 @@ static void gemm_prefill(oracle_t *m, float *Y, const float *X,
         } else {
             nn_gemm_q8t_i8mm(Y, X, Tq, Sq, in, out, T);
         }
-    } else if (g_use_cached)
+    } else if (Wb && gemm_hetero(m, Y, X, Wb, Wf, in, out, T) == 0) {
+        /* iteration 47: GPU (+ optional CPU slice) column split, NN_BACKEND=metal */
+    } else if (g_use_cached && Wf)
         nn_backend_matmul_f32_T(Y, X, Wf, in, out, T);
     else
         for (int t = 0; t < T; t++)
@@ -1136,9 +1301,9 @@ static int fetch_expert_fp(oracle_t *m, const oracle_layer_t *ly,
     (void)RB;   /* the ring get returns mapped bytes directly; no temp */
     const size_t ffh = (size_t)m->ff * m->hidden;
     if (!m->streamed) {
-        *W1e = ly->w1f + (size_t)e2 * ffh;
-        *W2e = ly->w2f + (size_t)e2 * ffh;
-        *W3e = f3 ? ly->w3f + (size_t)e2 * ffh : NULL;
+        *W1e = ly->w1f ? ly->w1f + (size_t)e2 * ffh : NULL;
+        *W2e = ly->w2f ? ly->w2f + (size_t)e2 * ffh : NULL;
+        *W3e = (f3 && ly->w3f) ? ly->w3f + (size_t)e2 * ffh : NULL;
         *W1b = ly->w1 + (size_t)e2 * ffh;
         *W2b = ly->w2 + (size_t)e2 * ffh;
         *W3b = f3 ? ly->w3 + (size_t)e2 * ffh : NULL;
@@ -1187,17 +1352,25 @@ static void ensure_f32(oracle_t *m) {
         if (!ly->kf) ly->kf = widen_w(ly->k, (size_t)m->hidden * kvdn);
         if (!ly->vf) ly->vf = widen_w(ly->v, (size_t)m->hidden * kvdn);
         if (!ly->of) ly->of = widen_w(ly->o, (size_t)m->hidden * m->hidden);
-        if (!ly->w1f) ly->w1f = widen_w(ly->w1, (size_t)m->n_experts * ffe);
-        if (!ly->w2f) ly->w2f = widen_w(ly->w2, (size_t)m->n_experts * ffe);
-        if (m->ffn_matrices == 3 && !ly->w3f)
-            ly->w3f = widen_w(ly->w3, (size_t)m->n_experts * ffe);
-        if (!ly->qf || !ly->kf || !ly->vf || !ly->of || !ly->w1f ||
-            !ly->w2f || (m->ffn_matrices == 3 && !ly->w3f)) {
+        /* iteration 47 single-copy mode: under the metal backend the expert
+         * and lm_head GEMMs read the bf16 blob on the GPU (and a CPU slice
+         * widens its own rows on the fly), so the resident f32 copies -
+         * 6 GB at 1.5B, the memory-pressure source under NN_TILED - are
+         * not built. q/k/v/o stay f32 (the attention path still uses them). */
+        if (!het_active()) {
+            if (!ly->w1f) ly->w1f = widen_w(ly->w1, (size_t)m->n_experts * ffe);
+            if (!ly->w2f) ly->w2f = widen_w(ly->w2, (size_t)m->n_experts * ffe);
+            if (m->ffn_matrices == 3 && !ly->w3f)
+                ly->w3f = widen_w(ly->w3, (size_t)m->n_experts * ffe);
+        }
+        if (!ly->qf || !ly->kf || !ly->vf || !ly->of ||
+            (!het_active() && (!ly->w1f || !ly->w2f ||
+                               (m->ffn_matrices == 3 && !ly->w3f)))) {
             fprintf(stderr, "oracle: oom lazy widen (prefill)\n");
             exit(70);
         }
     }
-    if (!m->lm_head_f) {
+    if (!m->lm_head_f && !het_active()) {
         m->lm_head_f = widen_w(m->lm_head,
                                (size_t)m->vocab * (size_t)m->hidden);
         if (!m->lm_head_f) { fprintf(stderr, "oracle: oom lm_head widen\n"); exit(70); }
@@ -1227,14 +1400,20 @@ void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T,
     const size_t KVROWS = (size_t)kvh * hd;
     const size_t NL = (size_t)m->n_experts;
     const size_t GRPMAX = T * (size_t)m->top_k;
-    float *XB = malloc(TH * sizeof(float) * 5 + TFF * 2 * sizeof(float) +
+    const size_t xb_bytes = TH * sizeof(float) * 5 + TFF * 2 * sizeof(float) +
                        T * KVROWS * 2 * sizeof(float) +
                        (size_t)nh * T * (T + (size_t)start_pos) * sizeof(float) +
                        T * NL * sizeof(float) +
                        GRPMAX * (sizeof(float) + sizeof(int32_t)) +
                        GRPMAX * (H + 2 * FF + 2) * sizeof(float) +
-                       (size_t)FF * H * 3 * (sizeof(float) + sizeof(uint16_t)) + 64);
+                       (size_t)FF * H * 3 * (sizeof(float) + sizeof(uint16_t)) + 64;
+    /* page-aligned + registered as a zero-copy Metal region (iteration 47):
+     * every prefill scratch matrix (X, XN, GB1-3, HB, HB3) is GPU-visible as
+     * (buffer, offset) - the GPU half of a split GEMM reads X and writes its
+     * Y columns in place while the CPU half writes the others */
+    float *XB = page_alloc(xb_bytes, 1);
     if (!XB) { fprintf(stderr, "prefill: oom scratch\n"); exit(70); }
+    nn_metal_register_region(XB, xb_bytes);
     float *X = XB, *XN = X + TH, *Q = XN + TH, *ATT = Q + TH;
     float *MOE = ATT + TH, *HB = MOE + TH, *HB3 = HB + TFF;
     float *K = HB3 + TFF, *VB = K + T * KVROWS;
@@ -1393,11 +1572,16 @@ void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T,
             const float *W1e, *W3e, *W2e; const uint16_t *W1b, *W3b, *W2b;
             if (!fetch_expert_fp(m, ly, (size_t)L, 0, f3, RB, EF1, EF3, EF2,
                                  &W1e, &W3e, &W2e, &W1b, &W3b, &W2b)) continue;
-            gemm_prefill(m, HB, XN, ly->w1qt, ly->w1qs, H, FF, (int)T,
-                         W1b, W1e);
-            if (f3)
-                gemm_prefill(m, HB3, XN, ly->w3qt, ly->w3qs, H, FF, (int)T,
-                             W3b, W3e);
+            /* iteration 47: w1 and w3 share X - queue both GPU GEMMs before
+             * any wait (no idle gap); falls back to the per-matrix path */
+            if (m->gemm_i8 || !f3 ||
+                gemm_hetero2(m, HB, HB3, XN, W1b, W3b, W1e, W3e, H, FF, (int)T) != 0) {
+                gemm_prefill(m, HB, XN, ly->w1qt, ly->w1qs, H, FF, (int)T,
+                             W1b, W1e);
+                if (f3)
+                    gemm_prefill(m, HB3, XN, ly->w3qt, ly->w3qs, H, FF, (int)T,
+                                 W3b, W3e);
+            }
             {
                 pj_t J = { m, T, 0, NULL, NULL, NULL, NULL, HB,
                            f3 ? HB3 : NULL, H, FF, f3, m->act_fn,
@@ -1461,12 +1645,17 @@ void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T,
                                      EF1, EF3, EF2,
                                      &W1e, &W3e, &W2e,
                                      &W1b, &W3b, &W2b)) continue;
-                if (g_use_cached) {
-                    nn_backend_matmul_f32_T(GB2, GB1, W1e, H, FF,
+                if (g_use_cached && W1e && (!f3 || W3e)) {
+                    if (gemm_hetero(m, GB2, GB1, W1b, W1e, H, FF, (int)cnt) != 0)
+                        nn_backend_matmul_f32_T(GB2, GB1, W1e, H, FF,
                                                 (int)cnt);
-                    if (f3)
+                    if (f3 && gemm_hetero(m, GB3, GB1, W3b, W3e, H, FF, (int)cnt) != 0)
                         nn_backend_matmul_f32_T(GB3, GB1, W3e, H, FF,
-                                                    (int)cnt);
+                                                (int)cnt);
+                } else if (gemm_hetero2(m, GB2, f3 ? GB3 : NULL, GB1, W1b,
+                                        f3 ? W3b : NULL, NULL, NULL, H, FF,
+                                        (int)cnt) == 0) {
+                    /* single-copy mode: no f32 rows, GPU from the bf16 blob */
                 } else {
                     for (size_t g3 = 0; g3 < cnt; g3++) {
                         lin_bf16(GB2 + g3 * FF, W1b, W1e, GB1 + g3 * H,
@@ -1482,9 +1671,10 @@ void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T,
                                NULL, 0.0f };
                     pj_run(m, cnt, &J, pj_act_fn);
                 }
-                if (g_use_cached)
-                    nn_backend_matmul_f32_T(GB1, GB2, W2e, FF, H,
-                                                (int)cnt);
+                if (gemm_hetero(m, GB1, GB2, W2b, W2e, FF, H, (int)cnt) == 0) {
+                    /* GPU (bf16 blob) - with or without f32 rows */
+                } else if (g_use_cached && W2e)
+                    nn_backend_matmul_f32_T(GB1, GB2, W2e, FF, H, (int)cnt);
                 else
                     for (size_t g3 = 0; g3 < cnt; g3++)
                         lin_bf16(GB1 + g3 * H, W2b, W2e,
@@ -1517,10 +1707,14 @@ void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T,
     }
     const size_t need_l = T * (size_t)V;
     if (need_l > m->logits_batch_cap) {
-        float *nl = realloc(m->logits_batch, need_l * sizeof(float));
-        if (!nl) { fprintf(stderr, "prefill: oom logits\n"); free(XB); exit(70); }
+        nn_metal_unregister_region(m->logits_batch);
+        float *nl = page_realloc(m->logits_batch,
+                                 m->logits_batch_cap * sizeof(float),
+                                 need_l * sizeof(float));
+        if (!nl) { fprintf(stderr, "prefill: oom logits\n"); nn_metal_unregister_region(XB); free(XB); exit(70); }
         m->logits_batch = nl;
         m->logits_batch_cap = need_l;
+        nn_metal_register_region(m->logits_batch, need_l * sizeof(float));
     }
     if (m->gemm_i8 && m->lm_head_qt && H % 32 == 0 && V % 4 == 0) {
         if (getenv("NN_GEMM_SDOT") && T % 4 == 0)
@@ -1530,16 +1724,29 @@ void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T,
             nn_gemm_q8t_i8mm(m->logits_batch, XN, m->lm_head_qt,
                              m->lm_head_qs, H, V, (int)T);
     }
-    else if (g_use_cached)
+    else if (gemm_hetero(m, m->logits_batch, XN, m->lm_head, m->lm_head_f,
+                         H, V, (int)T) == 0) {
+        /* iteration 47: GPU (+ optional CPU slice) column split, NN_BACKEND=metal */
+    }
+    else if (g_use_cached && m->lm_head_f)
         nn_backend_matmul_f32_T(m->logits_batch, XN, m->lm_head_f,
                                     H, V, (int)T);
     else
         for (size_t t = 0; t < T; t++)
             nn_backend_matmul_bf16(m->logits_batch + t * (size_t)V, XN + t * H,
                            m->lm_head, H, V);
-    free(XB);
+    nn_metal_unregister_region(XB); free(XB);
     if (pf_on) pf_steps = (long)T;
     PF_STOP(final);
+    if (pf_on && g_het_calls) {
+        fprintf(stderr, "[NN_HETERO] gemms=%ld (gpu-only %ld) gpu_wall=%.3fs gpu_busy=%.3fs cpu_wall=%.3fs share=%.2f",
+                g_het_calls, g_het_gpu_only, g_het_t_gpu, nn_metal_gemm_gpu_seconds(1),
+                g_het_t_cpu, (double)g_het_default);
+        for (int i = 0; i < g_het_n; i++)
+            fprintf(stderr, " [%dx%d:%.2f]", g_het[i].in, g_het[i].out, (double)g_het[i].share);
+        fprintf(stderr, "\n");
+        g_het_calls = 0; g_het_gpu_only = 0; g_het_t_gpu = 0.0; g_het_t_cpu = 0.0;
+    }
 }
 
 /* shared attention+o helper for the DUAL decode (buffers parameterized) */
@@ -1913,7 +2120,10 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
         return -1;
     }
     m->blob_len = (size_t)sb.st_size;
-    m->blob = malloc(m->blob_len);
+    /* page-aligned + page-padded: the whole blob is registered ONCE as a
+     * zero-copy Metal region (iteration 47) - every resident tensor is then
+     * (buffer, offset) for the GPU, no copies, no per-call buffer objects */
+    m->blob = page_alloc(m->blob_len, 1);
     if (!m->blob) {
         snprintf(err, errsz, "oracle: alloc %s (%zu bytes)", safetensors_path,
                  (size_t)sb.st_size);
@@ -1955,6 +2165,7 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
         if (!m->w1_off || !m->w2_off) { snprintf(err, errsz, "oom offsets"); return -1; }
     }
 
+    nn_metal_register_region(m->blob, m->blob_len);
     m->embed      = find_w(&ix, m->blob, "model.embed_tokens.weight", err, errsz);
     m->final_norm = find_w(&ix, m->blob, "model.final_norm.weight", err, errsz);
     m->lm_head    = find_w(&ix, m->blob, "model.lm_head.weight", err, errsz);
@@ -2633,12 +2844,14 @@ void oracle_free(oracle_t *m) {
         free(m->layers[L].oqt); free(m->layers[L].oqs);
     }
     free(m->layers);
+    nn_metal_unregister_region(m->blob);
     free(m->blob);
     free(m->lm_head_f);
     free(m->lm_head_h);
     free(m->lm_head_q8);
     free(m->lm_head_ws);
     free(m->lm_head_qt); free(m->lm_head_qs);
+    nn_metal_unregister_region(m->logits_batch);
     free(m->logits_batch);
     free(m->k_cache); free(m->v_cache);
     free(m->rope_powval);

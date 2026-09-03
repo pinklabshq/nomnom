@@ -49,4 +49,7 @@ void nn_metal_backend_register(void) {
 }
 
 int nn_metal_shader_ready(void) { return 0; }
+void nn_metal_register_region(const void *p, size_t len) { (void)p; (void)len; }
+void nn_metal_unregister_region(const void *p) { (void)p; }
+double nn_metal_gemm_gpu_seconds(int reset) { (void)reset; return 0.0; }
 #endif /* !__APPLE__ */
