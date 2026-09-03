@@ -206,70 +206,209 @@ static const char *const g_metal_gemm_src =
     "#include <metal_stdlib>\n"
     "using namespace metal;\n"
     "struct nn_gemm_params { ulong x_off; ulong w_off; ulong y_off; uint K; uint N; uint T; uint split; uint ldy; uint vec; };\n"
-    "// Y[T x N] (f32) = X[T x K] (f32) . W[N x K]^T, W in its natural row-major bf16\n"
-    "// weight layout (no transpose pass, no widened copy). One 64x64 output tile per\n"
-    "// 128-thread threadgroup: 4 simdgroups x (32x32 = 4x4 float8x8 accumulators),\n"
-    "// K-step 32 staged through 12 KB of threadgroup memory. X is converted to bf16\n"
-    "// on load; split=1 keeps a bf16 residual and does a second MMA with it (~16-bit\n"
-    "// activation mantissa: same numerics class as the f32 CPU reference, only the\n"
-    "// summation order differs); split=0 is single-pass bf16 (faster, coarser).\n"
-    "kernel void nn_gemm_bf16_T(const device float *Xb [[buffer(0)]],\n"
-    "                           const device bfloat *Wb [[buffer(1)]],\n"
-    "                           device float *Yb [[buffer(2)]],\n"
-    "                           constant nn_gemm_params &p [[buffer(3)]],\n"
+    "struct nn_stage_params { ulong x_off; uint T; uint K; uint split; uint vec; uint gx; };\n"
+    "// B1: activations are staged to bf16 hi/lo ONCE per GEMM by nn_stage_bf16 (rows\n"
+    "// [T, srow) are left at the buffer's initial zeros, srow = round_up(T,64)), then\n"
+    "// the GEMM threadgroups only READ staged bf16. Before this, every one of the N/64\n"
+    "// threadgroups re-read and re-converted the same f32 X tile. The stage kernel is\n"
+    "// dispatched in the same command buffer, right before the GEMM.\n"
+    "kernel void nn_stage_bf16(const device float *Xb [[buffer(0)]],\n"
+    "                          device bfloat *Ah [[buffer(1)]],\n"
+    "                          device bfloat *Al [[buffer(2)]],\n"
+    "                          constant nn_stage_params &p [[buffer(3)]],\n"
+    "                          uint2 tg [[threadgroup_position_in_grid]],\n"
+    "                          uint tid [[thread_index_in_threadgroup]])\n"
+    "{\n"
+    "    const device float *X = Xb + p.x_off;\n"
+    "    const uint K = p.K;\n"
+    "    const uint n4 = (p.T * K) >> 2;             /* K % 32 == 0 -> K % 4 == 0 */\n"
+    "    const uint stride = p.gx << 8;\n"
+    "    for (uint e = tg.x * 256u + tid; e < n4; e += stride) {\n"
+    "        const uint idx = e << 2, r = idx / K, c = idx - r * K;\n"
+    "        if (p.vec) {\n"
+    "            const float4 a = *reinterpret_cast<const device float4 *>(X + (ulong)r * K + c);\n"
+    "            const bfloat4 ah = bfloat4(a);\n"
+    "            *reinterpret_cast<device bfloat4 *>(Ah + (ulong)r * K + c) = ah;\n"
+    "            if (p.split)\n"
+    "                *reinterpret_cast<device bfloat4 *>(Al + (ulong)r * K + c) = bfloat4(a - float4(ah));\n"
+    "        } else {\n"
+    "            for (uint q = 0; q < 4; q++) {\n"
+    "                const uint iq = idx + q, rq = iq / K, cq = iq - rq * K;\n"
+    "                const float a = X[(ulong)rq * K + cq];\n"
+    "                const bfloat ah = bfloat(a);\n"
+    "                Ah[(ulong)rq * K + cq] = ah;\n"
+    "                if (p.split) Al[(ulong)rq * K + cq] = bfloat(a - float(ah));\n"
+    "            }\n"
+    "        }\n"
+    "    }\n"
+    "}\n"
+    "// Tile-load helper: one device->threadgroup stage of (Ah 2048 + Al 2048 + B 4096)\n"
+    "// bfloats through slot [Ahs | Als | Bs]. K % 32 == 0, so 4-element chunks line up.\n"
+    "static inline void nn_ld_tile(threadgroup bfloat *sb,\n"
+    "                              const device bfloat *A, const device bfloat *Alo,\n"
+    "                              const device bfloat *W,\n"
+    "                              uint tid, uint m0, uint n0, uint K, uint N, uint k0,\n"
+    "                              uint split, uint vec, uint Ahs, uint Als, uint Bs)\n"
+    "{\n"
+    "    if (vec) {\n"
+    "        for (uint e4 = tid; e4 < 512u; e4 += 256u) {        /* A: 64x32 staged hi (+lo) */\n"
+    "            const uint r = e4 >> 3, c4 = (e4 & 7u) * 4u;\n"
+    "            const ulong s = (ulong)(m0 + r) * K + k0 + c4;\n"
+    "            *reinterpret_cast<threadgroup bfloat4 *>(sb + Ahs + r * 32u + c4) =\n"
+    "                *reinterpret_cast<const device bfloat4 *>(A + s);\n"
+    "            if (split)\n"
+    "                *reinterpret_cast<threadgroup bfloat4 *>(sb + Als + r * 32u + c4) =\n"
+    "                    *reinterpret_cast<const device bfloat4 *>(Alo + s);\n"
+    "        }\n"
+    "        for (uint f4 = tid; f4 < 1024u; f4 += 256u) {       /* B: 128x32 weights */\n"
+    "            const uint r = (f4 >> 3) & 127u, c4 = (f4 & 7u) * 4u;\n"
+    "            const ulong s = (ulong)(n0 + r) * K + k0 + c4;\n"
+    "            const bfloat4 wv = (n0 + r < N)\n"
+    "                ? *reinterpret_cast<const device bfloat4 *>(W + s)\n"
+    "                  : bfloat4(float4(0.0f));\n"
+    "            *reinterpret_cast<threadgroup bfloat4 *>(sb + Bs + r * 32u + c4) = wv;\n"
+    "        }\n"
+    "    } else {\n"
+    "        for (uint e2 = tid; e2 < 2048u; e2 += 256u) {\n"
+    "            const uint r = e2 >> 5, c2 = e2 & 31u;\n"
+    "            const ulong s = (ulong)(m0 + r) * K + k0 + c2;\n"
+    "            sb[Ahs + e2] = A[s];\n"
+    "            if (split) sb[Als + e2] = Alo[s];\n"
+    "        }\n"
+    "        for (uint f2 = tid; f2 < 4096u; f2 += 256u) {\n"
+    "            const uint r = f2 >> 5, c2 = f2 & 31u;\n"
+    "            const ulong s = (ulong)(n0 + r) * K + k0 + c2;\n"
+    "            sb[Bs + f2] = (n0 + r < N) ? W[s] : bfloat(0.0f);\n"
+    "        }\n"
+    "    }\n"
+    "}\n"
+    "// Y[T x N] (f32) = X[T x K] (f32, staged) . W[N x K]^T, W in its natural row-major\n"
+    "// bf16 weight layout (no transpose pass, no widened copy). One 64x128 output tile\n"
+    "// per 256-thread threadgroup: 8 simdgroups in a 2x4 grid x (32x32 = 4x4 float8x8\n"
+    "// accumulators), K-step 32 DOUBLE-BUFFERED through the full 32 KB of threadgroup\n"
+    "// memory (two 16 KB slots); the next tile loads while the current one is MMA'd.\n"
+    "// split=1 keeps the bf16 residual and does a second MMA with it (reference class:\n"
+    "// bit-identical to iteration 47, only the work layout changed); split=0 is\n"
+    "// single-pass bf16 (faster, tolerance class).\n"
+    "kernel void nn_gemm_bf16_T(const device bfloat *Ab [[buffer(0)]],\n"
+    "                           const device bfloat *Alb [[buffer(1)]],\n"
+    "                           const device bfloat *Wb [[buffer(2)]],\n"
+    "                           device float *Yb [[buffer(3)]],\n"
+    "                           constant nn_gemm_params &p [[buffer(4)]],\n"
     "                           uint2 tg [[threadgroup_position_in_grid]],\n"
     "                           uint tid [[thread_index_in_threadgroup]],\n"
     "                           uint sgid [[simdgroup_index_in_threadgroup]])\n"
     "{\n"
-    "    const device float *X = Xb + p.x_off;\n"
+    "    const device bfloat *A = Ab + p.x_off;\n"
+    "    const device bfloat *Alo = Alb;\n"
     "    const device bfloat *W = Wb + p.w_off;\n"
     "    device float *Y = Yb + p.y_off;\n"
     "    const uint K = p.K, T = p.T;\n"
-    "    const uint m0 = tg.x * 64, n0 = tg.y * 64;\n"
-    "    threadgroup float smem[3072];\n"
-    "    threadgroup bfloat *As = reinterpret_cast<threadgroup bfloat *>(smem);\n"
-    "    threadgroup bfloat *Al = As + 2048;\n"
-    "    threadgroup bfloat *Bs = As + 4096;\n"
-    "    const uint sm = (sgid >> 1) * 32, sn = (sgid & 1) * 32;\n"
+    "    const uint m0 = tg.y * 64u, n0 = tg.x * 128u;\n"
+    "    threadgroup bfloat sb[16384];   /* 32 KB: two double-buffer slots */\n"
+    "    const uint A0 = 0u, L0 = 2048u, B0 = 4096u, A1 = 8192u, L1 = 10240u, B1 = 12288u;\n"
+    "    const uint sm = (sgid >> 2) * 32u, sn = (sgid & 3u) * 32u;\n"
     "    simdgroup_float8x8 acc[4][4];\n"
     "    for (uint i = 0; i < 4; i++)\n"
     "        for (uint j = 0; j < 4; j++) acc[i][j] = simdgroup_float8x8(0.0f);\n"
-    "    for (uint k0 = 0; k0 < K; k0 += 32) {\n"
-    "        if (p.vec) {  // 16-byte X rows / 8-byte W rows: 4 elements per thread per pass\n"
-    "            for (uint e4 = tid; e4 < 512; e4 += 128) {\n"
-    "                const uint r = e4 >> 3, c4 = (e4 & 7) * 4;\n"
-    "                const uint gm = m0 + r;\n"
-    "                const float4 a = (gm < T) ? *reinterpret_cast<const device float4 *>(X + (ulong)gm * K + k0 + c4) : float4(0.0f);\n"
-    "                const bfloat4 ah = bfloat4(a);\n"
-    "                *reinterpret_cast<threadgroup bfloat4 *>(As + r * 32 + c4) = ah;\n"
-    "                if (p.split) *reinterpret_cast<threadgroup bfloat4 *>(Al + r * 32 + c4) = bfloat4(a - float4(ah));\n"
-    "                const ushort4 w4 = *reinterpret_cast<const device ushort4 *>(reinterpret_cast<const device ushort *>(W) + (ulong)(n0 + r) * K + k0 + c4);\n"
-    "                *reinterpret_cast<threadgroup bfloat4 *>(Bs + r * 32 + c4) = as_type<bfloat4>(w4);\n"
-    "            }\n"
-    "        } else {\n"
-    "        for (uint e = tid; e < 2048; e += 128) {\n"
-    "            const uint r = e >> 5, c = e & 31;\n"
-    "            const uint gm = m0 + r;\n"
-    "            const float a = (gm < T) ? X[(ulong)gm * K + k0 + c] : 0.0f;\n"
-    "            const bfloat ah = bfloat(a);\n"
-    "            As[e] = ah;\n"
-    "            if (p.split) Al[e] = bfloat(a - float(ah));\n"
-    "            Bs[e] = W[(ulong)(n0 + r) * K + k0 + c];\n"
-    "        }\n"
-    "        }\n"
+    "    nn_ld_tile(sb, A, Alo, W, tid, m0, n0, K, p.N, 0u, p.split, p.vec, A0, L0, B0);\n"
+    "    uint cur = 0u;\n"
+    "    for (uint k0 = 0; k0 < K; k0 += 32u) {\n"
+    "        if (k0 + 32u < K)        /* prefetch the next tile while MMA runs */\n"
+    "            nn_ld_tile(sb, A, Alo, W, tid, m0, n0, K, p.N, k0 + 32u, p.split, p.vec,\n"
+    "                       cur ? A0 : A1, cur ? L0 : L1, cur ? B0 : B1);\n"
     "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-    "        for (uint kk = 0; kk < 32; kk += 8) {\n"
+    "        const threadgroup bfloat *Ahs = sb + (cur ? A1 : A0);\n"
+    "        const threadgroup bfloat *Als = sb + (cur ? L1 : L0);\n"
+    "        const threadgroup bfloat *Bhs = sb + (cur ? B1 : B0);\n"
+    "        for (uint kk = 0; kk < 32u; kk += 8u) {\n"
     "            simdgroup_bfloat8x8 a[4], b[4];\n"
     "            for (uint i = 0; i < 4; i++)\n"
-    "                simdgroup_load(a[i], As + (sm + i * 8) * 32 + kk, 32);\n"
+    "                simdgroup_load(a[i], Ahs + (sm + i * 8u) * 32u + kk, 32u);\n"
     "            for (uint j = 0; j < 4; j++)\n"
-    "                simdgroup_load(b[j], Bs + (sn + j * 8) * 32 + kk, 32, ulong2(0, 0), true);\n"
+    "                simdgroup_load(b[j], Bhs + (sn + j * 8u) * 32u + kk, 32u, ulong2(0, 0), true);\n"
     "            for (uint i = 0; i < 4; i++)\n"
     "                for (uint j = 0; j < 4; j++)\n"
     "                    simdgroup_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]);\n"
     "            if (p.split) {\n"
     "                for (uint i = 0; i < 4; i++)\n"
-    "                    simdgroup_load(a[i], Al + (sm + i * 8) * 32 + kk, 32);\n"
+    "                    simdgroup_load(a[i], Als + (sm + i * 8u) * 32u + kk, 32u);\n"
+    "                for (uint i = 0; i < 4; i++)\n"
+    "                    for (uint j = 0; j < 4; j++)\n"
+    "                        simdgroup_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]);\n"
+    "            }\n"
+    "        }\n"
+    "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "        cur ^= 1u;\n"
+    "    }\n"
+    "    if (m0 + 64u <= T) {\n"
+    "        for (uint i = 0; i < 4; i++)\n"
+    "            for (uint j = 0; j < 4; j++) {\n"
+    "                const uint nc = n0 + sn + j * 8u;\n"
+    "                if (nc < p.N)   /* N % 64 == 0: 8-col blocks never straddle N */\n"
+    "                    simdgroup_store(acc[i][j], Y + (ulong)(m0 + sm + i * 8u) * p.ldy + nc, p.ldy);\n"
+    "            }\n"
+    "        return;\n"
+    "    }\n"
+    "    /* partial M tile (T % 64 != 0): the K-loop is done, so the whole 32 KB\n"
+    "     * doubles as the C staging area; simdgroups write their 32x32 blocks and a\n"
+    "     * guarded per-element copy-out keeps rows >= T and columns >= N untouched */\n"
+    "    {\n"
+    "        threadgroup float *C = reinterpret_cast<threadgroup float *>(sb);\n"
+    "        for (uint i = 0; i < 4; i++)\n"
+    "            for (uint j = 0; j < 4; j++)\n"
+    "                simdgroup_store(acc[i][j], C + (sm + i * 8u) * 128u + sn + j * 8u, 128u);\n"
+    "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "        for (uint e = tid; e < 8192u; e += 256u) {\n"
+    "            const uint r = e >> 7, c = e & 127u;\n"
+    "            if (m0 + r < T && n0 + c < p.N)\n"
+    "                Y[(ulong)(m0 + r) * p.ldy + n0 + c] = C[e];\n"
+    "        }\n"
+    "    }\n"
+    "}\n"
+    "// Single-buffer scheduler (the measured B1 default): same 64x128 tile math\n"
+    "// with ONE 16 KB slot - the tile load and the MMA share the buffer behind\n"
+    "// barriers, so the driver keeps two threadgroups resident per core where the\n"
+    "// double-buffered 32 KB sibling keeps one; the 5-mode interleaved A/B measured\n"
+    "// that occupancy win at +12-20% on every shape. Partial-M C staging goes in\n"
+    "// two rounds of four simdgroup blocks. Math is bit-identical to\n"
+    "// nn_gemm_bf16_T (same values, same sums); the scheduling differs.\n"
+    "kernel void nn_gemm_bf16_S(const device bfloat *Ab [[buffer(0)]],\n"
+    "                           const device bfloat *Alb [[buffer(1)]],\n"
+    "                           const device bfloat *Wb [[buffer(2)]],\n"
+    "                           device float *Yb [[buffer(3)]],\n"
+    "                           constant nn_gemm_params &p [[buffer(4)]],\n"
+    "                           uint2 tg [[threadgroup_position_in_grid]],\n"
+    "                           uint tid [[thread_index_in_threadgroup]],\n"
+    "                           uint sgid [[simdgroup_index_in_threadgroup]])\n"
+    "{\n"
+    "    const device bfloat *A = Ab + p.x_off;\n"
+    "    const device bfloat *Alo = Alb;\n"
+    "    const device bfloat *W = Wb + p.w_off;\n"
+    "    device float *Y = Yb + p.y_off;\n"
+    "    const uint K = p.K, T = p.T;\n"
+    "    const uint m0 = tg.y * 64u, n0 = tg.x * 128u;\n"
+    "    threadgroup bfloat sb[8192];    /* 16 KB: one slot */\n"
+    "    const uint A0 = 0u, L0 = 2048u, B0 = 4096u;\n"
+    "    const uint sm = (sgid >> 2) * 32u, sn = (sgid & 3u) * 32u;\n"
+    "    simdgroup_float8x8 acc[4][4];\n"
+    "    for (uint i = 0; i < 4; i++)\n"
+    "        for (uint j = 0; j < 4; j++) acc[i][j] = simdgroup_float8x8(0.0f);\n"
+    "    for (uint k0 = 0; k0 < K; k0 += 32u) {\n"
+    "        nn_ld_tile(sb, A, Alo, W, tid, m0, n0, K, p.N, k0, p.split, p.vec, A0, L0, B0);\n"
+    "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "        for (uint kk = 0; kk < 32u; kk += 8u) {\n"
+    "            simdgroup_bfloat8x8 a[4], b[4];\n"
+    "            for (uint i = 0; i < 4; i++)\n"
+    "                simdgroup_load(a[i], sb + (sm + i * 8u) * 32u + kk, 32u);\n"
+    "            for (uint j = 0; j < 4; j++)\n"
+    "                simdgroup_load(b[j], sb + B0 + (sn + j * 8u) * 32u + kk, 32u, ulong2(0, 0), true);\n"
+    "            for (uint i = 0; i < 4; i++)\n"
+    "                for (uint j = 0; j < 4; j++)\n"
+    "                    simdgroup_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]);\n"
+    "            if (p.split) {\n"
+    "                for (uint i = 0; i < 4; i++)\n"
+    "                    simdgroup_load(a[i], sb + L0 + (sm + i * 8u) * 32u + kk, 32u);\n"
     "                for (uint i = 0; i < 4; i++)\n"
     "                    for (uint j = 0; j < 4; j++)\n"
     "                        simdgroup_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]);\n"
@@ -277,26 +416,32 @@ static const char *const g_metal_gemm_src =
     "        }\n"
     "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
     "    }\n"
-    "    if (m0 + 64 <= T) {\n"
+    "    if (m0 + 64u <= T) {\n"
     "        for (uint i = 0; i < 4; i++)\n"
-    "            for (uint j = 0; j < 4; j++)\n"
-    "                simdgroup_store(acc[i][j], Y + (ulong)(m0 + sm + i * 8) * p.ldy + n0 + sn + j * 8, p.ldy);\n"
+    "            for (uint j = 0; j < 4; j++) {\n"
+    "                const uint nc = n0 + sn + j * 8u;\n"
+    "                if (nc < p.N)\n"
+    "                    simdgroup_store(acc[i][j], Y + (ulong)(m0 + sm + i * 8u) * p.ldy + nc, p.ldy);\n"
+    "            }\n"
     "        return;\n"
     "    }\n"
-    "    // partial M tile: stage 32x32 per simdgroup through smem (3 fit per round), guarded copy-out\n"
+    "    /* partial M tile: two rounds of four simdgroup 32x32 blocks through the\n"
+    "     * (now free) 16 KB, guarded per-element copy-out */\n"
     "    for (uint round = 0; round < 2; round++) {\n"
-    "        const uint lo = (round == 0) ? 0u : 3u, hi = (round == 0) ? 3u : 4u;\n"
+    "        const uint lo = round * 4u, hi = lo + 4u;\n"
     "        if (sgid >= lo && sgid < hi) {\n"
-    "            threadgroup float *C = smem + (sgid - lo) * 1024;\n"
+    "            threadgroup float *C = reinterpret_cast<threadgroup float *>(sb) + (sgid - lo) * 1024u;\n"
     "            for (uint i = 0; i < 4; i++)\n"
     "                for (uint j = 0; j < 4; j++)\n"
-    "                    simdgroup_store(acc[i][j], C + (i * 8) * 32 + j * 8, 32);\n"
+    "                    simdgroup_store(acc[i][j], C + (i * 8u) * 32u + j * 8u, 32u);\n"
     "        }\n"
     "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-    "        for (uint e = tid; e < (hi - lo) * 1024; e += 128) {\n"
-    "            const uint s = lo + (e >> 10), r = (e >> 5) & 31, c = e & 31;\n"
-    "            const uint gm = m0 + (s >> 1) * 32 + r;\n"
-    "            if (gm < T) Y[(ulong)gm * p.ldy + n0 + (s & 1) * 32 + c] = smem[e];\n"
+    "        for (uint e = tid; e < 4096u; e += 256u) {\n"
+    "            const uint s = lo + (e >> 10), r = (e >> 5) & 31u, c = e & 31u;\n"
+    "            const uint gm = m0 + (s >> 2) * 32u + r, gc = n0 + (s & 3u) * 32u + c;\n"
+    "            if (gm < T && gc < p.N)\n"
+    "                Y[(ulong)gm * p.ldy + gc] =\n"
+    "                    reinterpret_cast<const threadgroup float *>(sb)[(e >> 10) * 1024u + (e & 1023u)];\n"
     "        }\n"
     "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
     "    }\n"
@@ -305,7 +450,15 @@ static const char *const g_metal_gemm_src =
 static id<MTLComputePipelineState> g_mm_pipe = nil;
 static id<MTLComputePipelineState> g_tr_pipe = nil;
 static id<MTLComputePipelineState> g_b16_pipe = nil;
-static id<MTLComputePipelineState> g_gemm_pipe = nil;
+static id<MTLComputePipelineState> g_gemm_pipe = nil;    /* double-buffered 32 KB (A/B retainer) */
+static id<MTLComputePipelineState> g_gemm_S_pipe = nil;  /* single-buffer 16 KB (default) */
+static id<MTLComputePipelineState> g_stage_pipe = nil;
+/* B1: persistent staged-activation scratch. The stage kernel converts the
+ * caller's f32 X to bf16 hi (+lo residual when split) ONCE per GEMM; the size
+ * grows to the largest request seen. One command queue serializes all uses, so
+ * a single buffer is safe. */
+static id<MTLBuffer> g_stage_buf = nil;
+static size_t g_stage_bytes = 0;
 static int g_mm_shader_tried = 0;
 static id<MTLBuffer> g_wt_buf = nil;   /* resident Wf^T [in x out] */
 static const void *g_wt_key = NULL;
@@ -353,13 +506,19 @@ static int metal_shader_try(void)
         NSString *gsrc = [NSString stringWithUTF8String:g_metal_gemm_src];
         id<MTLLibrary> glib = [g_device newLibraryWithSource:gsrc options:nil error:&gerr];
         id<MTLFunction> gfn = glib ? [glib newFunctionWithName:@"nn_gemm_bf16_T"] : nil;
+        id<MTLFunction> gs2 = glib ? [glib newFunctionWithName:@"nn_gemm_bf16_S"] : nil;
+        id<MTLFunction> sfn = glib ? [glib newFunctionWithName:@"nn_stage_bf16"] : nil;
         g_gemm_pipe = gfn ? [g_device newComputePipelineStateWithFunction:gfn error:&gerr] : nil;
-        if (!g_gemm_pipe)
+        g_gemm_S_pipe = gs2 ? [g_device newComputePipelineStateWithFunction:gs2 error:&gerr] : nil;
+        g_stage_pipe = sfn ? [g_device newComputePipelineStateWithFunction:sfn error:&gerr] : nil;
+        if (!g_gemm_pipe || !g_gemm_S_pipe || !g_stage_pipe) {
+            g_gemm_pipe = nil; g_gemm_S_pipe = nil; g_stage_pipe = nil;   /* all-or-nothing */
             fprintf(stderr, "[metal] bf16 GEMM pipeline unavailable: %s\n",
                     gerr ? [[gerr localizedDescription] UTF8String] : "?");
+        }
     }
     fprintf(stderr, "[metal] custom shader online (f32 nn + transpose + bf16 gemv%s)\n",
-            g_gemm_pipe ? " + bf16 tiled gemm" : "");
+            g_gemm_pipe ? " + bf16 tiled gemm (B1: staged, 64x128, dbl+sb variants)" : "");
     return 1;
 }
 
@@ -631,21 +790,34 @@ static int metal_matmul_bf16(float *y, const float *x, const uint16_t *W,
  * encode+finish; begin/end expose the two halves so a CPU GEMM can run on
  * the other output columns of the same Y meanwhile (heterogeneous split). */
 typedef struct { uint64_t x_off, w_off, y_off; uint32_t K, N, T, split, ldy, vec; } nn_gemm_params_t;
+typedef struct { uint64_t x_off; uint32_t T, K, split, vec, gx; } nn_stage_params_t;
 typedef struct { void *cmd; void *bufY; float *Y; size_t Ysz; int copied; } metal_gemm_handle_t;
 
-/* NN_METAL_GEMM=bf16 -> single-pass bf16 activations (fast, tolerance-class).
- * Default: split hi+lo activations (reference-class). Read per call. */
-static int metal_gemm_split(void)
+/* NN_METAL_GEMM selects the activation class and the scheduler variant
+ * (read per call so tests can toggle it):
+ *   (unset) -> split hi+lo (reference-class) on the SINGLE-BUFFER 16 KB kernel.
+ *              The 5-mode interleaved A/B (2026-09-03) measured the single-
+ *              buffer scheduler 12-20% faster than the double-buffered 32 KB
+ *              sibling on every shape (two threadgroups per core beat the
+ *              prefetch overlap); it is bit-identical math, so it is default.
+ *   bf16    -> single-pass bf16 (fast, tolerance-class), single-buffer kernel
+ *   dbsplit -> split hi+lo on the double-buffered 32 KB kernel (A/B retainer)
+ *   dbbf16  -> single-pass on the double-buffered kernel (A/B retainer)
+ * Bit 0 = split flag (1 = hi+lo reference class); bit 1 = double-buffered. */
+static int metal_gemm_mode(void)
 {
     const char *e = getenv("NN_METAL_GEMM");
-    return (e && strcmp(e, "bf16") == 0) ? 0 : 1;
+    if (e && strcmp(e, "bf16") == 0) return 0;
+    if (e && strcmp(e, "dbsplit") == 0) return 3;
+    if (e && strcmp(e, "dbbf16") == 0) return 2;
+    return 1;
 }
 
 static int metal_gemm_encode(float *Y, int ldy, const float *X, const uint16_t *W,
                              int in, int out, int T, metal_gemm_handle_t *h)
 {
     memset(h, 0, sizeof *h);
-    if (!metal_shader_try() || !g_gemm_pipe) return -1;
+    if (!metal_shader_try() || !g_gemm_pipe || !g_stage_pipe) return -1;
     if (in <= 0 || out <= 0 || T <= 0 || ldy < out) return -1;
     if ((in & 31) || (out & 63)) return -1;   /* tile contract: K%32, N%64 */
     const size_t Xsz = (size_t)T * in * sizeof(float);
@@ -659,25 +831,62 @@ static int metal_gemm_encode(float *Y, int ldy, const float *X, const uint16_t *
     if (!bX || !bW || !bY) return -1;
     if ((xo & 3) || (wo & 1) || (yo & 3)) return -1;
     if (yc && ldy != out) return -1;   /* copy-back needs a dense Y: strided callers register Y */
-    nn_gemm_params_t prm;
-    prm.x_off = xo / sizeof(float);
-    prm.w_off = wo / sizeof(uint16_t);
-    prm.y_off = yo / sizeof(float);
-    prm.K = (uint32_t)in; prm.N = (uint32_t)out; prm.T = (uint32_t)T;
-    prm.split = (uint32_t)metal_gemm_split();
-    prm.ldy = (uint32_t)ldy;
-    prm.vec = ((xo & 15) == 0 && (wo & 7) == 0) ? 1u : 0u;
+    const int mode = metal_gemm_mode(), split = mode & 1;
+    /* B1: staged-activation scratch: srow x K bfloats per plane (hi, and lo
+     * when split), srow = round_up(T, 64) so every GEMM tile reads in bounds;
+     * rows [T, srow) stay zero from the allocation (never written). */
+    const uint32_t srow = (((uint32_t)T + 63u) / 64u) * 64u;
+    const size_t bplane = (size_t)srow * (size_t)in;   /* bfloats per plane */
+    const size_t need = bplane * (size_t)(split ? 2u : 1u) * sizeof(uint16_t);
+    if (!g_stage_buf || g_stage_bytes < need) {
+        g_stage_buf = [g_device newBufferWithLength:need options:MTLResourceStorageModeShared];
+        if (!g_stage_buf) return -1;
+        g_stage_bytes = need;
+    }
+    const size_t lo_off = split ? bplane * sizeof(uint16_t) : 0;
+
     id<MTLCommandBuffer> cmd = [g_queue commandBuffer];
-    id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
-    [enc setComputePipelineState:g_gemm_pipe];
-    [enc setBuffer:bX offset:0 atIndex:0];
-    [enc setBuffer:bW offset:0 atIndex:1];
-    [enc setBuffer:bY offset:0 atIndex:2];
-    [enc setBytes:&prm length:sizeof prm atIndex:3];
-    MTLSize grid = MTLSizeMake((NSUInteger)((T + 63) / 64), (NSUInteger)(out / 64), 1);
-    MTLSize tg = MTLSizeMake(128, 1, 1);
-    [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
-    [enc endEncoding];
+    {   /* encoder 1: stage X -> bf16 hi (+lo). Encoder order within one
+         * command buffer is sequential, so the GEMM below sees the result. */
+        id<MTLComputeCommandEncoder> senc = [cmd computeCommandEncoder];
+        [senc setComputePipelineState:g_stage_pipe];
+        [senc setBuffer:bX offset:0 atIndex:0];
+        [senc setBuffer:g_stage_buf offset:0 atIndex:1];
+        [senc setBuffer:g_stage_buf offset:lo_off atIndex:2];
+        nn_stage_params_t sp;
+        sp.x_off = xo / sizeof(float);
+        sp.T = (uint32_t)T; sp.K = (uint32_t)in;
+        sp.split = (uint32_t)split;
+        sp.vec = ((xo & 15) == 0) ? 1u : 0u;
+        const uint32_t n4 = ((uint32_t)T * (uint32_t)in) >> 2;
+        sp.gx = (n4 + 255u) / 256u;
+        [senc setBytes:&sp length:sizeof sp atIndex:3];
+        MTLSize sg = MTLSizeMake((NSUInteger)sp.gx, 1, 1);
+        MTLSize st = MTLSizeMake(256, 1, 1);
+        [senc dispatchThreadgroups:sg threadsPerThreadgroup:st];
+        [senc endEncoding];
+    }
+    {   /* encoder 2: the tiled bf16 GEMM reading the staged planes */
+        nn_gemm_params_t prm;
+        prm.x_off = 0;                         /* staged hi plane starts at 0 */
+        prm.w_off = wo / sizeof(uint16_t);
+        prm.y_off = yo / sizeof(float);
+        prm.K = (uint32_t)in; prm.N = (uint32_t)out; prm.T = (uint32_t)T;
+        prm.split = (uint32_t)split;
+        prm.ldy = (uint32_t)ldy;
+        prm.vec = ((wo & 7) == 0) ? 1u : 0u;
+        id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+        [enc setComputePipelineState:(mode & 2) ? g_gemm_pipe : g_gemm_S_pipe];
+        [enc setBuffer:g_stage_buf offset:0 atIndex:0];
+        [enc setBuffer:g_stage_buf offset:lo_off atIndex:1];
+        [enc setBuffer:bW offset:0 atIndex:2];
+        [enc setBuffer:bY offset:0 atIndex:3];
+        [enc setBytes:&prm length:sizeof prm atIndex:4];
+        MTLSize grid = MTLSizeMake((NSUInteger)((out + 127) / 128), (NSUInteger)((T + 63) / 64), 1);
+        MTLSize tg = MTLSizeMake(256, 1, 1);
+        [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+        [enc endEncoding];
+    }
     [cmd commit];
     h->cmd = (__bridge_retained void *)cmd;
     h->bufY = yc ? (__bridge_retained void *)bY : NULL;
