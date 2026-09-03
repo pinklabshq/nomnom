@@ -83,6 +83,17 @@ int nn_metal_seq_resid(nn_metal_seq_t *s, float *dest, const float *src,
     return -1;
 }
 int nn_metal_seq_end(nn_metal_seq_t *s) { (void)s; return -1; }
+
+int nn_metal_seq_flash_attn(nn_metal_seq_t *s, float *Y, const float *Q,
+                            const void *kcache, const void *vcache,
+                            int L, int T, int S, int start,
+                            int nh, int hd, int kvh, int H, int kvd,
+                            int max_ctx, int kv16, float inv) {
+    (void)s; (void)Y; (void)Q; (void)kcache; (void)vcache; (void)L;
+    (void)T; (void)S; (void)start; (void)nh; (void)hd; (void)kvh; (void)H;
+    (void)kvd; (void)max_ctx; (void)kv16; (void)inv;
+    return -1;   /* portable: seq ops are Metal-only */
+}
 int nn_metal_seq_addbias(nn_metal_seq_t *s, float *Y, const uint16_t *bias,
                          int T, int n) {
     (void)s; (void)Y; (void)bias; (void)T; (void)n;
