@@ -287,6 +287,41 @@ int main(void)
         }
     }
 
+    /* --- NN_METAL_MM=mps knob: on a tile-friendly shape the shader and the
+     * MPS fallback must BOTH be reachable and both match the reference (the
+     * knob is read per call, so it can be toggled inside one process). --- */
+    {
+        int shrdy = nn_metal_shader_ready();
+        if (shrdy) {
+            const int in = 128, out = 256, T = 16;
+            float *W = malloc((size_t)in * out * sizeof(float));
+            float *X = malloc((size_t)T * in * sizeof(float));
+            float *Yr = malloc((size_t)T * out * sizeof(float));
+            float *Ys = malloc((size_t)T * out * sizeof(float));
+            float *Ym = malloc((size_t)T * out * sizeof(float));
+            int i;
+            for (i = 0; i < in * out; i++) W[i] = frand(&seed);
+            for (i = 0; i < T * in; i++) X[i] = frand(&seed);
+            ref_gemm_T(Yr, X, W, in, out, T);
+            nn_backend_select("metal");
+            unsetenv("NN_METAL_MM");
+            int rc_s = nn_backend_matmul_f32_T(Ys, X, W, in, out, T);
+            setenv("NN_METAL_MM", "mps", 1);
+            int rc_m = nn_backend_matmul_f32_T(Ym, X, W, in, out, T);
+            unsetenv("NN_METAL_MM");
+            chk("NN_METAL_MM knob: shader rc==0 and mps rc==0", rc_s == 0 && rc_m == 0);
+            chk("NN_METAL_MM knob: shader path vs ref < 5e-4",
+                maxerr(Ys, Yr, (size_t)T * out) < 5e-4f);
+            chk("NN_METAL_MM knob: mps path vs ref < 5e-4",
+                maxerr(Ym, Yr, (size_t)T * out) < 5e-4f);
+            /* the two GPU paths are different kernels: they must agree to
+             * reorder-class tolerance but need not be bit-identical */
+            chk("NN_METAL_MM knob: shader vs mps agree < 5e-4",
+                maxerr(Ys, Ym, (size_t)T * out) < 5e-4f);
+            free(W); free(X); free(Yr); free(Ys); free(Ym);
+        }
+    }
+
     /* --- zero-copy path: page-aligned Wf must give the same result --- */
     {
         const int in = 64, out = 32;

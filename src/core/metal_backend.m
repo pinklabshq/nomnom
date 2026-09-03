@@ -220,6 +220,14 @@ static int metal_wt_refresh(const float *Wf, int in, int out)
     return 0;
 }
 
+/* NN_METAL_MM=mps: bypass the custom GEMM shader and use MPS (A/B knob).
+ * Read per call (a getenv is nothing next to a GEMM) so tests can toggle it. */
+static int metal_force_mps(void)
+{
+    const char *e = getenv("NN_METAL_MM");
+    return (e && strcmp(e, "mps") == 0) ? 1 : 0;
+}
+
 static int metal_mm_abt_shader(float *Y, const float *X, const float *Wf,
                                int in, int out, int T)
 {
@@ -323,8 +331,11 @@ static int metal_matmul_f32_T(float *Y, const float *X, const float *Wf,
     if (in <= 0 || out <= 0 || T <= 0) return -1;
 
     /* Phase 2: custom simdgroup_float8x8 shader when tile-friendly; the
-     * MPSMatrixMultiplication path below remains the fallback. */
-    if (metal_mm_abt_shader(Y, X, Wf, in, out, T) == 0) return 0;
+     * MPSMatrixMultiplication path below remains the fallback.
+     * NN_METAL_MM=mps forces the MPS path (A/B knob: both are GPU-f32
+     * tolerance-class and are checked against the same pinned refs). */
+    if (!metal_force_mps() &&
+        metal_mm_abt_shader(Y, X, Wf, in, out, T) == 0) return 0;
 
     const size_t Wsz = (size_t)in * out * sizeof(float);
     const size_t Xsz = (size_t)T * in * sizeof(float);
