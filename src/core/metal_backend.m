@@ -655,6 +655,35 @@ static const char *const g_metal_gemm_src =
     "    const float nrm = (tms[1] == 0.0f) ? 0.0f : 1.0f / tms[1];\n"
     "    for (uint d = tid; d < p.hd; d += 256u)\n"
     "        Yb[p.y_off + (ulong)i * p.H + hoff + d] = tacc[d] * nrm;\n"
+    "}\n"
+    "// B4: argmax over a float vector (decode): one 256-thread threadgroup,\n"
+    "// per-thread slice scan (strict > keeps the first max in the slice) then\n"
+    "// a threadgroup reduce that breaks exact ties to the SMALLEST index - the\n"
+    "// total order of the CPU nn_argmax, so reading the SAME logits gives the\n"
+    "// same id. Deterministic. Writes the winning index to Ob[0].\n"
+    "kernel void nn_argmax_vec(const device float *Lb [[buffer(0)]],\n"
+    "                          device uint *Ob [[buffer(1)]],\n"
+    "                          constant uint &N [[buffer(2)]],\n"
+    "                          uint gid [[thread_position_in_grid]],\n"
+    "                          uint tid [[thread_index_in_threadgroup]])\n"
+    "{\n"
+    "    const uint nthreads = 256u;\n"
+    "    float bv = -INFINITY; uint bi = 0u;\n"
+    "    for (uint e = gid; e < N; e += nthreads)\n"
+    "        if (Lb[e] > bv) { bv = Lb[e]; bi = e; }\n"
+    "    threadgroup float tv[256];\n"
+    "    threadgroup uint ti[256];\n"
+    "    tv[tid] = bv; ti[tid] = bi;\n"
+    "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "    for (uint st = 128u; st > 0u; st >>= 1u) {\n"
+    "        if (tid < st) {\n"
+    "            const float v2 = tv[tid + st], v1 = tv[tid];\n"
+    "            const uint i2 = ti[tid + st], i1 = ti[tid];\n"
+    "            if (v2 > v1 || (v2 == v1 && i2 < i1)) { tv[tid] = v2; ti[tid] = i2; }\n"
+    "        }\n"
+    "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "    }\n"
+    "    if (tid == 0u) Ob[0] = ti[0];\n"
     "}\n";
 
 static id<MTLComputePipelineState> g_mm_pipe = nil;
@@ -669,6 +698,7 @@ static id<MTLComputePipelineState> g_act_pipe = nil;
 static id<MTLComputePipelineState> g_resid_pipe = nil;
 static id<MTLComputePipelineState> g_bias_pipe = nil;
 static id<MTLComputePipelineState> g_flash_pipe = nil;   /* B3 flash attention */
+static id<MTLComputePipelineState> g_argmax_pipe = nil;  /* B4 decode argmax */
 /* B1: persistent staged-activation scratch. The stage kernel converts the
  * caller's f32 X to bf16 hi (+lo residual when split) ONCE per GEMM; the size
  * grows to the largest request seen. One command queue serializes all uses, so
@@ -730,6 +760,7 @@ static int metal_shader_try(void)
         id<MTLFunction> dfn = glib ? [glib newFunctionWithName:@"nn_resid_add"] : nil;
         id<MTLFunction> bfn = glib ? [glib newFunctionWithName:@"nn_add_bias"] : nil;
         id<MTLFunction> ffn = glib ? [glib newFunctionWithName:@"nn_flash_attn_pf"] : nil;
+        id<MTLFunction> amx = glib ? [glib newFunctionWithName:@"nn_argmax_vec"] : nil;
         g_gemm_pipe = gfn ? [g_device newComputePipelineStateWithFunction:gfn error:&gerr] : nil;
         g_gemm_S_pipe = gs2 ? [g_device newComputePipelineStateWithFunction:gs2 error:&gerr] : nil;
         g_stage_pipe = sfn ? [g_device newComputePipelineStateWithFunction:sfn error:&gerr] : nil;
@@ -739,12 +770,13 @@ static int metal_shader_try(void)
         g_resid_pipe = dfn ? [g_device newComputePipelineStateWithFunction:dfn error:&gerr] : nil;
         g_bias_pipe = bfn ? [g_device newComputePipelineStateWithFunction:bfn error:&gerr] : nil;
         g_flash_pipe = ffn ? [g_device newComputePipelineStateWithFunction:ffn error:&gerr] : nil;
+        g_argmax_pipe = amx ? [g_device newComputePipelineStateWithFunction:amx error:&gerr] : nil;
         if (!g_gemm_pipe || !g_gemm_S_pipe || !g_stage_pipe ||
             !g_rms_pipe || !g_rope_pipe || !g_act_pipe || !g_resid_pipe ||
-            !g_bias_pipe || !g_flash_pipe) {
+            !g_bias_pipe || !g_flash_pipe || !g_argmax_pipe) {
             g_gemm_pipe = nil; g_gemm_S_pipe = nil; g_stage_pipe = nil;  /* all-or-nothing */
             g_rms_pipe = nil; g_rope_pipe = nil; g_act_pipe = nil; g_resid_pipe = nil;
-            g_bias_pipe = nil; g_flash_pipe = nil;
+            g_bias_pipe = nil; g_flash_pipe = nil; g_argmax_pipe = nil;
             fprintf(stderr, "[metal] bf16 GEMM pipeline unavailable: %s\n",
                     gerr ? [[gerr localizedDescription] UTF8String] : "?");
         }
@@ -1238,7 +1270,7 @@ int nn_metal_seq_available(void)
 {
     return (metal_shader_try() && g_gemm_pipe && g_gemm_S_pipe && g_stage_pipe &&
             g_rms_pipe && g_rope_pipe && g_act_pipe && g_resid_pipe &&
-            g_bias_pipe && g_flash_pipe) ? 1 : 0;
+            g_bias_pipe && g_flash_pipe && g_argmax_pipe) ? 1 : 0;
 }
 
 int nn_metal_seq_begin(nn_metal_seq_t **out)
@@ -1493,6 +1525,27 @@ int nn_metal_seq_flash_attn(nn_metal_seq_t *s, float *Y, const float *Q,
     [enc setBuffer:bY offset:0 atIndex:3];
     [enc setBytes:&prm length:sizeof prm atIndex:4];
     MTLSize grid = MTLSizeMake((NSUInteger)T, (NSUInteger)nh, 1);
+    MTLSize tg = MTLSizeMake(256, 1, 1);
+    [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+    [enc endEncoding];
+    return 0;
+}
+
+int nn_metal_seq_argmax(nn_metal_seq_t *s, uint32_t *out_idx,
+                        const float *logits, int N)
+{
+    if (!s || !s->cmd || !out_idx || !logits || N <= 0) return -1;
+    size_t lo, oo; int lc, oc;
+    id<MTLBuffer> bL = metal_locate(logits, (size_t)N * sizeof(float), 0, &lo, &lc);
+    id<MTLBuffer> bO = metal_locate(out_idx, sizeof(uint32_t), 1, &oo, &oc);
+    if (!bL || !bO || (lo & 3) || (oo & 3) || oc) return -1;   /* registered out */
+    id<MTLComputeCommandEncoder> enc = [s->cmd computeCommandEncoder];
+    [enc setComputePipelineState:g_argmax_pipe];
+    [enc setBuffer:bL offset:lo atIndex:0];   /* the kernel indexes Lb[e] from the buffer */
+    [enc setBuffer:bO offset:oo atIndex:1];
+    uint32_t nn = (uint32_t)N;
+    [enc setBytes:&nn length:sizeof nn atIndex:2];
+    MTLSize grid = MTLSizeMake(1, 1, 1);
     MTLSize tg = MTLSizeMake(256, 1, 1);
     [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
     [enc endEncoding];
