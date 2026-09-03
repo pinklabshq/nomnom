@@ -455,10 +455,15 @@ static int cmd_modelbench(const char *dir, int tokens) {
     unsigned long long chk = 0;
     long pass_steps0 = 0;   /* per-pass step count (for per-pass tok/s) */
     float *depth_logits = NULL;   /* last prefill row: re-seeded every pass */
+    /* NN_MB_E2E=1: END-TO-END mode - every pass re-prefills the depth and the
+     * clock covers prefill + decode (a real request: prompt in, tokens out). */
+    const int e2e = getenv("NN_MB_E2E") != NULL;
     for (int pass = 0; pass < passes; pass++) {
         oracle_reset(&m);
         int pos = 0;
-        if (depth > 0 && pass > 0) {
+        double t_pf0 = 0.0, t_pf = 0.0;
+        if (depth > 0 && e2e) t_pf0 = now_s();
+        if (depth > 0 && pass > 0 && !e2e) {
             /* iter 47b: the KV rows [0, depth) written by pass 0 are still
              * valid (decode only appends at pos >= depth and attention only
              * reads rows <= pos), so later passes rewind the position and
@@ -496,11 +501,15 @@ static int cmd_modelbench(const char *dir, int tokens) {
             }
             pos = depth;
             free(pid);
-            depth_logits = malloc((size_t)m.vocab * sizeof(float));
-            if (!depth_logits) { oracle_free(&m); return 1; }
-            memcpy(depth_logits, m.logits, (size_t)m.vocab * sizeof(float));
-            fprintf(stderr, "modelbench: decode at depth %d (%s prefill, once)\n",
-                    depth, batched ? "GEMM" : "stepwise");
+            if (e2e) t_pf = now_s() - t_pf0;
+            if (!depth_logits) {
+                depth_logits = malloc((size_t)m.vocab * sizeof(float));
+                if (!depth_logits) { oracle_free(&m); return 1; }
+                memcpy(depth_logits, m.logits, (size_t)m.vocab * sizeof(float));
+                fprintf(stderr, "modelbench: decode at depth %d (%s prefill%s)\n",
+                        depth, batched ? "GEMM" : "stepwise",
+                        e2e ? ", every pass: e2e" : ", once");
+            }
         } else {
         const char *warm = "warm";
         for (int i = 0; i < 4; i++)
@@ -540,6 +549,10 @@ static int cmd_modelbench(const char *dir, int tokens) {
             if (passes > 1)
                 printf("  pass %d: %ld steps in %.3fs -> %.1f tok/s\n",
                        pass, psteps, pdt, (double)psteps / pdt);
+            if (e2e && depth > 0)
+                printf("  e2e pass %d: %d+%ld tokens in %.3fs -> %.1f tok/s (prefill %.3fs, decode %.3fs)\n",
+                       pass, depth, psteps, t_pf + pdt,
+                       ((double)depth + (double)psteps) / (t_pf + pdt), t_pf, pdt);
         }
     }
     const double dt = total_dt;

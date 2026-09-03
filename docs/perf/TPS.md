@@ -44,3 +44,9 @@ harness run in flight. `make tpsbench CHANGE="what changed"` (or
 | 2026-09-03 | 8f3cd2f+ | iteration 48a: flash attention for chunked prefill + partial-tile score-stride fix | q15 | metal_tiled_q8 | 116.6 | 620.5 | 7.7 GB | harness run (tools/tps/run.py) |
 | 2026-09-03 | 8f3cd2f+ | iteration 48a: flash attention for chunked prefill + partial-tile score-stride fix | smol | cpu_tiled_q8 | 783.2 | 2772.5 | 1.2 GB | harness run (tools/tps/run.py) |
 | 2026-09-03 | 8f3cd2f+ | iteration 48a: flash attention for chunked prefill + partial-tile score-stride fix | smol | metal_tiled_q8 | 753.3 | 2174.3 | 0.8 GB | harness run (tools/tps/run.py) |
+| 2026-09-03 | 318b646+ | bench v2 full matrix, main 318b646 (PR #48) + e2e | q05 | cpu_tiled_q8 | — | 1290.4 | 4.3 GB | harness: prefill_pp1800 869.3 · decode_d1800 209.8 · e2e_512_128 813.1 |
+| 2026-09-03 | 318b646+ | bench v2 full matrix, main 318b646 (PR #48) + e2e | q05 | metal_tiled_q8 | 326.5 | 1352.8 | 2.6 GB | harness: prefill_pp1800 793.8 · decode_d1800 209.1 · e2e_512_128 792.6 |
+| 2026-09-03 | 318b646+ | bench v2 full matrix, main 318b646 (PR #48) + e2e | q15 | cpu_tiled_q8 | 114.6 | 236.4 | 12.0 GB | harness: prefill_pp1800 345.8 · decode_d1800 88.5 · e2e_512_128 320.5 |
+| 2026-09-03 | 318b646+ | bench v2 full matrix, main 318b646 (PR #48) + e2e | q15 | metal_tiled_q8 | 118.4 | 618.9 | 7.7 GB | harness: prefill_pp1800 454.1 · decode_d1800 88.6 · e2e_512_128 315.7 |
+| 2026-09-03 | 318b646+ | bench v2 full matrix, main 318b646 (PR #48) + e2e | smol | cpu_tiled_q8 | 774.0 | 2885.0 | 1.2 GB | harness: prefill_pp1800 1335.2 · decode_d1800 198.2 · e2e_512_128 1341.0 |
+| 2026-09-03 | 318b646+ | bench v2 full matrix, main 318b646 (PR #48) + e2e | smol | metal_tiled_q8 | 787.6 | 2153.6 | 0.8 GB | harness: prefill_pp1800 1075.3 · decode_d1800 185.4 · e2e_512_128 1264.5 |
