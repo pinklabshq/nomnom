@@ -1132,6 +1132,24 @@ static void moe_block(oracle_t *m, const oracle_layer_t *ly, size_t layer_i,
 }
 
 /* one token through all layers at sequence position pos (writes KV) */
+/* B4: GPU decode opt-in gate (NN_DECGPU=1; default OFF keeps every
+ * existing decode gate/ref on the CPU paths). Metal backend + dense clamp +
+ * the flash-kernel contract; the int8/bf16 GEMVs stay CPU (bandwidth wall). */
+static int dec_gpu_ok(const oracle_t *m)
+{
+    const nn_backend_t *sb = nn_backend_current();
+    const char *e = getenv("NN_DECGPU");
+    const int kvr = (int)(m->kv_heads * m->head_dim);
+    return e != NULL && e[0] != '0' &&
+           nn_metal_seq_available() && sb &&
+           strcmp(sb->name, "metal") == 0 &&
+           m->n_experts == 1 && m->top_k == 1 &&
+           (m->ffn_matrices == 2 || m->ffn_matrices == 3) &&
+           !m->streamed &&
+           m->head_dim <= 256 && m->head_dim > 0 &&
+           (m->hidden & 31) == 0 && (kvr & 63) == 0;
+}
+
 static void forward_token(oracle_t *m, int32_t token, int pos) {
     const int H = m->hidden;
     float *const att = m->att, *const attn_out = m->attn_out;
@@ -1222,6 +1240,24 @@ static void forward_token(oracle_t *m, int32_t token, int pos) {
 
         const float inv = 1.0f / sqrtf((float)hd);
         PF_START(attn_scores);
+        if (dec_gpu_ok(m)) {
+            /* B4: GPU decode attention - the prefill flash kernel with T=1:
+             * att = softmax(q . K[:, g]^T * inv, causal 0..pos) . V[:, g].
+             * Reads m->q and the shared KV cache, writes m->att; the CPU
+             * attention path below is bypassed. One CB per layer-attention. */
+            nn_metal_seq_t *sd = NULL;
+            const int okd =
+                nn_metal_seq_begin(&sd) == 0 &&
+                nn_metal_seq_flash_attn(sd, m->att, m->q, m->k_cache,
+                                        m->v_cache, L, 1, pos + 1, pos,
+                                        nh, hd, kvh, H, m->kvd, m->max_ctx,
+                                        m->kv16, inv) == 0 &&
+                nn_metal_seq_end(sd) == 0;
+            if (!okd) {
+                fprintf(stderr, "decode: GPU attention failed\n");
+                exit(70);
+            }
+        } else {
         {
             /* G2b: one pool phase runs scores+softmax+mix for all heads
              * (bit-identical per-head order; disjoint writes). Serial
@@ -1240,6 +1276,7 @@ static void forward_token(oracle_t *m, int32_t token, int pos) {
                 da.nth = 1;
                 decode_attn_job(0, &da);
             }
+        }
         }
         PF_STOP(attn_scores);
 
@@ -1965,6 +2002,24 @@ void oracle_step(oracle_t *m, int32_t token, int pos) {
     forward_token(m, token, pos);
 }
 
+/* B4: decode argmax dispatch. Under the GPU-decode opt-in the win index is
+ * computed by the nn_argmax_vec kernel over the SAME logits the CPU argmax
+ * would read (identical input -> identical id: total-order tie-breaking);
+ * otherwise the CPU nn_argmax. */
+int32_t nn_argmax_dispatch(oracle_t *m)
+{
+    if (dec_gpu_ok(m)) {
+        nn_metal_seq_t *sd = NULL;
+        const int ok = nn_metal_seq_begin(&sd) == 0 &&
+                       nn_metal_seq_argmax(sd, m->didx, m->logits,
+                                           m->vocab) == 0 &&
+                       nn_metal_seq_end(sd) == 0;
+        if (ok) return (int32_t)m->didx[0];
+        fprintf(stderr, "decode: GPU argmax unavailable - CPU fallback\n");
+    }
+    return nn_argmax(m->logits, m->vocab);
+}
+
 /* continuous decode (dual): two sequences per forward; the expert and
    lm_head matrices are read ONCE for both tokens (the DRAM amortization).
    Attention/stats stay serial per token. Dense-only: routed models fall
@@ -2523,8 +2578,10 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
     }
     m->x   = malloc(H * sizeof(float));
     m->xn  = malloc(H * sizeof(float));
-    m->q   = malloc(H * sizeof(float));
-    m->att = malloc(H * sizeof(float));
+    /* B4: q/att participate in the GPU decode (NN_DECGPU) - page-aligned
+     * so the Metal backend can wrap them zero-copy; CPU semantics unchanged. */
+    m->q   = page_calloc(1, H * sizeof(float));
+    m->att = page_calloc(1, H * sizeof(float));
     m->attn_out = malloc(H * sizeof(float));
     m->moe_out  = malloc(H * sizeof(float));
     m->scores   = malloc((size_t)m->max_ctx * (size_t)m->n_heads
@@ -2536,7 +2593,8 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
     m->rlog = malloc((size_t)m->n_experts * sizeof(float));
     m->sel  = malloc((size_t)m->top_k * sizeof(int32_t));
     m->selw = malloc((size_t)m->top_k * sizeof(float));
-    m->logits = malloc((size_t)m->vocab * sizeof(float));
+    m->logits = page_calloc(1, (size_t)m->vocab * sizeof(float)); /* B4: GPU argmax */
+    m->didx   = page_calloc(1, sizeof(uint32_t));   /* B4: GPU argmax result */
     m->x2        = malloc(H * sizeof(float));
     m->xn2       = malloc(H * sizeof(float));
     m->q2        = malloc(H * sizeof(float));
@@ -2557,6 +2615,21 @@ static int load_impl(oracle_t *m, const char *safetensors_path,
         !m->logits || !m->kvscratch) {
         snprintf(err, errsz, "oracle: oom scratch");
         return -1;
+    }
+    /* B4: decode buffers wrapped zero-copy when Metal is online (harmless
+     * otherwise; NN_DECGPU gates the GPU decode path itself). */
+    if (nn_metal_seq_available() && m->k_cache) {
+        const size_t kvel = (size_t)m->n_layers * (size_t)m->max_ctx
+                            * (size_t)m->kvd;
+        const size_t keb = kvel * (m->kv16 ? sizeof(uint16_t)
+                                           : sizeof(float));
+        nn_metal_register_region(m->k_cache, keb);
+        nn_metal_register_region(m->v_cache, keb);
+        nn_metal_register_region(m->q, H * sizeof(float));
+        nn_metal_register_region(m->att, H * sizeof(float));
+        nn_metal_register_region(m->logits,
+                                 (size_t)m->vocab * sizeof(float));
+        nn_metal_register_region(m->didx, sizeof(uint32_t));
     }
     /* T1: lm_head f32 copy - only when the decode path reads it (plain
      * cblas mode); tiled/q8 decode uses lm_head_h / lm_head_qt and

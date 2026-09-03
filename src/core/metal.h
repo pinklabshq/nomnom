@@ -87,6 +87,12 @@ int nn_metal_seq_flash_attn(nn_metal_seq_t *s, float *Y, const float *Q,
                             int L, int T, int S, int start,
                             int nh, int hd, int kvh, int H, int kvd,
                             int max_ctx, int kv16, float inv);
+/* B4: argmax of a float vector (decode): writes the winning index to
+ * *out_idx. logits must be a registered region; out_idx a registered
+ * uint32. Ties break to the smallest index - the CPU nn_argmax order.
+ * -1 on declined inputs (caller falls back to the CPU argmax). */
+int nn_metal_seq_argmax(nn_metal_seq_t *s, uint32_t *out_idx,
+                        const float *logits, int N);
 
 #ifdef __cplusplus
 }

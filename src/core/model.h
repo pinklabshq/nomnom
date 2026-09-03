@@ -128,6 +128,7 @@ typedef struct {
                                  class (same block math as the q8t gemv). */
     void  *k_cache;            /* [n_layers][max_ctx][kvd] (f16 or f32) */
     void  *v_cache;
+    uint32_t *didx;             /* B4: GPU argmax result slot (page-aligned) */
     float *x, *xn, *q, *att, *hb, *hb2, *logits;
     /* continuous-decode (dual) second-sequence buffers */
     float *x2, *xn2, *q2, *att2, *attn_out2;
@@ -195,5 +196,8 @@ void oracle_prefill_dense(oracle_t *m, const int32_t *tokens, size_t T,
  * never pollutes a throughput number. Prefill itself calls it too. */
 void oracle_prefill_warm(oracle_t *m);
 int32_t nn_argmax(const float *logits, int vocab);
+/* B4: argmax dispatch for decode loops: GPU nn_argmax_vec under the
+ * NN_DECGPU opt-in (reads the same logits -> same id), else CPU. */
+int32_t nn_argmax_dispatch(oracle_t *m);
 
 #endif /* NN_MODEL_H */

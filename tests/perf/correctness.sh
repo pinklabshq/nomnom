@@ -100,6 +100,12 @@ run_case q15_q8_kv16      "$MODELS"/qwen15_out   "NN_TILED=1 NN_Q8=1 NN_KV16=1" 
 # the A7 RNE conversion) can never silently regress. Tolerance-class: same
 # model, fp16 rounding of the bf16 tiles only.
 run_case q15_f16mac       "$MODELS"/qwen15_out   "NN_TILED=1 NN_F16MAC=1" decode 8 32 0,16,31 ""
+# B4 opt-in: GPU decode attention (NN_DECGPU=1) - its own pinned refs
+# (precedent: q15_q8_kv16) since the GPU attention arithmetic is
+# tolerance-class vs the CPU path; the DEFAULT decode paths stay pinned
+# to the CPU refs unchanged.
+run_case q15_decgpu        "$MODELS"/qwen15_out   "NN_BACKEND=metal NN_DECGPU=1" decode 8 32 0,16,31 ""
+run_case smol_decgpu       "$MODELS"/smol_out     "NN_BACKEND=metal NN_DECGPU=1" decode 8 64 0,32,63 ""
 run_case q15_prefill256  "$MODELS"/qwen15_out   ""                   prefill 256 0,127,255 "" ""
 run_case oracle_xprefill build/fixtures/m5 ""                   xprefill 64 "" "" ""
 run_case smol_xprefill   "$MODELS"/smol_out     ""                   xprefill 64 "" "" ""
