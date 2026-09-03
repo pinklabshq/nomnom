@@ -51,3 +51,12 @@ harness run in flight. `make tpsbench CHANGE="what changed"` (or
 | 2026-09-03 | 318b646+ | bench v2 full matrix, main 318b646 (PR #48) + e2e | smol | cpu_tiled_q8 | 774.0 | 2885.0 | 1.2 GB | harness: prefill_pp1800 1335.2 · decode_d1800 198.2 · e2e_512_128 1341.0 |
 | 2026-09-03 | 318b646+ | bench v2 full matrix, main 318b646 (PR #48) + e2e | smol | metal_tiled_q8 | 787.6 | 2153.6 | 0.8 GB | harness: prefill_pp1800 1075.3 · decode_d1800 185.4 · e2e_512_128 1264.5 |
 | 2026-09-03 | d8d0204+ | B1: staged bf16 activations once per GEMM + 64x128 tiles + single-buffer scheduler default (occupancy win, bit-identical math); single-pass mode gate-evaluated = FAILS pinned refs, stays opt-in | q15 | metal_tiled_q8 | 119.6 | 595.4 | 7.7 GB | harness: prefill_pp1800 447.3 |
+| 2026-09-03 | ee4515d+ | B2 whole layer on GPU: seq addbias bias-index fix (metal prefill fnv parity) | q05 | cpu_tiled_q8 | 334.7 | 1421.7 | 4.2 GB | harness: decode/prefill |
+| 2026-09-03 | ee4515d+ | B2 whole layer on GPU: seq addbias bias-index fix (metal prefill fnv parity) | q05 | metal_tiled_bf16 | 194.5 | 1267.1 | 2.9 GB | harness: decode/prefill |
+| 2026-09-03 | ee4515d+ | B2 whole layer on GPU: seq addbias bias-index fix (metal prefill fnv parity) | q05 | metal_tiled_q8 | 334.9 | 1269.2 | 2.5 GB | harness: decode/prefill |
+| 2026-09-03 | ee4515d+ | B2 whole layer on GPU: seq addbias bias-index fix (metal prefill fnv parity) | q15 | cpu_tiled_q8 | 121.1 | 397.4 | 12.9 GB | harness: decode/prefill |
+| 2026-09-03 | ee4515d+ | B2 whole layer on GPU: seq addbias bias-index fix (metal prefill fnv parity) | q15 | metal_tiled_bf16 | 65.5 | 643.2 | 8.9 GB | harness: decode/prefill |
+| 2026-09-03 | ee4515d+ | B2 whole layer on GPU: seq addbias bias-index fix (metal prefill fnv parity) | q15 | metal_tiled_q8 | 120.6 | 646.6 | 7.6 GB | harness: decode/prefill |
+| 2026-09-03 | ee4515d+ | B2 whole layer on GPU: seq addbias bias-index fix (metal prefill fnv parity) | smol | cpu_tiled_q8 | 811.4 | 2715.7 | 1.2 GB | harness: decode/prefill |
+| 2026-09-03 | ee4515d+ | B2 whole layer on GPU: seq addbias bias-index fix (metal prefill fnv parity) | smol | metal_tiled_bf16 | 518.6 | 2518.3 | 1.2 GB | harness: decode/prefill |
+| 2026-09-03 | ee4515d+ | B2 whole layer on GPU: seq addbias bias-index fix (metal prefill fnv parity) | smol | metal_tiled_q8 | 807.0 | 2551.4 | 1.1 GB | harness: decode/prefill |

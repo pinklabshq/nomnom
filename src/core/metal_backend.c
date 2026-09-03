@@ -52,4 +52,40 @@ int nn_metal_shader_ready(void) { return 0; }
 void nn_metal_register_region(const void *p, size_t len) { (void)p; (void)len; }
 void nn_metal_unregister_region(const void *p) { (void)p; }
 double nn_metal_gemm_gpu_seconds(int reset) { (void)reset; return 0.0; }
+
+/* B2 sequence API: -1 stubs so the engine keeps its portable path. */
+int nn_metal_seq_available(void) { return 0; }
+int nn_metal_seq_begin(nn_metal_seq_t **out) { (void)out; return -1; }
+int nn_metal_seq_rmsnorm(nn_metal_seq_t *s, float *Y, const float *X,
+                         const uint16_t *gamma, int T, int H, float eps) {
+    (void)s; (void)Y; (void)X; (void)gamma; (void)T; (void)H; (void)eps;
+    return -1;
+}
+int nn_metal_seq_stage_gemm(nn_metal_seq_t *s, float *Y, int ldy,
+                            const float *X, const uint16_t *W,
+                            int in, int out, int T) {
+    (void)s; (void)Y; (void)ldy; (void)X; (void)W; (void)in; (void)out; (void)T;
+    return -1;
+}
+int nn_metal_seq_rope(nn_metal_seq_t *s, float *v, const float *cs,
+                      int n_heads, int head_dim, int half, int T) {
+    (void)s; (void)v; (void)cs; (void)n_heads; (void)head_dim; (void)half; (void)T;
+    return -1;
+}
+int nn_metal_seq_act(nn_metal_seq_t *s, float *hb, const float *hb3,
+                     int T, int FF, int silu, int f3) {
+    (void)s; (void)hb; (void)hb3; (void)T; (void)FF; (void)silu; (void)f3;
+    return -1;
+}
+int nn_metal_seq_resid(nn_metal_seq_t *s, float *dest, const float *src,
+                       int T, int n) {
+    (void)s; (void)dest; (void)src; (void)T; (void)n;
+    return -1;
+}
+int nn_metal_seq_end(nn_metal_seq_t *s) { (void)s; return -1; }
+int nn_metal_seq_addbias(nn_metal_seq_t *s, float *Y, const uint16_t *bias,
+                         int T, int n) {
+    (void)s; (void)Y; (void)bias; (void)T; (void)n;
+    return -1;
+}
 #endif /* !__APPLE__ */
