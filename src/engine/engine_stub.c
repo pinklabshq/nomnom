@@ -64,35 +64,7 @@ int nn_kernels_register(nn_cls_t cls, nn_be_t be, const nn_kernels_t *k)
     return 0;
 }
 
-/* ---- nnq artifact (implemented in F1: nnq.c) ----------------------- */
-int   nnq_open(const char *path, nnq_file_t **out)
-{ (void)path; (void)out; NN_STUB("nnq_open"); }
-
-const char *nnq_config(const nnq_file_t *f, const char *key)
-{ (void)f; (void)key; return NULL; }
-
-const nn_tensor_t *nnq_tensor(const nnq_file_t *f, const char *name)
-{ (void)f; (void)name; return NULL; }
-
-int   nnq_tensor_count(const nnq_file_t *f) { (void)f; return 0; }
-
-const nn_tensor_t *nnq_tensor_at(const nnq_file_t *f, int idx)
-{ (void)f; (void)idx; return NULL; }
-
-int   nnq_verify(nnq_file_t *f) { (void)f; NN_STUB("nnq_verify"); }
-
-int   nnq_madvise(nnq_file_t *f, int policy)
-{ (void)f; (void)policy; NN_STUB("nnq_madvise"); }
-
-void  nnq_close(nnq_file_t *f) { (void)f; }
-
-int   nnq_write_begin(nnq_writer_t **out, const nnq_write_opts *opts)
-{ (void)out; (void)opts; NN_STUB("nnq_write_begin"); }
-
-int   nnq_write_tensor(nnq_writer_t *w, const nn_tensor_t *t)
-{ (void)w; (void)t; NN_STUB("nnq_write_tensor"); }
-
-int   nnq_write_end(nnq_writer_t *w) { (void)w; NN_STUB("nnq_write_end"); }
+/* ---- nnq artifact: IMPLEMENTED in F1 (nnq.c), not stubbed here. ---- */
 
 /* ---- op list (implemented in F2: ops.c) ---------------------------- */
 int   nn_oplist_build(nn_oplist_t **out, const nn_model_cfg_t *cfg,

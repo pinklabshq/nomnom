@@ -58,6 +58,32 @@ int  nnq_madvise(nnq_file_t *f, int policy); /* NNQ_MADV_* below */
 
 void nnq_close(nnq_file_t *f);
 
+/* Integer model-config lookup; 0 / -1 (absent or not numeric). */
+int  nnq_config_int(const nnq_file_t *f, const char *key, int64_t *out);
+
+/* Architecture completeness against the artifact's own config: every
+ * expected role present (embed, final_norm, per-layer norms/projections/
+ * biases/experts, lm_head unless tied). Missing names ALL listed in err;
+ * returns -1 when incomplete. Used by open and by 'nomnom verify'. */
+int  nnq_check_tensor_set(const nnq_file_t *f, char *err, size_t errsz);
+
+/* Last refusal reason from nnq_open (survives the failed call; used by
+ * the CLI and by tests asserting WHICH field was refused). */
+const char *nnq_last_error(void);
+
+/* sha256 of a whole file (pack-determinism checks). */
+int  nnq_hash_file(const char *path, uint8_t out[32]);
+
+/* Base of the artifact mapping (file byte 0) — offset/alignment checks. */
+const void *nnq_map(const nnq_file_t *f);
+
+/* Shared primitives (used by the packer and by tests):
+ * sha256 (FIPS 180-4), its hex form, and f32 -> f16 round-to-nearest-even
+ * (the q4 class stores scale/bias f16 RNE). */
+void nnq_sha256(const void *data, size_t len, uint8_t out[32]);
+void nnq_sha256_hex(const uint8_t hash[32], char hex[65]);
+uint16_t nnq_f32_to_f16(float f);
+
 /* ---- writer (packer side, F1) ----------------------------------------
  * Deterministic: same inputs produce byte-identical artifacts (pack is
  * hashed in the gate). The packer quantizes with the SAME code the
@@ -69,6 +95,8 @@ typedef struct {
     const char *path;
     /* JSON, refuse-to-guess; consumed verbatim into the header. */
     const char *config_json;
+    const char *policy_json;   /* may be NULL -> "{}"               */
+    const char *source_json;   /* provenance object; may be NULL -> "null" */
 } nnq_write_opts;
 
 int  nnq_write_begin(nnq_writer_t **out, const nnq_write_opts *opts);

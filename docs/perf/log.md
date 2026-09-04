@@ -901,3 +901,48 @@ EOF
 - NO perf claims (design freeze). Gates: make test green; perfgate 20/20 on
   default, NN_BACKEND=metal, NN_BACKEND=metal NN_TILED=1. Build warning-clean.
 - Next: F1 (arch/f1-nnq) + C0 (perf/c0-q4-tooling) on stacked branches.
+
+
+## 2026-09-04 PHASE F1: .nnq v1 artifact + packer (branch arch/f1-nnq, stacked on F0)
+
+- Format frozen: NNQ1 magic + u32 version + u64 header_len + JSON header
+  (refuse-to-guess model config, tensor table: name/role/class/shape/
+  16KiB-aligned offset/bytes/receipt{mean_rel,worst_rel,worst_row}/
+  payload sha256/provenance) then payloads. 1 MiB header reserve; pack is
+  byte-deterministic (no timestamps, source-order tensors).
+
+- nnq.c: mmap reader + validator (bad magic/version/alignment/truncation/
+  missing keys ALL listed/incomplete tensor set ALL listed - nnq_last_error
+  carries the reason), nnq_verify re-hashes payloads and prints the
+  per-class receipt table, posix_madvise policy hook, writer with reserved
+  header region; sha256 (FIPS 180-4, own impl) and f32->f16 RNE shared.
+  MTLResidencySet wiring deferred to F2/F3 (needs the engine context;
+  the mapping exposure nnq_map() is the hook).
+
+- pack.c: role classification (refuse unknown names), per-role class
+  policy (embed/norm/bias LOCKED BF16_RAW), quantizers I8_G32_T4x64
+  (scales inline, nn_repack_q8_tiles math) and Q4A_G64_T4x64 (plan SS5.1:
+  mn/mx, s=(mx-mn)/15, b=mn, q=clamp(lrintf((w-b)/s),0,15), s/b f16 RNE;
+  zero-scale rule keeps the BIAS so constant groups dequantize exactly),
+  receipt profiler = independent decode of the packed bytes with the
+  nn_quant_profile metric. CLI: nomnom pack <dir> --class <policy> <out>,
+  nomnom verify <file.nnq>.
+
+- BUGS THE FIXTURES CAUGHT (tests/test_nnq.c, 30 weightless checks):
+  (1) the q4 packer originally wrote only half the nibble plane (no h
+  loop: k>=32 dequantized to zero) - killed by the constant-row-exact
+  check; (2) the profiler had the same stale byte<->k mapping - killed by
+  exact receipt reproduction; (3) the zero-scale rule initially zeroed
+  the bias too, destroying constant rows; (4) non-finite source weights
+  produced a JSON-invalid artifact (mean_rel:nan) - the packer now
+  refuses non-finite sources naming the tensor; (5) booleans in the
+  config (tie_word_embeddings) are NN_J_BOOL - config_int accepts them.
+  All: independent decoders written FROM the spec, sharing no code with
+  the packer.
+
+- NO perf numbers (owner deferred measurement). Pack/open/RSS numbers on
+  the real qwen15 oracle land with the F2 measurement pass. Gates: make
+  test green (incl. test_nnq 30/30, test_engine); perfgate 20/20 x3
+  (default / NN_BACKEND=metal / metal+NN_TILED).
+
+- Next: C0 (perf/c0-q4-tooling) code, then F2 (arch/f2-cpu-exec).
