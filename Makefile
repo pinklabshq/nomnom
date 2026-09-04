@@ -26,7 +26,7 @@ CORE    := src/core/scalar.c src/core/backend.c src/core/neon.c src/core/gates.c
 IOSRC   := src/core/io_mac.c src/core/io_linux.c src/core/io_mmap.c
 INC     := -Iinclude -Isrc/core
 
-all: $(BUILD)/nomnom $(BUILD)/gates $(BUILD)/test_m1 $(BUILD)/test_tok $(BUILD)/test_m2 $(BUILD)/test_m3 $(BUILD)/test_m4 $(BUILD)/test_m5 $(BUILD)/test_m6 $(BUILD)/test_m7 $(BUILD)/test_m8 $(BUILD)/test_m9 $(BUILD)/test_m10 $(BUILD)/test_m12 $(BUILD)/test_m13 $(BUILD)/test_metal $(BUILD)/test_gguf $(BUILD)/test_flashattn $(BUILD)/test_paged $(BUILD)/test_batch
+all: $(BUILD)/nomnom $(BUILD)/gates $(BUILD)/test_m1 $(BUILD)/test_tok $(BUILD)/test_m2 $(BUILD)/test_m3 $(BUILD)/test_m4 $(BUILD)/test_m5 $(BUILD)/test_m6 $(BUILD)/test_m7 $(BUILD)/test_m8 $(BUILD)/test_m9 $(BUILD)/test_m10 $(BUILD)/test_m12 $(BUILD)/test_m13 $(BUILD)/test_metal $(BUILD)/test_gguf $(BUILD)/test_flashattn $(BUILD)/test_paged $(BUILD)/test_batch $(BUILD)/test_engine
 
 # F3: incremental object rules - each .o compiles ONCE, every binary links
 # the same objects (old Makefile recompiled all ~22 sources per target and
@@ -125,6 +125,20 @@ $(BUILD)/test_paged: $(OBJS) tests/test_paged.c | $(BUILD)
 
 $(BUILD)/test_batch: $(OBJS) tests/test_batch.c | $(BUILD)
 	$(CC) $(CFLAGS) $(INC) -o $@ $(OBJS) tests/test_batch.c $(LIBS)
+
+# Phase F rebuild (strangler): src/engine/ compiles as its own object set
+# and links ONLY into test_engine for now — F2 wires it into nomnom once
+# the op-list/executor exist, keeping old and new engines separate until
+# the pinned gate cases reproduce (phase_c_plan.md §2).
+ENG_INC   := -Iinclude -Isrc/engine
+ENG_HDRS  := src/engine/tensor.h src/engine/nnq.h src/engine/ops.h \
+            src/engine/kernels.h src/engine/arena.h src/engine/kv.h \
+            src/engine/exec_cpu.h src/engine/exec_gpu.h src/engine/engine.h
+$(BUILD)/engine_stub.o: src/engine/engine_stub.c $(ENG_HDRS) | $(BUILD)
+	$(CC) $(CFLAGS) $(ENG_INC) -c -o $@ $<
+
+$(BUILD)/test_engine: tests/test_engine.c $(BUILD)/engine_stub.o | $(BUILD)
+	$(CC) $(CFLAGS) $(ENG_INC) -o $@ tests/test_engine.c $(BUILD)/engine_stub.o $(LIBS)
 
 # Phase 0 perf-correctness gate (tests/perf/correctness.*): pins greedy
 # token ids EXACTLY + logits within measured thresholds per engine path.
@@ -232,6 +246,7 @@ test: all fixtures
 	./$(BUILD)/test_flashattn
 	./$(BUILD)/test_paged
 	./$(BUILD)/test_batch
+	./$(BUILD)/test_engine
 
 check-python:
 	python3 -m py_compile tools/gen_st_fixture.py tools/gen_cfg_fixture.py tools/gen_tok_fixtures.py tools/gen_m2_fixture.py tools/pack_trunk.py tools/gen_m3_fixture.py tools/trace_replay.py tools/gen_m4_fixture.py tools/pack_model.py tools/gen_oracle.py tools/real_to_oracle.py tools/gen_real_fixture.py tools/test_real_to_oracle.py tools/gen_m9_fixture.py
