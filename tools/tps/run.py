@@ -3,7 +3,7 @@
 
 Every measurement becomes one record in tools/tps/runs.jsonl (the data the
 dashboard graphs), the job in flight is mirrored into live.json (the page
-shows it with its streaming output), rows are appended to docs/perf/TPS.md
+shows it with its streaming output), rows are appended to tools/tps/TPS.md
 and a per-run report is written to tools/tps/last_report.md.
 
   make tpsbench-all CHANGE="what changed"                 # the full matrix
@@ -43,7 +43,7 @@ ROOT = os.path.dirname(os.path.dirname(HERE))
 RUNS = os.path.join(HERE, "runs.jsonl")
 LIVE = os.path.join(HERE, "live.json")
 REPORT = os.path.join(HERE, "last_report.md")
-TPSMD = os.path.join(ROOT, "docs", "perf", "TPS.md")
+TPSMD = os.path.join(HERE, "TPS.md")
 CFG = json.load(open(os.path.join(HERE, "models.json")))
 METRIC_MAP = {"decode": "decode_tg128", "prefill": "prefill_pp512", "prefill256": "prefill_pp256",
               "prefill1800": "prefill_pp1800", "d1800": "decode_d1800", "e2e": "e2e_512_128"}
@@ -439,7 +439,7 @@ def main():
             rows = tpsmd_rows(a.change, recs)
             if rows:
                 with open(TPSMD, "a") as f: f.write("\n".join(rows) + "\n")
-                print(f"tps: appended {len(rows)} row(s) to docs/perf/TPS.md")
+                print(f"tps: appended {len(rows)} row(s) to tools/tps/TPS.md")
         print(f"tps: {len(recs)} records -> tools/tps/runs.jsonl; report -> tools/tps/last_report.md (dashboard: make tps)")
     return 0
 

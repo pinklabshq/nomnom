@@ -202,7 +202,7 @@ gemmbench: $(BUILD)/gemm_bench
 
 # Live TPS dashboard (tools/tps): `make tps` serves http://127.0.0.1:8787;
 # `make tpsbench CHANGE="..."` measures and appends to tools/tps/runs.jsonl
-# (+ docs/perf/TPS.md) while the page shows the run live.
+# (+ tools/tps/TPS.md) while the page shows the run live.
 tps:
 	python3 tools/tps/server.py
 
