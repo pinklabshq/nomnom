@@ -946,3 +946,48 @@ EOF
   (default / NN_BACKEND=metal / metal+NN_TILED).
 
 - Next: C0 (perf/c0-q4-tooling) code, then F2 (arch/f2-cpu-exec).
+
+
+## 2026-09-04 PHASE C0 (code): q4 anchors config + KL-trail tooling + gq4 ubench prototype (branch perf/c0-q4-tooling, stacked on F1)
+
+- Owner deferred ALL measurement runs; this PR lands the C0 CODE only.
+  Deferred runs: llama-quantize Q4_0/Q4_K_M anchor creation, the harness
+  rows, llama-tokenize on the trail prompt, the kl_trail captures, the
+  ubench A/B table (plan C0 acceptance).
+
+- tools/tps/models.json: q4_0 GGUF for q15, q4_k_m for q05/smol;
+  run.py adds the ("llama", q15, ("cpu", "q4_0")) job (decision input:
+  llama CPU Q4_0 tg128 >= 150 -> CPU q4 GEMV is a contender; < 130 ->
+  authority-only).
+
+- tests/perf/correctness.c: optional NN_GATE_PROMPT_IDS=<file> replaces
+  the LCG prompt with whitespace ids (llama-tokenize --ids format) for
+  both decode and prefill; count mismatch refused; pinned cases
+  unchanged (the env is never set for them).
+
+- tools/kl_trail.py: per-probe KL(ref||cur) f64 softmax + max|dlogit| +
+  top-1 agreement + mean over two same-prompt ref dirs (a6_analysis.py
+  pattern). docs/perf/refs/trail_prompt.txt: ~60 lines of original
+  English prose (the natural prompt; llama-tokenize --ids output lands as
+  trail_ids_q15.txt when measurement runs).
+
+- tools/ubench.c gq4 <in> <out> <reps> [W] [stream]: the C0 byte-freeze
+  A/B on the frozen 144 B tile - variant 0 plain nibbles + vsubq_s8(-8)
+  (llama quants.c:531-569 mechanism) vs variant 1 XOR-8 signed-form
+  storage + two-shift decode (llama repack.cpp:44-46 mechanism; moves the
+  -8 into storage - the GPU would decode signed nibbles). Both packed
+  from the same weights, activations q8 per 32-block with exact sums,
+  chained vdotq_s32 fp32-accumulate, f64 parity per row normalized by
+  the row's term magnitude. Smoke (SINGLE-THREAD prototype, NOT a claim):
+  1536x8960 plain 26.4 / xor8 26.9 GB/s; 1536x151936 plain 24.4 / xor8
+  24.6; maxrel 1.4e-08 both, variants bit-identical to each other. The
+  laneq/broadcast form (repack.cpp:212-265) is tied to llama's Q4_0x4
+  4-row interleave which our tile does not adopt (C2 GPU kernel is the
+  MLX qmv_fast shape) - reasoning recorded in the ubench header. The real
+  A/B (pooled, multithread, stream, 768 MB rotating) runs when measurement
+  is unlocked; XOR-8 changes the artifact bytes so the decision blocks on
+  it before F2's kernel wiring.
+
+- Gates: make test green; perfgate 20/20 x3 configs.
+
+- Next: F2 (arch/f2-cpu-exec).

@@ -61,6 +61,8 @@ $(BUILD)/metal_backend.o: src/core/metal_backend.m | $(BUILD)
 # (M4 has all three; x86 fallback keeps the stub.) Linux-aarch64 can add
 # its own CFLAGS_mac_accel override.
 CFLAGS_mac_accel := -march=armv8.2-a+dotprod+i8mm+fp16
+# C0: ubench's gq4 prototype uses vdotq_s32 directly (same feature set).
+CFLAGS_ubench := -march=armv8.2-a+dotprod+fp16
 endif
 
 $(BUILD)/nomnom: $(OBJS) $(ENG_OBJS) src/cli/main.c | $(BUILD)
