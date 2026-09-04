@@ -194,10 +194,28 @@ int main(int argc, char **argv) {
             const int cap = 4096;
             prompt_override = malloc((size_t)cap * sizeof(int32_t));
             if (!prompt_override) return 2;
-            long v;
-            while (n_prompt_override < cap && fscanf(f, "%ld", &v) == 1)
-                prompt_override[n_prompt_override++] = (int32_t)v;
+            /* accept both whitespace-separated ids and the JSON-array
+             * form llama-tokenize --ids writes: strtol skips every
+             * non-numeric separator ([ ] , whitespace) */
+            fseek(f, 0, SEEK_END);
+            const long fsz = ftell(f);
+            fseek(f, 0, SEEK_SET);
+            char *buf = malloc((size_t)fsz + 1);
+            if (!buf) return 2;
+            const size_t rd = fread(buf, 1, (size_t)fsz, f);
+            buf[rd] = 0;
             fclose(f);
+            const char *p2 = buf;
+            char *end;
+            while (n_prompt_override < cap) {
+                while (*p2 && (*p2 < '0' || *p2 > '9') && *p2 != '-') p2++;
+                if (!*p2) break;
+                const long v = strtol(p2, &end, 10);
+                if (end == p2) break;
+                prompt_override[n_prompt_override++] = (int32_t)v;
+                p2 = end;
+            }
+            free(buf);
             if (n_prompt_override == 0) {
                 fprintf(stderr, "gate: NN_GATE_PROMPT_IDS file '%s' has no ids\n", pf);
                 return 2;

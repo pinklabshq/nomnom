@@ -991,3 +991,49 @@ EOF
 - Gates: make test green; perfgate 20/20 x3 configs.
 
 - Next: F2 (arch/f2-cpu-exec).
+
+
+## 2026-09-04 PHASE C0 (measurement): real-oracle pack + anchors + KL trail + gq4 A/B (same branch)
+
+- F1 acceptance on the REAL qwen15 oracle: pack 339 tensors -> 2.21 GB
+  artifact in 7.5 s wall (1.5 GB pack RSS, single-thread packer);
+  open+validate 13 ms (target < 0.5 s); verify = full sha256 pass 5.4 s,
+  0 mismatches; receipts I8_G32 mean_rel=0.0273 worst=0.101 (197 tensors),
+  BF16_RAW n=142 zeros. int8 artifact is 2.21 GB not the 1.74 GB forecast
+  because embed stays BF16_RAW (467 MB) per the M4 fragile-class lock -
+  forecast correction, not a defect.
+
+- C0.1 anchors (llama-quantize): qwen15 Q4_0 935 MB, qwen15 Q4_K_M
+  986 MB, qwen/smol Q4_K_M created. Harness anchor run (NOT --strict:
+  loadavg 8.69, rustc hogs, swap 7.1 GB - numbers carry machine state;
+  gate 20/20): DECISION INPUT llama CPU Q4_0 q15 tg128 = 163.1 (+-2.1%)
+  >= 150 -> the CPU q4 GEMV IS a contender. MLX 4-bit 213.2 (the target),
+  llama Q4_K_M Metal 169-181, d1800: llama Q4_0 CPU 117.6. q05/smol rows
+  on the dashboard (tps/runs.jsonl). Note: llama cpu_q8_0 rows carried
+  +-143% spread under the rustc hogs - discount them.
+
+- C0.3 ubench gq4 single-thread prototype (mechanism A/B only): streamed
+  DRAM-honest plain 22.2 / xor8 22.4 GB/s at 1536x8960 - compute-bound,
+  3.4x behind the q8 sdot kernel's per-byte rate (gq8 75.6 GB/s single-
+  thread same session). HONEST NULL at the prototype stage: the naive
+  per-row kernel does NOT reach 150 GB/s; the plan's levers (USDOT,
+  8-row blocks, 2-block unroll, pool) are the follow-ups. Combined with
+  the 163.1 anchor: CPU q4 stays a contender but the GPU GEMV (C2)
+  carries the 225 t/s target. Variants bit-identical to each other;
+  xor8 ~1-4% ahead consistently (the subtract saving is real but small).
+  BYTE DECISION (C0.3): keep PLAIN nibbles - xor8's CPU gain is inside
+  the noise of this prototype while it would force signed nibble decode
+  on the GPU; revisit only if the C1 CPU kernel (USDOT etc.) shows a >
+  2x-spread win.
+
+- C0.2 KL trail: trail_prompt.txt (original prose) tokenized to 803 ids;
+  bf16-tiled and int8 refs captured on the SAME natural prompt
+  (NN_GATE_PROMPT_IDS; ids loader accepts the llama-tokenize JSON array).
+  s0 KL(bf16||q8) = 0.0045 - reproduces the a6-class drift on a natural
+  prompt. FINDING, stated loudly: free-running greedy trails DIVERGE at
+  the first near-tie flip (probes 16/31: KL 8.4/9.3, top-1 NO) - a
+  free-running mean KL measures flip probability, not format quality.
+  C1's trail must TEACHER-FORCE the ref token stream (as
+  llama-perplexity --kl-divergence does) - tooling follow-up in C1.
+
+- Gates: make test green; perfgate 20/20 x3.
