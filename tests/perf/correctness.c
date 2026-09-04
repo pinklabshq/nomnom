@@ -180,6 +180,31 @@ int main(int argc, char **argv) {
     oracle_t m;
     int fails = 0, any_metric = 0;
 
+    /* C0 KL-trail hook: NN_GATE_PROMPT_IDS=<file> replaces the LCG prompt
+     * with whitespace-separated ids (natural-prompt trails for kl_trail.py;
+     * llama-tokenize --ids writes exactly this format). Default and pinned
+     * cases never set it - their prompts are byte-identical to before. */
+    int32_t *prompt_override = NULL;
+    int n_prompt_override = 0;
+    {
+        const char *pf = getenv("NN_GATE_PROMPT_IDS");
+        if (pf && pf[0]) {
+            FILE *f = fopen(pf, "r");
+            if (!f) { fprintf(stderr, "gate: cannot open NN_GATE_PROMPT_IDS file '%s'\n", pf); return 2; }
+            const int cap = 4096;
+            prompt_override = malloc((size_t)cap * sizeof(int32_t));
+            if (!prompt_override) return 2;
+            long v;
+            while (n_prompt_override < cap && fscanf(f, "%ld", &v) == 1)
+                prompt_override[n_prompt_override++] = (int32_t)v;
+            fclose(f);
+            if (n_prompt_override == 0) {
+                fprintf(stderr, "gate: NN_GATE_PROMPT_IDS file '%s' has no ids\n", pf);
+                return 2;
+            }
+        }
+    }
+
     if (strcmp(kind, "decode") == 0) {
         const int P = atoi(argv[5]), N = atoi(argv[6]);
         probe_list_t pl;
@@ -191,12 +216,21 @@ int main(int argc, char **argv) {
             ? oracle_load_streamed(&m, spath, cpath, mctx, err, sizeof err)
             : oracle_load(&m, spath, cpath, mctx, err, sizeof err);
         if (rc != 0) { fprintf(stderr, "gate: load failed: %s\n", err); return 2; }
+        if (prompt_override && n_prompt_override != P) {
+            fprintf(stderr, "gate: NN_GATE_PROMPT_IDS has %d ids, case expects P=%d\n",
+                    n_prompt_override, P);
+            return 2;
+        }
 
         int32_t *ids = malloc((size_t)(P + N) * sizeof(int32_t));
         if (!ids) return 2;
-        uint32_t seed = 0xC0FFEEu;
-        for (int i = 0; i < P; i++)
-            ids[i] = (int32_t)((lcg(&seed) >> 8) % (uint32_t)m.vocab);
+        if (prompt_override) {
+            memcpy(ids, prompt_override, (size_t)P * sizeof(int32_t));
+        } else {
+            uint32_t seed = 0xC0FFEEu;
+            for (int i = 0; i < P; i++)
+                ids[i] = (int32_t)((lcg(&seed) >> 8) % (uint32_t)m.vocab);
+        }
 
         int pos = 0;
         for (int i = 0; i < P; i++) oracle_step(&m, ids[i], pos++);
@@ -255,9 +289,18 @@ int main(int argc, char **argv) {
             return 2;
         }
         int32_t *ids = malloc((size_t)T * sizeof(int32_t));
-        uint32_t seed = 0xC0FFEEu;
-        for (int i = 0; i < T; i++)
-            ids[i] = (int32_t)((lcg(&seed) >> 8) % (uint32_t)m.vocab);
+        if (prompt_override) {
+            if (n_prompt_override != T) {
+                fprintf(stderr, "gate: NN_GATE_PROMPT_IDS has %d ids, case expects T=%d\n",
+                        n_prompt_override, T);
+                return 2;
+            }
+            memcpy(ids, prompt_override, (size_t)T * sizeof(int32_t));
+        } else {
+            uint32_t seed = 0xC0FFEEu;
+            for (int i = 0; i < T; i++)
+                ids[i] = (int32_t)((lcg(&seed) >> 8) % (uint32_t)m.vocab);
+        }
         oracle_prefill_dense(&m, ids, (size_t)T, 0);
         if (!m.logits_batch) { fprintf(stderr, "gate: no batch path\n"); return 2; }
 

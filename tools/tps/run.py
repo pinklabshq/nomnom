@@ -385,6 +385,11 @@ def main():
             if a.llama:
                 for q in gg: jobs.append(("llama", mo, ("metal", q), me))
                 if "q8_0" in gg: jobs.append(("llama", mo, ("cpu", "q8_0"), me))
+                # C0: class-matched CPU 4-bit anchor (q15 decision input:
+                # llama CPU Q4_0 tg128 >= 150 -> the CPU q4 GEMV is a
+                # contender; < 130 -> authority-only, effort goes to GPU)
+                if "q4_0" in gg and mo == "q15":
+                    jobs.append(("llama", mo, ("cpu", "q4_0"), me))
             if a.mlx and me in ("decode_tg128", "prefill_pp512", "e2e_512_128"):
                 for v in CFG["models"][mo].get("mlx", {}): jobs.append(("mlx", mo, v, me))
     if a.dry:

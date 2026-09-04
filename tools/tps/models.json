@@ -7,6 +7,7 @@
       "gguf": {
         "q8_0": "~/models/gguf/qwen15_q8.gguf",
         "q4_k_m": "~/models/gguf/qwen15_q4km.gguf",
+        "q4_0": "~/models/gguf/qwen15_q4_0.gguf",
         "f16": "~/models/gguf/qwen15.gguf"
       },
       "mlx": {
@@ -20,6 +21,7 @@
       "dir": "~/models/nomnom/qwen_out",
       "gguf": {
         "q8_0": "~/models/gguf/qwen_q8.gguf",
+        "q4_k_m": "~/models/gguf/qwen_q4km.gguf",
         "f16": "~/models/gguf/qwen.gguf"
       },
       "source": "~/models/nomnom/src/qwen05",
@@ -33,6 +35,7 @@
       "dir": "~/models/nomnom/smol_out",
       "gguf": {
         "q8_0": "~/models/gguf/smol_q8.gguf",
+        "q4_k_m": "~/models/gguf/smol_q4km.gguf",
         "f16": "~/models/gguf/smol.gguf"
       },
       "source": "~/models/nomnom/src/smol",
