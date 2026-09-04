@@ -133,18 +133,39 @@ $(BUILD)/test_batch: $(OBJS) tests/test_batch.c | $(BUILD)
 # the executor objects stay test-only until F2 wires the new engine in
 # (phase_c_plan.md §2 — old and new engines coexist until the pinned
 # gate cases reproduce).
-ENG_INC   := -Iinclude -Isrc/engine
+ENG_INC   := -Iinclude -Isrc/engine -Isrc/core
 ENG_HDRS  := src/engine/tensor.h src/engine/nnq.h src/engine/ops.h \
             src/engine/kernels.h src/engine/arena.h src/engine/kv.h \
             src/engine/exec_cpu.h src/engine/exec_gpu.h src/engine/engine.h \
             src/engine/pack.h
-ENG_OBJS  := $(BUILD)/engine_stub.o $(BUILD)/nnq.o $(BUILD)/pack.o
+ENG_OBJS  := $(BUILD)/engine_stub.o $(BUILD)/nnq.o $(BUILD)/pack.o \
+            $(BUILD)/ops.o $(BUILD)/kernels.o $(BUILD)/exec_cpu.o \
+            $(BUILD)/engine.o $(BUILD)/arena.o $(BUILD)/kv.o
 
 $(BUILD)/engine_stub.o: src/engine/engine_stub.c $(ENG_HDRS) | $(BUILD)
 	$(CC) $(CFLAGS) $(ENG_INC) -c -o $@ $<
 $(BUILD)/nnq.o: src/engine/nnq.c $(ENG_HDRS) | $(BUILD)
 	$(CC) $(CFLAGS) $(ENG_INC) -c -o $@ $<
 $(BUILD)/pack.o: src/engine/pack.c $(ENG_HDRS) | $(BUILD)
+	$(CC) $(CFLAGS) $(ENG_INC) -c -o $@ $<
+
+$(BUILD)/ops.o: src/engine/ops.c $(ENG_HDRS) | $(BUILD)
+	$(CC) $(CFLAGS) $(ENG_INC) -c -o $@ $<
+
+$(BUILD)/kernels.o: src/engine/kernels.c $(ENG_HDRS) | $(BUILD)
+	$(CC) $(CFLAGS) $(ENG_INC) -c -o $@ $<
+
+$(BUILD)/exec_cpu.o: src/engine/exec_cpu.c $(ENG_HDRS) | $(BUILD)
+	$(CC) $(CFLAGS) $(ENG_INC) -c -o $@ $<
+
+$(BUILD)/engine.o: src/engine/engine.c $(ENG_HDRS) | $(BUILD)
+	$(CC) $(CFLAGS) $(ENG_INC) -c -o $@ $<
+
+$(BUILD)/arena.o: src/engine/arena.c $(ENG_HDRS) | $(BUILD)
+	$(CC) $(CFLAGS) $(ENG_INC) -c -o $@ $<
+
+$(BUILD)/kv.o: src/engine/kv.c $(ENG_HDRS) | $(BUILD)
+	$(CC) $(CFLAGS) $(ENG_INC) -c -o $@ $<
 	$(CC) $(CFLAGS) $(ENG_INC) -c -o $@ $<
 
 $(BUILD)/test_engine: tests/test_engine.c $(OBJS) $(ENG_OBJS) | $(BUILD)

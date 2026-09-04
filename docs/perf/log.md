@@ -1037,3 +1037,34 @@ EOF
   llama-perplexity --kl-divergence does) - tooling follow-up in C1.
 
 - Gates: make test green; perfgate 20/20 x3.
+
+
+## 2026-09-04 PHASE F2 (WIP): engine.c + ops.c + kernels.c + exec_cpu.c land; old-vs-new parity NOT yet achieved (branch arch/f2-cpu-exec)
+- REAL and working: nn_oplist_build (dense op array with explicit deps),
+  arena.c (plan + single allocation), kv.c (f16/f32 slabs, trim = offset
+  decrement), eng_gemv_i8_rows / eng_gate_i8_rows (inline-scale 144 B tile
+  kernels, vdotq, row-sliced), rms/rope/attention/argmax (mirroring the
+  old engine math: f64 rms sums, powval rope table, f64 contract dot on
+  f32 KV, f32-acc dot on f16 KV), exec_cpu.c (epoch walk + atomic
+  chunk-claim over (op, chunk) items - barriers only at dependency
+  epochs), nn_engine_open/step/prefill/close + the frozen banner,
+  nomnom run CLI. Fixture end-to-end: new engine generates tokens from
+  the packed artifact.
+- Debug infrastructure that paid for itself: g_opexec per-op dispatch
+  table (dst/rows/layer/kind), traces gated on NN_DBG2. Two real bugs
+  found and fixed: (1) the o-proj RESID op had kind_id -1 in the exec
+  table so it added the wrong buffer; (2) the LM_HEAD op had no tensor.
+  The kernel nibble-pairing bug (hi-nibble plane dotting the wrong x
+  half) was caught here too.
+- OPEN: old-vs-new parity DIFFERS on the 2-layer fixture (old fnv
+  629956b4 vs new c551a9af, int8 class both sides). Isolated so far: the
+  old engine autotune picks accelerate-cblas for matmuls at these dims
+  (C15 class contamination - the int8-class run routes FFN through f32
+  widened caches), so like-for-like comparison needs the old engine
+  effective dispatch replicated or pinned. Next: bisect layer-by-layer
+  (dump xn/q/kv per layer from both engines), then ENGINE=new gate
+  integration, then the pooled GEMV (F2 barrier target 197 -> <= 60
+  unmeasured).
+- Gates: make test green (test_nnq 30/30, test_engine); perfgate 20/20
+  x3 configs (the old engine is untouched by this branch so far).
+- Next: finish F2 parity bisection, then F3/F4/C1/C2 per the goal.

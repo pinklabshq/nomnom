@@ -50,6 +50,7 @@ int   nn_engine_prefill(nn_engine_t *e, const int32_t *ids, int n,
 const float *nn_engine_logits(const nn_engine_t *e);
 /* Argmax with the CPU nn_argmax total order (strict >, ties smallest). */
 int32_t nn_engine_argmax(const nn_engine_t *e);
+int   nn_engine_vocab(const nn_engine_t *e);   /* lm_head rows */
 /* Next token id for a pipelined GPU run (the only wait point). */
 int   nn_engine_sync(nn_engine_t *e);
 

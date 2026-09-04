@@ -31,6 +31,7 @@ int  nn_exec_cpu_create(nn_exec_cpu_t **out, const nn_oplist_t *l,
 int  nn_exec_cpu_run(nn_exec_cpu_t *e, int from_op, int to_op);
 /* Barriers executed by the last run (measured, printed with profile). */
 int  nn_exec_cpu_barrier_count(nn_exec_cpu_t *e);
+int nn_exec_cpu_threads(nn_exec_cpu_t *e);
 void nn_exec_cpu_free(nn_exec_cpu_t *e);
 
 #ifdef __cplusplus
