@@ -10,6 +10,7 @@
 #include "nomnom/nomnom.h"
 #include "model.h"
 #include "pack.h"        /* F1: nnq_pack_dir / nnq_verify_path */
+#include "engine.h"      /* F2: nomnom run */
 
 static double now_s(void) {
     struct timespec ts;
@@ -583,6 +584,50 @@ static int cmd_pack(int argc, char **argv) {
     return 0;
 }
 
+/* F2: nomnom run <file.nnq> <prompt_len> <n_gen> - decode parity probe:
+ * LCG prompt (same 0xC0FFEE convention as the gate), teacher-forced
+ * prefill, then greedy decode; prints token ids + a logits checksum. */
+int nn_engine_vocab(const nn_engine_t *e);
+static int cmd_run(int argc, char **argv) {
+    if (argc < 5) {
+        fprintf(stderr, "usage: nomnom run <file.nnq> <prompt_len> <n_gen>\n");
+        return 2;
+    }
+    const int P = atoi(argv[3]), N = atoi(argv[4]);
+    nn_engine_opts opts;
+    memset(&opts, 0, sizeof opts);
+    opts.path = argv[2];
+    nn_engine_t *e = NULL;
+    if (nn_engine_open(&e, &opts) != 0) {
+        fprintf(stderr, "run: open failed: %s\n", opts.err);
+        return 1;
+    }
+    const int vocab = nn_engine_vocab(e);
+    uint32_t seed = 0xC0FFEEu;
+    int32_t *ids = malloc((size_t)(P + N) * sizeof(int32_t));
+    for (int i = 0; i < P; i++) {
+        seed = seed * 1664525u + 1013904223u;
+        ids[i] = (int32_t)((seed >> 8) % (uint32_t)vocab);
+    }
+    for (int i = 0; i < P; i++)
+        if (nn_engine_step(e, ids[i], i) != 0) return 1;
+    unsigned long long chk = 1469598103934665603ull;
+    for (int i = 0; i < N; i++) {
+        const int32_t nxt = nn_engine_argmax(e);
+        printf("%d\n", nxt);
+        chk = (chk ^ (unsigned long long)(uint32_t)nxt) * 1099511628211ull;
+        if (i + 1 < N)
+            if (nn_engine_step(e, nxt, P + i) != 0) return 1;
+    }
+    double sum = 0.0;
+    const float *lg = nn_engine_logits(e);
+    for (int i = 0; i < vocab; i++) sum += lg[i];
+    printf("run: fnv=%llx logits_sum=%.6f\n", chk, sum);
+    free(ids);
+    nn_engine_close(e);
+    return 0;
+}
+
 /* F1: nomnom verify <file.nnq> — re-hash payloads, check the tensor
  * set, print the receipt table. THE RECEIPTS ARE THE PRODUCT. */
 static int cmd_verify(const char *path) {
@@ -605,6 +650,7 @@ int main(int argc, char **argv) {
     if (argc >= 3 && strcmp(argv[1], "prefill") == 0)
         return cmd_prefill(argv[2], atoi(argv[3]));
     if (argc >= 3 && strcmp(argv[1], "iobench") == 0)  return cmd_iobench(argv[2]);
+    if (argc >= 5 && strcmp(argv[1], "run") == 0)      return cmd_run(argc, argv);
     if (argc >= 6 && strcmp(argv[1], "pack") == 0)     return cmd_pack(argc, argv);
     if (argc >= 3 && strcmp(argv[1], "verify") == 0)   return cmd_verify(argv[2]);
     printf("nomnom %s - om nom nom, disk-first LLM inference (PinkLabs HQ)\n", NOMNOM_VERSION);

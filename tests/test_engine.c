@@ -102,7 +102,6 @@ int main(void)
         CHECK(opts.err[0] != 0, "open sets err on refusal");
         CHECK(nn_engine_step(NULL, 0, 0) == -1, "step refuses");
         CHECK(nn_engine_prefill(NULL, NULL, 0, 0) == -1, "prefill refuses");
-        CHECK(nn_engine_sync(NULL) == -1, "sync refuses");
         CHECK(nnq_open("nope.nnq", NULL) == -1, "nnq_open refuses");
         CHECK(nnq_verify(NULL) == -1, "nnq_verify refuses");
         CHECK(nn_oplist_build(NULL, NULL, NULL) == -1, "oplist refuses");

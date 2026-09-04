@@ -1195,6 +1195,7 @@ static void forward_token(oracle_t *m, int32_t token, int pos) {
         const char *fq = getenv("NN_FUSED_QKV");
         const int fused = (fq == NULL || fq[0] != '0')
             && m->q8ok && m->pw && ly->qqt && ly->kqt && ly->vqt;
+        fprintf(stderr, "OLD L%d xn0=%.6g q0=%.6g\n", L, m->xn[0], m->q[0]);
         if (fused)
             nn_gemv_q8t3_spin(m->q, kr, vr, m->xn,
                               ly->qqt, ly->qqs, ly->kqt, ly->kqs,
