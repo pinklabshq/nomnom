@@ -9,6 +9,7 @@
 #include <sys/stat.h>
 #include "nomnom/nomnom.h"
 #include "model.h"
+#include "pack.h"        /* F1: nnq_pack_dir / nnq_verify_path */
 
 static double now_s(void) {
     struct timespec ts;
@@ -565,6 +566,34 @@ static int cmd_modelbench(const char *dir, int tokens) {
     return 0;
 }
 
+/* F1: nomnom pack <oracle-dir> --class <policy.json> <out.nnq>
+ * Quantize an oracle dir into a .nnq artifact (class policy per role,
+ * receipts measured, deterministic bytes). */
+static int cmd_pack(int argc, char **argv) {
+    /* argv: pack <dir> --class <policy> <out>  (argc >= 6) */
+    if (argc < 6 || strcmp(argv[3], "--class") != 0) {
+        fprintf(stderr, "usage: nomnom pack <oracle-dir> --class <policy.json> <out.nnq>\n");
+        return 2;
+    }
+    char err[512];
+    if (nnq_pack_dir(argv[2], argv[4], argv[5], err, sizeof err) != 0) {
+        fprintf(stderr, "pack FAILED: %s\n", err);
+        return 1;
+    }
+    return 0;
+}
+
+/* F1: nomnom verify <file.nnq> — re-hash payloads, check the tensor
+ * set, print the receipt table. THE RECEIPTS ARE THE PRODUCT. */
+static int cmd_verify(const char *path) {
+    char err[512];
+    if (nnq_verify_path(path, err, sizeof err) != 0) {
+        fprintf(stderr, "verify FAILED: %s\n", err);
+        return 1;
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc >= 2 && strcmp(argv[1], "selftest") == 0) return cmd_selftest();
     if (argc >= 2 && strcmp(argv[1], "bench") == 0)    return cmd_bench();
@@ -576,8 +605,10 @@ int main(int argc, char **argv) {
     if (argc >= 3 && strcmp(argv[1], "prefill") == 0)
         return cmd_prefill(argv[2], atoi(argv[3]));
     if (argc >= 3 && strcmp(argv[1], "iobench") == 0)  return cmd_iobench(argv[2]);
+    if (argc >= 6 && strcmp(argv[1], "pack") == 0)     return cmd_pack(argc, argv);
+    if (argc >= 3 && strcmp(argv[1], "verify") == 0)   return cmd_verify(argv[2]);
     printf("nomnom %s - om nom nom, disk-first LLM inference (PinkLabs HQ)\n", NOMNOM_VERSION);
-    printf("usage: nomnom selftest | bench | index <st> | iobench <f> | generate <dir> <prompt> <n> | prefill <dir> <n>\nbackend: %s\n",
+    printf("usage: nomnom selftest | bench | index <st> | iobench <f> | generate <dir> <prompt> <n> | prefill <dir> <n> | pack <dir> --class <policy.json> <out.nnq> | verify <file.nnq>\nbackend: %s\n",
            nn_backend());
     return 0;
 }

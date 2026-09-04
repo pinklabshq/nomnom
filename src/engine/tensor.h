@@ -82,6 +82,12 @@ typedef struct {
     float   worst_rel;
     int32_t worst_row;
     uint8_t sha256[32];        /* of the payload                         */
+
+    /* Provenance (F1): where the payload came from. Owned by the packer
+     * / the header DOM; may be NULL for runtime staging tensors. */
+    const char *src_file;
+    const char *src_tensor;
+    const char *src_dtype;
 } nn_tensor_t;
 
 /* Total weight bytes a tensor of this class needs (payload, aligned pitch

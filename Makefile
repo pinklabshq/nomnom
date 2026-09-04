@@ -26,7 +26,7 @@ CORE    := src/core/scalar.c src/core/backend.c src/core/neon.c src/core/gates.c
 IOSRC   := src/core/io_mac.c src/core/io_linux.c src/core/io_mmap.c
 INC     := -Iinclude -Isrc/core
 
-all: $(BUILD)/nomnom $(BUILD)/gates $(BUILD)/test_m1 $(BUILD)/test_tok $(BUILD)/test_m2 $(BUILD)/test_m3 $(BUILD)/test_m4 $(BUILD)/test_m5 $(BUILD)/test_m6 $(BUILD)/test_m7 $(BUILD)/test_m8 $(BUILD)/test_m9 $(BUILD)/test_m10 $(BUILD)/test_m12 $(BUILD)/test_m13 $(BUILD)/test_metal $(BUILD)/test_gguf $(BUILD)/test_flashattn $(BUILD)/test_paged $(BUILD)/test_batch $(BUILD)/test_engine
+all: $(BUILD)/nomnom $(BUILD)/gates $(BUILD)/test_m1 $(BUILD)/test_tok $(BUILD)/test_m2 $(BUILD)/test_m3 $(BUILD)/test_m4 $(BUILD)/test_m5 $(BUILD)/test_m6 $(BUILD)/test_m7 $(BUILD)/test_m8 $(BUILD)/test_m9 $(BUILD)/test_m10 $(BUILD)/test_m12 $(BUILD)/test_m13 $(BUILD)/test_metal $(BUILD)/test_gguf $(BUILD)/test_flashattn $(BUILD)/test_paged $(BUILD)/test_batch $(BUILD)/test_engine $(BUILD)/test_nnq
 
 # F3: incremental object rules - each .o compiles ONCE, every binary links
 # the same objects (old Makefile recompiled all ~22 sources per target and
@@ -63,8 +63,8 @@ $(BUILD)/metal_backend.o: src/core/metal_backend.m | $(BUILD)
 CFLAGS_mac_accel := -march=armv8.2-a+dotprod+i8mm+fp16
 endif
 
-$(BUILD)/nomnom: $(OBJS) src/cli/main.c | $(BUILD)
-	$(CC) $(CFLAGS) $(INC) -o $@ $(OBJS) src/cli/main.c $(LIBS)
+$(BUILD)/nomnom: $(OBJS) $(ENG_OBJS) src/cli/main.c | $(BUILD)
+	$(CC) $(CFLAGS) $(INC) $(ENG_INC) -o $@ $(OBJS) $(ENG_OBJS) src/cli/main.c $(LIBS)
 
 $(BUILD)/gates: $(OBJS) tests/test_gates.c | $(BUILD)
 	$(CC) $(CFLAGS) $(INC) -o $@ $(OBJS) tests/test_gates.c $(LIBS)
@@ -126,19 +126,30 @@ $(BUILD)/test_paged: $(OBJS) tests/test_paged.c | $(BUILD)
 $(BUILD)/test_batch: $(OBJS) tests/test_batch.c | $(BUILD)
 	$(CC) $(CFLAGS) $(INC) -o $@ $(OBJS) tests/test_batch.c $(LIBS)
 
-# Phase F rebuild (strangler): src/engine/ compiles as its own object set
-# and links ONLY into test_engine for now — F2 wires it into nomnom once
-# the op-list/executor exist, keeping old and new engines separate until
-# the pinned gate cases reproduce (phase_c_plan.md §2).
+# Phase F rebuild (strangler): src/engine/ compiles as its own object
+# set. F1: nnq.o/pack.o link into nomnom (pack/verify CLI) and test_nnq;
+# the executor objects stay test-only until F2 wires the new engine in
+# (phase_c_plan.md §2 — old and new engines coexist until the pinned
+# gate cases reproduce).
 ENG_INC   := -Iinclude -Isrc/engine
 ENG_HDRS  := src/engine/tensor.h src/engine/nnq.h src/engine/ops.h \
             src/engine/kernels.h src/engine/arena.h src/engine/kv.h \
-            src/engine/exec_cpu.h src/engine/exec_gpu.h src/engine/engine.h
+            src/engine/exec_cpu.h src/engine/exec_gpu.h src/engine/engine.h \
+            src/engine/pack.h
+ENG_OBJS  := $(BUILD)/engine_stub.o $(BUILD)/nnq.o $(BUILD)/pack.o
+
 $(BUILD)/engine_stub.o: src/engine/engine_stub.c $(ENG_HDRS) | $(BUILD)
 	$(CC) $(CFLAGS) $(ENG_INC) -c -o $@ $<
+$(BUILD)/nnq.o: src/engine/nnq.c $(ENG_HDRS) | $(BUILD)
+	$(CC) $(CFLAGS) $(ENG_INC) -c -o $@ $<
+$(BUILD)/pack.o: src/engine/pack.c $(ENG_HDRS) | $(BUILD)
+	$(CC) $(CFLAGS) $(ENG_INC) -c -o $@ $<
 
-$(BUILD)/test_engine: tests/test_engine.c $(BUILD)/engine_stub.o | $(BUILD)
-	$(CC) $(CFLAGS) $(ENG_INC) -o $@ tests/test_engine.c $(BUILD)/engine_stub.o $(LIBS)
+$(BUILD)/test_engine: tests/test_engine.c $(OBJS) $(ENG_OBJS) | $(BUILD)
+	$(CC) $(CFLAGS) $(ENG_INC) -o $@ tests/test_engine.c $(OBJS) $(ENG_OBJS) $(LIBS)
+
+$(BUILD)/test_nnq: tests/test_nnq.c $(OBJS) $(ENG_OBJS) | $(BUILD)
+	$(CC) $(CFLAGS) $(ENG_INC) -o $@ tests/test_nnq.c $(OBJS) $(ENG_OBJS) $(LIBS)
 
 # Phase 0 perf-correctness gate (tests/perf/correctness.*): pins greedy
 # token ids EXACTLY + logits within measured thresholds per engine path.
@@ -247,6 +258,7 @@ test: all fixtures
 	./$(BUILD)/test_paged
 	./$(BUILD)/test_batch
 	./$(BUILD)/test_engine
+	./$(BUILD)/test_nnq $(BUILD)/fixtures/nnq
 
 check-python:
 	python3 -m py_compile tools/gen_st_fixture.py tools/gen_cfg_fixture.py tools/gen_tok_fixtures.py tools/gen_m2_fixture.py tools/pack_trunk.py tools/gen_m3_fixture.py tools/trace_replay.py tools/gen_m4_fixture.py tools/pack_model.py tools/gen_oracle.py tools/real_to_oracle.py tools/gen_real_fixture.py tools/test_real_to_oracle.py tools/gen_m9_fixture.py
