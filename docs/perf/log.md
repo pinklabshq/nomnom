@@ -872,3 +872,32 @@ EOF
 - HONEST NULL (the B4 perf verdict, stated loudly): q15 d1800 32 tokens - CPU 19.8 tok/s vs metal+NN_DECGPU 13.2 (metal-CPU-attn 16.0). The per-token 28 per-layer command-buffer round trips cost more than the attention compute they offload; decode is GEMM-bandwidth bound (CPU int8 = 119-121 tok/s = the EXPLAINER B4 parity target, already met). The machinery ships as the B4 substrate; the multi-token fused GPU decode is the follow-up lever. NN_DECGPU stays off by default - no user path changes.
 - gates: test_metal 98 -> 111; make test green; perfgate 20/20 x3; decode fnv triple-identity on q05/q15/smol.
 - Next: B4 follow-ups (fused multi-token decode) or Phase C 4-bit format (llama q4 decode 167 tok/s is the bigger gap).
+
+
+## 2026-09-04 PHASE F0: design freeze + compiling interface headers (branch arch/f0-design)
+- Phase F/C plan committed (docs/perf/phase_c_plan.md). SYSTEM_DESIGN.md SS7
+  rewritten to the frozen decisions (.nnq v1 artifact + receipts, tensor
+  classes incl. Q4A_G64_T4x64, static op-list with two executors, GPU-first,
+  KV v2 f16 slabs, no getenv in the forward). Reference engines re-cloned
+  (mlx b636898 = surveyed commit; mlx-lm 4343e96 = surveyed; llama.cpp HEAD
+  moved 8f83678 -> 163a407, cited lines re-located: FC_MUL_MM constants now
+  ggml-metal-device.cpp:794, ggml_metal_op_encode now ggml-metal-ops.cpp:522;
+  MLX device.cpp:600-627 (40 ops/40 MB), :511-514 (needs_commit),
+  resident.cpp:49-66 verified at the surveyed commit).
+- New `src/engine/`: tensor.h (class table is REAL: BF16_RAW / BF16_T4x64 /
+  I8_G32_T4x64 / Q4A_G64_T4x64 / F16_RAW with tile geometry and divisibility
+  gates), nnq.h (artifact reader/writer API), ops.h (op kinds, fusion attrs,
+  explicit deps, per-op placement), kernels.h (per-(class,backend) tables +
+  registry), arena.h (frozen nn_arena_plan arithmetic), kv.h (f16 slabs, trim
+  = offset decrement), exec_cpu.h (chunk-claim pool v2), exec_gpu.h (one-CB
+  executor), engine.h (top-level API). engine_stub.c: every unimplemented
+  body prints a refusal and returns -1 - no silent success (A4 lesson).
+- README.md: module map, frozen effective-config banner format, and the
+  fixture-parity map (which pinned gate cases prove which module; q4 gets
+  its OWN pins in C1, never a re-pin).
+- tests/test_engine.c: 29 weightless checks - class geometry (144 B tiles,
+  0.5625 B/weight, payload arithmetic on real q15 shapes), registry
+  register/get/out-of-range, stubs refuse loudly, arena plan monotone.
+- NO perf claims (design freeze). Gates: make test green; perfgate 20/20 on
+  default, NN_BACKEND=metal, NN_BACKEND=metal NN_TILED=1. Build warning-clean.
+- Next: F1 (arch/f1-nnq) + C0 (perf/c0-q4-tooling) on stacked branches.

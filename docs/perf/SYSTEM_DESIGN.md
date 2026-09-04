@@ -455,88 +455,101 @@ formats (Q4_K/IQ4, AWQ/GPTQ) are the *next* weight-class after the scoreboard
 
 ---
 
-## 7. Target architecture (the design)
+## 7. Target architecture (rewritten at the Phase F0 design freeze)
 
-### 7.1 Weight pipeline v2 — "pack once, mmap forever"
-New artifact `model.nnq` produced offline by extending `tools/pack_model.py`
-(receipts stay THE product):
-* Header: dims/arch (refuse-to-guess), per-tensor: dtype, tile layout id,
-  offset (16 KiB-aligned), measured worst-row error (receipt).
-* Weights stored **exactly in kernel layout**: int8 4×64 tiles + f16 scales
-  (decode+prefill share), or bf16 4×64 tiles for the f16 class; embed/norms
-  bf16 raw; lm_head tiled like FFN.
-* Runtime: `open + mmap(PROT_READ) + madvise`; **zero conversion, zero
-  copies**; RSS = touched pages only; load target <300 ms @1.5B (vs 2.4 s).
-* Streamed >RAM mode becomes real again: the mmap IS the stream; the ring
-  keeps only its pinned-prefix planner role (B1 fixed by construction).
-* Legacy path (safetensors + convert-at-load) stays for development, behind
-  one code path, until parity is proven, then becomes `--dev` only.
+> **2026-09-04:** this §7 was rewritten to the decisions in
+> `docs/perf/phase_c_plan.md` (§2–§3, §5). The 2026-08-31 CPU-first §7
+> (W0–W10 workstreams) is superseded: iterations 47–52 (B1–B4) shipped on
+> the old base and their measured null results (per-op command buffers,
+> per-op scheduling, convert-at-load) are the root causes the rebuild
+> removes. Owner veto window: before F1 merges (plan §7.1).
 
-### 7.2 Memory plan (single-copy law)
-One representation per tensor per run. Copy inventory (§3.4) collapses to:
-mmap'd weights + KV(f16) + scratch arena (one allocation, reused across
-chunks, sized by a printed plan; B5/B6 fixed). Peak RSS target @1.5B int8:
-**< 2.2 GB** (weights 1.6 + KV 0.06 + scratch/logits ~0.4).
+### 7.1 Weight pipeline — `.nnq` v1: pack once, mmap forever
+Magic `NNQ1`; JSON header (refuse-to-guess: every required config key, or
+`nnq_open` fails naming ALL missing keys); tensor table per tensor: name,
+role, class id, shape, offset (16 KiB aligned), byte length, receipt
+{mean_rel, worst_rel, worst_row}, payload sha256, provenance {source file,
+tensor, dtype}; then payloads exactly in kernel layout. Classes in v1:
+`BF16_RAW` (embed, norms, biases), `BF16_T4x64`, `I8_G32_T4x64` (today's
+int8 tiles with scales inline, 144 B), `Q4A_G64_T4x64` (§5.1 of the plan —
+Q4 affine group 64, f16 scale+bias, MLX's exact format). Written by
+`nomnom pack <oracle-dir> --class policy.json out.nnq` (deterministic,
+byte-reproducible), verified by `nomnom verify`. Load = open + mmap
+(PROT_READ) + validate (< 0.5 s at 1.5B); zero conversion, zero second
+copies, ever. The mapping, KV slabs and the arena go into an
+`MTLResidencySet` with a standing request (MLX `resident.cpp:49-66`; llama
+`ggml-metal-device.m:2006-2025` + 5 ms keep-alive); `NN_NO_RESIDENCY=1`
+is a load-time A/B knob — this swap-loaded box has never been measured
+with/without.
 
-### 7.3 Kernel library (tiers)
-* **T0 (authority, unchanged):** scalar/neon contract kernels, bit-identity,
-  default path. No perf work here, ever.
-* **T1 (tolerance class, gate-pinned):** the perf kernels, each with its own
-  re-pinned gate case + KL trail:
-  - `k_gemv_q8_sdot` — exists (shipped; won decode int8).
-  - `k_gemm_q8_i8mm` — NEW (W4): 4-row×8-col `vmmlaq_s32` micro-kernel over
-    the SAME 4×64 tiles + per-op activation quant; prefill + long-ctx GEMM.
-  - `k_attn_decode_f16kv` — NEW (W1): f16 KV rows; scores = f32-acc NEON dot
-    (4× unroll); fused online-softmax option; per-(head × KV-chunk) jobs with
-    partial-reduce merge (C1/C8).
-  - `k_attn_prefill_tiled` — NEW (W3): flash-style Br×Bc tiles, online
-    softmax, f16 KV; falls back to per-head QK^T sgemm where simpler.
-  - `k_softmax_f32` / `k_silu_f32` / `k_rms_f32` — NEW (W2): NEON poly exp.
-  - `k_rope_cached` — NEW (W2): powval table (bit-identical), shared q/k sincos.
-  - bf16/f16 tiled gemv — exist; keep.
-* Dispatch: per-tensor kernel choice decided AT LOAD into a small table
-  (no getenv, no branch chains in the token loop — C9/C14 fixed), printed as
-  the effective-config banner (R6).
+### 7.2 Memory law — one weight artifact, one copy
+RSS = touched mmap pages + KV + ONE scratch arena (sized by a printed plan
+from (T_max, ctx, vocab, hidden, ffn, logits_rows), allocated once, reused
+across chunks — no per-chunk malloc). The single-copy law stands; the
+">RAM" founding feature is the mmap itself plus the madvise policy, not a
+separate code path. Target q15 int8 ≤ 2.5 GB (from 7.6), q4 ~1.5 GB.
 
-### 7.4 Threading v2 — one pool, no per-op barrier
-Replace tp+pw split with ONE persistent pool:
-* N = perflevel0 cores (8–10), QoS USER_INTERACTIVE, NN_PW override honored.
-* **Chunk-claim scheduling** (llama pattern, ggml-cpu.c:1424): a token's layer
-  op-list becomes a sequence of (op, chunk) work items behind one atomic
-  cursor; barriers only at true dependencies (attention needs qkv done; FFN
-  needs o done). Removes ~2/3 of the 197 barriers/token → this is the smol/q05
-  decode play (C10/C11), measured phase by phase.
-* Park after ~50 µs idle via `os_sync_wait_on_address` (fallback: condvar);
-  `nn_pw_quiesce()` around Accelerate GEMM sections (C6).
-* Interim cheap wins allowed before the rewrite: fuse q|k|v into one phase
-  (C10), keep the D4 double-buffered design.
+### 7.3 Tensor classes, not knobs
+Every weight tensor carries a class fixed in the artifact; the runtime
+picks kernels ONCE at load into a per-(class, backend) dispatch table
+(`src/engine/kernels.h`). Zero `getenv` inside the forward (C9); one
+banner prints the effective configuration (format in
+`src/engine/README.md`); contradictory configurations refuse loudly (R6).
+
+### 7.4 One op-list, two executors
+The model config compiles ONCE at load into a flat op array (`ops.h`):
+`rms, gemv{q,k,v}, bias, rope, kv_store, attn, gemv{o}+resid, rms,
+gemv{w1,w3}+act, gemv{w2}+resid, … × L, final_rms, lm_head, argmax` with
+explicit dependencies and fusion attributes. Executors:
+* **CPU** (`exec_cpu.c`, F2): one persistent pool, N = P-cores, chunk-claim
+  scheduling — (op, chunk) work items behind one atomic cursor; barriers
+  only at true dependencies; park after ~50 µs
+  (`os_sync_wait_on_address`, condvar fallback). Measured target: barriers
+  per token 197 → ≤ 60 at q15.
+* **GPU** (`exec_gpu.m`, F3): the whole op-list encodes into ONE command
+  buffer per token (decode) / chunk (prefill) with ONE concurrent compute
+  encoder; `memoryBarrierWithScope` exactly once per dependency epoch,
+  none between independent ops (q|k|v, w1|w3) — MLX
+  `device.cpp:391-418`/`:511-514` (40 ops / 40 MB per CB on 'g' class),
+  llama `ggml-metal-ops.cpp` encode loop. Pipelined: token t+1 commits
+  before t completes; the host waits only when ids are needed
+  (`embed_gather` reads `didx` on the GPU — the token never leaves).
+Heterogeneous placement is a per-op attribute, not a code fork. The GPU
+executor is the primary path for prefill and decode (2026-09-03 decision
+stands); the CPU executor is the authority, the Linux path and the
+streaming/oracle path. Speed comparisons are measured, not assumed.
 
 ### 7.5 KV cache v2
-f16 storage (rows packed kvd-wide as today, G2a), written by the projection
-kernels directly (one f32→f16 vcvt at store), read natively by
-`k_attn_*`; max_ctx from config with explicit refusal (A3); page-aligned
-per-layer slabs. Option (post-scoreboard): q8_0 KV for >8k ctx.
+f16 by default (f32 by explicit class request), page-aligned per-layer
+slabs, kvd-wide rows; `max_ctx` from the artifact config with explicit
+refusal — never silently clamped (A3/A8 lessons); trim = offset decrement
+(mlx-lm `cache.py`), which makes speculative rewind free later.
 
-### 7.6 DUAL (D1) fix — post-scoreboard
-Per-stream KV lanes: `k_cache[stream]` or interleaved row pairs; scores/att
-scratch per stream (half exists); gate = dual stream A output ≡ single-stream
-output byte-for-byte. Then DUAL becomes the honest 2-stream serving feature
-(~1.85× system t/s measured even broken — real number TBD after fix).
+### 7.6 Kernel tiers (unchanged doctrine, new inventory)
+* **T0 authority** — scalar/NEON contract kernels; no perf work, ever.
+* **T1 tolerance class** — every fast kernel is gate-pinned and lands with
+  a fixture that kills a plausible bug. Decode GEMVs take the MLX
+  `qmv_fast` shape (2 simdgroups × 4 rows per threadgroup, x in registers
+  only, nibbles pre-scaled 1 / 1/16 / 1/256 / 1/4096 so the inner loop has
+  zero shifts, affine `s·acc + b·Σx` — no −8 on the GPU); prefill GEMM
+  A/Bs our 64×128/16 KB tile against the llama-shaped 64×32/128-thread
+  8×8-pre-swizzled tile; decode attention splits keys across ≥ 32
+  threadgroups + online-softmax reduce (B4's one-threadgroup-per-head
+  under-fill is the measured lesson).
+* Dispatch table per (class, backend) built at load (§7.3).
 
-### 7.7 Beyond-CPU proposal stub (NOT scheduled; needs owner sign-off)
-To beat *all* engines on this Mac (MLX, llama-Metal), decode must eventually
-run where the bandwidth is identical (unified memory) but ALUs are wider: the
-GPU. Landscape anchor: MLX-class engines reach ~308 t/s on Qwen2.5-1.5B
-**4-bit** on an M4 Max GPU (≈2× the BW of this M4 Pro) [M1] — a different
-quant class on different silicon; CPU-vs-CPU remains the honest scoreboard. Sketch: Metal compute kernels for gemv/attention with the SAME tile
-formats (shared mmap buffers, zero-copy via `newBufferWithBytesNoCopy`), CPU
-stays orchestrator + authority. This is a core rewrite by the program's
-definition → separate proposal doc + fresh gates before any code.
+### 7.7 Config/UX
+One banner at load (format frozen in `src/engine/README.md`); no
+environment reads inside the forward; load-time knobs only
+(`NN_PW`, `NN_NO_RESIDENCY`, `NN_GPU_SERIAL` debug retained).
 
-### 7.8 Config/UX
-`NN_MODE={exact|bf16|f16|int8}` supersedes the knob pile (old knobs remain as
-expert overrides); load prints: mode, per-tensor-class table, pool size/QoS,
-mmap/resident, KV dtype, ctx. Contradictions refuse loudly (R6).
+### 7.8 Portability
+Linux builds the CPU executor with scalar kernels, warning-clean under
+the contract flags; Apple-only kernels sit behind stubs that refuse
+loudly; CI green on both. Strangler sequence: the new engine lives in
+`src/engine/` beside `src/core/model.c` and must reproduce the SAME
+pinned gate cases per class before `model.c`'s forward/load are deleted
+(F4).
 
 ---
 
