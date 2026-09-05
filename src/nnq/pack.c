@@ -344,7 +344,7 @@ static uint64_t tensor_payload_bytes(const plan_t *t) {
 
 static int plan_hf_qwen2(const stset_t *ss, int64_t layers, int bits, int embed_bits,
                          planlist_t *pl, char *err, size_t errsz) {
-    char nm[160];
+    char nm[160], nm2[160];
     const nn_tensor_info_t *t = NULL;
 
     if (!(t = stset_find(ss, "model.embed_tokens.weight"))) { perr(err, errsz, "missing model.embed_tokens.weight"); return -1; }
@@ -362,7 +362,8 @@ static int plan_hf_qwen2(const stset_t *ss, int64_t layers, int bits, int embed_
 
         snprintf(nm, sizeof nm, "model.layers.%ld.input_layernorm.weight", (long)i);
         if (!(t = stset_find(ss, nm))) { perr(err, errsz, "missing %s", nm); return -1; }
-        plan_t *p = pl_add(pl, nm, "input_norm", NNQ_CLASS_F32, 1, t->shape[0]);
+        snprintf(nm2, sizeof nm2, "blk.%ld.input_norm", (long)i);
+        plan_t *p = pl_add(pl, nm2, "input_norm", NNQ_CLASS_F32, 1, t->shape[0]);
         p->mode = EM_HF_F32;
         p->src[0] = (plan_src_t){ .w = t, .rows = t->shape[0] };
         p->nparts = 1;
@@ -474,7 +475,8 @@ static int plan_mlx_qwen2(const stset_t *ss, int64_t layers, int bits,
 
         snprintf(nm, sizeof nm, "model.layers.%ld.input_layernorm.weight", (long)i);
         if (!(t = stset_find(ss, nm))) { perr(err, errsz, "missing %s", nm); return -1; }
-        plan_t *p = pl_add(pl, nm, "input_norm", NNQ_CLASS_F32, 1, t->shape[0]);
+        snprintf(nm2, sizeof nm2, "blk.%ld.input_norm", (long)i);
+        plan_t *p = pl_add(pl, nm2, "input_norm", NNQ_CLASS_F32, 1, t->shape[0]);
         p->mode = EM_MLX_F32;
         p->src[0] = (plan_src_t){ .w = t, .rows = t->shape[0] };
         p->nparts = 1;
