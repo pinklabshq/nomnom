@@ -29,23 +29,15 @@ TEST_BINS   := $(patsubst tests/%.c,$(BUILD)/tests/%,$(TEST_SRCS))
 UBENCH_SRCS := $(wildcard tests/ub_*.c)
 UBENCH_BINS := $(patsubst tests/%.c,$(BUILD)/tests/%,$(UBENCH_SRCS))
 
-MTL_SRC  := $(wildcard src/gpu/kernels/*.metal)
-MTALIB   := $(BUILD)/default.metallib
-MTALIB_C := $(BUILD)/gen/metallib.c
 
-ifeq ($(strip $(MTL_SRC)),)
-MTALIB_O :=
-else
-MTALIB_O := $(OBJ_DIR)/gen/metallib.o
-endif
 
 .PHONY: all test ubench probes clean
 
-all: $(BUILD)/nomnom $(BUILD)/libnomnom.a
+all: build/gen/kernels_src.c $(BUILD)/nomnom $(BUILD)/libnomnom.a
 
 # ---- library ----------------------------------------------------------
 
-$(BUILD)/libnomnom.a: $(OBJS) $(MTALIB_O)
+$(BUILD)/libnomnom.a: $(OBJS)
 	@mkdir -p $(dir $@)
 	ar rcs $@ $^
 
@@ -61,17 +53,11 @@ $(OBJ_DIR)/%.o: src/%.m
 
 ifneq ($(strip $(MTL_SRC)),)
 
-$(MTALIB): $(MTL_SRC)
 	@mkdir -p $(dir $@)
-	xcrun -sdk macosx metal -O2 -std=metal3.2 -c $(MTL_SRC) -o $(BUILD)/kernels.air
-	xcrun -sdk macosx metallib $(BUILD)/kernels.air -o $@
 	@rm -f $(BUILD)/kernels.air
 
-$(MTALIB_C): $(MTALIB)
 	@mkdir -p $(dir $@)
-	python3 tools/embed_metallib.py $(MTALIB) $@
 
-$(MTALIB_O): $(MTALIB_C)
 	@mkdir -p $(dir $@)
 	$(CC) $(BASE_FLAGS) -c $< -o $@
 
