@@ -1,4 +1,4 @@
-/* exec - model load + per-token GPU executor. See exec.h. */
+/* exec - model load + per-token GPU executor. */
 #import <Metal/Metal.h>
 #include "exec.h"
 #include "device.h"
@@ -16,14 +16,13 @@ struct nn_exec {
     nnq_file_t *f;
     nn_tok_t *tok;
     nn_gpu_t *gpu;
-    nn_gpu_buf_t wbuf, kv, scratch;
+    nn_gpu_buf_t wbuf, kv, scratch, zeros;
     int64_t hidden, layers, ffn, heads, kv_heads, head_dim, vocab;
     int64_t qkv_rows;
-    /* tensor offsets */
     uint64_t embed_a, embed_b;
-    uint64_t qkv_a[28], qkv_b[28], o_a[28], gate_a[28], down_a[28];
+    uint64_t qkv_a[28], qkv_b[28], qkv_bias[28];
+    uint64_t o_a[28], gate_a[28], down_a[28];
     uint64_t norm_in[28], norm_post[28], final_norm;
-    /* scratch offsets */
     int64_t x, xn, qkv, att, gate_raw, hb, logits, scores, ring, cossin, sz;
     int32_t cur_token;
     int64_t pos;
@@ -44,15 +43,17 @@ int nn_exec_open(nn_exec_t **out, const char *path, int64_t ctx,
     const void *bl = nnq_tokenizer(e->f, &blen);
     if (nn_tok_load(&e->tok, bl, blen, err, errsz) != 0) return -1;
     if (nn_gpu_init(&e->gpu, err, errsz) != 0) return -1;
+    fprintf(stderr, "S:gpu\n");
 
-    /* weights buffer (data copy from the artifact) */
+    /* weights buffer */
     size_t flen = e->f->map_size;
     e->wbuf.size = flen;
     e->wbuf.buf = [e->gpu->dev newBufferWithLength:flen options:MTLResourceStorageModeShared];
     if (!e->wbuf.buf) { snprintf(err, errsz, "weights alloc failed"); return -1; }
     pread(e->f->fd, [e->wbuf.buf contents], flen, 0);
+    fprintf(stderr, "S:wbuf\n");
 
-    /* tensor lookup */
+    /* tensor offsets */
     char nm[128];
     const nnq_tensor_t *t = nnq_find(e->f, "embed");
     if (!t) { snprintf(err, errsz, "missing embed"); return -1; }
@@ -62,13 +63,9 @@ int nn_exec_open(nn_exec_t **out, const char *path, int64_t ctx,
         snprintf(nm, sizeof nm, "blk.%d.qkv", i);
         t = nnq_find(e->f, nm); if (!t) { snprintf(err, errsz, "missing %s", nm); return -1; }
         e->qkv_a[i] = t->offset;
-        const nnq_tensor_t *tb = nnq_find(e->f, nm);
-        /* find the bias tensor for qkv */
-        char bias_name[128];
-        snprintf(bias_name, sizeof bias_name, "blk.%d.qkv_bias", i);
-        const nnq_tensor_t *bt = nnq_find(e->f, bias_name);
-        /* we don't store separate bias offsets; the bias offset is adjacent */
-        (void)tb; (void)bt;
+        snprintf(nm, sizeof nm, "blk.%d.qkv_bias", i);
+        t = nnq_find(e->f, nm); if (!t) { snprintf(err, errsz, "missing %s", nm); return -1; }
+        e->qkv_bias[i] = t->offset;
         snprintf(nm, sizeof nm, "blk.%d.o", i);
         t = nnq_find(e->f, nm); if (!t) { snprintf(err, errsz, "missing %s", nm); return -1; }
         e->o_a[i] = t->offset;
@@ -88,6 +85,7 @@ int nn_exec_open(nn_exec_t **out, const char *path, int64_t ctx,
     t = nnq_find(e->f, "final_norm");
     if (!t) { snprintf(err, errsz, "missing final_norm"); return -1; }
     e->final_norm = t->offset;
+    fprintf(stderr, "S:tensors\n");
 
     /* kv + scratch */
     int64_t kvb = 2 * e->kv_heads * CTX * e->head_dim * 2 * e->layers;
@@ -111,21 +109,25 @@ int nn_exec_open(nn_exec_t **out, const char *path, int64_t ctx,
     e->scratch.size = e->sz;
     e->scratch.buf = [e->gpu->dev newBufferWithLength:e->sz options:MTLResourceStorageModeShared];
     if (!e->scratch.buf) { snprintf(err, errsz, "scratch alloc failed"); return -1; }
+    e->zeros.size = e->hidden * 4;
+    e->zeros.buf = [e->gpu->dev newBufferWithLength:e->hidden * 4 options:MTLResourceStorageModeShared];
+    memset([e->zeros.buf contents], 0, e->hidden * 4);
 
     /* cos/sin table */
     {
         float *table = malloc((size_t)(CTX * (e->head_dim / 2) * 8));
         for (int64_t p2 = 0; p2 < CTX; p2++)
-            for (int64_t i = 0; i < e->head_dim / 2; i++) {
-                double th = pow(1e6, -2.0 * (double)i / (double)e->head_dim);
+            for (int64_t i2 = 0; i2 < e->head_dim / 2; i2++) {
+                double th = pow(1e6, -2.0 * (double)i2 / (double)e->head_dim);
                 double ang = (double)p2 * th;
-                table[p2 * (e->head_dim / 2) + i] = (float)cos(ang);
-                table[p2 * (e->head_dim / 2) + (e->head_dim / 2) + i] = (float)sin(ang);
+                table[p2 * (e->head_dim / 2) + i2] = (float)cos(ang);
+                table[p2 * (e->head_dim / 2) + (e->head_dim / 2) + i2] = (float)sin(ang);
             }
         memcpy((char *)e->scratch.buf.contents + e->cossin, table,
                (size_t)(CTX * (e->head_dim / 2) * 8));
         free(table);
     }
+    fprintf(stderr, "S:cossin\n");
 
     e->cur_token = -1;
     e->pos = 0;
@@ -135,8 +137,10 @@ int nn_exec_open(nn_exec_t **out, const char *path, int64_t ctx,
 
 void nn_exec_close(nn_exec_t *e) {
     if (!e) return;
+    nn_tok_free(e->tok);
+    nn_gpu_free(e->gpu);
+    nnq_close(e->f);
     free(e);
-    (void)e;
 }
 
 const nn_tok_t *nn_exec_tok(const nn_exec_t *e) { return e->tok; }
@@ -150,7 +154,6 @@ static void run_forward(nn_exec_t *e, id<MTLCommandBuffer> cb) {
     id<MTLBuffer> sb = e->scratch.buf;
     memcpy((char *)sb.contents + e->ring + 32, &tok, 4);
 
-    /* embed_gather */
     id<MTLComputePipelineState> p = nn_gpu_pipeline(e->gpu, "embed_gather");
     [enc setComputePipelineState:p];
     [enc setBuffer:e->wbuf.buf offset:e->embed_a atIndex:0];
@@ -160,33 +163,30 @@ static void run_forward(nn_exec_t *e, id<MTLCommandBuffer> cb) {
     [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
     for (int i = 0; i < e->layers; i++) {
-        /* input_norm */
+        float eps = 1e-6f;
         p = nn_gpu_pipeline(e->gpu, "resid_rms");
         [enc setComputePipelineState:p];
-        [enc setBuffer:sb offset:0 atIndex:0];  /* y=nil: skip_resid */
+        [enc setBuffer:e->zeros.buf offset:0 atIndex:0];
         [enc setBuffer:sb offset:e->x atIndex:1];
         [enc setBuffer:e->wbuf.buf offset:e->norm_in[i] atIndex:2];
         [enc setBuffer:sb offset:e->xn atIndex:3];
-        float eps = 1e-6f;
         [enc setBytes:&eps length:4 atIndex:4];
         [enc setBytes:&H length:8 atIndex:5];
         [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-        /* qkv gemv: xn -> qkv[qkv_rows] */
         p = nn_gpu_pipeline(e->gpu, "gemv_q4");
         [enc setComputePipelineState:p];
         [enc setBuffer:e->wbuf.buf offset:e->qkv_a[i] atIndex:0];
         [enc setBuffer:e->wbuf.buf offset:e->qkv_b[i] atIndex:1];
         [enc setBuffer:sb offset:e->xn atIndex:2];
-        [enc setBuffer:sb offset:e->qkv atIndex:3];  /* bias: qkv_bias tensor */
-        [enc setBuffer:sb offset:e->qkv atIndex:4];  /* output qkv */
+        [enc setBuffer:e->wbuf.buf offset:e->qkv_bias[i] atIndex:3];
+        [enc setBuffer:sb offset:e->qkv atIndex:4];
         [enc setBytes:&e->qkv_rows length:8 atIndex:5];
         int64_t kqkv = e->hidden;
         [enc setBytes:&kqkv length:8 atIndex:6];
         [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((e->qkv_rows + 31) / 32), 1, 1)
             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-        /* rope + kv store */
         p = nn_gpu_pipeline(e->gpu, "rope_qkv_store");
         [enc setComputePipelineState:p];
         [enc setBuffer:sb offset:e->qkv atIndex:0];
@@ -202,7 +202,6 @@ static void run_forward(nn_exec_t *e, id<MTLCommandBuffer> cb) {
         [enc setBytes:&p32 length:4 atIndex:9];
         [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-        /* attention: one TG per head */
         p = nn_gpu_pipeline(e->gpu, "attn_dec");
         [enc setComputePipelineState:p];
         [enc setBuffer:sb offset:e->qkv atIndex:0];
@@ -217,26 +216,20 @@ static void run_forward(nn_exec_t *e, id<MTLCommandBuffer> cb) {
         [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)nh, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-        /* o gemv: att -> x (residual) */
         p = nn_gpu_pipeline(e->gpu, "gemv_q4");
         [enc setComputePipelineState:p];
         [enc setBuffer:e->wbuf.buf offset:e->o_a[i] atIndex:0];
         [enc setBuffer:sb offset:e->att atIndex:2];
-        [enc setBuffer:sb offset:e->x atIndex:4];  /* x += o output via resid_rms */
+        [enc setBuffer:sb offset:e->gate_raw atIndex:4];   /* o output -> gate_raw (temp) */
         [enc setBytes:&H length:8 atIndex:5];
         int64_t ko = e->hidden;
         [enc setBytes:&ko length:8 atIndex:6];
         [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((H + 31) / 32), 1, 1)
             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-        /* post_norm: x += o_out; xn = rms(x)*post_norm */
-        /* NOTE: the o gemv writes to a separate buffer, and resid_rms does x += y */
-        /* For now, the o output overwrites att; we need x += o separately */
-        /* This is handled by the resid_rms with skip_resid=0 */
-
         p = nn_gpu_pipeline(e->gpu, "resid_rms");
         [enc setComputePipelineState:p];
-        [enc setBuffer:sb offset:e->att atIndex:0];
+        [enc setBuffer:sb offset:e->gate_raw atIndex:0];
         [enc setBuffer:sb offset:e->x atIndex:1];
         [enc setBuffer:e->wbuf.buf offset:e->norm_post[i] atIndex:2];
         [enc setBuffer:sb offset:e->xn atIndex:3];
@@ -244,7 +237,6 @@ static void run_forward(nn_exec_t *e, id<MTLCommandBuffer> cb) {
         [enc setBytes:&H length:8 atIndex:5];
         [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-        /* gate_up gemv: xn -> gate_raw[ffn*2] */
         p = nn_gpu_pipeline(e->gpu, "gemv_q4");
         [enc setComputePipelineState:p];
         [enc setBuffer:e->wbuf.buf offset:e->gate_a[i] atIndex:0];
@@ -257,7 +249,6 @@ static void run_forward(nn_exec_t *e, id<MTLCommandBuffer> cb) {
         [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((ffn2 + 31) / 32), 1, 1)
             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-        /* silu_mul_interleave: gate_raw -> hb[ffn] */
         p = nn_gpu_pipeline(e->gpu, "silu_mul_interleave");
         [enc setComputePipelineState:p];
         [enc setBuffer:sb offset:e->gate_raw atIndex:0];
@@ -265,22 +256,20 @@ static void run_forward(nn_exec_t *e, id<MTLCommandBuffer> cb) {
         [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)e->ffn, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
 
-        /* down gemv: hb -> x (residual via next resid_rms) */
         p = nn_gpu_pipeline(e->gpu, "gemv_q4");
         [enc setComputePipelineState:p];
         [enc setBuffer:e->wbuf.buf offset:e->down_a[i] atIndex:0];
         [enc setBuffer:sb offset:e->hb atIndex:2];
-        [enc setBuffer:sb offset:e->att atIndex:4];
+        [enc setBuffer:sb offset:e->qkv atIndex:4];   /* down output -> qkv (temp) */
         [enc setBytes:&H length:8 atIndex:5];
         int64_t kd = e->ffn;
         [enc setBytes:&kd length:8 atIndex:6];
         [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((H + 31) / 32), 1, 1)
             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-        /* resid_rms: x += down_out; xn = rms(x)*next_input_norm or final_norm */
         p = nn_gpu_pipeline(e->gpu, "resid_rms");
         [enc setComputePipelineState:p];
-        [enc setBuffer:sb offset:e->att atIndex:0];
+        [enc setBuffer:sb offset:e->qkv atIndex:0];
         [enc setBuffer:sb offset:e->x atIndex:1];
         uint64_t nrm = (i + 1 < e->layers) ? e->norm_in[i + 1] : e->final_norm;
         [enc setBuffer:e->wbuf.buf offset:nrm atIndex:2];
@@ -290,7 +279,6 @@ static void run_forward(nn_exec_t *e, id<MTLCommandBuffer> cb) {
         [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
 
-    /* lm_head: tied embed matrix */
     p = nn_gpu_pipeline(e->gpu, "gemv_q4");
     [enc setComputePipelineState:p];
     [enc setBuffer:e->wbuf.buf offset:e->embed_a atIndex:0];
@@ -302,7 +290,6 @@ static void run_forward(nn_exec_t *e, id<MTLCommandBuffer> cb) {
     [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((e->vocab + 31) / 32), 1, 1)
         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-    /* argmax */
     p = nn_gpu_pipeline(e->gpu, "argmax");
     [enc setComputePipelineState:p];
     [enc setBuffer:sb offset:e->logits atIndex:0];
