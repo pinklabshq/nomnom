@@ -29,7 +29,7 @@ size_t nn_dtype_size(nn_dtype_t d) {
     switch (d) {
     case NN_DTYPE_U8: case NN_DTYPE_I8: return 1;
     case NN_DTYPE_F16: case NN_DTYPE_BF16: return 2;
-    case NN_DTYPE_F32: case NN_DTYPE_I32: return 4;
+    case NN_DTYPE_F32: case NN_DTYPE_I32: case NN_DTYPE_U32: return 4;
     case NN_DTYPE_F64: case NN_DTYPE_I64: return 8;
     default: return 0;
     }
@@ -44,6 +44,7 @@ const char *nn_dtype_name(nn_dtype_t d) {
     case NN_DTYPE_F32:  return "F32";
     case NN_DTYPE_F64:  return "F64";
     case NN_DTYPE_I32:  return "I32";
+    case NN_DTYPE_U32:  return "U32";
     case NN_DTYPE_I64:  return "I64";
     default:            return "UNKNOWN";
     }
@@ -59,6 +60,7 @@ int nn_dtype_from_str(const char *s, size_t n, nn_dtype_t *out) {
         { "F32",  3, NN_DTYPE_F32  },
         { "F64",  3, NN_DTYPE_F64  },
         { "I32",  3, NN_DTYPE_I32  },
+        { "U32",  3, NN_DTYPE_U32  },
         { "I64",  3, NN_DTYPE_I64  },
     };
     size_t i;

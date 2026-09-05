@@ -35,7 +35,8 @@ def affine_quantize(w: np.ndarray, bits: int):
     side = np.abs(w_min) > np.abs(w_max)
     scale = np.where(side, scale, -scale).astype(np.float32)
     edge = np.where(side, w_min, w_max).astype(np.float32)
-    q0 = np.round(edge / scale).astype(np.float32)      # RNE
+    e_d = edge / scale
+    q0 = np.trunc(e_d + np.copysign(np.float32(0.5), e_d)).astype(np.float32)
     q0nz = q0 != 0
     scale2 = np.where(q0nz, edge / q0, scale).astype(np.float32)
     bias = np.where(q0nz, edge, np.float32(0)).astype(np.float32)
@@ -43,7 +44,8 @@ def affine_quantize(w: np.ndarray, bits: int):
     scale_b = np.repeat(scale2, GROUP, axis=1)
     bias_b = np.repeat(bias, GROUP, axis=1)
     with np.errstate(invalid="ignore", divide="ignore"):
-        q = np.round((w - bias_b) / scale_b)
+        d = (w - bias_b) / scale_b
+        q = np.trunc(d + np.copysign(np.float32(0.5), d)).astype(np.float32)
     q = np.minimum(q, np.float32((1 << bits) - 1))
     q = q.astype(np.int64) & ((1 << bits) - 1)
     return q.reshape(N, K), scale2, bias

@@ -27,10 +27,11 @@ typedef enum {
     NN_DTYPE_F64,
     NN_DTYPE_I32,
     NN_DTYPE_I64,
+    NN_DTYPE_U32,       /* MLX packed nibble words */
     NN_DTYPE_UNKNOWN
 } nn_dtype_t;
 
-size_t      nn_dtype_size(nn_dtype_t d);
+size_t nn_dtype_size(nn_dtype_t d);   /* bytes per element */
 const char *nn_dtype_name(nn_dtype_t d);
 int         nn_dtype_from_str(const char *s, size_t n, nn_dtype_t *out);
 

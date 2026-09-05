@@ -59,22 +59,24 @@ int nn_quant_affine(const float *w, int64_t N, int64_t K, int bits,
             if (!side) scale = -scale;
             const float edge = side ? wmin : wmax;
 
-            const float q0 = rintf(edge / scale);   /* stays f32, like numpy/MLX */
+            const float q0 = roundf(edge / scale);   /* stays f32, like numpy/MLX */
             float bias = 0.0f;
             if (q0 != 0.0f) { scale = edge / q0; bias = edge; }
 
             if (bits == 4) {
                 uint32_t *Arow = (uint32_t *)regionA + n * (K / 8) + g * 8;
                 for (int i = 0; i < 64; i++) {
-                    float q = rintf((x[i] - bias) / scale);
+                    float q = roundf((x[i] - bias) / scale);
                     if (q > 15.0f) q = 15.0f;
+                    if (q < 0.0f) q = 0.0f;
                     Arow[i >> 3] |= (uint32_t)(int)q << (4 * (i & 7));
                 }
             } else {
                 uint8_t *Arow = (uint8_t *)regionA + n * K + g * 64;
                 for (int i = 0; i < 64; i++) {
-                    float q = rintf((x[i] - bias) / scale);
+                    float q = roundf((x[i] - bias) / scale);
                     if (q > 255.0f) q = 255.0f;
+                    if (q < 0.0f) q = 0.0f;
                     Arow[i] = (uint8_t)(int)q;
                 }
             }

@@ -364,9 +364,12 @@ int nnq_open(nnq_file_t **out, const char *path, char *err, size_t errsz) {
         f->json[header_len] = 0;
     }
 
-    /* string arena for names/roles/classes/enums */
+    /* string arena for names/roles/classes/enums.
+     * Pre-sized to the header length: every stored string is bounded by the
+     * header size, so the buffer never reallocs and pointers stay stable. */
     arena_t arena = { NULL, 0, 0 };
-    arena.cap = 4096; arena.buf = malloc(arena.cap);
+    arena.cap = f->json_len + 1024;
+    arena.buf = malloc(arena.cap);
 
     /* pass 1: count tensors so we can size the table */
     int nt = f->json ? count_tensors(f->json, f->json_len) : -1;
@@ -488,6 +491,8 @@ int nnq_open(nnq_file_t **out, const char *path, char *err, size_t errsz) {
 
     if (ea.n != 0) { nnq_close(f); free(arena.buf); return -1; }
     f->arena = arena.buf;   /* name/role pointers live here; freed by nnq_close */
+    f->format_version = 2;
+    *out = f;
     return 0;
 }
 
