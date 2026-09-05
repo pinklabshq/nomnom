@@ -3,8 +3,8 @@
 using namespace metal;
 
 // Q4A_G64 dequant helpers: region B word = (f16 bias << 16) | f16 scale
-static inline float dq_s(uint w) { uint16_t h = (uint16_t)(w & 0xFFFFu); half h16; memcpy(&h16, &h, 2); return (float)h16; }
-static inline float dq_b(uint w) { uint16_t h = (uint16_t)(w >> 16);      half h16; memcpy(&h16, &h, 2); return (float)h16; }
+static inline float dq_s(uint w) { half h16 = as_type<half>((uint16_t)(w & 0xFFFFu)); return (float)h16; }
+static inline float dq_b(uint w) { half h16 = as_type<half>((uint16_t)(w >> 16));      return (float)h16; }
 
 // ---- embed_gather: dequant one Q4A row of the embed tensor into x (f32) ----
 // grid: 1 threadgroup, 256 threads; K = 1536 (6 elems/thread)
@@ -36,6 +36,7 @@ kernel void gemv_q4(device const uint32_t *a        [[buffer(0)]],
                     device const float    *bias     [[buffer(3)]],   // bias[n] or NULL
                     device float          *y        [[buffer(4)]],
                     constant int64_t      &N        [[buffer(5)]],
+                    constant int64_t      &K        [[buffer(6)]],
                     uint ti  [[thread_position_in_threadgroup]],
                     uint tpg [[threads_per_threadgroup]],
                     uint tg  [[threadgroup_position_in_grid]],
@@ -53,14 +54,12 @@ kernel void gemv_q4(device const uint32_t *a        [[buffer(0)]],
         for (int r = 0; r < 8; r++) {
             const int64_t row = row0 + r;
             if (row >= N) break;
-            device const uint32_t *w = a + row * (K / 8) + (kb / 8);
-            const uint32_t *brow = b + row * (K / 64);
+            device const uint32_t *w = a + row * (K / 8) + (uint)(kb / 8);
             for (int j = 0; j < 8; j++) {
                 const int64_t k = kb + j;
-                uint word = w[j >> 3];
-                int q = (int)((word >> (4 * (uint)(j & 7))) & 0xFu);
-                uint g = (uint)(k / 64);
-                uint bw = brow[g];
+                uint word = w[0];
+                int q = (int)((word >> (4 * (uint)j)) & 0xFu);
+                uint bw = b[row * (uint)(K / 64) + (uint)(k / 64)];
                 acc[r] += dq_s(bw) * (float)q * x[k] + dq_b(bw) * x[k];
             }
         }

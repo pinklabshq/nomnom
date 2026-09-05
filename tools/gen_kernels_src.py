@@ -6,7 +6,7 @@ srcs = []
 for p in sorted(glob.glob("src/gpu/kernels/*.metal")):
     srcs.append(open(p).read())
 blob = chr(10).join(srcs)
-out = ["/* generated from src/gpu/kernels/*.metal */", "#include <stddef.h>", "const char nn_kernels_msl[] = {"]
+out = ["/* generated MSL source - see tools/gen_kernels_src.py */", "#include <stddef.h>", "const char nn_kernels_msl[] = {"]
 for i in range(0, len(blob), 32):
     out.append("  " + ",".join(str(b) for b in blob[i:i+32].encode()) + ",")
 out.append("  0,")

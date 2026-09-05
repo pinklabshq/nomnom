@@ -33,13 +33,21 @@ UBENCH_BINS := $(patsubst tests/%.c,$(BUILD)/tests/%,$(UBENCH_SRCS))
 
 .PHONY: all test ubench probes clean
 
+build/gen/kernels_src.c: $(wildcard src/gpu/kernels/*.metal) tools/gen_kernels_src.py
+	@mkdir -p $(dir $@)
+	@python3 tools/gen_kernels_src.py
+
+build/obj/gen/kernels_src.o: build/gen/kernels_src.c
+	@mkdir -p $(dir $@)
+	$(CC) $(BASE_FLAGS) -c $< -o $@
+
 all: build/gen/kernels_src.c $(BUILD)/nomnom $(BUILD)/libnomnom.a
 
 # ---- library ----------------------------------------------------------
 
-$(BUILD)/libnomnom.a: $(OBJS)
+$(BUILD)/libnomnom.a: $(OBJS) build/obj/gen/kernels_src.o
 	@mkdir -p $(dir $@)
-	ar rcs $@ $^
+	ar rcs $@ build/obj/gen/kernels_src.o $^
 
 $(OBJ_DIR)/%.o: src/%.c
 	@mkdir -p $(dir $@)
