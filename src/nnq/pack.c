@@ -877,17 +877,22 @@ static void toksrc_hash_put(toksrc_t *t, const char *s, size_t n, int64_t id) {
 }
 
 static int64_t toksrc_hash_get(const toksrc_t *t, const char *s, size_t n) {
-    /* strings are unique per id and never deleted, so the slot's value is the id */
+    /* probe with verification: collisions are expected at this load factor */
     uint32_t h = fnv1a(s, n) & (TOKHASH_SIZE - 1);
-    uint32_t v = t->slots[h];
-    return v ? (int64_t)v - 1 : -1;
+    for (uint32_t probe = 0; probe < TOKHASH_SIZE; probe++) {
+        uint32_t v = t->slots[(h + probe) & (TOKHASH_SIZE - 1)];
+        if (v == 0) return -1;
+        const char *cand = t->byid[v - 1];
+        if (cand && strlen(cand) == n && memcmp(cand, s, n) == 0) return (int64_t)v - 1;
+    }
+    return -1;
 }
 
 static int toksrc_parse_vocab(toksrc_t *t, jl_cursor *c, char *err, size_t errsz) {
     if (jl_expect(c, '{') != 0) { perr(err, errsz, "tokenizer.json: vocab is not an object"); return -1; }
     int64_t max_id = -1;
     int64_t cap = 160000;
-    t->byid = calloc((size_t)cap, sizeof(char *));
+    if (!t->byid) t->byid = calloc((size_t)cap, sizeof(char *));   /* added_tokens may have allocated it first */
     for (;;) {
         int pk = jl_peek(c);
         if (pk == '}' || pk < 0) { if (pk == '}') jl_expect(c, '}'); break; }
@@ -960,6 +965,7 @@ static int toksrc_parse_merges(toksrc_t *t, jl_cursor *c, char *err, size_t errs
             }
             t->merge_l[t->n_merges] = (uint32_t)l;
             t->merge_r[t->n_merges] = (uint32_t)r;
+            if (t->n_merges < 3) fprintf(stderr, "DBG merge %lld: '%s' + '%s' = ids %u,%u\n", (long long)t->n_merges, left, right, (unsigned)l, (unsigned)r);
             t->n_merges++;
         }
     }
@@ -969,6 +975,7 @@ static int toksrc_parse_merges(toksrc_t *t, jl_cursor *c, char *err, size_t errs
 static int toksrc_parse_added(toksrc_t *t, jl_cursor *c, char *err, size_t errsz) {
     if (jl_expect(c, '[') != 0) { perr(err, errsz, "tokenizer.json: added_tokens is not an array"); return -1; }
     int64_t cap = 64;
+    if (!t->byid) { t->byid = calloc(160000, sizeof(char *)); }   /* added_tokens precedes vocab in the file */
     t->added_ids = malloc((size_t)cap * 4);
     t->added_special = malloc((size_t)cap * 4);
     t->added_str = malloc((size_t)cap * sizeof(char *));
@@ -1001,6 +1008,8 @@ static int toksrc_parse_added(toksrc_t *t, jl_cursor *c, char *err, size_t errsz
         t->added_ids[t->n_added] = (uint32_t)id;
         t->added_special[t->n_added] = (uint32_t)special;
         t->added_str[t->n_added] = strdup(content);
+        /* added ids sit above the base vocab; byid must cover them for hash_get */
+        if (id >= t->n_vocab) t->byid[id] = t->added_str[t->n_added];
         t->n_added++;
         toksrc_hash_put(t, content, strlen(content), id);
     }

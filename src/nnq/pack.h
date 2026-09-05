@@ -29,7 +29,7 @@
  *   u32  n_merges
  *   u32  n_added
  *   u32  template_len    chat template text bytes (0 = none)
- *   u32  merges[n_merges]      pairs (u32 left, u32 right) of base ids
+ *   u32  merge_left[n_merges]; u32 merge_right[n_merges]
  *   u32  added[n_added]        (u32 id, u32 special, u32 arena_off, u32 len)
  *   u32  arena_len
  *   u8   template[template_len]

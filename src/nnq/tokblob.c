@@ -46,7 +46,9 @@ uint8_t *nn_tok_blob_build(const nn_tok_blob_plan_t *plan,
     put_u32(&b, plan->n_added);
     put_u32(&b, (uint32_t)tlen);
 
-    for (uint32_t i = 0; i < plan->n_merges; i++) { put_u32(&b, merge_left[i]); put_u32(&b, merge_right[i]); }
+    /* split arrays: all lefts then all rights (matches the loader's view) */
+    for (uint32_t i = 0; i < plan->n_merges; i++) put_u32(&b, merge_left[i]);
+    for (uint32_t i = 0; i < plan->n_merges; i++) put_u32(&b, merge_right[i]);
 
     /* added table: arena offsets computed while laying out */
     buf_t arena = { malloc(arena_cap), 0, arena_cap };
@@ -62,12 +64,11 @@ uint8_t *nn_tok_blob_build(const nn_tok_blob_plan_t *plan,
         put(&arena, s, strlen(s) + 1);
         added_len[i] = (uint32_t)strlen(s);
     }
-    for (uint32_t i = 0; i < plan->n_added; i++) {
-        put_u32(&b, added_ids[i]);
-        put_u32(&b, added_special[i]);
-        put_u32(&b, added_off[i]);
-        put_u32(&b, added_len[i]);
-    }
+    /* split blocks: ids, specials, offsets, lengths (matches the loader) */
+    for (uint32_t i = 0; i < plan->n_added; i++) put_u32(&b, added_ids[i]);
+    for (uint32_t i = 0; i < plan->n_added; i++) put_u32(&b, added_special[i]);
+    for (uint32_t i = 0; i < plan->n_added; i++) put_u32(&b, added_off[i]);
+    for (uint32_t i = 0; i < plan->n_added; i++) put_u32(&b, added_len[i]);
     free(added_off); free(added_len);
 
     put_u32(&b, (uint32_t)arena.len);

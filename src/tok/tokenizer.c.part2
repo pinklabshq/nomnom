@@ -1,0 +1,172 @@
+
+/* ---- tokenizer struct + blob load --------------------------------------- */
+
+struct nn_tok {
+    const unsigned char *blob; size_t blob_len;
+    int64_t n_vocab;
+    const char **vocab;                    /* id-ordered strings (arena) */
+    int64_t n_merges;
+    const uint32_t *merge_l, *merge_r;     /* blob pointers */
+    int32_t *merge_mid;                    /* merged token id per rank */
+    uint32_t *rslots;                      /* (l,r) -> rank+1 */
+    size_t rmask;
+    int64_t n_added;
+    const uint32_t *added_ids, *added_special, *added_off, *added_len;
+    int32_t bos_id;
+    int32_t eos_ids[8];
+    int n_eos;
+    uint32_t pre_tokenizer, byte_level, chat_template;
+    int32_t byte_token_id[256];
+};
+
+/* token string -> id hash (open addressing over the id space) */
+struct idhash { uint32_t mask; int32_t *slot; const char **str; const nn_tok_t *tok; };
+static struct idhash idh;
+
+static uint64_t str_hash(const char *s, size_t n) {
+    uint64_t h = 1469598103934665603ull;
+    for (size_t i = 0; i < n; i++) { h ^= (unsigned char)s[i]; h *= 1099511628211ull; }
+    return h;
+}
+
+static void idh_put(nn_tok_t *t, const char *s, size_t n, int32_t id) {
+    uint32_t h = (uint32_t)(str_hash(s, n) & idh.mask);
+    for (uint32_t p = 0; p <= idh.mask; p++) {
+        uint32_t *sl = &idh.slot[(h + p) & idh.mask];
+        if (*sl == 0) { *sl = (uint32_t)id + 1; idh.str[id] = s; return; }
+    }
+}
+
+static int32_t idh_get(const nn_tok_t *t, const char *s, size_t n) {
+    (void)t;
+    uint32_t h = (uint32_t)(str_hash(s, n) & idh.mask);
+    for (uint32_t p = 0; p <= idh.mask; p++) {
+        uint32_t v = idh.slot[(h + p) & idh.mask];
+        if (v == 0) return -1;
+        const char *cand = idh.str[v - 1];
+        if (strlen(cand) == n && memcmp(cand, s, n) == 0) return (int32_t)v - 1;
+    }
+    return -1;
+}
+
+static uint32_t pair_rank(const nn_tok_t *t, uint32_t l, uint32_t r) {
+    uint32_t h = (uint32_t)(pair_hash(l, r) & t->rmask);
+    for (uint32_t p = 0; p <= t->rmask; p++) {
+        uint32_t v = t->rslots[(h + p) & t->rmask];
+        if (v == 0) return 0xFFFFFFFFu;
+        if (t->merge_l[v - 1] == l && t->merge_r[v - 1] == r) return v - 1;
+    }
+    return 0xFFFFFFFFu;
+}
+
+int nn_tok_load(nn_tok_t **out, const void *blob, size_t len, char *err, size_t errsz) {
+    *out = NULL;
+    build_byte_tables();
+    const unsigned char *b = blob;
+    if (len < 64) { terr(err, errsz, "tokenizer blob too small"); return -1; }
+    uint32_t magic, version, kind, pre_tok, byte_level, chat_tmpl;
+    memcpy(&magic, b, 4); memcpy(&version, b + 4, 4); memcpy(&kind, b + 8, 4);
+    memcpy(&pre_tok, b + 12, 4); memcpy(&byte_level, b + 16, 4); memcpy(&chat_tmpl, b + 20, 4);
+    if (magic != TOK1_MAGIC) { terr(err, errsz, "tokenizer blob: bad magic"); return -1; }
+    if (version != 1) { terr(err, errsz, "tokenizer blob: version %u != 1", version); return -1; }
+    (void)kind;
+
+    nn_tok_t *t = calloc(1, sizeof *t);
+    if (!t) { terr(err, errsz, "out of memory"); return -1; }
+    t->blob = b; t->blob_len = len;
+    t->pre_tokenizer = pre_tok;
+    t->byte_level = byte_level;
+    t->chat_template = chat_tmpl;
+
+    size_t o = 24;
+    int32_t bos; memcpy(&bos, b + o, 4); o += 4;
+    t->bos_id = bos;
+    uint32_t n_eos; memcpy(&n_eos, b + o, 4); o += 4;
+    t->n_eos = n_eos > 8 ? 8 : (int)n_eos;
+    for (uint32_t i = 0; i < t->n_eos; i++) { int32_t e; memcpy(&e, b + o, 4); o += 4; t->eos_ids[i] = e; }
+
+    uint32_t n_vocab, n_merges, n_added, tmpl_len;
+    memcpy(&n_vocab, b + o, 4); o += 4;
+    memcpy(&n_merges, b + o, 4); o += 4;
+    memcpy(&n_added, b + o, 4); o += 4;
+    memcpy(&tmpl_len, b + o, 4); o += 4;
+    t->n_vocab = n_vocab;
+    t->n_merges = n_merges;
+    t->n_added = n_added;
+
+    t->merge_l = (const uint32_t *)(b + o); o += (size_t)n_merges * 8;
+    t->merge_r = t->merge_l + n_merges;
+    t->added_ids = (const uint32_t *)(b + o); o += (size_t)n_added * 16;
+    t->added_special = t->added_ids + n_added;
+    t->added_off = t->added_special + n_added;
+    t->added_len = t->added_off + n_added;
+
+    uint32_t arena_len; memcpy(&arena_len, b + o, 4); o += 4;
+    t->blob_arena = (const char *)(b + o + tmpl_len);
+    if (o + (size_t)tmpl_len + (size_t)arena_len > len) { terr(err, errsz, "tokenizer blob: truncated"); free(t); return -1; }
+
+    /* vocab strings + token->id hash */
+    size_t hbits = 18;
+    while ((size_t)(1ull << hbits) < (size_t)n_vocab * 2) hbits++;
+    idh.mask = (size_t)(1ull << hbits) - 1;
+    idh.slot = calloc(idh.mask + 1, 4);
+    idh.str = malloc((size_t)n_vocab * sizeof(char *));
+    idh.tok = t;
+    t->vocab = malloc((size_t)n_vocab * sizeof(char *));
+    const char *ap = t->blob_arena;
+    for (uint32_t i = 0; i < n_vocab; i++) {
+        t->vocab[i] = ap;
+        size_t slen = strlen(ap);
+        if ((size_t)(ap - t->blob_arena) + slen + 1 > arena_len) { terr(err, errsz, "tokenizer blob: arena overrun"); return -1; }
+        idh_put(t, ap, slen, (int32_t)i);
+        ap += slen + 1;
+    }
+
+    /* merges: rank lookup + merged id */
+    t->rmask = (size_t)(1ull << 19) - 1;
+    t->rslots = calloc(t->rmask + 1, 4);
+    t->merge_mid = malloc((size_t)n_merges * sizeof(int32_t));
+    for (uint32_t i = 0; i < n_merges; i++) {
+        uint32_t l = t->merge_l[i], r = t->merge_r[i];
+        if (l >= n_vocab || r >= n_vocab) { terr(err, errsz, "tokenizer blob: merge id out of range"); return -1; }
+        uint32_t h = (uint32_t)(pair_hash(l, r) & t->rmask);
+        uint32_t p = 0;
+        while (t->rslots[(h + p) & t->rmask] != 0) p++;
+        t->rslots[(h + p) & t->rmask] = i + 1;
+        char buf[1024];
+        snprintf(buf, sizeof buf, "%s%s", t->vocab[l], t->vocab[r]);
+        t->merge_mid[i] = idh_get(t, buf, strlen(buf));
+        if (t->merge_mid[i] < 0) { terr(err, errsz, "tokenizer blob: merged token missing from vocab"); return -1; }
+    }
+
+    /* added tokens are addressable by content too */
+    for (int64_t i = 0; i < t->n_added; i++)
+        idh_put(t, t->blob_arena + t->added_off[i], t->added_len[i], t->added_ids[i]);
+
+    /* single-byte token ids */
+    for (int b2 = 0; b2 < 256; b2++) {
+        unsigned char mbuf[8];
+        int mn = utf8_enc(byte_to_cp[b2], mbuf);
+        t->byte_token_id[b2] = idh_get(t, (const char *)mbuf, (size_t)mn);
+    }
+    *out = t;
+    return 0;
+}
+
+void nn_tok_free(nn_tok_t *t) {
+    if (!t) return;
+    free(t->vocab);
+    free(t->merge_mid);
+    free(t->rslots);
+    free(idh.slot);
+    free(idh.str);
+    memset(&idh, 0, sizeof idh);
+    free(t);
+}
+
+int32_t nn_tok_bos(const nn_tok_t *t) { return t->bos_id; }
+int32_t nn_tok_eos(const nn_tok_t *t) { return t->n_eos ? t->eos_ids[0] : -1; }
+int nn_tok_is_eos(const nn_tok_t *t, int32_t id) {
+    for (int i = 0; i < t->n_eos; i++) if (t->eos_ids[i] == id) return 1;
+    return 0;
+}
