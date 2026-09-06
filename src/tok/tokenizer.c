@@ -509,7 +509,7 @@ static void detok_advance(nn_detok_t *d) {
 
 const char *nn_detok_push(nn_detok_t *d, int32_t id, size_t *out_len) {
     size_t prev_emitted = d->emitted;
-    if (id < 0 || id >= d->t->n_ids || !d->t->vocab[id]) { *out_len = 0; return NULL; }
+    if (id < 0 || id >= d->t->n_ids || !d->t->vocab[id]) { if (out_len) *out_len = 0; return NULL; }
     const char *tok = d->t->vocab[id];
     for (const char *p = tok; *p; ) {
         unsigned int cp; int cn = utf8_dec((const unsigned char *)p, strlen(p), &cp);
@@ -521,15 +521,15 @@ const char *nn_detok_push(nn_detok_t *d, int32_t id, size_t *out_len) {
         p += cn;
     }
     detok_advance(d);
-    if (d->emitted == prev_emitted) { *out_len = 0; return NULL; }
-    *out_len = d->emitted - prev_emitted;
+    if (d->emitted == prev_emitted) { if (out_len) *out_len = 0; return NULL; }
+    if (out_len) *out_len = d->emitted - prev_emitted;
     return (const char *)d->buf + prev_emitted;
 }
 
 const char *nn_detok_flush(nn_detok_t *d, size_t *out_len) {
-    if (d->emitted == d->len) { *out_len = 0; return NULL; }
+    if (d->emitted == d->len) { if (out_len) *out_len = 0; return NULL; }
     const char *tail = (const char *)d->buf + d->emitted;
-    *out_len = d->len - d->emitted;
+    if (out_len) *out_len = d->len - d->emitted;
     d->emitted = d->len;
     return tail;
 }

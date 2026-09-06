@@ -2,6 +2,8 @@
 #include <metal_stdlib>
 using namespace metal;
 
+constant int64_t KV_CTX = 4096;
+
 static inline float deq_scale(uint w) { return (float)as_type<half>((uint16_t)(w & 0xFFFFu)); }
 static inline float deq_biasv(uint w) { return (float)as_type<half>((uint16_t)(w >> 16)); }
 
@@ -10,15 +12,32 @@ kernel void embed_gather(
     device const uint32_t *b [[buffer(1)]],
     device const int32_t *token [[buffer(2)]],
     device float *x [[buffer(3)]],
+    constant int64_t &H [[buffer(4)]],
+    constant int64_t &V [[buffer(5)]],
     uint ti [[thread_position_in_threadgroup]],
     uint tpg [[threads_per_threadgroup]]) {
-    int tok = token[0];
-    for (uint k = ti; k < 1536u; k += tpg) {
-        uint word = a[(uint)tok * 192u + (k >> 3)];
+    int64_t tok = token[0];
+    if (tok < 0 || tok >= V) tok = 0;
+    device const uint32_t *arow = a + tok * (H / 8);
+    device const uint32_t *brow = b + tok * (H / 64);
+    for (uint k = ti; k < (uint)H; k += tpg) {
+        uint word = arow[k >> 3];
         int q = (int)((word >> (4 * (k & 7u))) & 0xFu);
-        uint bw = b[(uint)tok * 24u + (k / 64u)];
+        uint bw = brow[k / 64u];
         x[k] = deq_scale(bw) * (float)q + deq_biasv(bw);
     }
+}
+
+static inline float gemv_row(device const uint32_t *arow, device const uint32_t *brow,
+                             device const float *x, int64_t K) {
+    float acc = 0;
+    for (int64_t k = 0; k < K; k++) {
+        uint word = arow[k >> 3];
+        int q = (int)((word >> (4 * (uint)(k & 7))) & 0xFu);
+        uint bw = brow[k / 64];
+        acc += (deq_scale(bw) * (float)q + deq_biasv(bw)) * x[k];
+    }
+    return acc;
 }
 
 kernel void gemv_q4(
@@ -31,16 +50,8 @@ kernel void gemv_q4(
     constant int64_t      &K [[buffer(6)]],
     uint gid [[thread_position_in_grid]]) {
     if (gid >= (uint)N) return;
-    float acc = 0;
-    device const uint32_t *arow = a + (uint)gid * (uint)(K / 8);
-    device const uint32_t *brow = b + (uint)gid * (uint)(K / 64);
-    for (int64_t k = 0; k < K; k++) {
-        uint word = arow[k >> 3];
-        int q = (int)((word >> (4 * (uint)(k & 7))) & 0xFu);
-        uint bw = brow[k / 64];
-        acc += (deq_scale(bw) * (float)q + deq_biasv(bw)) * x[k];
-    }
-    y[gid] = acc + (bias ? bias[gid] : 0.0f);
+    int64_t row = gid;
+    y[gid] = gemv_row(a + row * (K / 8), b + row * (K / 64), x, K) + bias[gid];
 }
 
 kernel void gemv_q4_nb(
@@ -52,22 +63,16 @@ kernel void gemv_q4_nb(
     constant int64_t      &K [[buffer(5)]],
     uint gid [[thread_position_in_grid]]) {
     if (gid >= (uint)N) return;
-    float acc = 0;
-    device const uint32_t *arow = a + (uint)gid * (uint)(K / 8);
-    device const uint32_t *brow = b + (uint)gid * (uint)(K / 64);
-    for (int64_t k = 0; k < K; k++) {
-        uint word = arow[k >> 3];
-        int q = (int)((word >> (4 * (uint)(k & 7))) & 0xFu);
-        uint bw = brow[k / 64];
-        acc += (deq_scale(bw) * (float)q + deq_biasv(bw)) * x[k];
-    }
-    y[gid] = acc;
+    int64_t row = gid;
+    y[gid] = gemv_row(a + row * (K / 8), b + row * (K / 64), x, K);
 }
 
 kernel void silu_mul_interleave(
     device const float *raw [[buffer(0)]],
     device float *hb [[buffer(1)]],
+    constant int64_t &n [[buffer(2)]],
     uint gid [[thread_position_in_grid]]) {
+    if (gid >= (uint)n) return;
     uint j2 = gid / 64u, t = gid % 64u;
     float gate = raw[(2u * j2) * 64u + t];
     float up = raw[(2u * j2 + 1u) * 64u + t];
@@ -85,7 +90,7 @@ kernel void resid_rms(
     uint tpg [[threads_per_threadgroup]]) {
     float v = 0;
     for (uint k = ti; k < (uint)H; k += tpg) {
-        if (y) x[k] += y[k];
+        x[k] += y[k];
         v += x[k] * x[k];
     }
     threadgroup float sh[256];
@@ -109,17 +114,18 @@ kernel void rope_qkv_store(
     constant int64_t &n_heads [[buffer(5)]],
     constant int64_t &n_kv [[buffer(6)]],
     constant int64_t &D [[buffer(7)]],
-    uint gid [[thread_position_in_grid]]) {
+    uint gid [[thread_position_in_grid]],
+    uint tpg [[threads_per_grid]]) {
     int64_t pos = *posp;
+    if (pos < 0 || pos >= KV_CTX) return;
     int64_t halfd = D / 2;
     int64_t total = (n_heads + n_kv) * halfd;
-    for (int64_t idx = gid; idx < total; idx += 256) {
+    for (int64_t idx = gid; idx < total; idx += tpg) {
         int64_t head = idx / halfd;
         int64_t i = idx % halfd;
-        float c = cos_sin[pos * halfd + i];
-        float sn = cos_sin[pos * halfd + halfd + i];
-        bool is_q = head < n_heads;
-        if (is_q) {
+        float c = cos_sin[pos * D + i];
+        float sn = cos_sin[pos * D + halfd + i];
+        if (head < n_heads) {
             float a = qkv[head * D + i];
             float bq = qkv[head * D + i + halfd];
             qkv[head * D + i] = a * c - bq * sn;
@@ -127,15 +133,18 @@ kernel void rope_qkv_store(
         } else {
             int64_t g = head - n_heads;
             int64_t krow = (n_heads + g) * D;
+            int64_t vrow = (n_heads + n_kv + g) * D;
+            int64_t crow = (g * KV_CTX + pos) * D;
             float a = qkv[krow + i];
             float b2 = qkv[krow + i + halfd];
-            qkv[krow + i] = a * c - b2 * sn;
-            qkv[krow + i + halfd] = a * sn + b2 * c;
-            kcache[(g * 4096 + pos) * D + i] = (half)qkv[krow + i];
-            kcache[(g * 4096 + pos) * D + i + halfd] = (half)qkv[krow + i + halfd];
-            int64_t vrow = (n_heads + n_kv + g) * D;
-            vcache[(g * 4096 + pos) * D + i] = (half)qkv[vrow + i];
-            vcache[(g * 4096 + pos) * D + i + halfd] = (half)qkv[vrow + i + halfd];
+            float k0 = a * c - b2 * sn;
+            float k1 = a * sn + b2 * c;
+            qkv[krow + i] = k0;
+            qkv[krow + i + halfd] = k1;
+            kcache[crow + i] = (half)k0;
+            kcache[crow + i + halfd] = (half)k1;
+            vcache[crow + i] = (half)qkv[vrow + i];
+            vcache[crow + i + halfd] = (half)qkv[vrow + i + halfd];
         }
     }
 }
@@ -153,33 +162,35 @@ kernel void attn_dec(
     uint ti [[thread_position_in_threadgroup]],
     uint tpg [[threads_per_threadgroup]],
     uint tg [[threadgroup_position_in_grid]]) {
-    int64_t pos = *posp;
+    int64_t pos = clamp((int64_t)*posp, (int64_t)0, KV_CTX - 1);
     int64_t h = tg;
     int64_t g = h / (n_heads / n_kv);
     int64_t nkeys = pos + 1;
+    device const float *qh = qkv + h * D;
+    device const half *kc = kcache + g * KV_CTX * D;
+    device const half *vc = vcache + g * KV_CTX * D;
+    device float *sc = scores + h * KV_CTX;
+    float inv_sqrt_d = 1.0f / sqrt((float)D);
     for (int64_t p = ti; p < nkeys; p += tpg) {
         float dot = 0;
-        for (int64_t d = 0; d < D; d++) {
-            float qv = qkv[h * D + d];
-            half kh = kcache[(g * 4096 + p) * D + d];
-            dot += qv * (float)kh;
-        }
-        scores[h * 4096 + p] = dot / sqrt((float)D);
+        for (int64_t d = 0; d < D; d++) dot += qh[d] * (float)kc[p * D + d];
+        sc[p] = dot * inv_sqrt_d;
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup float tsum;
+    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
     if (ti == 0) {
-        float mx = scores[h * 4096 + 0];
-        for (int64_t p = 1; p < nkeys; p++) mx = max(mx, scores[h * 4096 + p]);
+        float mx = sc[0];
+        for (int64_t p = 1; p < nkeys; p++) mx = max(mx, sc[p]);
         float sum = 0;
-        for (int64_t p = 0; p < nkeys; p++) { scores[h * 4096 + p] = exp(scores[h * 4096 + p] - mx); sum += scores[h * 4096 + p]; }
-        scores[h * 4096 + 4095] = sum;
+        for (int64_t p = 0; p < nkeys; p++) { float ev = exp(sc[p] - mx); sc[p] = ev; sum += ev; }
+        tsum = sum;
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+    float inv_sum = 1.0f / tsum;
     for (int64_t d = ti; d < D; d += tpg) {
         float acc = 0;
-        for (int64_t p = 0; p < nkeys; p++)
-            acc += scores[h * 4096 + p] * (float)vcache[(g * 4096 + p) * D + d];
-        att[h * D + d] = acc / scores[h * 4096 + 4095];
+        for (int64_t p = 0; p < nkeys; p++) acc += sc[p] * (float)vc[p * D + d];
+        att[h * D + d] = acc * inv_sum;
     }
 }
 
@@ -189,7 +200,7 @@ kernel void argmax(
     constant int64_t &vocab [[buffer(2)]],
     uint ti [[thread_position_in_threadgroup]],
     uint tpg [[threads_per_threadgroup]]) {
-    float best = -1e30f; uint besti = 0;
+    float best = -INFINITY; uint besti = 0;
     for (uint i = ti; i < (uint)vocab; i += tpg)
         if (logits[i] > best) { best = logits[i]; besti = i; }
     threadgroup float bv[1024];
@@ -198,7 +209,8 @@ kernel void argmax(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint s = tpg / 2; s > 0; s /= 2) {
         if (ti < s) {
-            if (bv[ti + s] > bv[ti]) { bv[ti] = bv[ti + s]; bi[ti] = bi[ti + s]; }
+            bool take = bv[ti + s] > bv[ti] || (bv[ti + s] == bv[ti] && bi[ti + s] < bi[ti]);
+            if (take) { bv[ti] = bv[ti + s]; bi[ti] = bi[ti + s]; }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }

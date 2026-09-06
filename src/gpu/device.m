@@ -41,7 +41,10 @@ int nn_gpu_init(nn_gpu_t **out, char *err, size_t errsz) {
 
 void nn_gpu_free(nn_gpu_t *g) {
     if (!g) return;
-    for (int i = 0; i < g->n_pipes; i++) { free(g->pipe_names[i]); }
+    for (int i = 0; i < g->n_pipes; i++) {
+        CFRelease((__bridge CFTypeRef)g->pipes[i]);
+        free(g->pipe_names[i]);
+    }
     free(g->pipes); free(g->pipe_names);
     free(g);
 }
@@ -59,7 +62,7 @@ id<MTLComputePipelineState> nn_gpu_pipeline(nn_gpu_t *g, const char *fn) {
         g->pipes = (__unsafe_unretained id<MTLComputePipelineState> *)realloc((void *)g->pipes, (size_t)g->pipe_cap * sizeof(void *));
         g->pipe_names = realloc(g->pipe_names, (size_t)g->pipe_cap * sizeof(char *));
     }
-    g->pipes[g->n_pipes] = p;
+    g->pipes[g->n_pipes] = (__bridge id<MTLComputePipelineState>)CFBridgingRetain(p);
     g->pipe_names[g->n_pipes] = strdup(fn);
     g->n_pipes++;
     return p;

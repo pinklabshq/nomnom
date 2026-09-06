@@ -37,7 +37,7 @@ void nn_ref_resid_rms(const float *y, float *x, const float *gamma, int64_t H,
                       float eps, int gamma_plus_one, int skip_resid, float *xn);
 
 /* ---- rope: NeoX pairs (i, i+D/2) with a precomputed cos/sin table ---- */
-/* table[ctx][D/2]: cos, then sin (f32); applies to one head's D values */
+/* table[ctx][D]: per position D/2 cos then D/2 sin (f32), row stride D */
 void nn_ref_rope_neox(float *q, float *k, int64_t n_heads, int64_t n_kv_heads,
                       int64_t D, int64_t pos, const float *cos_sin_table);
 

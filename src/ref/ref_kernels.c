@@ -1,5 +1,6 @@
 /* ref_kernels - scalar f64-accumulating references for every GPU kernel. */
 #include "ref_kernels.h"
+#include "nnq/quant.h"
 #include <math.h>
 #include <string.h>
 #include <stdint.h>
@@ -15,17 +16,11 @@ float nn_ref_bf16_round(float f) {
 /* ---- dequant ------------------------------------------------------------- */
 
 static float deq_scale(const uint32_t *bword, int64_t idx) {
-    uint16_t h = (uint16_t)(bword[idx] & 0xFFFF);
-    float f;
-    memcpy(&f, &h, 2);
-    return f;
+    return nn_f16_to_f32((uint16_t)(bword[idx] & 0xFFFF));
 }
 
 static float deq_bias(const uint32_t *bword, int64_t idx) {
-    uint16_t h = (uint16_t)(bword[idx] >> 16);
-    float f;
-    memcpy(&f, &h, 2);
-    return f;
+    return nn_f16_to_f32((uint16_t)(bword[idx] >> 16));
 }
 
 void nn_ref_dequant_q4(const uint32_t *a, const uint32_t *bword,
@@ -60,14 +55,15 @@ static void ref_gemv_deq(const void *w_a, const uint32_t *w_b, int64_t N, int64_
                          int bits, const float *x, const float *bias, float *y) {
     for (int64_t n = 0; n < N; n++) {
         double acc = 0;
+        const uint32_t *brow = w_b + n * (K / 64);
         for (int64_t k = 0; k < K; k++) {
             float w;
             if (bits == 4) {
                 const uint32_t word = ((const uint32_t *)w_a)[n * (K / 8) + (k >> 3)];
                 const int q = (int)((word >> (4 * (k & 7))) & 0xF);
-                w = deq_scale(w_b, k / 64) * (float)q + deq_bias(w_b, k / 64);
+                w = deq_scale(brow, k / 64) * (float)q + deq_bias(brow, k / 64);
             } else {
-                w = deq_scale(w_b, k / 64) * (float)((const uint8_t *)w_a)[n * K + k] + deq_bias(w_b, k / 64);
+                w = deq_scale(brow, k / 64) * (float)((const uint8_t *)w_a)[n * K + k] + deq_bias(brow, k / 64);
             }
             acc += (double)w * (double)x[k];
         }
@@ -93,10 +89,11 @@ void nn_ref_gemm_q4(const float *x, int64_t T, const uint32_t *w_a, const uint32
     for (int64_t t = 0; t < T; t++) {
         for (int64_t n = 0; n < N; n++) {
             double acc = 0;
+            const uint32_t *brow = w_b + n * (K / 64);
             for (int64_t k = 0; k < K; k++) {
                 const uint32_t word = w_a[n * (K / 8) + (k >> 3)];
                 const int q = (int)((word >> (4 * (k & 7))) & 0xF);
-                const float w = deq_scale(w_b, k / 64) * (float)q + deq_bias(w_b, k / 64);
+                const float w = deq_scale(brow, k / 64) * (float)q + deq_bias(brow, k / 64);
                 acc += (double)nn_ref_bf16_round(x[t * K + k]) * (double)w;
             }
             if (bias) acc += (double)bias[n];
@@ -110,8 +107,9 @@ void nn_ref_gemm_q8(const float *x, int64_t T, const uint8_t *w_a, const uint32_
     for (int64_t t = 0; t < T; t++) {
         for (int64_t n = 0; n < N; n++) {
             double acc = 0;
+            const uint32_t *brow = w_b + n * (K / 64);
             for (int64_t k = 0; k < K; k++) {
-                const float w = deq_scale(w_b, k / 64) * (float)w_a[n * K + k] + deq_bias(w_b, k / 64);
+                const float w = deq_scale(brow, k / 64) * (float)w_a[n * K + k] + deq_bias(brow, k / 64);
                 acc += (double)nn_ref_bf16_round(x[t * K + k]) * (double)w;
             }
             if (bias) acc += (double)bias[n];
@@ -142,8 +140,8 @@ void nn_ref_rope_neox(float *q, float *k, int64_t n_heads, int64_t n_kv_heads,
     for (int64_t h = 0; h < n_heads + n_kv_heads; h++) {
         float *v = h < n_heads ? q + h * D : k + (h - n_heads) * D;
         for (int64_t i = 0; i < D / 2; i++) {
-            const float c = cos_sin_table[pos * (D / 2) + i];
-            const float sn = cos_sin_table[pos * (D / 2) + D / 2 + i];
+            const float c = cos_sin_table[pos * D + i];
+            const float sn = cos_sin_table[pos * D + D / 2 + i];
             const float a = v[i], b = v[i + D / 2];
             v[i] = a * c - b * sn;
             v[i + D / 2] = a * sn + b * c;
@@ -170,10 +168,8 @@ static void ref_attn_rows(const float *q, int64_t q_row_stride, int64_t T, int64
             for (int64_t p = 0; p < nkeys; p++) {
                 double dot = 0;
                 const uint16_t *kr = kcache + (kvh * cache_ctx + p) * D;
-                for (int64_t d = 0; d < D; d++) {
-                    float kf; uint16_t kh = kr[d]; memcpy(&kf, &kh, 2);
-                    dot += (double)qh[d] * (double)kf;
-                }
+                for (int64_t d = 0; d < D; d++)
+                    dot += (double)qh[d] * (double)nn_f16_to_f32(kr[d]);
                 scores[p] = dot * (double)scale;
                 if (scores[p] > maxs) maxs = scores[p];
             }
@@ -182,13 +178,9 @@ static void ref_attn_rows(const float *q, int64_t q_row_stride, int64_t T, int64
             float *oh = out + (t * out_row_stride + h) * D;
             for (int64_t d = 0; d < D; d++) {
                 double acc = 0;
-                const uint16_t *vr = vcache + (kvh * cache_ctx + d) * 0; /* placeholder */
-                for (int64_t p = 0; p < nkeys; p++) {
-                    float vf; uint16_t vh = vcache[(kvh * cache_ctx + p) * D + d]; memcpy(&vf, &vh, 2);
-                    acc += (double)scores[p] * (double)vf;
-                }
+                for (int64_t p = 0; p < nkeys; p++)
+                    acc += (double)scores[p] * (double)nn_f16_to_f32(vcache[(kvh * cache_ctx + p) * D + d]);
                 oh[d] = (float)(acc / sum);
-                (void)vr;
             }
         }
     }

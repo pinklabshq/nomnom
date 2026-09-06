@@ -25,7 +25,9 @@ OBJS   := $(patsubst src/%.c,$(OBJ_DIR)/%.o,$(LIB_C)) \
           $(patsubst src/%.m,$(OBJ_DIR)/%.o,$(LIB_M))
 
 TEST_SRCS   := $(wildcard tests/t_*.c)
-TEST_BINS   := $(patsubst tests/%.c,$(BUILD)/tests/%,$(TEST_SRCS))
+TEST_SRCS_M := $(wildcard tests/t_*.m)
+TEST_BINS   := $(patsubst tests/%.c,$(BUILD)/tests/%,$(TEST_SRCS)) \
+               $(patsubst tests/%.m,$(BUILD)/tests/%,$(TEST_SRCS_M))
 UBENCH_SRCS := $(wildcard tests/ub_*.c)
 UBENCH_BINS := $(patsubst tests/%.c,$(BUILD)/tests/%,$(UBENCH_SRCS))
 
@@ -85,6 +87,11 @@ $(BUILD)/nomnom: $(CLI_SRCS) $(BUILD)/libnomnom.a
 $(BUILD)/tests/%: tests/%.c $(BUILD)/libnomnom.a
 	@mkdir -p $(dir $@)
 	$(CC) $(BASE_FLAGS) $< $(BUILD)/libnomnom.a \
+	  -framework Metal -framework Foundation -o $@
+
+$(BUILD)/tests/%: tests/%.m $(BUILD)/libnomnom.a
+	@mkdir -p $(dir $@)
+	$(CC) $(BASE_FLAGS) $(OBJC_FLAGS) $< $(BUILD)/libnomnom.a \
 	  -framework Metal -framework Foundation -o $@
 
 test: $(TEST_BINS) run-test

@@ -42,13 +42,14 @@ static int cmd_verify(int argc, char **argv) {
 
 static int cmd_run(int argc, char **argv) {
     const char *artifact = NULL, *prompt = NULL, *prompt_file = NULL;
-    int n_gen = 16; float temp = 0; uint64_t seed = 0;
+    int n_gen = 16, show_ids = 0; float temp = 0; uint64_t seed = 0;
     for (int i = 0; i < argc; i++) {
         if (strcmp(argv[i], "--prompt") == 0 && i + 1 < argc) prompt = argv[++i];
         else if (strcmp(argv[i], "--prompt-file") == 0 && i + 1 < argc) prompt_file = argv[++i];
         else if (strcmp(argv[i], "-n") == 0 && i + 1 < argc) n_gen = atoi(argv[++i]);
         else if (strcmp(argv[i], "--temp") == 0 && i + 1 < argc) temp = (float)atof(argv[++i]);
         else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc) seed = (uint64_t)atoll(argv[++i]);
+        else if (strcmp(argv[i], "--show-ids") == 0) show_ids = 1;
         else if (!artifact) artifact = argv[i];
     }
     if (!artifact) { fprintf(stderr, "usage: nomnom run <file.nnq> --prompt ... -n ...\n"); return 2; }
@@ -82,15 +83,10 @@ static int cmd_run(int argc, char **argv) {
     struct timespec ts0, ts1;
     clock_gettime(CLOCK_MONOTONIC, &ts0);
 
-    /* prefill all but the last token, then decode from the last */
-    int32_t next;
-    if (n_ids > 1) {
-        next = nn_exec_prefill(e, ids, n_ids - 1, err, sizeof err);
-        /* the last prompt token's logits come from the prefill's final forward:
-         * feed it and get the first generated id */
-        next = nn_exec_decode_step(e);
-    } else {
-        next = nn_exec_decode_step(e);
+    int32_t next = nn_exec_prefill(e, ids, n_ids, err, sizeof err);
+    if (next < 0) {
+        fprintf(stderr, "prefill failed: %s\n", err);
+        return 1;
     }
     int32_t gen[512];
     int n_gen_ids = 0;
@@ -101,6 +97,7 @@ static int cmd_run(int argc, char **argv) {
     if ((piece = nn_detok_push(dtok, next, NULL))) fputs(piece, stdout);
     for (int i = 1; i < n_gen; i++) {
         int32_t id = nn_exec_decode_step(e);
+        if (id < 0) break;
         gen[n_gen_ids++] = id;
         piece = nn_detok_push(dtok, id, NULL);
         if (piece) fputs(piece, stdout);
@@ -113,6 +110,11 @@ static int cmd_run(int argc, char **argv) {
     fprintf(stderr, "\n[%.1f tok/s decode, %d tokens, %.0f ms prefill]\n",
             n_gen_ids > 1 ? (double)(n_gen_ids - 1) / dt : 0.0, n_gen_ids,
             dt * 1000.0);
+    if (show_ids) {
+        fprintf(stderr, "[ids:");
+        for (int i = 0; i < n_gen_ids; i++) fprintf(stderr, " %d", gen[i]);
+        fprintf(stderr, "]\n");
+    }
     nn_detok_free(dtok);
     nn_sampler_free(smp);
     free(ids);

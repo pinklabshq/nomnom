@@ -32,7 +32,7 @@ int  nn_tok_decode(const nn_tok_t *t, const int32_t *ids, size_t n,
 typedef struct nn_detok nn_detok_t;
 nn_detok_t *nn_detok_new(const nn_tok_t *t);
 /* Push one id; returns the newly completed bytes (valid until the next
- * push, length in *out_len) or NULL when nothing new is complete yet. */
+ * push, length in *out_len when non-NULL) or NULL when nothing new is complete yet. */
 const char *nn_detok_push(nn_detok_t *d, int32_t id, size_t *out_len);
 /* Force-flush any withheld bytes (end of stream). */
 const char *nn_detok_flush(nn_detok_t *d, size_t *out_len);

@@ -14,7 +14,7 @@ int  nn_exec_open(nn_exec_t **out, const char *artifact_path, int64_t ctx,
                   char *err, size_t errsz);
 void nn_exec_close(nn_exec_t *e);
 
-/* prefill: feed prompt ids[0..n-2]; returns the first generated id (argmax) */
+/* prefill: feed prompt ids[0..n-1]; returns the first generated id (argmax) */
 int32_t nn_exec_prefill(nn_exec_t *e, const int32_t *ids, size_t n, char *err, size_t errsz);
 /* decode one step from the ring: returns the next id */
 int32_t nn_exec_decode_step(nn_exec_t *e);
