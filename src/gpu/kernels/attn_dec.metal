@@ -236,56 +236,35 @@ kernel void attn_dec(
     ATTN_DEC_CASE(256, 1) ATTN_DEC_CASE(256, 2) ATTN_DEC_CASE(256, 4) ATTN_DEC_CASE(256, 6) ATTN_DEC_CASE(256, 8) ATTN_DEC_CASE(256, 16)
 }
 
-/* one threadgroup: (m, l) of every partial -> threadgroup memory, per-head weights,
- * then each thread merges two outputs at a time with all n_split rows in flight */
+/* one threadgroup per head: simdgroup 0 turns the n_split (m, l) pairs into
+ * softmax weights, then thread d merges output d across the splits */
+static_assert(NN_ATTN_MAX_SPLIT == 32, "one lane per split");
+
 kernel void attn_merge(
     device const float *partials [[buffer(0)]],
     device half *att [[buffer(1)]],
     constant nn_attn_dec_args &a [[buffer(2)]],
     uint tid [[thread_position_in_threadgroup]],
-    uint tpg [[threads_per_threadgroup]]) {
-    const int D = a.D, ns = a.n_split, stride = 2 + D, sstride = a.n_heads * stride, nout = a.n_heads * D;
-    threadgroup float wgt[NN_ATTN_MAX_SPLIT * 64], wl[NN_ATTN_MAX_SPLIT * 64], inv_l[64];
-    for (int i = (int)tid; i < a.n_heads * ns; i += (int)tpg) {
-        const int h = i / ns, s = i - h * ns;
-        device const float *p = partials + (s * a.n_heads + h) * stride;
-        wgt[h * NN_ATTN_MAX_SPLIT + s] = p[0];
-        wl[h * NN_ATTN_MAX_SPLIT + s] = p[1];
+    uint tpg [[threads_per_threadgroup]],
+    uint h [[threadgroup_position_in_grid]]) {
+    const int D = a.D, ns = a.n_split, stride = 2 + D, sstride = a.n_heads * stride;
+    device const float *ph = partials + (int)h * stride;
+    threadgroup float w[NN_ATTN_MAX_SPLIT];
+    threadgroup float inv_l;
+    if (tid < 32) {
+        const int s = (int)tid;
+        const float m = s < ns ? ph[s * sstride] : ATTN_NEG;
+        const float l = s < ns ? ph[s * sstride + 1] : 0.0f;
+        const float M = simd_max(m);
+        const float e = s < ns ? exp(m - M) : 0.0f;
+        const float Ls = simd_sum(l * e);
+        w[s] = e;
+        if (s == 0) inv_l = 1.0f / Ls;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (int h = (int)tid; h < a.n_heads; h += (int)tpg) {
-        threadgroup float *w = wgt + h * NN_ATTN_MAX_SPLIT;
-        float M = ATTN_NEG;
-        for (int s = 0; s < ns; s++) M = max(M, w[s]);
-        float Ls = 0.0f;
-        for (int s = 0; s < ns; s++) {
-            const float e = exp(w[s] - M);
-            Ls = fma(wl[h * NN_ATTN_MAX_SPLIT + s], e, Ls);
-            w[s] = e;
-        }
-        inv_l[h] = 1.0f / Ls;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (int idx = (int)tid; idx < nout; idx += 2 * (int)tpg) {
-        const int idx2 = idx + (int)tpg;
-        const bool two = idx2 < nout;
-        const int h = idx / D, d = idx - h * D;
-        const int h2 = two ? idx2 / D : h, d2 = two ? idx2 - h2 * D : d;
-        device const float *po = partials + h * stride + 2 + d;
-        device const float *po2 = partials + h2 * stride + 2 + d2;
-        float o[NN_ATTN_MAX_SPLIT], o2[NN_ATTN_MAX_SPLIT];
-        UNROLL for (int s = 0; s < NN_ATTN_MAX_SPLIT; s++) {
-            o[s] = s < ns ? po[s * sstride] : 0.0f;
-            o2[s] = s < ns ? po2[s * sstride] : 0.0f;
-        }
-        float O = 0.0f, O2 = 0.0f;
-        UNROLL for (int s = 0; s < NN_ATTN_MAX_SPLIT; s++) {
-            const float w = s < ns ? wgt[h * NN_ATTN_MAX_SPLIT + s] : 0.0f;
-            const float w2 = s < ns ? wgt[h2 * NN_ATTN_MAX_SPLIT + s] : 0.0f;
-            O = fma(o[s], w, O);
-            O2 = fma(o2[s], w2, O2);
-        }
-        att[idx] = (half)(O * inv_l[h]);
-        if (two) att[idx2] = (half)(O2 * inv_l[h2]);
+    for (int d = (int)tid; d < D; d += (int)tpg) {
+        float O = 0.0f;
+        for (int s = 0; s < ns; s++) O = fma(ph[s * sstride + 2 + d], w[s], O);
+        att[(int)h * D + d] = (half)(O * inv_l);
     }
 }

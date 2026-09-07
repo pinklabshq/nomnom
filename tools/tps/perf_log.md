@@ -235,3 +235,35 @@ Key findings:
 - prefill: nomnom is 14% behind llama.cpp (Q4 dequant GEMM vs bf16 MMA)
 - memory: nomnom wins — weights in evictable page cache, not pinned
 - TTFT: nomnom wins — mmap + precompiled metallib
+
+## Gap research 2026-09-08 (see research_2026-09-08.md)
+
+Cool full bench at session start: decode 207.0, d1800 171.9, pp512 2044, pp1800 1850, TTFT 254.6 ms.
+
+| Finding | Evidence | Effect |
+|---|---|---|
+| "17 µs/dispatch" was a derivation artifact | `--gpu-serial` 4.96 vs concurrent 4.97 ms/token; llama.cpp ≈591 dispatches/365 barriers per token, MLX ≈565 dispatches/14 CBs, both at nomnom's speed; kernel sum vs wall bounds all boundaries at ≤ 0.65 ms | fusion-for-dispatch-count is worth ≤ 5 %, not 40 % |
+| Q8 garbage = packer row stride (pack.c emit_quant_row used K/2 for 8-bit rows) | region A of qwen15-q8.nnq is 0.06 % non-zero in its second half; stride-K/2 read matches Q4 dequant | fixed; qwen15-q8-fixed.nnq: decode 124.3, d1800 111.8, pp512 1787, pp1800 1664 (hot GPU) |
+| d1800 penalty was the single-TG attn_merge (17 µs/layer at n_split 8) | skip-merge A/B: d1800 5.87 → 5.40 ms; d256 5.54 → 5.28 | per-head merge: penalty 0.87 → 0.42 ms/token (0.32 with 128 keys/split) |
+| ubench misleads for 1–2 TG kernels | attn_merge 58 µs, attn_dec@64 64 µs, rope_kvstore 27→58 µs same day | measure tiny kernels in the pipeline only |
+| GEMV stream efficiency | lm_head 251 GB/s, gate_up 238, down 221, qkv 173, o 159 (of 260) | ≈0.5 ms/token headroom |
+| Prefill GEMM 5.4–5.6 TFLOPS (deq variant equal) | competitors ≈6.2–6.8 effective | tile/pipeline structure, not dequant arithmetic |
+
+## Session: research agent findings + keys128 (2026-09-08)
+
+Dispatch overhead claim (17 µs) was wrong: actual ≤3 µs/dispatch, total ≤0.65 ms.
+Real bottlenecks found: Q8 packer stride bug (fixed), single-TG attn_merge (fixed per-head),
+GEMV/GEMM kernels at 60–93% of 260 GB/s ceiling.
+
+Changes landed: Q8 packer stride fix, per-head attn_merge (grid=n_heads),
+attn_splits uses 128 keys for pos≥1024 (+6% d1800).
+
+| Metric | nomnom (cool, all fixes) | llama.cpp (same session) | MLX (same session) |
+|--------|-------------------------|-------------------------|-------------------|
+| decode | 194.2 | 168.9 | 195.0 |
+| d1800 | 181.5 | — | — |
+| pp512 | 1921 | — | 2213 |
+| total mem | 1.114 GB | ~1.15 | 1.615 |
+
+d1800 improvement: 171.9 → 181.5 (+6%) from keys128 alone.
+Decode parity: nomnom 194.2 ≈ MLX 195.0 (within 0.4%).

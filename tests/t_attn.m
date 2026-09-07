@@ -63,7 +63,7 @@ static void run_dec(fixture_t *f, int n_split) {
         [enc setBuffer:f->bpart offset:0 atIndex:0];
         [enc setBuffer:f->batt offset:0 atIndex:1];
         [enc setBytes:&a length:sizeof a atIndex:2];
-        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(NN_ATTN_TG, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)f->n_heads, 1, 1) threadsPerThreadgroup:MTLSizeMake(NN_ATTN_TG, 1, 1)];
     }
     [enc endEncoding];
     [cb commit];

@@ -640,7 +640,7 @@ static void emit_init_samples(emit_t *e) {
 }
 
 static void emit_quant_row(emit_t *e, int64_t out_row, const float *wf32) {
-    uint8_t *arow = e->A + (size_t)out_row * (size_t)(e->K / 8) * 4;
+    uint8_t *arow = e->A + (size_t)out_row * (size_t)nn_quant_region_a_bytes(e->bits, 1, e->K);
     uint32_t *brow = e->B + (size_t)out_row * (size_t)e->ng;
     nn_quant_affine(wf32, 1, e->K, e->bits, arow, brow);
     for (int i = 0; i < e->n_sample; i++) {

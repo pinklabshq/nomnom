@@ -88,7 +88,7 @@ static int ub_attn_dec(int argc, char **argv, int reps, nn_ub_result_t *out) {
             [enc setBuffer:bpart offset:0 atIndex:0];
             [enc setBuffer:batt offset:0 atIndex:1];
             [enc setBytes:&a length:sizeof a atIndex:2];
-            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(NN_ATTN_TG, 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake(UB_H, 1, 1) threadsPerThreadgroup:MTLSizeMake(NN_ATTN_TG, 1, 1)];
         }
         [enc endEncoding];
         const double s = finish_cb(cb);
@@ -121,7 +121,7 @@ static int ub_attn_merge(int argc, char **argv, int reps, nn_ub_result_t *out) {
         [d.enc setBuffer:bpart offset:0 atIndex:0];
         [d.enc setBuffer:batt offset:0 atIndex:1];
         [d.enc setBytes:&a length:sizeof a atIndex:2];
-        const double s = gt_run(d, 1, 1, NN_ATTN_TG);
+        const double s = gt_run(d, UB_H, 1, NN_ATTN_TG);
         if (i >= UB_WARMUP) t[i - UB_WARMUP] = s;
     }
     const double sec = median_sec(t, reps);

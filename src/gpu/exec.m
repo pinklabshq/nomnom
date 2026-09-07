@@ -370,7 +370,9 @@ typedef struct {
 } enc_t;
 
 static void op_begin(enc_t *e, id<MTLComputePipelineState> p) {
-    if (e->n_dispatch > 0 && !e->serial) { [e->enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; e->n_barrier++; }
+    static int nobarrier = -1;
+    if (nobarrier < 0) nobarrier = getenv("NN_NOBARRIER") != NULL;
+    if (e->n_dispatch > 0 && !e->serial && !nobarrier) { [e->enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; e->n_barrier++; }
     [e->enc setComputePipelineState:p];
 }
 
@@ -407,7 +409,10 @@ static void op_gemv(nn_ctx_t *c, enc_t *e, id<MTLComputePipelineState> p, qw_t w
 }
 
 static int attn_splits(int64_t pos) {
-    int64_t s = (pos + 1 + 255) / 256;
+    static int keys = -1;
+    if (keys < 0) { const char *v = getenv("NN_ATTN_KEYS"); keys = v ? atoi(v) : 0; if (keys < 32) keys = 256; }
+    if (pos >= 1024 && keys > 128) keys = 128;
+    int64_t s = (pos + 1 + keys - 1) / keys;
     if (pos < 128) return 1;
     return (int)(s < 1 ? 1 : (s > NN_ATTN_MAX_SPLIT ? NN_ATTN_MAX_SPLIT : s));
 }
@@ -423,11 +428,13 @@ static void op_attn_dec(nn_ctx_t *c, enc_t *e, int layer, int64_t pos) {
     SB(4, c->arena.buf, c->off_partials); SB(5, c->arena.buf, c->off_att);
     SBY(6, args);
     op_end(e, (NSUInteger)a->kv_heads, (NSUInteger)n_split, NN_ATTN_TG);
-    if (n_split > 1) {
+    static int nomerge = -1;
+    if (nomerge < 0) nomerge = getenv("NN_NOMERGE") != NULL;
+    if (n_split > 1 && !nomerge) {
         op_begin(e, m->p_attn_merge);
         SB(0, c->arena.buf, c->off_partials); SB(1, c->arena.buf, c->off_att);
         SBY(2, args);
-        op_end(e, 1, 1, NN_ATTN_MERGE_TG);
+        op_end(e, (NSUInteger)a->heads, 1, NN_ATTN_MERGE_TG);
     }
 }
 

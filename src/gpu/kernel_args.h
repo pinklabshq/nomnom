@@ -63,7 +63,7 @@ typedef struct {
  * 3 V slab, 4 partials (float [n_split][n_heads][2+D]: m, l, o), 5 att out
  * (half [n_heads*D]; written directly when n_split == 1), 6 args.
  * Grid: (n_kv, n_split) threadgroups of NN_ATTN_TG threads.
- * attn_merge buffers: 0 partials, 1 att (half), 2 args. One threadgroup. */
+ * attn_merge buffers: 0 partials, 1 att (half), 2 args. n_heads threadgroups. */
 typedef struct {
     int32_t n_heads, n_kv, D, ctx;
     int32_t pos, n_split;
