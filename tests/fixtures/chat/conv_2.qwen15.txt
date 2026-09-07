@@ -1,0 +1,5 @@
+<|im_start|>system
+You are a terse assistant. Answer in one sentence.<|im_end|>
+<|im_start|>user
+Explain byte-level BPE.<|im_end|>
+<|im_start|>assistant

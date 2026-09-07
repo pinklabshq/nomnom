@@ -1,10 +1,11 @@
 /* tok - byte-level BPE tokenizer loaded from the artifact's TOK1 blob.
  *
- * Encode: added tokens matched longest-first on the raw text, then the
- * family pre-tokenizer (Qwen2's regex, hand-implemented over the generated
- * Unicode tables), then per-chunk byte-level BPE with rank merges.
- * Decode: per-id byte-unicode reverse mapping.
+ * Encode: the raw text is split on added tokens (leftmost-longest), each plain
+ * segment is NFC-normalized, pre-tokenized (Qwen2 regex, hand-implemented over
+ * generated Unicode tables) and byte-level BPE'd with HF's merge order.
+ * Decode: per-id raw bytes through the GPT-2 byte<->unicode reverse map.
  * Streaming detokenizer withholds bytes until the UTF-8 sequence is complete.
+ * All functions taking a const nn_tok_t are safe to call concurrently.
  */
 #ifndef NN_TOK_H
 #define NN_TOK_H
@@ -20,32 +21,40 @@ typedef struct nn_tok nn_tok_t;
 int  nn_tok_load(nn_tok_t **out, const void *blob, size_t len, char *err, size_t errsz);
 void nn_tok_free(nn_tok_t *t);
 
-/* Encode raw UTF-8 text. out_ids is malloc'd (caller frees). */
-int  nn_tok_encode(const nn_tok_t *t, const char *text, size_t len,
+/* Encode raw UTF-8 text like AutoTokenizer.encode(text, add_special_tokens=
+ * add_special): add_special prepends bos when the family has one. out_ids is
+ * malloc'd (caller frees). */
+int  nn_tok_encode(const nn_tok_t *t, const char *text, size_t len, int add_special,
                    int32_t **out_ids, size_t *out_n, char *err, size_t errsz);
 
-/* Decode ids to raw bytes (malloc'd, caller frees). */
+/* Decode ids to raw bytes (malloc'd, NUL-terminated, caller frees). Special
+ * tokens render as their string. */
 int  nn_tok_decode(const nn_tok_t *t, const int32_t *ids, size_t n,
                    unsigned char **out, size_t *out_len, char *err, size_t errsz);
+
+/* id space: ids are valid in [0, n_vocab) (base vocab + added tokens). */
+int32_t nn_tok_n_vocab(const nn_tok_t *t);
+int     nn_tok_id_is_special(const nn_tok_t *t, int32_t id);
+/* Raw bytes of one id (not NUL-terminated, may be a partial UTF-8 sequence);
+ * NULL for ids out of range. */
+const char *nn_tok_piece(const nn_tok_t *t, int32_t id, size_t *len);
+
+int32_t  nn_tok_bos(const nn_tok_t *t);       /* -1 if none */
+int32_t  nn_tok_eos(const nn_tok_t *t);       /* first eos, -1 if none */
+int      nn_tok_is_eos(const nn_tok_t *t, int32_t id);
+uint32_t nn_tok_chat_template(const nn_tok_t *t);   /* family default, nn_chat_template_t */
 
 /* Streaming detokenizer */
 typedef struct nn_detok nn_detok_t;
 nn_detok_t *nn_detok_new(const nn_tok_t *t);
-/* Push one id; returns the newly completed bytes (valid until the next
- * push, length in *out_len when non-NULL) or NULL when nothing new is complete yet. */
+/* Off (default): special ids emit nothing. On: their string is emitted. */
+void nn_detok_set_render_special(nn_detok_t *d, int on);
+/* Push one id; returns the newly completed bytes as a NUL-terminated string
+ * owned by the detokenizer (valid until the next push/flush; length in
+ * *out_len when non-NULL) or NULL when nothing new is complete yet. */
 const char *nn_detok_push(nn_detok_t *d, int32_t id, size_t *out_len);
-/* Force-flush any withheld bytes (end of stream). */
+/* Force-flush any withheld bytes (end of stream); same return contract. */
 const char *nn_detok_flush(nn_detok_t *d, size_t *out_len);
 void nn_detok_free(nn_detok_t *d);
-
-/* chatml: render a conversation; roles are "system"/"user"/"assistant" */
-char *nn_chat_render_chatml(const char *system_prompt,
-                            const char *const *roles, const char *const *contents,
-                            size_t n);
-
-/* specials */
-int32_t nn_tok_bos(const nn_tok_t *t);
-int32_t nn_tok_eos(const nn_tok_t *t);        /* first eos, -1 if none */
-int      nn_tok_is_eos(const nn_tok_t *t, int32_t id);
 
 #endif /* NN_TOK_H */

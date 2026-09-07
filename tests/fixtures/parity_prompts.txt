@@ -1,0 +1,8 @@
+The capital of France is
+Write a haiku about the sea.
+def fibonacci(n):\n    """Return the n-th Fibonacci number."""\n
+In 1969, humans first landed on the Moon. The mission was called
+Translate to French: The weather is beautiful today, and I would like to go for a walk in the park.
+Q: What is the sum of 17 and 25?\nA:
+Once upon a time, in a small village by the river, there lived
+The three primary colors are

@@ -389,18 +389,20 @@ static int plan_hf_qwen2(const stset_t *ss, int64_t layers, int bits, int embed_
 
         const nn_tensor_info_t *qb = NULL, *kb = NULL, *vb = NULL;
         snprintf(nm, sizeof nm, "model.layers.%ld.self_attn.q_proj.bias", (long)i);
-        if (!(qb = stset_find(ss, nm))) { perr(err, errsz, "missing %s", nm); return -1; }
+        qb = stset_find(ss, nm);
         snprintf(nm, sizeof nm, "model.layers.%ld.self_attn.k_proj.bias", (long)i);
-        if (!(kb = stset_find(ss, nm))) { perr(err, errsz, "missing %s", nm); return -1; }
+        if (qb) kb = stset_find(ss, nm);
         snprintf(nm, sizeof nm, "model.layers.%ld.self_attn.v_proj.bias", (long)i);
-        if (!(vb = stset_find(ss, nm))) { perr(err, errsz, "missing %s", nm); return -1; }
-        snprintf(nm, sizeof nm, "blk.%ld.qkv_bias", (long)i);
-        p = pl_add(pl, nm, "qkv_bias", NNQ_CLASS_F32, 1, qb->shape[0] + kb->shape[0] + vb->shape[0]);
-        p->mode = EM_HF_F32;
-        p->src[0] = (plan_src_t){ .w = qb, .rows = qb->shape[0] };
-        p->src[1] = (plan_src_t){ .w = kb, .rows = kb->shape[0] };
-        p->src[2] = (plan_src_t){ .w = vb, .rows = vb->shape[0] };
-        p->nparts = 3;
+        if (qb && kb) vb = stset_find(ss, nm);
+        if (qb && kb && vb) {
+            snprintf(nm, sizeof nm, "blk.%ld.qkv_bias", (long)i);
+            p = pl_add(pl, nm, "qkv_bias", NNQ_CLASS_F32, 1, qb->shape[0] + kb->shape[0] + vb->shape[0]);
+            p->mode = EM_HF_F32;
+            p->src[0] = (plan_src_t){ .w = qb, .rows = qb->shape[0] };
+            p->src[1] = (plan_src_t){ .w = kb, .rows = kb->shape[0] };
+            p->src[2] = (plan_src_t){ .w = vb, .rows = vb->shape[0] };
+            p->nparts = 3;
+        }
 
         snprintf(nm, sizeof nm, "model.layers.%ld.self_attn.o_proj.weight", (long)i);
         if (!(t = stset_find(ss, nm))) { perr(err, errsz, "missing %s", nm); return -1; }
@@ -1137,6 +1139,8 @@ static int emit_tokenizer(writer_t *w, const char *tok_json_path, const char *to
 
     if (strcmp(model_type, "qwen2") == 0) {
         plan.chat_template = 0;   /* chatml */
+    } else if (strcmp(model_type, "llama") == 0) {
+        plan.chat_template = 1;   /* llama */
     } else {
         perr(err, errsz, "family %s: chat template mapping arrives with M8", model_type);
         return -1;
@@ -1376,8 +1380,8 @@ static int pack_common(const char *dir, const char *out_path, int bits, int embe
 
     modelcfg_t m;
     if (load_model_cfg(cfg, cfglen, &m, err, errsz) != 0) return -1;
-    if (strcmp(m.family, "qwen2") != 0) {
-        perr(err, errsz, "family %s not supported yet (M1 packs qwen2; families arrive with M8)", m.family);
+    if (strcmp(m.family, "qwen2") != 0 && strcmp(m.family, "llama") != 0) {
+        perr(err, errsz, "family %s not supported yet (qwen2 and llama are supported)", m.family);
         return -1;
     }
 

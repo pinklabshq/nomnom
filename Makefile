@@ -1,55 +1,68 @@
 # nomnom - GPU-primary Metal engine. Mac-only.
 #
-# Targets:
-#   make          build/nomnom + build/libnomnom.a (+ embedded metallib)
-#   make test     build and run every fixture test (tests/t_*.c)
-#   make ubench   build and run micro-benchmarks with thresholds (tests/ub_*.c)
-#   make probes   build hardware probes (CPU membw, GPU gpuprobe)
+#   make          build/nomnom + build/libnomnom.a (+ embedded metallib when xcrun metal exists)
+#   make test     kernel coverage gate + every fixture test (tests/t_*.c, tests/t_*.m)
+#   make ubench   build/ubench over tests/ubench_thresholds.txt
+#   make probes   hardware probes (CPU membw, GPU gpuprobe)
 
-CC        := clang
-BASE_FLAGS := -O3 -std=c11 -Wall -Wextra -Werror -Iinclude -Isrc
+CC         := clang
+BASE_FLAGS := -O3 -std=c11 -Wall -Wextra -Werror -Iinclude -Isrc -MMD -MP
 OBJC_FLAGS := -fobjc-arc
-# fast-math is allowed ONLY where outputs are never compared to references
-# (sampler, tokenizer). Numerics that meet a scalar reference compile without.
-FAST_SRCS :=
+FRAMEWORKS := -framework Metal -framework Foundation
 
-BUILD    := build
-OBJ_DIR  := $(BUILD)/obj
+BUILD   := build
+OBJ_DIR := $(BUILD)/obj
+GEN_DIR := $(BUILD)/gen
 
 SRCS_C := $(shell find src -name '*.c')
 SRCS_M := $(shell find src -name '*.m')
-# the CLI's main.o is linked into build/nomnom only, never archived
 LIB_C  := $(filter-out src/cli/%,$(SRCS_C))
 LIB_M  := $(filter-out src/cli/%,$(SRCS_M))
 OBJS   := $(patsubst src/%.c,$(OBJ_DIR)/%.o,$(LIB_C)) \
           $(patsubst src/%.m,$(OBJ_DIR)/%.o,$(LIB_M))
 
-TEST_SRCS   := $(wildcard tests/t_*.c)
-TEST_SRCS_M := $(wildcard tests/t_*.m)
-TEST_BINS   := $(patsubst tests/%.c,$(BUILD)/tests/%,$(TEST_SRCS)) \
-               $(patsubst tests/%.m,$(BUILD)/tests/%,$(TEST_SRCS_M))
-UBENCH_SRCS := $(wildcard tests/ub_*.c)
-UBENCH_BINS := $(patsubst tests/%.c,$(BUILD)/tests/%,$(UBENCH_SRCS))
+KERNEL_SRCS := $(wildcard src/gpu/kernels/*.metal) $(wildcard src/gpu/kernels/*.h) src/gpu/kernel_args.h
+GEN_OBJS    := $(OBJ_DIR)/gen/kernels_src.o
 
+TEST_SRCS   := $(wildcard tests/t_*.c) $(wildcard tests/t_*.m)
+TEST_BINS   := $(patsubst tests/%.c,$(BUILD)/tests/%,$(filter %.c,$(TEST_SRCS))) \
+               $(patsubst tests/%.m,$(BUILD)/tests/%,$(filter %.m,$(TEST_SRCS)))
+UBENCH_SRCS := tools/ubench.m $(wildcard tests/ubench/ub_*.m)
 
+CLI_SRCS := $(wildcard src/cli/*.c)
 
-.PHONY: all test ubench probes clean
+.PHONY: all test ubench probes clean run-test tps tpsbench gate
+.DEFAULT_GOAL := all
 
-build/gen/kernels_src.c: $(wildcard src/gpu/kernels/*.metal) tools/gen_kernels_src.py
-	@mkdir -p $(dir $@)
+all: $(BUILD)/nomnom $(BUILD)/libnomnom.a
+
+# ---- kernels: one translation unit, embedded as source (+ metallib when possible)
+
+$(GEN_DIR)/kernels_src.c $(GEN_DIR)/kernels_all.metal: $(KERNEL_SRCS) tools/gen_kernels_src.py
+	@mkdir -p $(GEN_DIR)
 	@python3 tools/gen_kernels_src.py
 
-build/obj/gen/kernels_src.o: build/gen/kernels_src.c
+$(OBJ_DIR)/gen/%.o: $(GEN_DIR)/%.c
 	@mkdir -p $(dir $@)
 	$(CC) $(BASE_FLAGS) -c $< -o $@
 
-all: build/gen/kernels_src.c $(BUILD)/nomnom $(BUILD)/libnomnom.a
+METAL_CC := $(shell xcrun --find metal 2>/dev/null)
+ifneq ($(strip $(METAL_CC)),)
+GEN_OBJS   += $(OBJ_DIR)/gen/metallib.o
+BASE_FLAGS += -DNN_HAVE_METALLIB
+$(GEN_DIR)/kernels.metallib: $(GEN_DIR)/kernels_all.metal
+	xcrun -sdk macosx metal -O2 -std=metal3.2 -c $< -o $(GEN_DIR)/kernels.air
+	xcrun -sdk macosx metallib $(GEN_DIR)/kernels.air -o $@
+$(GEN_DIR)/metallib.c: $(GEN_DIR)/kernels.metallib tools/embed_metallib.py
+	@python3 tools/embed_metallib.py $< $@
+endif
 
-# ---- library ----------------------------------------------------------
+# ---- library
 
-$(BUILD)/libnomnom.a: $(OBJS) build/obj/gen/kernels_src.o
+$(BUILD)/libnomnom.a: $(OBJS) $(GEN_OBJS)
 	@mkdir -p $(dir $@)
-	ar rcs $@ build/obj/gen/kernels_src.o $^
+	@rm -f $@
+	ar rcs $@ $^
 
 $(OBJ_DIR)/%.o: src/%.c
 	@mkdir -p $(dir $@)
@@ -59,60 +72,47 @@ $(OBJ_DIR)/%.o: src/%.m
 	@mkdir -p $(dir $@)
 	$(CC) $(BASE_FLAGS) $(OBJC_FLAGS) -c $< -o $@
 
-# ---- embedded Metal library -------------------------------------------
-
-ifneq ($(strip $(MTL_SRC)),)
-
-	@mkdir -p $(dir $@)
-	@rm -f $(BUILD)/kernels.air
-
-	@mkdir -p $(dir $@)
-
-	@mkdir -p $(dir $@)
-	$(CC) $(BASE_FLAGS) -c $< -o $@
-
-endif
-
-# ---- CLI --------------------------------------------------------------
-
-CLI_SRCS := $(wildcard src/cli/*.c)
+# ---- CLI
 
 $(BUILD)/nomnom: $(CLI_SRCS) $(BUILD)/libnomnom.a
 	@mkdir -p $(dir $@)
-	$(CC) $(BASE_FLAGS) $(CLI_SRCS) $(BUILD)/libnomnom.a \
-	  -framework Metal -framework Foundation -o $@
+	$(CC) $(BASE_FLAGS) $(CLI_SRCS) $(BUILD)/libnomnom.a $(FRAMEWORKS) -o $@
 
-# ---- tests ------------------------------------------------------------
+# ---- tests
 
 $(BUILD)/tests/%: tests/%.c $(BUILD)/libnomnom.a
 	@mkdir -p $(dir $@)
-	$(CC) $(BASE_FLAGS) $< $(BUILD)/libnomnom.a \
-	  -framework Metal -framework Foundation -o $@
+	$(CC) $(BASE_FLAGS) -Itests $< $(BUILD)/libnomnom.a $(FRAMEWORKS) -o $@
 
 $(BUILD)/tests/%: tests/%.m $(BUILD)/libnomnom.a
 	@mkdir -p $(dir $@)
-	$(CC) $(BASE_FLAGS) $(OBJC_FLAGS) $< $(BUILD)/libnomnom.a \
-	  -framework Metal -framework Foundation -o $@
+	$(CC) $(BASE_FLAGS) $(OBJC_FLAGS) -Itests $< $(BUILD)/libnomnom.a $(FRAMEWORKS) -o $@
 
-test: $(TEST_BINS) run-test
+test: $(BUILD)/nomnom $(TEST_BINS) run-test
 
 run-test:
-	@if [ -z "$(TEST_BINS)" ]; then echo "0 ran, 0 FAILED"; exit 0; fi
+	@sh tests/check_kernels.sh
 	@pass=0; fail=0; \
 	for b in $(TEST_BINS); do \
-	  if $$b >/dev/null 2>&1; then pass=$$((pass+1)); echo "PASS $$(basename $$b)"; \
-	  else fail=$$((fail+1)); echo "FAIL $$(basename $$b)"; fi; \
+	  if $$b >$$b.log 2>&1; then pass=$$((pass+1)); echo "PASS $$(basename $$b)"; \
+	  else fail=$$((fail+1)); echo "FAIL $$(basename $$b) (see $$b.log)"; fi; \
 	done; \
 	echo "$$pass ran, $$fail FAILED"; test $$fail -eq 0
 
-ubench: $(UBENCH_BINS) run-ubench
+# ---- micro-benchmarks
 
-run-ubench:
-	@for b in $(UBENCH_BINS); do echo "== $$b =="; $$b; done
+$(BUILD)/ubench: $(UBENCH_SRCS) $(BUILD)/libnomnom.a
+	@mkdir -p $(dir $@)
+	$(CC) $(BASE_FLAGS) $(OBJC_FLAGS) -Itests $(UBENCH_SRCS) $(BUILD)/libnomnom.a $(FRAMEWORKS) -o $@
 
-# ---- probes -----------------------------------------------------------
+ubench: $(BUILD)/ubench
+	$(BUILD)/ubench --table tests/ubench_thresholds.txt
+
+# ---- probes
 
 probes: $(BUILD)/membw $(BUILD)/gpuprobe
+	$(BUILD)/membw
+	$(BUILD)/gpuprobe
 
 $(BUILD)/membw: tools/membw.c
 	@mkdir -p $(dir $@)
@@ -120,7 +120,22 @@ $(BUILD)/membw: tools/membw.c
 
 $(BUILD)/gpuprobe: tools/gpuprobe.m
 	@mkdir -p $(dir $@)
-	$(CC) -O2 -fobjc-arc -framework Metal -framework Foundation $< -o $@
+	$(CC) -O2 -fobjc-arc $(FRAMEWORKS) $< -o $@
+
+# ---- benchmark harness + dashboard
+
+tps:
+	@echo "dashboard: http://127.0.0.1:8787"
+	python3 tools/tps/server.py
+
+CHANGE ?= untitled
+tpsbench: $(BUILD)/nomnom
+	python3 tools/tps/run.py --change "$(CHANGE)" --gate --strict $(TPSARGS)
+
+gate: $(BUILD)/nomnom
+	sh tests/perf/correctness.sh check
 
 clean:
 	rm -rf $(BUILD)
+
+-include $(OBJS:.o=.d) $(GEN_OBJS:.o=.d)

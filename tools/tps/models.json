@@ -3,22 +3,42 @@
   "models": {
     "q15": {
       "name": "Qwen2.5-1.5B",
-      "dir": "~/models/nomnom/qwen15_out",
+      "nnq": {
+        "q4": "~/models/nomnom/qwen15-q4.nnq",
+        "q8": "~/models/nomnom/qwen15-q8.nnq"
+      },
       "gguf": {
         "q8_0": "~/models/gguf/qwen15_q8.gguf",
-        "q4_k_m": "~/models/gguf/qwen15_q4km.gguf",
         "q4_0": "~/models/gguf/qwen15_q4_0.gguf",
+        "q4_k_m": "~/models/gguf/qwen15_q4km.gguf",
         "f16": "~/models/gguf/qwen15.gguf"
       },
       "mlx": {
         "4bit": "~/models/mlx/qwen15-4bit",
         "8bit": "~/models/mlx/qwen15-8bit"
       },
-      "source": "~/models/nomnom/src/qwen15"
+      "source": "~/models/nomnom/src/qwen15",
+      "anchors": {
+        "measured": "2026-09-05",
+        "llama.cpp": {
+          "build": "b8748 (05b3caaa4), ~/llama.cpp, GGML_METAL=ON GGML_BLAS=ON GGML_ACCELERATE=ON Release",
+          "metal_q4_0": { "decode_tg128": 184.5, "decode_d1800": 176.9, "prefill_pp512": 2369.8, "rss_gb": 1.15,
+                          "cmd": "~/llama.cpp/bin/llama-bench -m ~/models/gguf/qwen15_q4_0.gguf -p 512 -n 128 -ngl 99 -fa 1 -r 3 -o json; ... -p 0 -n 128 -d 1800 -fa 1" },
+          "metal_q8_0": { "decode_tg128": 122.8, "decode_d1800": 118.6, "prefill_pp512": 2337.5,
+                          "cmd": "~/llama.cpp/bin/llama-bench -m ~/models/gguf/qwen15_q8.gguf -p 512 -n 128 -ngl 99 -fa 1 -r 3 -o json; ... -p 0 -n 128 -d 1800 -fa 1" }
+        },
+        "mlx": {
+          "build": "mlx 0.32.2 + mlx-lm 0.31.3",
+          "4bit": { "decode_tg128": 207.6, "decode_d1800": 200.0, "prefill_pp512": 2290.2, "prefill_pp1800": 2339.0, "peak_gb": 1.61,
+                    "cmd": "python3 -m mlx_lm benchmark --model ~/models/mlx/qwen15-4bit -p 512 -g 128 -n 3; ... -p 1800 -g 32 -n 3" },
+          "8bit": { "decode_tg128": 127.9, "decode_d1800": 124.8, "prefill_pp512": 2265.3, "prefill_pp1800": 2320.3, "peak_gb": 2.29,
+                    "cmd": "python3 -m mlx_lm benchmark --model ~/models/mlx/qwen15-8bit -p 512 -g 128 -n 3; ... -p 1800 -g 32 -n 3" }
+        }
+      }
     },
     "q05": {
       "name": "Qwen2.5-0.5B",
-      "dir": "~/models/nomnom/qwen_out",
+      "nnq": { "q4": "~/models/nomnom/qwen05-q4.nnq", "q8": "~/models/nomnom/qwen05-q8.nnq" },
       "gguf": {
         "q8_0": "~/models/gguf/qwen_q8.gguf",
         "q4_k_m": "~/models/gguf/qwen_q4km.gguf",
@@ -32,7 +52,7 @@
     },
     "smol": {
       "name": "SmolLM2-135M",
-      "dir": "~/models/nomnom/smol_out",
+      "nnq": { "q4": "~/models/nomnom/smol-q4.nnq", "q8": "~/models/nomnom/smol-q8.nnq" },
       "gguf": {
         "q8_0": "~/models/gguf/smol_q8.gguf",
         "q4_k_m": "~/models/gguf/smol_q4km.gguf",
@@ -46,79 +66,17 @@
     }
   },
   "configs": {
-    "cpu_tiled_q8": {
-      "label": "CPU int8 (NN_TILED+NN_Q8) - spearhead",
-      "env": {
-        "NN_RESIDENT": "1",
-        "NN_TILED": "1",
-        "NN_Q8": "1"
-      }
-    },
-    "cpu_tiled_bf16": {
-      "label": "CPU bf16 tiles (NN_TILED)",
-      "env": {
-        "NN_RESIDENT": "1",
-        "NN_TILED": "1"
-      }
-    },
-    "cpu_default": {
-      "label": "CPU default (Accelerate f32 cache)",
-      "env": {
-        "NN_RESIDENT": "1"
-      }
-    },
-    "metal_tiled_q8": {
-      "label": "GPU prefill + CPU int8 decode (NN_BACKEND=metal NN_TILED NN_Q8)",
-      "env": {
-        "NN_RESIDENT": "1",
-        "NN_TILED": "1",
-        "NN_Q8": "1",
-        "NN_BACKEND": "metal"
-      }
-    },
-    "metal_tiled_bf16": {
-      "label": "GPU prefill + CPU bf16 (NN_BACKEND=metal NN_TILED)",
-      "env": {
-        "NN_RESIDENT": "1",
-        "NN_TILED": "1",
-        "NN_BACKEND": "metal"
-      }
-    },
-    "metal_default": {
-      "label": "GPU prefill, default decode (NN_BACKEND=metal)",
-      "env": {
-        "NN_RESIDENT": "1",
-        "NN_BACKEND": "metal"
-      }
-    }
+    "q4": { "label": "Q4A_G64 (MLX-exact affine 4-bit, g64)", "nnq": "q4" },
+    "q8": { "label": "Q8A_G64 (affine 8-bit, g64)", "nnq": "q8" }
   },
   "metrics": {
-    "decode_tg128": {
-      "label": "Decode tg128",
-      "unit": "tok/s"
-    },
-    "prefill_pp512": {
-      "label": "Prefill pp512",
-      "unit": "tok/s"
-    },
-    "prefill_pp256": {
-      "label": "Prefill pp256",
-      "unit": "tok/s"
-    },
-    "prefill_pp1800": {
-      "label": "Prefill pp1800 (long prompt, chunked)",
-      "unit": "tok/s"
-    },
-    "decode_d1800": {
-      "label": "Decode @ depth 1800 (tg32 nomnom / tg128 llama)",
-      "unit": "tok/s"
-    },
-    "e2e_512_128": {
-      "label": "End-to-end 512-prompt + 128-gen (measured)",
-      "unit": "tok/s"
-    }
+    "decode_tg128": { "label": "Decode tg128", "unit": "tok/s" },
+    "prefill_pp512": { "label": "Prefill pp512", "unit": "tok/s" },
+    "prefill_pp1800": { "label": "Prefill pp1800", "unit": "tok/s" },
+    "decode_d1800": { "label": "Decode @ depth 1800 (tg32)", "unit": "tok/s" },
+    "ttft_ms": { "label": "Time to first token, 512-token prompt", "unit": "ms" }
   },
   "provenance": {
-    "rule": "every engine consumes weights derived from the SAME base checkpoint (models.<k>.source): nomnom via tools/real_to_oracle.py (bf16, int8/f16 tiles at load), llama.cpp via convert_hf_to_gguf + llama-quantize (F16, Q8_0, Q4_K_M), MLX via mlx_lm convert -q (4-bit, 8-bit). Prompt lengths are exact token counts (512 / 1800 / 128 generated); MLX prompts are built from the model's own tokenizer to exactly 512 tokens."
+    "rule": "every engine consumes weights derived from the SAME base checkpoint (models.<k>.source): nomnom via `nomnom pack <source> --bits 4|8` (MLX-exact affine g64 quantizer), llama.cpp via convert_hf_to_gguf + llama-quantize (Q4_0, Q8_0), MLX via mlx_lm convert -q (4-bit, 8-bit). Prompt lengths are exact token counts (tests/fixtures/prompt512.txt, prompt1800.txt are exactly 512 / 1800 Qwen tokens); llama-bench runs with -fa 1 (the default of llama-server/cli on Metal)."
   }
 }

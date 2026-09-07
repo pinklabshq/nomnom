@@ -1,0 +1,14 @@
+<|im_start|>system
+You are a helpful coding assistant.<|im_end|>
+<|im_start|>user
+Write a C function that reverses a string in place.<|im_end|>
+<|im_start|>assistant
+void rev(char *s) {
+    size_t n = strlen(s);
+    for (size_t i = 0; i < n / 2; i++) {
+        char t = s[i]; s[i] = s[n - 1 - i]; s[n - 1 - i] = t;
+    }
+}<|im_end|>
+<|im_start|>user
+Now make it handle NULL.<|im_end|>
+<|im_start|>assistant
