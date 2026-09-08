@@ -40,6 +40,7 @@ struct nn_model {
     id<MTLComputePipelineState> p_embed, p_embed_pre, p_gemv_qkv, p_gemv, p_gemv_mul,
         p_attn_dec, p_attn_merge, p_rms, p_rms_pre, p_rms_last, p_argmax,
         p_gemm_qkv, p_gemm_resid, p_gemm_mul, p_gemm_lm, p_rope, p_attn_prefill;
+    id<MTLComputePipelineState> p_gemv_2r;
     int prefill_gemm;
     int n_ctx;
     int weight_class;
@@ -136,6 +137,8 @@ static int build_pipelines(nn_model_t *m, char *err, size_t errsz) {
     m->p_gemv = mkpipe(m, gemv_fn, g1, 2);
     g1[1].value = mul_epi;
     m->p_gemv_mul = mkpipe(m, gemv_fn, g1, 2);
+    g1[0].value = a->attn_bias; g1[1].value = NN_EPI_STORE_F32;
+    m->p_gemv_2r = mkpipe(m, "gemv_q4_2r", g1, 2);
 
     nn_fc_t at[3] = { { NN_FC_ATTN_D, 0, D }, { NN_FC_ATTN_G, 0, G }, { NN_FC_ATTN_SOFTCAP, 1, a->attn_softcap > 0 } };
     m->p_attn_dec = mkpipe(m, "attn_dec", at, 3);
@@ -397,15 +400,20 @@ static void op_embed(nn_ctx_t *c, enc_t *e, id<MTLComputePipelineState> p, int64
     op_end(e, (NSUInteger)T, 1, NN_RMS_TG);
 }
 
-static void op_gemv(nn_ctx_t *c, enc_t *e, id<MTLComputePipelineState> p, qw_t w, uint64_t bias_off,
-                    int64_t N, int64_t K, int64_t x_off, int64_t y_off, int mul) {
+static void op_gemv_r(nn_ctx_t *c, enc_t *e, id<MTLComputePipelineState> p, qw_t w, uint64_t bias_off,
+                      int64_t N, int64_t K, int64_t x_off, int64_t y_off, int mul, int64_t rptg) {
     nn_model_t *m = c->m;
     op_begin(e, p);
     SB(0, m->wbuf.buf, w.a); SB(1, m->wbuf.buf, w.b);
     SB(2, c->arena.buf, x_off); SB(3, m->wbuf.buf, bias_off); SB(4, c->arena.buf, y_off);
     nn_gemv_args args = { (int32_t)N, (int32_t)K, 1, 0, 0 };
     SBY(5, args);
-    op_end(e, mul ? cdiv(N / 2, NN_GEMV_MUL_OUT_PER_TG) : cdiv(N, NN_GEMV_ROWS_PER_TG), 1, NN_GEMV_TG);
+    op_end(e, mul ? cdiv(N / 2, NN_GEMV_MUL_OUT_PER_TG) : cdiv(N, rptg), 1, NN_GEMV_TG);
+}
+
+static void op_gemv(nn_ctx_t *c, enc_t *e, id<MTLComputePipelineState> p, qw_t w, uint64_t bias_off,
+                    int64_t N, int64_t K, int64_t x_off, int64_t y_off, int mul) {
+    op_gemv_r(c, e, p, w, bias_off, N, K, x_off, y_off, mul, NN_GEMV_ROWS_PER_TG);
 }
 
 static int attn_splits(int64_t pos) {

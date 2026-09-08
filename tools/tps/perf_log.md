@@ -267,3 +267,18 @@ attn_splits uses 128 keys for pos≥1024 (+6% d1800).
 
 d1800 improvement: 171.9 → 181.5 (+6%) from keys128 alone.
 Decode parity: nomnom 194.2 ≈ MLX 195.0 (within 0.4%).
+
+## Three-way comparison 2026-09-08 (all fixes, back-to-back, same thermal)
+
+| Metric | nomnom | llama.cpp Q4_0 | MLX 4-bit | Winner |
+|--------|--------|---------------|-----------|--------|
+| decode tg128 | 201.1 | 185.1 | **205.4** | MLX |
+| decode d1800 | 189.6 | 173.7 | **199.3** | MLX |
+| prefill pp512 | 1772 | **2376** | 2195 | llama.cpp |
+| prefill pp1800 | 1695 | — | **2320** | MLX |
+| total mem GB | 1.197 | **1.150** | 1.615 | llama.cpp |
+| TTFT warm ms | **279** | — | — | nomnom |
+
+nomnom decode is 2.1% behind MLX and 8.6% ahead of llama.cpp.
+Prefill remains the biggest gap (15-27% behind).
+Q8 packer stride fix, per-head attn_merge, and keys128 are now in main.

@@ -174,6 +174,23 @@ kernel void gemv_q4(
     else gemv_body<GEMV_RPS>(a, b, x, bias, y, args, tg, sg, lane);
 }
 
+/* 2 rows per simdgroup: doubles threadgroups for latency-bound small-N shapes
+ * (qkv N=2048, o N=1536) where 128 TGs can't saturate the memory subsystem. */
+[[max_total_threads_per_threadgroup(NN_GEMV_TG)]]
+kernel void gemv_q4_2r(
+    device const uint *a [[buffer(0)]],
+    device const uint *b [[buffer(1)]],
+    device const half *x [[buffer(2)]],
+    device const float *bias [[buffer(3)]],
+    device float *y [[buffer(4)]],
+    constant nn_gemv_args &args [[buffer(5)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    if (gemv_mul) gemv_body<GEMV_MUL_RPS>(a, b, x, bias, y, args, tg, sg, lane);
+    else gemv_body<2>(a, b, x, bias, y, args, tg, sg, lane);
+}
+
 /* Lanes of a simdgroup split into BL groups of KL = 32/BL k-lanes; group bl
  * owns activation rows bl*BPL .. +BPL and lane kl the 8-wide k slice kl of a
  * KL*8-wide step. Lanes sharing kl read the same weight words (one line). */

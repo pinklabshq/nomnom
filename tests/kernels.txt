@@ -14,3 +14,4 @@ gemm_q4_bf16        | nn_ref_gemm_q4             | t_gemm        | gemm_q4 <T> <
 gemm_q4_bf16_deq    | nn_ref_gemm_q4 (bf16-rounded W) | t_gemm   | gemm_q4_deq <T> <K> <N> [tile] [epi]   (A/B: bf16 dequant in the loader)
 gemm_bf16           | nn_ref_gemm_q4 (bf16-rounded W) | t_gemm   | gemm_bf16 <T> <K> <N> [tile] [epi]     (A/B: pre-dequantized bf16 weights)
 gemm_q8_bf16         | nn_ref_gemm_q8             | t_gemm        | gemm_q8_bf16 <T> <K> <N>
+gemv_q4_2r           | nn_ref_gemv_q4             | t_gemv        | gemv_q4_2r <N> <K>
