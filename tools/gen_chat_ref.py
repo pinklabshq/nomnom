@@ -7,7 +7,7 @@ import os
 import sys
 from transformers import AutoTokenizer
 
-MODEL = "/Users/pavanmanish/models/nomnom/src/qwen15"
+MODEL = os.environ.get("NOMNUM_HF_DIR", "models/nomnom/src/qwen15")
 force = "--force" in sys.argv
 tk = None
 for path in sorted(glob.glob("tests/fixtures/chat/conv_*.json")):

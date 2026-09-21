@@ -18,8 +18,10 @@
 #include <sys/stat.h>
 #include <time.h>
 
-#define MLX_DIR "/Users/pavanmanish/models/mlx/qwen15-4bit"
-#define HF_DIR  "/Users/pavanmanish/models/nomnom/src/qwen15"
+/* Optional local checkpoint dirs; override with NOMNUM_MLX_DIR / NOMNUM_HF_DIR.
+   Tests SKIP cleanly when neither is present. */
+static const char *mlx_dir(void) { const char *e = getenv("NOMNUM_MLX_DIR"); return e ? e : "models/mlx/qwen15-4bit"; }
+static const char *hf_dir(void)  { const char *e = getenv("NOMNUM_HF_DIR");  return e ? e : "models/nomnom/src/qwen15"; }
 #define ARTIFACT "/tmp/t_tok_artifact.nnq"
 #define CORPUS  "tests/fixtures/tok_corpus.txt"
 #define REF     "build/fixtures/tok/qwen15"
@@ -264,7 +266,10 @@ int main(int argc, char **argv) {
     int bench = argc > 1 && strcmp(argv[1], "--bench") == 0;
 
     if (!exists(ARTIFACT)) {
-        const char *src = exists(MLX_DIR "/config.json") ? MLX_DIR : (exists(HF_DIR "/config.json") ? HF_DIR : NULL);
+        char cfg[512];
+        snprintf(cfg, sizeof cfg, "%s/config.json", mlx_dir());
+        const char *src = exists(cfg) ? mlx_dir() : NULL;
+        if (!src) { snprintf(cfg, sizeof cfg, "%s/config.json", hf_dir()); src = exists(cfg) ? hf_dir() : NULL; }
         if (!src) { printf("SKIP - no model directories present\n"); return 0; }
         snprintf(cmd, sizeof cmd, "./build/nomnom pack %s -o " ARTIFACT " >/dev/null 2>&1", src);
         if (system(cmd) != 0) { printf("FAIL - could not pack artifact\n"); return 1; }
@@ -289,7 +294,7 @@ int main(int argc, char **argv) {
     int stale = !ref_sha || ref_sha_len < 64 || memcmp(ref_sha, sha_hex, 64) != 0 || !exists(REF ".ids") || !exists(REF ".nfc");
     free(ref_sha);
     if (stale) {
-        snprintf(cmd, sizeof cmd, "python3 tools/gen_tok_ref.py " HF_DIR "/tokenizer.json >/dev/null 2>&1 || python3 tools/gen_tok_ref.py " MLX_DIR "/tokenizer.json >/dev/null 2>&1");
+        snprintf(cmd, sizeof cmd, "python3 tools/gen_tok_ref.py %s/tokenizer.json >/dev/null 2>&1 || python3 tools/gen_tok_ref.py %s/tokenizer.json >/dev/null 2>&1", hf_dir(), mlx_dir());
         if (system(cmd) != 0) { printf("FAIL - reference generation\n"); return 1; }
     }
     lines_t corpus = split_lines(corpus_buf, corpus_len);

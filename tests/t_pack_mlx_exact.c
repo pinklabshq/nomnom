@@ -20,8 +20,10 @@
 #include <math.h>
 #include <unistd.h>
 
-#define MLX_DIR "/Users/pavanmanish/models/mlx/qwen15-4bit"
-#define HF_DIR  "/Users/pavanmanish/models/nomnom/src/qwen15"
+/* Optional local checkpoint dirs; override with NOMNUM_MLX_DIR / NOMNUM_HF_DIR.
+   Tests SKIP cleanly when absent. */
+static const char *mlx_dir(void) { const char *e = getenv("NOMNUM_MLX_DIR"); return e ? e : "models/mlx/qwen15-4bit"; }
+static const char *hf_dir(void)  { const char *e = getenv("NOMNUM_HF_DIR");  return e ? e : "models/nomnom/src/qwen15"; }
 
 static int g_fail = 0;
 #define CHECK(cond, msg) do { \
@@ -178,14 +180,16 @@ static const void *nn_st_find_payload(const nn_st_index_t *ix, const nn_tensor_i
 int main(void) {
     char cmd[1024], err[4096];
 
-    if (!exists(MLX_DIR "/config.json")) {
-        printf("SKIP - " MLX_DIR " not present\n");
+    char cfg[512];
+    snprintf(cfg, sizeof cfg, "%s/config.json", mlx_dir());
+    if (!exists(cfg)) {
+        printf("SKIP - %s not present\n", mlx_dir());
         return 0;
     }
 
     /* ---- 1. MLX import packs and opens ---- */
     const char *imp = "/tmp/t_pack_mlx_import.nnq";
-    snprintf(cmd, sizeof cmd, "./build/nomnom pack " MLX_DIR " -o %s >/dev/null 2>&1", imp);
+    snprintf(cmd, sizeof cmd, "./build/nomnom pack %s -o %s >/dev/null 2>&1", mlx_dir(), imp);
     CHECK(system(cmd) == 0, "MLX checkpoint packs (re-layout import)");
 
     nnq_file_t *f = NULL;
@@ -196,7 +200,7 @@ int main(void) {
     CHECK(f->format_version == 2 && f->n_tensors >= 197, "artifact opens with 198 tensors");
 
     char stpath[512];
-    snprintf(stpath, sizeof stpath, MLX_DIR "/model.safetensors");
+    snprintf(stpath, sizeof stpath, "%s/model.safetensors", mlx_dir());
     nn_st_index_t ix;
     if (nn_st_open(&ix, stpath, err, sizeof err) != 0) {
         printf("FAIL - mlx safetensors opens: %s\n", err);
@@ -232,18 +236,19 @@ int main(void) {
 
     /* ---- 3. determinism: pack twice, byte-identical ---- */
     const char *imp2 = "/tmp/t_pack_mlx_import2.nnq";
-    snprintf(cmd, sizeof cmd, "./build/nomnom pack " MLX_DIR " -o %s >/dev/null 2>&1", imp2);
+    snprintf(cmd, sizeof cmd, "./build/nomnom pack %s -o %s >/dev/null 2>&1", mlx_dir(), imp2);
     (void)system(cmd);
     snprintf(cmd, sizeof cmd, "shasum -a 256 %s %s | awk '{print $1}' | uniq | wc -l | xargs test 1 -eq", imp, imp2);
     CHECK(system(cmd) == 0, "two packs are byte-identical (sha256)");
     unlink(imp2);
 
     /* ---- 2. HF bf16 pack reproduces the MLX quantization ---- */
-    if (!exists(HF_DIR "/config.json")) {
-        printf("SKIP - " HF_DIR " not present (HF parity not run)\n");
+    snprintf(cfg, sizeof cfg, "%s/config.json", hf_dir());
+    if (!exists(cfg)) {
+        printf("SKIP - %s not present (HF parity not run)\n", hf_dir());
     } else {
         const char *hf = "/tmp/t_pack_hf.nnq";
-        snprintf(cmd, sizeof cmd, "./build/nomnom pack " HF_DIR " --bits 4 -o %s >/dev/null 2>&1", hf);
+        snprintf(cmd, sizeof cmd, "./build/nomnom pack %s --bits 4 -o %s >/dev/null 2>&1", hf_dir(), hf);
         CHECK(system(cmd) == 0, "HF bf16 checkpoint packs");
         nnq_file_t *fh = NULL;
         if (nnq_open(&fh, hf, err, sizeof err) != 0) {

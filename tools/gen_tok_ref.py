@@ -9,7 +9,7 @@ import sys
 import unicodedata
 from tokenizers import Tokenizer
 
-TOK = sys.argv[1] if len(sys.argv) > 1 else "/Users/pavanmanish/models/nomnom/src/qwen15/tokenizer.json"
+TOK = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("NOMNUM_HF_DIR", "models/nomnom/src/qwen15") + "/tokenizer.json"
 CORPUS = "tests/fixtures/tok_corpus.txt"
 OUT = "build/fixtures/tok/qwen15"
 

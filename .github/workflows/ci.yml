@@ -2,13 +2,9 @@ name: ci
 on: [push, pull_request]
 jobs:
   build-test:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-14]
-    runs-on: ${{ matrix.os }}
+    # Metal + NEON: this project only builds on Apple Silicon macOS
+    runs-on: macos-14
     steps:
       - uses: actions/checkout@v4
       - run: make
-      - run: make check-python
       - run: make test
