@@ -1,3 +1,4 @@
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include "json.h"
@@ -259,7 +260,8 @@ int jl_parse_num(jl_cursor *c, int64_t *i, double *d, int *is_int) {
         if (endp == tmp || *endp != '\0') return -1;
         if (is_int) *is_int = 0;
         if (d) *d = dv;
-        if (i) *i = (int64_t)dv;
+        if (i) *i = dv >= 9223372036854775807.0 ? INT64_MAX :
+                    dv <= -9223372036854775808.0 ? INT64_MIN : (int64_t)dv;
         return 0;
     }
 }

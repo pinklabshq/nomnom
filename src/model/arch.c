@@ -49,6 +49,7 @@ int nn_arch_from_nnq(const nnq_file_t *f, nn_arch_t *a, char *err, size_t errsz)
         if (g != 1 && g != 2 && g != 3 && g != 4 && g != 6 && g != 8 && g != 16) BAD("heads/kv_heads = %lld not in {1, 2, 3, 4, 6, 8, 16}", (long long)g);
     }
     if (a->layers <= 0 || a->layers > 256) BAD("layers %lld out of range", (long long)a->layers);
+    if (a->max_ctx <= 0 || a->max_ctx > (1 << 20)) BAD("max_ctx %lld out of range", (long long)a->max_ctx);
     if (a->vocab <= 0) BAD("vocab %lld", (long long)a->vocab);
     if (!(a->eps > 0)) BAD("eps %g", (double)a->eps);
     if (!(a->rope_theta > 0)) BAD("rope_theta %g", (double)a->rope_theta);

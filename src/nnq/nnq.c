@@ -38,7 +38,13 @@ static void err_add(erracc_t *e, const char *fmt, ...) {
 typedef struct { char *buf; size_t cap, len; } arena_t;
 
 static const char *arena_put(arena_t *a, const char *s, size_t n) {
-    if (a->len + n + 1 > a->cap) { void *nb = realloc(a->buf, a->cap * 2); if (!nb) return NULL; a->buf = nb; a->cap *= 2; }
+    if (a->len + n + 1 > a->cap) {
+        size_t nc = a->cap ? a->cap * 2 : 256;
+        if (nc < a->len + n + 1) nc = a->len + n + 1;
+        void *nb = realloc(a->buf, nc);
+        if (!nb) return NULL;
+        a->buf = nb; a->cap = nc;
+    }
     char *out = a->buf + a->len;
     memcpy(out, s, n); out[n] = 0;
     a->len += n + 1;
@@ -360,8 +366,8 @@ int nnq_open(nnq_file_t **out, const char *path, char *err, size_t errsz) {
     if (ea.n == 0) {
         f->json_len = header_len;
         f->json = malloc(header_len + 1);
-        memcpy(f->json, base + json_off, header_len);
-        f->json[header_len] = 0;
+        if (!f->json) err_add(&ea, "out of memory");
+        else { memcpy(f->json, base + json_off, header_len); f->json[header_len] = 0; }
     }
 
     /* string arena for names/roles/classes/enums.
@@ -370,12 +376,14 @@ int nnq_open(nnq_file_t **out, const char *path, char *err, size_t errsz) {
     arena_t arena = { NULL, 0, 0 };
     arena.cap = f->json_len + 1024;
     arena.buf = malloc(arena.cap);
+    if (!arena.buf) arena.cap = 0; /* arena_put grows from zero on demand */
 
     /* pass 1: count tensors so we can size the table */
     int nt = f->json ? count_tensors(f->json, f->json_len) : -1;
     if (nt < 0) err_add(&ea, "header: malformed JSON");
     f->n_tensors = nt > 0 ? nt : 0;
     f->tensors = calloc((size_t)(nt > 0 ? nt : 1), sizeof(nnq_tensor_t));
+    if (!f->tensors) err_add(&ea, "out of memory");
 
     /* pass 2: full parse */
     if (f->json) {

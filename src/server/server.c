@@ -8,6 +8,7 @@
 #include "nomnom/nomnom.h"
 #include <arpa/inet.h>
 #include <errno.h>
+#include <math.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <pthread.h>
@@ -21,6 +22,10 @@
 
 #define MAX_BODY (8 * 1024 * 1024)
 #define MAX_HDRS 16384
+/* caps so one request can never demand unbounded work or memory */
+#define JSON_MAX_DEPTH 64
+#define MAX_GEN_TOKENS 8192
+#define IO_TIMEOUT_S 30
 
 typedef struct {
     nn_model_t *m;
@@ -29,6 +34,7 @@ typedef struct {
     const char *model_name;
     int64_t total_prompt_tokens, total_gen_tokens, requests;
     double decode_ewma;
+    int64_t ctx_size;
 } server_t;
 
 static server_t S;
@@ -66,7 +72,7 @@ static void jfree(jval_t *v) {
 static char *jp; /* cursor */
 static void jskip(void) { while (*jp == ' ' || *jp == '\t' || *jp == '\n' || *jp == '\r') jp++; }
 
-static jval_t *jparse_value(void);
+static jval_t *jparse_value(int depth);
 
 static char *jparse_string(void) {
     jskip();
@@ -74,37 +80,46 @@ static char *jparse_string(void) {
     jp++;
     size_t cap = 64, len = 0;
     char *s = malloc(cap);
+    if (!s) return NULL;
     while (*jp && *jp != '"') {
+        if (len + 1 >= cap) {
+            cap *= 2;
+            char *ns = realloc(s, cap);
+            if (!ns) { free(s); return NULL; }
+            s = ns;
+        }
+        char c;
         if (*jp == '\\') {
             jp++;
-            char c = *jp++;
+            c = *jp++;
             switch (c) {
             case 'n': c = '\n'; break; case 't': c = '\t'; break;
             case 'r': c = '\r'; break; case '"': case '\\': case '/': break;
             default: break;
             }
-            if (len + 1 >= cap) { cap *= 2; s = realloc(s, cap); }
-            s[len++] = c;
         } else {
-            if (len + 1 >= cap) { cap *= 2; s = realloc(s, cap); }
-            s[len++] = *jp++;
+            c = *jp++;
         }
+        s[len++] = c;
     }
     if (*jp == '"') jp++;
     s[len] = 0;
     return s;
 }
 
-static jval_t *jnew(jtype_t t) { jval_t *v = calloc(1, sizeof *v); v->t = t; return v; }
+static jval_t *jnew(jtype_t t) { jval_t *v = calloc(1, sizeof *v); if (v) v->t = t; return v; }
 
-static jval_t *jparse_value(void) {
+static jval_t *jparse_value(int depth) {
+    if (depth > JSON_MAX_DEPTH) return NULL; /* 8 MB of '[[[' must not blow the stack */
     jskip();
     if (*jp == '{') {
         jp++;
         jval_t *v = jnew(J_OBJ);
         int64_t cap = 8;
+        if (!v) return NULL;
         v->obj.keys = malloc(cap * sizeof(char *));
         v->obj.vals = malloc(cap * sizeof(jval_t *));
+        if (!v->obj.keys || !v->obj.vals) { free(v->obj.keys); free(v->obj.vals); free(v); return NULL; }
         jskip();
         if (*jp == '}') { jp++; return v; }
         for (;;) {
@@ -114,7 +129,7 @@ static jval_t *jparse_value(void) {
             jskip();
             if (*jp != ':') { free(key); jfree(v); return NULL; }
             jp++;
-            jval_t *val = jparse_value();
+            jval_t *val = jparse_value(depth + 1);
             if (!val) { free(key); jfree(v); return NULL; }
             if (v->obj.n >= cap) { cap *= 2; v->obj.keys = realloc(v->obj.keys, cap * sizeof(char *)); v->obj.vals = realloc(v->obj.vals, cap * sizeof(jval_t *)); }
             v->obj.keys[v->obj.n] = key;
@@ -130,15 +145,18 @@ static jval_t *jparse_value(void) {
         jp++;
         jval_t *v = jnew(J_ARR);
         int64_t cap = 8;
+        if (!v) return NULL;
         v->arr.items = malloc(cap * sizeof(jval_t));
+        if (!v->arr.items) { free(v); return NULL; }
         jskip();
         if (*jp == ']') { jp++; return v; }
         for (;;) {
-            jval_t *item = jparse_value();
+            jval_t *item = jparse_value(depth + 1);
             if (!item) { jfree(v); return NULL; }
             if (v->arr.n >= cap) { cap *= 2; v->arr.items = realloc(v->arr.items, cap * sizeof(jval_t)); }
             v->arr.items[v->arr.n] = *item;
             v->arr.n++;
+            free(item); /* fields were copied by value; drop the heap wrapper */
             jskip();
             if (*jp == ',') { jp++; continue; }
             if (*jp == ']') { jp++; return v; }
@@ -183,33 +201,35 @@ typedef struct {
     size_t body_len;
 } http_req_t;
 
+/* -1: connection error, -2: body too large, -3: headers too large */
 static int read_request(int fd, http_req_t *r) {
     char hdr[MAX_HDRS];
     size_t hdr_len = 0;
     r->body = NULL; r->body_len = 0; r->fd = fd;
+    int hdr_ok = 0;
     while (hdr_len < sizeof hdr - 1) {
         ssize_t n = read(fd, hdr + hdr_len, 1);
         if (n <= 0) return -1;
-        if (hdr[hdr_len] == '\n' && hdr_len >= 3 &&
-            hdr[hdr_len - 1] == '\r' && hdr[hdr_len - 2] == '\n' &&
-            (hdr_len < 4 || hdr[hdr_len - 3] != '\n')) {
-            if (hdr_len >= 4 && hdr[hdr_len - 3] == '\n') break;
-        }
         hdr_len++;
         /* detect end of headers: \r\n\r\n */
-        if (hdr_len >= 4 && memcmp(hdr + hdr_len - 4, "\r\n\r\n", 4) == 0) break;
+        if (hdr_len >= 4 && memcmp(hdr + hdr_len - 4, "\r\n\r\n", 4) == 0) { hdr_ok = 1; break; }
     }
+    if (!hdr_ok) return -3; /* header block never terminated within MAX_HDRS */
     hdr[hdr_len] = 0;
     if (sscanf(hdr, "%7s %255s", r->method, r->path) != 2) return -1;
     const char *cl = strcasestr(hdr, "content-length:");
     if (cl) {
-        long len = atol(cl + 15);
-        if (len > MAX_BODY) return -2;
+        char *end;
+        unsigned long long clv = strtoull(cl + 15, &end, 10);
+        if (end == cl + 15) return -1;
+        if (clv > MAX_BODY) return -2;
+        size_t len = (size_t)clv;
         if (len > 0) {
-            r->body = malloc((size_t)len + 1);
+            r->body = malloc(len + 1);
+            if (!r->body) return -1;
             size_t got = 0;
-            while (got < (size_t)len) {
-                ssize_t n = read(fd, r->body + got, (size_t)len - got);
+            while (got < len) {
+                ssize_t n = read(fd, r->body + got, len - got);
                 if (n <= 0) { free(r->body); r->body = NULL; return -1; }
                 got += (size_t)n;
             }
@@ -220,16 +240,27 @@ static int read_request(int fd, http_req_t *r) {
     return 0;
 }
 
+/* write exactly len bytes, retrying short writes; -1 if the peer went away */
+static int write_all(int fd, const char *buf, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = write(fd, buf + off, len - off);
+        if (n <= 0) { if (n < 0 && errno == EINTR) continue; return -1; }
+        off += (size_t)n;
+    }
+    return 0;
+}
+
 static void respond(int fd, int code, const char *ctype, const char *body, size_t len) {
     const char *status = code == 200 ? "OK" : code == 400 ? "Bad Request" :
                          code == 404 ? "Not Found" : code == 413 ? "Payload Too Large" :
+                         code == 431 ? "Request Header Fields Too Large" :
                          code == 500 ? "Internal Server Error" : "Error";
     char hdr[256];
     int hl = snprintf(hdr, sizeof hdr,
                       "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\nConnection: keep-alive\r\n\r\n",
                       code, status, ctype, len);
-    (void)!write(fd, hdr, (size_t)hl);
-    if (len) (void)!write(fd, body, len);
+    if (write_all(fd, hdr, (size_t)hl) == 0 && len) write_all(fd, body, len);
 }
 
 static void respond_json(int fd, int code, const char *json) {
@@ -251,7 +282,12 @@ static int collect_cb(void *user, int32_t id, const char *text, size_t len) {
     collector_t *c = user;
     (void)id;
     if (len > 0) {
-        if (c->len + len + 1 > c->cap) { c->cap = (c->len + len + 1) * 2; c->buf = realloc(c->buf, c->cap); }
+        if (c->len + len + 1 > c->cap) {
+            char *nb = realloc(c->buf, (c->len + len + 1) * 2);
+            if (!nb) { free(c->buf); c->buf = NULL; return -1; }
+            c->buf = nb;
+            c->cap = (c->len + len + 1) * 2;
+        }
         memcpy(c->buf + c->len, text, len);
         c->len += len;
         c->buf[c->len] = 0;
@@ -264,7 +300,7 @@ static int sse_cb(void *user, int32_t id, const char *text, size_t len) {
     sse_t *s = user;
     if (s->first) {
         const char *h = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n";
-        (void)!write(s->fd, h, strlen(h));
+        write_all(s->fd, h, strlen(h));
         s->first = 0;
     }
     if (len > 0 || id >= 0) {
@@ -280,7 +316,7 @@ static int sse_cb(void *user, int32_t id, const char *text, size_t len) {
         esc[ei] = 0;
         char chunk[4200];
         int cl = snprintf(chunk, sizeof chunk, "data: {\"id\":\"chatcmpl-nn\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"%s\"},\"finish_reason\":null}]}\n\n", esc);
-        (void)!write(s->fd, chunk, (size_t)cl);
+        write_all(s->fd, chunk, (size_t)cl);
         s->tokens++;
     }
     return 0;
@@ -289,17 +325,25 @@ static int sse_cb(void *user, int32_t id, const char *text, size_t len) {
 /* ---- request handling ------------------------------------------------------ */
 
 static void handle_generate(int fd, const char *body, int chat) {
-    jp = (char *)body; jval_t *root = jparse_value();
+    jp = (char *)body; jval_t *root = jparse_value(0);
     if (!root || root->t != J_OBJ) {
         respond_json(fd, 400, "{\"error\":{\"message\":\"invalid JSON\"}}");
         return;
     }
 
-    const double temp = jnum(root, "temperature", 0);
-    const double top_p = jnum(root, "top_p", 1.0);
-    const int32_t max_tokens = (int32_t)jnum(root, "max_tokens", 256);
+    double temp = jnum(root, "temperature", 0);
+    double top_p = jnum(root, "top_p", 1.0);
+    int32_t max_tokens = (int32_t)jnum(root, "max_tokens", 256);
     const int stream = jbool(root, "stream");
     const int32_t top_k = (int32_t)jnum(root, "top_k", 0);
+    /* NaN/Inf or out-of-range values fall back to defaults instead of
+     * reaching the sampler; max_tokens is capped by the context. */
+    if (!isfinite(temp) || temp < 0) temp = 0;
+    if (temp > 2) temp = 2;
+    if (!isfinite(top_p) || top_p <= 0 || top_p > 1) top_p = 1;
+    if (max_tokens <= 0) max_tokens = 256;
+    if (max_tokens > MAX_GEN_TOKENS) max_tokens = MAX_GEN_TOKENS;
+    if (S.ctx_size > 0 && max_tokens > (int32_t)S.ctx_size) max_tokens = (int32_t)S.ctx_size;
 
     /* render prompt */
     char *prompt_text = NULL;
@@ -343,25 +387,25 @@ static void handle_generate(int fd, const char *body, int chat) {
     gp.top_k = top_k;
     gp.max_tokens = max_tokens > 0 ? max_tokens : 256;
     gp.ignore_eos = 0;
-    uint64_t seed_val = (uint64_t)jnum(root, "seed", 0);
-    gp.seed = seed_val;
+    double seed_d = jnum(root, "seed", 0);
+    gp.seed = (isfinite(seed_d) && seed_d > 0) ? (uint64_t)seed_d : 0;
 
     pthread_mutex_lock(&S.lock);
     S.requests++;
     S.total_prompt_tokens += (int64_t)n_ids;
-    fprintf(stderr, "serve: gen start (stream=%d)\n", stream);
 
     if (stream) {
         sse_t sse = { fd, 1, 0 };
         nn_generate(S.ctx, ids, n_ids, &gp, sse_cb, &sse);
         const char *tail = "data: {\"id\":\"chatcmpl-nn\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
-        (void)!write(fd, tail, strlen(tail));
+        write_all(fd, tail, strlen(tail));
         S.total_gen_tokens += sse.tokens;
     } else {
         collector_t col = { NULL, 0, 0, 0 };
         nn_generate(S.ctx, ids, n_ids, &gp, collect_cb, &col);
         S.total_gen_tokens += col.n;
         char *esc = malloc(col.len * 2 + 16);
+        if (!esc) { respond_json(fd, 500, "{\"error\":{\"message\":\"out of memory\"}}"); free(col.buf); jfree(root); return; }
         size_t ei = 0;
         for (size_t i = 0; i < col.len; i++) {
             if (col.buf[i] == '"' || col.buf[i] == '\\') esc[ei++] = '\\';
@@ -372,6 +416,7 @@ static void handle_generate(int fd, const char *body, int chat) {
         }
         esc[ei] = 0;
         char *resp = malloc(ei + 512);
+        if (!resp) { respond_json(fd, 500, "{\"error\":{\"message\":\"out of memory\"}}"); free(esc); free(col.buf); jfree(root); return; }
         snprintf(resp, ei + 512,
             "{\"id\":\"chatcmpl-nn\",\"object\":\"%s\",\"model\":\"qwen\","
             "\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"%s\"},\"finish_reason\":\"stop\"}],"
@@ -384,11 +429,8 @@ static void handle_generate(int fd, const char *body, int chat) {
     }
 
     pthread_mutex_unlock(&S.lock);
-    fprintf(stderr, "serve: gen done, freeing\n");
     free(ids);
-    fprintf(stderr, "serve: ids freed\n");
     jfree(root);
-    fprintf(stderr, "serve: root freed\n");
 }
 
 static void handle_metrics(int fd) {
@@ -414,8 +456,8 @@ static void handle_metrics(int fd) {
 static void handle_request(int fd) {
     http_req_t req;
     int rc = read_request(fd, &req);
-    fprintf(stderr, "serve: read_request rc=%d method=%s path=%s\n", rc, req.method, req.path);
     if (rc == -2) { respond_json(fd, 413, "{\"error\":{\"message\":\"body too large\"}}"); return; }
+    if (rc == -3) { respond_json(fd, 431, "{\"error\":{\"message\":\"request headers too large\"}}"); return; }
     if (rc != 0) return;
 
     if (strcmp(req.method, "GET") == 0) {
@@ -434,7 +476,6 @@ static void handle_request(int fd) {
     } else {
         respond_json(fd, 400, "{\"error\":{\"message\":\"unsupported method\"}}");
     }
-    fprintf(stderr, "serve: handle_request done\n");
     free(req.body);
 }
 
@@ -452,6 +493,7 @@ int nn_serve(const nn_serve_opts_t *o, char *err, size_t errsz) {
     }
     S.ctx = nn_ctx_new(S.m, 0);
     S.model_name = o->artifact;
+    S.ctx_size = oo.ctx;
 
     int srv = socket(AF_INET, SOCK_STREAM, 0);
     int reuse = 1;
@@ -470,6 +512,11 @@ int nn_serve(const nn_serve_opts_t *o, char *err, size_t errsz) {
     for (;;) {
         int cli = accept(srv, NULL, NULL);
         if (cli < 0) continue;
+        /* single-threaded loop: bound how long one slow client can stall it.
+         * a connection silent for IO_TIMEOUT_S is dropped (read -> EAGAIN). */
+        struct timeval tv = { IO_TIMEOUT_S, 0 };
+        setsockopt(cli, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+        setsockopt(cli, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
         int nodelay = 1;
         setsockopt(cli, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof nodelay);
         handle_request(cli);

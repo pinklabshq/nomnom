@@ -318,6 +318,7 @@ int nn_tok_load(nn_tok_t **out, const void *blob, size_t len, char *err, size_t 
     t->bos_id = bos;
     uint32_t n_eos; memcpy(&n_eos, b + o, 4); o += 4;
     t->n_eos = (int)n_eos > 8 ? 8 : (int)n_eos;
+    if ((uint64_t)o + (uint64_t)n_eos * 4 > len) { terr(err, errsz, "tokenizer blob: truncated eos list"); nn_tok_free(t); return -1; }
     for (uint32_t i = 0; i < n_eos; i++) { int32_t e; memcpy(&e, b + o, 4); o += 4; if ((int)i < t->n_eos) t->eos_ids[i] = e; }
 
     uint32_t n_vocab, n_merges, n_added, tmpl_len;
@@ -347,9 +348,11 @@ int nn_tok_load(nn_tok_t **out, const void *blob, size_t len, char *err, size_t 
         if ((size_t)t->added_off[i] + t->added_len[i] >= arena_len) { terr(err, errsz, "tokenizer blob: added token outside arena"); nn_tok_free(t); return -1; }
         if ((int64_t)t->added_ids[i] + 1 > n_ids) n_ids = (int64_t)t->added_ids[i] + 1;
     }
+    if (n_ids > (1 << 24)) { terr(err, errsz, "tokenizer blob: vocab too large (%lld)", (long long)n_ids); nn_tok_free(t); return -1; }
     t->n_ids = n_ids;
     t->vocab = malloc((size_t)n_ids * sizeof(char *));
     t->special = calloc((size_t)n_ids, 1);
+    if (!t->vocab || !t->special) { terr(err, errsz, "out of memory"); nn_tok_free(t); return -1; }
     const char *ap = t->blob_arena;
     for (uint32_t i = 0; i < n_vocab; i++) {
         size_t slen = strnlen(ap, arena_len - (size_t)(ap - t->blob_arena));
@@ -367,12 +370,14 @@ int nn_tok_load(nn_tok_t **out, const void *blob, size_t len, char *err, size_t 
     while ((size_t)(1ull << hbits) < (size_t)n_ids * 2) hbits++;
     t->idh_mask = (size_t)(1ull << hbits) - 1;
     t->idh_slot = calloc(t->idh_mask + 1, sizeof(uint32_t));
+    if (!t->idh_slot) { terr(err, errsz, "out of memory"); nn_tok_free(t); return -1; }
     for (int64_t i = 0; i < n_ids; i++) if (t->vocab[i][0]) idh_put(t, (int32_t)i);
 
     size_t rbits = 12;
     while ((size_t)(1ull << rbits) * 3 < (size_t)n_merges * 5) rbits++;
     t->rmask = (size_t)(1ull << rbits) - 1;
     t->rtab = malloc((t->rmask + 1) * sizeof(rank_entry_t));
+    if (!t->rtab) { terr(err, errsz, "out of memory"); nn_tok_free(t); return -1; }
     for (size_t i = 0; i <= t->rmask; i++) t->rtab[i].rank = NO_RANK;
     char cat[2048];
     for (uint32_t i = 0; i < n_merges; i++) {
@@ -399,6 +404,7 @@ int nn_tok_load(nn_tok_t **out, const void *blob, size_t len, char *err, size_t 
     for (int64_t i = 0; i < n_ids; i++) total += strlen(t->vocab[i]);
     t->pieces = malloc(total + 1);
     t->piece_off = malloc(((size_t)n_ids + 1) * sizeof(uint32_t));
+    if (!t->pieces || !t->piece_off) { terr(err, errsz, "out of memory"); nn_tok_free(t); return -1; }
     size_t po = 0;
     for (int64_t i = 0; i < n_ids; i++) {
         t->piece_off[i] = (uint32_t)po;
@@ -407,6 +413,7 @@ int nn_tok_load(nn_tok_t **out, const void *blob, size_t len, char *err, size_t 
     t->piece_off[n_ids] = (uint32_t)po;
 
     t->added_order = malloc(((size_t)n_added + 1) * sizeof(int32_t));
+    if (!t->added_order) { terr(err, errsz, "out of memory"); nn_tok_free(t); return -1; }
     for (uint32_t i = 0; i < n_added; i++) {
         uint32_t j = i;
         while (j > 0 && t->added_len[t->added_order[j - 1]] < t->added_len[i]) { t->added_order[j] = t->added_order[j - 1]; j--; }
