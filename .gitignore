@@ -13,6 +13,10 @@ tools/tps/live.json.tmp
 tools/tps/last_report.md
 tools/tps/TPS.md
 
+# model checkpoints and packed artifacts (GB-scale, fetched by the user)
+models/
+*.nnq
+
 # internal planning docs + machine-local perf data (never publish)
 openspec/
 tools/tps/research_*.md
