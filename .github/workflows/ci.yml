@@ -2,8 +2,9 @@ name: ci
 on: [push, pull_request]
 jobs:
   build-test:
-    # Metal + NEON: this project only builds on Apple Silicon macOS
-    runs-on: macos-14
+    # Metal + NEON: this project only builds on Apple Silicon macOS.
+    # macos-15+ needed for the MTLResidencySet API (Metal 3, macOS 15 SDK).
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - run: make
