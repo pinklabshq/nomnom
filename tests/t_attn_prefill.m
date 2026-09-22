@@ -32,19 +32,30 @@ static double bf16_half_ulp(float w) {
 }
 
 /* |got - want| - half a bf16 ulp of |want| must be <= tol */
-static void check_bf16(const char *name, const uint16_t *got, const float *want, int64_t n, double tol) {
+static void check_bf16(const char *name, const uint16_t *got, const float *want, int64_t n, double tol, int64_t row_len) {
     double worst = -1, worst_raw = 0;
     int64_t wi = 0;
+    /* per-row-block (32 query rows = one threadgroup) worst error, for
+     * debugging multi-threadgroup failures (issue #60) */
+    const int nblk = (int)((n / row_len + 31) / 32);
+    double bw[64] = {0}; int64_t bworst[64] = {0};
     for (int64_t i = 0; i < n; i++) {
         const double g = gt_bf16_to_f32(got[i]);
         double d = fabs(g - (double)want[i]);
         if (d != d) d = INFINITY;
+        const int blk = (int)((i / row_len) / 32);
+        if (blk < 64 && d > bw[blk]) { bw[blk] = d; bworst[blk] = i; }
         const double x = d - bf16_half_ulp(want[i]);
         if (x > worst) { worst = x; worst_raw = d; wi = i; }
     }
     const int ok = worst <= tol;
     printf("%-52s %s  max(|err|-ulp/2)=%.3e  |err|=%.3e at %lld  got=%g want=%g\n", name, ok ? "ok  " : "FAIL",
            worst, worst_raw, (long long)wi, (double)gt_bf16_to_f32(got[wi]), (double)want[wi]);
+    if (!ok)
+        for (int b = 0; b < nblk && b < 64; b++)
+            if (bw[b] > tol)
+                printf("  block %d (rows %d..%d): worst |err|=%.3e at row %lld\n",
+                       b, b * 32, b * 32 + 31, bw[b], (long long)(bworst[b] / row_len));
     if (!ok) gt_fails++;
 }
 
@@ -66,7 +77,7 @@ static void case_pf(int T, int pos0, int D, int n_heads, int n_kv, int window, i
     run_pf(bq, bK, bV, batt, a);
     char nm[96];
     snprintf(nm, sizeof nm, "attn_prefill T=%d pos0=%d D=%d H=%d KV=%d win=%d", T, pos0, D, n_heads, n_kv, window);
-    check_bf16(nm, batt.contents, want, nq, 2e-3);
+    check_bf16(nm, batt.contents, want, nq, 2e-3, (int64_t)n_heads * D);
 
     if (poison_future) {
         uint16_t *clean = malloc((size_t)nq * 2);
