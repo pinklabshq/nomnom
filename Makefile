@@ -95,7 +95,7 @@ run-test:
 	@pass=0; fail=0; \
 	for b in $(TEST_BINS); do \
 	  if $$b >$$b.log 2>&1; then pass=$$((pass+1)); echo "PASS $$(basename $$b)"; \
-	  else fail=$$((fail+1)); echo "FAIL $$(basename $$b) (see $$b.log)"; fi; \
+	  else fail=$$((fail+1)); echo "FAIL $$(basename $$b) (log below)"; cat $$b.log; fi; \
 	done; \
 	echo "$$pass ran, $$fail FAILED"; test $$fail -eq 0
 
