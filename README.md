@@ -5,13 +5,15 @@
 
 LLM inference engine for Apple Silicon, written in C.
 
-nomnom runs dense transformer checkpoints (Qwen2 / Llama style) on the M-series CPU (NEON, int8 weight tiles) and GPU (Metal), stores models in its own packed `.nnq` artifact format, and ships a benchmark harness that measures it against llama.cpp and MLX on the same machine.
+nomnom runs dense decoder-only transformer checkpoints on the M-series CPU (NEON, int8 weight tiles) and GPU (Metal). It supports the Llama, Qwen, Mistral, Gemma, and Phi-3 families, stores models in its own packed `.nnq` artifact format, and ships a benchmark harness that measures the engine against llama.cpp and MLX on the same machine.
 
 Build with `make`. Run the gate suite with `make test`.
 
 ## Requirements
 
-- Apple Silicon Mac (M1 or later), macOS 13+
+- Apple Silicon Mac, macOS 13+. Development and the numbers below are on an
+  M4 Pro. M1 and M2 currently have a prefill bug: prompts longer than 32
+  tokens produce incorrect output (issue #1). Decode is not affected.
 - Xcode Command Line Tools — `xcode-select --install` (clang + Metal)
 - Python 3 only for the reference-generation tools (`pip install tokenizers transformers`)
 
@@ -22,13 +24,18 @@ Linux/Windows are not supported: the engine depends on Metal and NEON.
 nomnom packs Hugging Face (bf16) or MLX checkpoints into its own `.nnq` format:
 
 ```bash
+# example, using an ungated checkpoint
 huggingface-cli download Qwen/Qwen2.5-1.5B --local-dir models/qwen15
 build/nomnom pack models/qwen15 --bits 4 -o model.nnq
 ```
 
-Qwen2.5 / Llama-style dense transformers are supported. Tests that compare
-against real checkpoints look for them in `models/` (or set `NOMNUM_HF_DIR`
-and `NOMNUM_MLX_DIR`); they SKIP when absent.
+Supported architectures: Llama, Mistral, Qwen2, Qwen3, Gemma 2, Gemma 3, and
+Phi-3. All are dense decoders; MoE models are out of scope. The test suite is
+validated against Qwen2.5 checkpoints. The other families go through the same
+architecture layer but have had less testing.
+
+Tests that compare against real checkpoints look for them in `models/` (or set
+`NOMNUM_HF_DIR` and `NOMNUM_MLX_DIR`); they SKIP when absent.
 
 ## Measured performance (M4 Pro 24 GB, Qwen2.5-1.5B Q4)
 
