@@ -7,5 +7,7 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
+      # numpy: tests/ref_quant.py + tests/ref_sample.py reference generators
+      - run: python3 -m pip install --quiet numpy
       - run: make
       - run: make test
