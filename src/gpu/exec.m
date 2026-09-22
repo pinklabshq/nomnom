@@ -131,7 +131,9 @@ static int build_pipelines(nn_model_t *m, char *err, size_t errsz) {
     const char *gemv_fn = m->weight_class == 1 ? "gemv_q8" : "gemv_q4";
     const char *gemm_fn = m->weight_class == 1 ? "gemm_q8_bf16" : "gemm_q4_bf16";
     if (m->opts.verbose) fprintf(stderr, "nomnom: gemv_fn=%s gemm_fn=%s\n", gemv_fn, gemm_fn);
-    nn_fc_t g1[2] = { { NN_FC_GEMV_BIAS, 1, a->attn_bias }, { NN_FC_GEMV_EPI, 0, NN_EPI_STORE_F32 } };
+    const int fc_gemv_bias_i = m->weight_class == 1 ? NN_FC_GEMV_Q8_BIAS : NN_FC_GEMV_BIAS;
+    const int fc_gemv_epi_i = m->weight_class == 1 ? NN_FC_GEMV_Q8_EPI : NN_FC_GEMV_EPI;
+    nn_fc_t g1[2] = { { fc_gemv_bias_i, 1, a->attn_bias }, { fc_gemv_epi_i, 0, NN_EPI_STORE_F32 } };
     m->p_gemv_qkv = mkpipe(m, gemv_fn, g1, 2);
     g1[0].value = 0;
     m->p_gemv = mkpipe(m, gemv_fn, g1, 2);

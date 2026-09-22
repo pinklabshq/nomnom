@@ -168,7 +168,7 @@ static int ub_gemv_q8(int argc, char **argv, int reps, nn_ub_result_t *out) {
     id<MTLBuffer> x = gt_buf(xh, (size_t)K * 2), bias = gt_buf(NULL, 16);
     id<MTLBuffer> y = gt_buf(NULL, (size_t)N * 4);
     free(xh);
-    nn_fc_t fcs[2] = { { NN_FC_GEMV_BIAS, 1, 0 }, { NN_FC_GEMV_EPI, 0, NN_EPI_STORE_F32 } };
+    nn_fc_t fcs[2] = { { NN_FC_GEMV_Q8_BIAS, 1, 0 }, { NN_FC_GEMV_Q8_EPI, 0, NN_EPI_STORE_F32 } };
     nn_gemv_args args = { (int32_t)N, (int32_t)K, 1, (int32_t)K, (int32_t)N };
     double sec = ub_time(gt_pipeline("gemv_q8", fcs, 2), &w, x, bias, y, args,
                          (NSUInteger)((N + NN_GEMV_ROWS_PER_TG - 1) / NN_GEMV_ROWS_PER_TG), reps);

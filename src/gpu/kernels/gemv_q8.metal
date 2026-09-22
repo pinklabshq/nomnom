@@ -4,8 +4,8 @@
  * Mirrors gemv_q4's structure: 4 simdgroups/TG, RPS rows each, lane l owns
  * k ∈ [8l, 8l+8) per 256-wide step. MUL epilogue uses the 64-row interleaved
  * gate/up layout (gate row g pairs with up row g+64 in each 128-row block). */
-constant bool fc_q8_bias [[function_constant(NN_FC_GEMV_BIAS)]];
-constant int fc_q8_epi [[function_constant(NN_FC_GEMV_EPI)]];
+constant bool fc_q8_bias [[function_constant(NN_FC_GEMV_Q8_BIAS)]];
+constant int fc_q8_epi [[function_constant(NN_FC_GEMV_Q8_EPI)]];
 constant bool q8_bias = is_function_constant_defined(fc_q8_bias) ? fc_q8_bias : false;
 constant int q8_epi = is_function_constant_defined(fc_q8_epi) ? fc_q8_epi : NN_EPI_STORE_F32;
 constant bool q8_mul = q8_epi == NN_EPI_SILU_MUL || q8_epi == NN_EPI_GELU_MUL;

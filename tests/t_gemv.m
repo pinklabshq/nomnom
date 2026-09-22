@@ -10,8 +10,11 @@ static const int K_SET[] = { 64, 128, 192, 896, 1536, 8960 };
 #define K_SET_N ((int)(sizeof K_SET / sizeof K_SET[0]))
 
 static id<MTLComputePipelineState> pipe_for(const char *fn, int bias, int epi) {
+    const int q8 = strcmp(fn, "gemv_q8") == 0;
     nn_fc_t fcs[3] = {
-        { NN_FC_GEMV_BIAS, 1, bias }, { NN_FC_GEMV_EPI, 0, epi }, { NN_FC_GEMV_MUTATE, 0, 1 },
+        { q8 ? NN_FC_GEMV_Q8_BIAS : NN_FC_GEMV_BIAS, 1, bias },
+        { q8 ? NN_FC_GEMV_Q8_EPI : NN_FC_GEMV_EPI, 0, epi },
+        { NN_FC_GEMV_MUTATE, 0, 1 },
     };
     return gt_pipeline(fn, fcs, mutate ? 3 : 2);
 }

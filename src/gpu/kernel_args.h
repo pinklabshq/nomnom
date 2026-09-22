@@ -36,6 +36,10 @@ typedef struct {
 #define NN_EPI_SILU_MUL 2          /* interleaved gate/up blocks of 64 -> half */
 #define NN_EPI_GELU_MUL 3
 #define NN_FC_GEMV_MUTATE 2        /* int, tests only: 1 swaps the nibble order */
+/* gemv_q8 shares gemv_q4's argument layout but needs its own indices: all
+ * kernels compile as one translation unit (see note at top). */
+#define NN_FC_GEMV_Q8_BIAS 20      /* bool */
+#define NN_FC_GEMV_Q8_EPI 21       /* int: NN_EPI_* */
 
 /* ---- gemm_q4_bf16 / gemm_q8_bf16 ---------------------------------------
  * Y[T][N] = X[T][K] . W[N][K]^T (+bias) (+epilogue)
