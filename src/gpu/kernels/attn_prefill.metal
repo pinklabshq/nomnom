@@ -98,7 +98,12 @@ static inline void attn_prefill_body(device const bfloat *q, device const half *
                 simdgroup_multiply_accumulate(S[kb], Qf[db], Kf, S[kb]);
             }
         UNROLL for (int kb = 0; kb < KB; kb++) simdgroup_store(S[kb], ss + sg * 8 * TK + kb * 8, TK);
-        simdgroup_barrier(mem_flags::mem_threadgroup);
+        /* threadgroup-wide barriers only: the 32-lane "software simdgroup" the
+         * smem layout assumes is not guaranteed to match the hardware
+         * simdgroup width on every Apple GPU (nondeterministic corruption on
+         * M1, issue #60), and attn_dec - which passes everywhere - uses
+         * threadgroup barriers exclusively. */
+        threadgroup_barrier(mem_flags::mem_threadgroup);
 
         float sv[CPL];
         bool ok[CPL];
@@ -124,7 +129,7 @@ static inline void attn_prefill_body(device const bfloat *q, device const half *
         l_r = l_r * corr + psum;
         m_r = mn;
         if (cq == 0) dg[sg * 64 + r * 8 + r] = corr;
-        simdgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
 
         simdgroup_float8x8 Dm;
         simdgroup_load(Dm, dg + sg * 64, 8);
@@ -153,7 +158,7 @@ static inline void attn_prefill_body(device const bfloat *q, device const half *
     for (int c0 = 0; c0 < D; c0 += OUT_COLS) {
         UNROLL for (int db = c0 / 8; db < (c0 + OUT_COLS) / 8; db++)
             simdgroup_store(O[db], ot + sg * 8 * OUT_COLS + (db * 8 - c0), OUT_COLS);
-        simdgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         for (int i = lane; i < 8 * OUT_COLS; i += 32) {
             const int rr = i / OUT_COLS, cc = i - rr * OUT_COLS;
             const int t = t0 + sg * 8 + rr;
@@ -161,7 +166,7 @@ static inline void attn_prefill_body(device const bfloat *q, device const half *
             if (t < a.T)
                 att[((size_t)t * a.n_heads + h) * D + c0 + cc] = (bfloat)(ot[(sg * 8 + rr) * OUT_COLS + cc] / lr);
         }
-        simdgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
 
