@@ -13,7 +13,7 @@ Build with `make`. Run the gate suite with `make test`.
 
 - Apple Silicon Mac, macOS 13+. Development and the numbers below are on an
   M4 Pro. M1 and M2 currently have a prefill bug: prompts longer than 32
-  tokens produce incorrect output (issue #1). Decode is not affected.
+  tokens produce incorrect output (issue #60). Decode is not affected.
 - Xcode Command Line Tools — `xcode-select --install` (clang + Metal)
 - Python 3 only for the reference-generation tools (`pip install tokenizers transformers`)
 
