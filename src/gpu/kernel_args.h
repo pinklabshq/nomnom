@@ -26,13 +26,16 @@ typedef struct {
 #define NN_GEMV_ROWS_PER_TG 16
 #define NN_GEMV_MUL_OUT_PER_TG 8
 
+/* function-constant indices are GLOBAL: the Makefile compiles all kernels as
+ * one translation unit (kernels_all.metal), so every index below must be
+ * unique or the Metal compiler rejects the concatenation. */
 #define NN_FC_GEMV_BIAS 0          /* bool */
 #define NN_FC_GEMV_EPI 1           /* int: NN_EPI_* */
 #define NN_EPI_STORE_F32 0
 #define NN_EPI_STORE_F16 1
 #define NN_EPI_SILU_MUL 2          /* interleaved gate/up blocks of 64 -> half */
 #define NN_EPI_GELU_MUL 3
-#define NN_FC_GEMV_MUTATE 7        /* int, tests only: 1 swaps the nibble order */
+#define NN_FC_GEMV_MUTATE 2        /* int, tests only: 1 swaps the nibble order */
 
 /* ---- gemm_q4_bf16 / gemm_q8_bf16 ---------------------------------------
  * Y[T][N] = X[T][K] . W[N][K]^T (+bias) (+epilogue)
@@ -43,10 +46,10 @@ typedef struct {
     int32_t T, N, K, ldx, ldy;
 } nn_gemm_args;
 
-#define NN_FC_GEMM_BIAS 0
-#define NN_FC_GEMM_EPI 1           /* NN_GEMM_EPI_* */
-#define NN_FC_GEMM_TILE 2          /* 0 = 32x64, 1 = 64x128 */
-#define NN_FC_GEMM_MUTATE 7        /* int, tests only: 1 drops the N guard, 2 shifts the scale group */
+#define NN_FC_GEMM_BIAS 3
+#define NN_FC_GEMM_EPI 4           /* NN_GEMM_EPI_* */
+#define NN_FC_GEMM_TILE 5          /* 0 = 32x64, 1 = 64x128 */
+#define NN_FC_GEMM_MUTATE 6        /* int, tests only: 1 drops the N guard, 2 shifts the scale group */
 #define NN_GEMM_EPI_STORE_F32 0
 #define NN_GEMM_EPI_STORE_BF16 1
 #define NN_GEMM_EPI_RESID_F32 2    /* Y[t][n] += acc */
@@ -77,10 +80,10 @@ typedef struct {
 #define NN_ATTN_TG 256
 #define NN_ATTN_MAX_SPLIT 32
 #define NN_ATTN_MERGE_TG 256
-#define NN_FC_ATTN_D 0             /* int: 64, 96, 128, 256 */
-#define NN_FC_ATTN_G 1             /* int: heads per kv head */
-#define NN_FC_ATTN_SOFTCAP 2       /* bool */
-#define NN_FC_ATTN_MUTATE 3        /* int, tests only: 1 causal +1, 2 head%n_kv group map, 3 rope pair (i, i+1) */
+#define NN_FC_ATTN_D 7             /* int: 64, 96, 128, 256 */
+#define NN_FC_ATTN_G 8             /* int: heads per kv head */
+#define NN_FC_ATTN_SOFTCAP 9       /* bool */
+#define NN_FC_ATTN_MUTATE 10       /* int, tests only: 1 causal +1, 2 head%n_kv group map, 3 rope pair (i, i+1) */
 
 /* ---- rope_kvstore (prefill) --------------------------------------------
  * buffers: 0 qkv (float [T][(n_heads+2*n_kv)*D]), 1 cos/sin table, 2 K slab,
@@ -115,13 +118,13 @@ typedef struct {
 } nn_rms_args;
 
 #define NN_RMS_TG 256
-#define NN_FC_RMS_SKIP_RESID 0     /* bool */
-#define NN_FC_RMS_GAMMA_PLUS_ONE 1 /* bool */
-#define NN_FC_RMS_OUT 2            /* NN_RMS_OUT_* */
+#define NN_FC_RMS_SKIP_RESID 11    /* bool */
+#define NN_FC_RMS_GAMMA_PLUS_ONE 12 /* bool */
+#define NN_FC_RMS_OUT 13            /* NN_RMS_OUT_* */
 #define NN_RMS_OUT_F16 0
 #define NN_RMS_OUT_BF16 1
 #define NN_RMS_OUT_F32 2
-#define NN_FC_RMS_MUTATE 7
+#define NN_FC_RMS_MUTATE 14
 
 /* ---- embed_gather --------------------------------------------------------
  * buffers: 0 embedding region A (or BF16 rows), 1 region B, 2 tokens
@@ -133,10 +136,10 @@ typedef struct {
     float eps, embed_scale;
 } nn_embed_args;
 
-#define NN_FC_EMBED_CLASS 0        /* 0 = Q4A_G64, 1 = Q8A_G64, 2 = BF16 */
-#define NN_FC_EMBED_GAMMA_PLUS_ONE 1
-#define NN_FC_EMBED_OUT 2          /* NN_RMS_OUT_* */
-#define NN_FC_EMBED_MUTATE 7
+#define NN_FC_EMBED_CLASS 15       /* 0 = Q4A_G64, 1 = Q8A_G64, 2 = BF16 */
+#define NN_FC_EMBED_GAMMA_PLUS_ONE 16
+#define NN_FC_EMBED_OUT 17         /* NN_RMS_OUT_* */
+#define NN_FC_EMBED_MUTATE 18
 
 /* ---- argmax --------------------------------------------------------------
  * buffers: 0 logits (float [V]), 1 token ring (int32), 2 seq (uint32),
@@ -148,6 +151,6 @@ typedef struct {
 } nn_argmax_args;
 
 #define NN_ARGMAX_TG 1024
-#define NN_FC_ARGMAX_MUTATE 7
+#define NN_FC_ARGMAX_MUTATE 19
 
 #endif /* NN_KERNEL_ARGS_H */
