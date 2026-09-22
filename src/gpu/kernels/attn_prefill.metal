@@ -129,8 +129,13 @@ static inline void attn_prefill_body(device const bfloat *q, device const half *
         simdgroup_float8x8 Dm;
         simdgroup_load(Dm, dg + sg * 64, 8);
         UNROLL for (int db = 0; db < DB; db++) {
-            const simdgroup_float8x8 prev = O[db];
-            simdgroup_multiply(O[db], Dm, prev);
+            /* rescale O by exp(m_old - m_new) per row. The result must NOT
+             * alias the accumulator: with a nonzero input the M1 toolchain
+             * miscompiles the aliased form (issue #60), corrupting every
+             * threadgroup that runs more than one softmax tile. */
+            simdgroup_float8x8 rescaled;
+            simdgroup_multiply(rescaled, Dm, O[db]);
+            O[db] = rescaled;
         }
         UNROLL for (int kb = 0; kb < KB; kb++) {
             simdgroup_half8x8 Pf;
