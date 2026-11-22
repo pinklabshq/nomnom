@@ -4,7 +4,7 @@
 
 nomnom runs LLM inference locally from `.nnq` artifact files. Attack surface of interest:
 
-- Maliciously crafted `.nnq` / safetensors inputs (parser memory safety in `src/nnq/`, `src/util/`)
+- Maliciously crafted `.nnq` inputs (parser memory safety in `src/nnq/`, `src/util/`)
 - The HTTP server (`src/server/`) — input validation, resource exhaustion
 
 ## Reporting a vulnerability

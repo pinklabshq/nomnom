@@ -1,39 +1,38 @@
 # Contributing to nomnom
 
-Thanks for your interest! nomnom is a compact codebase — C11 + Objective-C + Metal — and contributions of all sizes are welcome: bug fixes, kernel optimizations, docs, tests.
+nomnom is C11, Objective-C and Metal. Bug fixes, kernels, tests and docs are welcome. The engine is being rebuilt around Inkling-2-Mini (see the Status section of the [README](README.md)), so check open issues or ask before starting a large change.
 
 ## Platform
 
-nomnom targets **Apple Silicon Macs only** (NEON + Metal). Development requires:
+nomnom builds and runs only on Apple Silicon Macs. You need:
 
-- macOS 13+ on an M-series machine
-- Xcode Command Line Tools (`xcode-select --install`)
-- Python 3 (for reference-generation tools; `pip install tokenizers transformers` for those scripts)
+- macOS 15 or later
+- Xcode Command Line Tools (`xcode-select --install`); full Xcode to compile kernels offline into an embedded metallib
+- Python 3 with numpy for `make test`. The full reference tooling is pinned in `requirements.txt`:
+
+  ```bash
+  python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
+  ```
 
 ## Building and testing
 
 ```bash
-make            # build/nomnom + build/libnomnom.a
-make test       # fixture tests (model-dependent tests SKIP when no checkpoint is present)
+make         # build/nomnom and build/libnomnom.a
+make test    # kernel coverage gate and every test program
 ```
 
-Some tests compare against real Qwen2.5-1.5B checkpoints. Point them at local copies when you have them:
-
-```bash
-export NOMNUM_HF_DIR=/path/to/qwen2.5-1.5b          # HF/MLX source checkpoint
-export NOMNUM_MLX_DIR=/path/to/qwen2.5-1.5b-4bit    # MLX 4-bit export
-```
+Every new Metal kernel needs a row in `tests/kernels.txt` and a test that compares it against a CPU reference in `src/ref/`.
 
 ## Before you open a PR
 
-1. `make test` passes (skips are fine; failures are not).
-2. Code compiles with `-Wall -Wextra -Werror` — keep it that way.
-3. Performance-relevant changes: include before/after numbers from `build/nomnom bench` on your machine.
-4. Keep the style of the surrounding code (the codebase favors plain C, few abstractions, comments that explain *why*).
+1. `make test` passes.
+2. The code compiles cleanly with `-Wall -Wextra -Werror`.
+3. Performance changes include before/after numbers from a recorded run: the machine, the exact command, and its output.
+4. Comments explain why, not what. Follow the style of the surrounding code: plain C, few abstractions.
 
 ## Reporting bugs
 
-Open a [bug report](https://github.com/pinklabshq/nomnom/issues/new?template=bug_report.md) with your machine model, macOS version, and the command that failed plus its output.
+Open a [bug report](https://github.com/pinklabshq/nomnom/issues/new?template=bug_report.md) with your machine model, macOS version, the command that failed, and its output.
 
 ## License
 

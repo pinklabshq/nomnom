@@ -1,14 +1,15 @@
 name: ci
-on: [push, pull_request]
+# Manual only: macOS minutes on a private repo bill at 10x, so CI runs on demand.
+on: workflow_dispatch
 jobs:
   build-test:
-    # Metal + NEON: this project only builds on Apple Silicon macOS.
-    # macos-15+ needed for the MTLResidencySet API (Metal 3, macOS 15 SDK).
+    # macos-15 for the MTLResidencySet API (macOS 15 SDK).
     runs-on: macos-15
+    timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
-      # numpy: tests/ref_sample.py reference generator
-      # (disposable runner: PEP 668 override is safe here)
-      - run: python3 -m pip install --quiet --break-system-packages numpy
-      - run: make
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      # numpy: t_sample generates its fixtures with tests/ref_sample.py.
+      # The runner is disposable, so the PEP 668 override is safe here.
+      - run: python3 -m pip install --quiet --break-system-packages numpy==2.5.5
+      - run: make -j3
       - run: make test

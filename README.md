@@ -1,77 +1,65 @@
 # nomnom
 
-[![ci](https://github.com/pinklabshq/nomnom/actions/workflows/ci.yml/badge.svg)](https://github.com/pinklabshq/nomnom/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-LLM inference engine for Apple Silicon, written in C.
+nomnom is an LLM inference engine for Apple Silicon Macs, written in C11, Objective-C and Metal. It targets one model, Inkling-2-Mini (`thinkingmachines/Inkling-2-Mini`): a 26.4B-parameter mixture-of-experts model with 128 experts (8 active per token) and NVFP4/MXFP8 expert weights, about 20 GB on disk. The first version is text-only with a 32k context and streams experts from SSD, so the model runs on a 24 GB Mac. The goal is the fastest Inkling-2-Mini inference on Apple Silicon, measured against MLX and llama.cpp on the same machine.
 
-nomnom runs dense decoder-only transformer checkpoints on the M-series CPU (NEON, int8 weight tiles) and GPU (Metal). It supports the Llama, Qwen, Mistral, Gemma, and Phi-3 families, stores models in its own packed `.nnq` artifact format, and ships a benchmark harness that measures the engine against llama.cpp and MLX on the same machine.
+## Status
 
-Build with `make`. Run the gate suite with `make test`.
+The engine is being rebuilt and does not run a model end to end yet. Opening a model returns `NN_E_UNSUPPORTED`.
+
+What exists today:
+
+- Metal device layer: device and queue setup, pipeline creation with function constants, residency set
+- RMSNorm and argmax kernels, each tested against a CPU reference
+- Reader for the `.nnq` artifact format
+- Byte-level BPE tokenizer and chat template rendering
+- Sampler (temperature, top-k, top-p, min-p, repetition penalties)
+- HTTP server scaffold
+
+Inkling-2-Mini support is in progress. No performance numbers will be published until they come from a recorded, reproducible run.
 
 ## Requirements
 
-- Apple Silicon Mac (M1 or later), macOS 13+. Development and the numbers
-  below are on an M4 Pro.
-- Xcode Command Line Tools — `xcode-select --install` (clang + Metal)
-- Python 3 only for the reference-generation tools (`pip install tokenizers transformers`)
+- Apple Silicon Mac
+- macOS 15 or later (the GPU layer uses `MTLResidencySet`)
+- Xcode Command Line Tools: `xcode-select --install`
+- Full Xcode, if you want the kernels compiled offline into an embedded metallib. With only the Command Line Tools, the `metal` compiler is missing and kernels compile from source at runtime.
+- Python 3 for the reference tooling only. `make` uses the standard library; `make test` needs numpy. For the rest:
 
-Linux/Windows are not supported: the engine depends on Metal and NEON.
+  ```bash
+  python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
+  ```
 
-## Getting a model
-
-nomnom packs Hugging Face (bf16) or MLX checkpoints into its own `.nnq` format:
-
-```bash
-# example, using an ungated checkpoint
-huggingface-cli download Qwen/Qwen2.5-1.5B --local-dir models/qwen15
-build/nomnom pack models/qwen15 --bits 4 -o model.nnq
-```
-
-Supported architectures: Llama, Mistral, Qwen2, Qwen3, Gemma 2, Gemma 3, and
-Phi-3. All are dense decoders; MoE models are out of scope. The test suite is
-validated against Qwen2.5 checkpoints. The other families go through the same
-architecture layer but have had less testing.
-
-Tests that compare against real checkpoints look for them in `models/` (or set
-`NOMNUM_HF_DIR` and `NOMNUM_MLX_DIR`); they SKIP when absent.
-
-## Measured performance (M4 Pro 24 GB, Qwen2.5-1.5B Q4)
-
-```
-decode            198 tok/s   (MLX 4-bit 207.6, llama.cpp Metal Q4_0 184.5)
-decode @ d1800    175 tok/s
-prefill pp512    1958 tok/s   (llama.cpp 2369.8, MLX 2265.3)
-prefill pp1800   1829 tok/s   (MLX 2339.0)
-TTFT              260 ms
-RSS                31 MB
-GPU idle          6-7 µs/token
-dispatches/token  171
-```
-
-## Quick start
+## Build and test
 
 ```bash
-make
-make test                          # 16 fixture tests
-make ubench                        # per-kernel micro-benchmarks
-build/nomnom pack ~/models/qwen15 --bits 4 -o model.nnq
-build/nomnom run model.nnq --prompt "Hello" -n 64
-build/nomnom chat model.nnq
-build/nomnom bench model.nnq --json
-build/nomnom serve model.nnq --port 8080   # OpenAI-compatible HTTP
-build/nomnom bench model.nnq --json --timeline  # per-kernel GPU µs
+make         # build/nomnom and build/libnomnom.a
+make test    # kernel coverage gate, then every tests/t_*.c and tests/t_*.m
 ```
 
-The performance log is in `tools/tps/perf_log.md`.
+`make test` first checks that every Metal kernel has a row in `tests/kernels.txt`. It then runs each test binary and prints `PASS <name>` or `FAIL <name>`, followed by the failing test's log. A test fails if any of its checks fail. The run ends with a count and exits non-zero if anything failed. No test needs a model checkpoint yet, so there is no SKIP state.
 
-> **Serving tip:** `serve` listens on `127.0.0.1` by default and has no
-> authentication. Only pass `--host 0.0.0.0` on a network you trust — anyone
-> who can reach the port can run generations on your machine.
+## Layout
+
+```
+include/nomnom/   public C API
+src/api/          API implementation
+src/cli/          nomnom command-line tool
+src/gpu/          Metal device layer; kernels/ holds the .metal sources
+src/nnq/          .nnq artifact reader
+src/tok/          tokenizer and chat templates
+src/sample/       sampler
+src/ref/          CPU reference implementations used by the tests
+src/server/       HTTP server
+src/util/         JSON parser
+tests/            test programs and fixtures
+tools/            build-time code generators, reference generators, hardware probes
+```
 
 ## Contributing
 
-Bug reports, kernel work, and docs are all welcome — see [CONTRIBUTING.md](CONTRIBUTING.md). Security issues: [SECURITY.md](SECURITY.md). This project follows the [Code of Conduct](CODE_OF_CONDUCT.md).
+See [CONTRIBUTING.md](CONTRIBUTING.md). Report security issues as described in [SECURITY.md](SECURITY.md). This project follows the [Code of Conduct](CODE_OF_CONDUCT.md).
 
 ## License
 
