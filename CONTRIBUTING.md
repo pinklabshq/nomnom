@@ -25,7 +25,7 @@ Every new Metal kernel needs a row in `tests/kernels.txt` and a test that compar
 
 ## Before you open a PR
 
-1. `make test` passes.
+1. `make check` passes (tests, mutation pass, ASan/UBSan run).
 2. The code compiles cleanly with `-Wall -Wextra -Werror`.
 3. Performance changes include before/after numbers from a recorded run: the machine, the exact command, and its output.
 4. Comments explain why, not what. Follow the style of the surrounding code: plain C, few abstractions.

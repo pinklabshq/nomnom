@@ -1,7 +1,7 @@
 /* membw - measured DRAM read-bandwidth ceiling for the roofline.
  *
- * Decode gemv kernels are weight-STREAM readers: each worker walks a private
- * contiguous span once per token. This bench reproduces exactly that shape:
+ * Decode is a weight-streaming read: each worker walks a private contiguous
+ * span once per token. This bench reproduces that shape:
  * T threads, each summing a private 256 MiB float buffer with NEON loads
  * (4 accumulators, 64 B per iteration), several passes, aggregate GB/s.
  * Sweep thread counts; the max is the practical ceiling for any

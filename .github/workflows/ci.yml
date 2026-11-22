@@ -3,12 +3,12 @@ name: ci
 on: workflow_dispatch
 jobs:
   build-test:
-    # macos-15 for the MTLResidencySet API (macOS 15 SDK).
+    # macos-15: kernels target Metal 3.2 (macOS 15 SDK).
     runs-on: macos-15
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-      # numpy: t_sample generates its fixtures with tests/ref_sample.py.
+      # numpy: t_sample generates its fixtures with tests/ref/ref_sample.py.
       # The runner is disposable, so the PEP 668 override is safe here.
       - run: python3 -m pip install --quiet --break-system-packages numpy==2.5.5
       - run: make -j3

@@ -31,7 +31,7 @@ LIB_SRCS := $(shell find src -name '*.c' -o -name '*.m')
 LIB_OBJS := $(addprefix $(OBJ)/,$(addsuffix .o,$(basename $(LIB_SRCS))))
 GEN_OBJS := $(OBJ)/gen/kernels_src.o
 
-KERNEL_SRCS := $(wildcard src/gpu/kernels/*.metal src/gpu/kernels/*.h) src/gpu/kernel_args.h
+KERNEL_SRCS := $(wildcard src/gpu/kernels/*.metal src/gpu/kernels/*.h src/gpu/abi.h)
 
 CLI_SRCS := $(wildcard apps/nomnom/*.c)
 CLI_OBJS := $(patsubst %.c,$(OBJ)/%.o,$(CLI_SRCS))
@@ -57,17 +57,17 @@ endif
 
 all: $(BUILD)/nomnom $(LIB)
 
-# One stamp covers both generated files, so a parallel build runs the generator once.
-$(GEN)/kernels.stamp: $(KERNEL_SRCS) tools/gen_kernels_src.py
+# A pattern rule with two targets runs its recipe once for both, so a parallel
+# build generates them once (make 3.81 has no grouped targets).
+$(GEN)/kernels%src.c $(GEN)/kernels%all.metal: $(KERNEL_SRCS) tools/gen_kernels_src.py
 	@mkdir -p $(GEN)
 	python3 tools/gen_kernels_src.py $(GEN)
-	@touch $@
 
-$(OBJ)/gen/kernels_src.o: $(GEN)/kernels.stamp
+$(OBJ)/gen/kernels_src.o: $(GEN)/kernels_src.c
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -c $(GEN)/kernels_src.c -o $@
+	$(CC) $(CFLAGS) -c $< -o $@
 
-$(GEN)/kernels.metallib: $(GEN)/kernels.stamp
+$(GEN)/kernels.metallib: $(GEN)/kernels_all.metal
 	xcrun -sdk macosx metal -O2 -std=metal3.2 -c $(GEN)/kernels_all.metal -o $(GEN)/kernels.air
 	xcrun -sdk macosx metallib $(GEN)/kernels.air -o $@
 

@@ -3,7 +3,6 @@
 //   (2) dispatch floor: N tiny dependent kernels with memoryBarrier in ONE command buffer
 //   (3) round-trip latency: commit 1-kernel CB -> waitUntilCompleted; and completion-handler latency
 //   (4) MTLSharedEvent CPU->GPU gate: CB waits on event, CPU signals, measure until completion
-// build: clang -O2 -fobjc-arc -framework Metal -framework Foundation gpuprobe.m -o gpuprobe
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <mach/mach_time.h>

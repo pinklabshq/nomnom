@@ -10,7 +10,7 @@ The engine is being rebuilt and does not run a model end to end yet. Opening a m
 
 What exists today:
 
-- Metal device layer: device and queue setup, pipeline creation with function constants, residency set
+- Metal device layer: device and queue setup, pipeline creation with function constants
 - RMSNorm and argmax kernels, each tested against a CPU reference
 - Reader for the `.nnq` artifact format
 - Byte-level BPE tokenizer and chat template rendering
@@ -22,7 +22,7 @@ Inkling-2-Mini support is in progress. No performance numbers will be published 
 ## Requirements
 
 - Apple Silicon Mac
-- macOS 15 or later (the GPU layer uses `MTLResidencySet`)
+- macOS 15 or later (kernels target Metal 3.2)
 - Xcode Command Line Tools: `xcode-select --install`
 - Full Xcode, if you want the kernels compiled offline into an embedded metallib. With only the Command Line Tools, the `metal` compiler is missing and kernels compile from source at runtime.
 - Python 3 for the reference tooling only. `make` uses the standard library; `make test` needs numpy. For the rest:
@@ -58,7 +58,7 @@ apps/nomnom/      the nomnom CLI and its HTTP server
 tests/            unit/ and gpu/ tests, ref/ CPU references, fixtures/
 bench/probes/     memory-bandwidth and GPU probes (make probes)
 tools/            build-time generators; ref/ holds the Python reference model
-docs/             design and format documentation
+docs/             Inkling-2-Mini forward-pass spec
 ```
 
 ## Contributing
