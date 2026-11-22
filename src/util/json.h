@@ -1,11 +1,6 @@
-/* json - hand-rolled JSON scanning primitives.
- *
- * NO external JSON library, by design:
- *   - safetensors headers can be tens of MB; we stream-scan only the fields
- *     we need instead of building a DOM (see st.c).
- *   - model configs demand exact "refuse-to-guess" semantics with error
- *     accumulation, which is easier to guarantee on our own parser.
- */
+/* json - streaming JSON scanning primitives: callers walk the input and pick
+ * the keys they need, so required-key checks and error accumulation stay
+ * explicit (see nnq.c). */
 #ifndef NN_JSON_H
 #define NN_JSON_H
 

@@ -1,13 +1,11 @@
 #include "gpu_test.h"
 #include "ref/ref_kernels.h"
 
-static int g_mutate;
-
 static id<MTLComputePipelineState> rms_pipe(int skip, int gp1, int out) {
-    nn_fc_t fc[4] = {
+    nn_fc_t fc[3] = {
         { NN_FC_RMS_SKIP_RESID, 1, skip }, { NN_FC_RMS_GAMMA_PLUS_ONE, 1, gp1 },
-        { NN_FC_RMS_OUT, 0, out }, { NN_FC_RMS_MUTATE, 0, g_mutate } };
-    return gt_pipeline("resid_rms", fc, g_mutate ? 4 : 3);
+        { NN_FC_RMS_OUT, 0, out } };
+    return gt_pipeline("resid_rms", fc, 3);
 }
 
 static float g_xscale = 1.0f;
@@ -44,7 +42,6 @@ static void case_rms(int64_t H, int64_t T, int skip, int gp1, int out) {
             if (out == NN_RMS_OUT_F16) got[o] = gt_f16_to_f32(((uint16_t *)nb.contents)[o]);
             else if (out == NN_RMS_OUT_BF16) got[o] = gt_bf16_to_f32(((uint16_t *)nb.contents)[o]);
             else got[o] = ((float *)nb.contents)[o];
-            if (k >= H) got[o] = want[o];
         }
     for (int64_t t = 0; t < T; t++) {
         snprintf(nm, sizeof nm, "rms H=%lld T=%lld skip=%d gp1=%d out=%d xn[%lld]", (long long)H, (long long)T, skip, gp1, out, (long long)t);
@@ -60,8 +57,7 @@ static void case_rms(int64_t H, int64_t T, int skip, int gp1, int out) {
     free(y); free(x); free(gamma); free(xr); free(want); free(got);
 }
 
-int main(int argc, char **argv) {
-    if (argc > 2 && strcmp(argv[1], "--mutate") == 0 && strcmp(argv[2], "eps") == 0) g_mutate = 1;
+int main(void) {
     gt_init();
     const int64_t hs[] = { 896, 1536, 2048, 2304, 3072, 4096, 8192 };
     for (size_t i = 0; i < sizeof hs / sizeof hs[0]; i++) case_rms(hs[i], 1, 0, 0, NN_RMS_OUT_F16);

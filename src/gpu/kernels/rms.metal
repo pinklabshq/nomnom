@@ -3,8 +3,6 @@
 constant bool fc_rms_skip_resid [[function_constant(NN_FC_RMS_SKIP_RESID)]];
 constant bool fc_rms_gp1 [[function_constant(NN_FC_RMS_GAMMA_PLUS_ONE)]];
 constant int fc_rms_out [[function_constant(NN_FC_RMS_OUT)]];
-constant int fc_rms_mutate_v [[function_constant(NN_FC_RMS_MUTATE)]];
-constant int fc_rms_mutate = is_function_constant_defined(fc_rms_mutate_v) ? fc_rms_mutate_v : 0;
 
 kernel void resid_rms(
     device const float *y [[buffer(0)]],
@@ -32,8 +30,7 @@ kernel void resid_rms(
         if (ti < s) sh[ti] += sh[ti + s];
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    float inv = fc_rms_mutate == 1 ? rsqrt(sh[0] / (float)H) + args.eps
-                                   : rsqrt(sh[0] / (float)H + args.eps);
+    float inv = rsqrt(sh[0] / (float)H + args.eps);
     for (uint k = ti; k < (uint)H; k += tpg) {
         float g = fc_rms_gp1 ? gamma[k] + 1.0f : gamma[k];
         float v = xr[k] * inv * g;

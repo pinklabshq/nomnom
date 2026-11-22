@@ -63,7 +63,6 @@ int     nn_tok_id_is_special(const nn_tok_t *t, int32_t id);
 const char *nn_tok_piece(const nn_tok_t *t, int32_t id, size_t *len);
 
 int32_t  nn_tok_bos(const nn_tok_t *t);       /* -1 if none */
-int32_t  nn_tok_eos(const nn_tok_t *t);       /* first eos, -1 if none */
 int      nn_tok_is_eos(const nn_tok_t *t, int32_t id);
 uint32_t nn_tok_chat_template(const nn_tok_t *t);   /* family default, nn_chat_template_t */
 

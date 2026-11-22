@@ -1,4 +1,3 @@
-#include <math.h>
 #include <mach/mach.h>
 #include <mach/task_info.h>
 #include <stdio.h>
@@ -63,7 +62,7 @@ static void json_str(FILE *fp, const char *s, size_t n) {
 
 typedef struct {
     const char *artifact, *prompt, *prompt_file, *ids_file, *message, *system;
-    int n_gen, show_ids, stats, json, raw, chat;
+    int n_gen, show_ids, stats, json, chat;
     nn_open_opts_t open;
     nn_gen_params_t gen;
     const char *stops[8];
@@ -93,18 +92,12 @@ static int parse_common(cli_t *o, int argc, char **argv) {
         else if (OPT("--chunk")) o->open.chunk = atoi(v);
         else if (OPT("--slots")) o->open.n_slots = atoi(v);
         else if (OPT("--stop")) { if (o->gen.n_stop < 8) o->stops[o->gen.n_stop++] = v; }
-        else if (strcmp(a, "--gpu-serial") == 0) o->open.gpu_serial = 1;
-        else if (strcmp(a, "--prefill-serial") == 0) o->open.prefill_serial = 1;
-        else if (strcmp(a, "--cpu-argmax") == 0) o->open.cpu_argmax = 1;
-        else if (strcmp(a, "--prefetch") == 0) o->open.prefetch = 1;
         else if (strcmp(a, "--show-ids") == 0) o->show_ids = 1;
         else if (strcmp(a, "--stats") == 0) o->stats = 1;
         else if (strcmp(a, "--json") == 0) o->json = 1;
-        else if (strcmp(a, "--raw") == 0) o->raw = 1;
         else if (strcmp(a, "--chat") == 0) o->chat = 1;
         else if (strcmp(a, "--ignore-eos") == 0) o->gen.ignore_eos = 1;
         else if (strcmp(a, "--special") == 0) o->gen.render_special = 1;
-        else if (strcmp(a, "--verbose") == 0 || strcmp(a, "-v") == 0) o->open.verbose = 1;
         else if (a[0] == '-') { fprintf(stderr, "unknown option %s\n", a); return -1; }
         else if (!o->artifact) o->artifact = a;
         else { fprintf(stderr, "unexpected argument %s\n", a); return -1; }
@@ -154,14 +147,13 @@ static int load_prompt_ids(nn_model_t *m, cli_t *o, int32_t **ids, size_t *n) {
     return 0;
 }
 
-static void print_stats(const nn_stats_t *st, const char *prefix) {
+static void print_stats(const nn_stats_t *st) {
     double pf_tps = st->prefill_ms > 0 ? st->prompt_tokens / (st->prefill_ms / 1e3) : 0;
     double de_tps = st->decode_ms > 0 && st->gen_tokens > 1 ? (st->gen_tokens - 1) / (st->decode_ms / 1e3) : 0;
-    fprintf(stderr, "%sprefill: %lld tok in %.1f ms (%.1f tok/s) | decode: %lld tok in %.1f ms (%.1f tok/s) | ttft %.1f ms | "
-            "dispatches/token %d | barriers/token %d | gpu %.2f ms/token | gpu_idle/token %.0f us | kv %.1f/%.1f MB | arena %.1f MB | load %.1f ms | rss %.0f MB\n",
-            prefix, (long long)st->prompt_tokens, st->prefill_ms, pf_tps, (long long)st->gen_tokens, st->decode_ms, de_tps,
-            st->ttft_ms, st->dispatches_per_token, st->barriers_per_token, st->gpu_ms_per_token, st->gpu_idle_us_per_token,
-            st->kv_touched_bytes / 1e6, st->kv_reserved_bytes / 1e6, st->arena_bytes / 1e6, st->load_ms, rss_mb());
+    fprintf(stderr, "prefill: %lld tok in %.1f ms (%.1f tok/s) | decode: %lld tok in %.1f ms (%.1f tok/s) | ttft %.1f ms | "
+            "kv %.1f MB | weights %.1f MB | load %.1f ms | rss %.0f MB\n",
+            (long long)st->prompt_tokens, st->prefill_ms, pf_tps, (long long)st->gen_tokens, st->decode_ms, de_tps,
+            st->ttft_ms, st->kv_reserved_bytes / 1e6, st->weights_bytes / 1e6, st->load_ms, rss_mb());
 }
 
 /* ---- verify ----------------------------------------------------------------- */
@@ -185,13 +177,11 @@ typedef struct {
     int32_t ids[8192];
     int n_ids;
     char *text; size_t text_len, text_cap;
-    double t_first;
     int quiet;
 } stream_t;
 
 static int on_token(void *user, int32_t id, const char *text, size_t len) {
     stream_t *s = user;
-    if (s->t_first == 0) s->t_first = now_s();
     if (id >= 0 && s->n_ids < 8192) s->ids[s->n_ids++] = id;
     if (len) {
         if (!s->quiet) { fwrite(text, 1, len, s->out); fflush(s->out); }
@@ -207,7 +197,7 @@ static int cmd_run(int argc, char **argv) {
     cli_t o;
     if (parse_common(&o, argc, argv) != 0) {
         fprintf(stderr, "usage: nomnom run <file.nnq> --prompt <text>|--prompt-file <f>|--ids-file <f> [-n N] [--temp T] [--top-k K] "
-                        "[--top-p P] [--min-p M] [--seed S] [--ctx C] [--chunk 512] [--chat] [--stats] [--json] [--gpu-serial] [--cpu-argmax]\n");
+                        "[--top-p P] [--min-p M] [--seed S] [--ctx C] [--chunk 512] [--chat] [--stats] [--json]\n");
         return 2;
     }
     nn_model_t *m = NULL;
@@ -218,7 +208,7 @@ static int cmd_run(int argc, char **argv) {
     int32_t *ids = NULL; size_t n_ids = 0;
     if (load_prompt_ids(m, &o, &ids, &n_ids) != 0) return 1;
 
-    stream_t s = { stdout, {0}, 0, NULL, 0, 0, 0, o.json };
+    stream_t s = { stdout, {0}, 0, NULL, 0, 0, o.json };
     const double t0 = now_s();
     int rc = nn_generate(c, ids, n_ids, &o.gen, on_token, &s);
     const double t1 = now_s();
@@ -231,15 +221,13 @@ static int cmd_run(int argc, char **argv) {
         printf(",\"ids\":[");
         for (int i = 0; i < s.n_ids; i++) printf("%s%d", i ? "," : "", s.ids[i]);
         printf("],\"prefill_ms\":%.3f,\"decode_ms\":%.3f,\"ttft_ms\":%.3f,\"wall_ms\":%.3f,\"decode_tps\":%.2f,"
-               "\"dispatches_per_token\":%d,\"barriers_per_token\":%d,\"gpu_ms_per_token\":%.4f,\"gpu_idle_us\":%.1f,"
-               "\"kv_touched_mb\":%.2f,\"kv_reserved_mb\":%.2f,\"arena_mb\":%.2f,\"load_ms\":%.1f,\"rss_mb\":%.1f}\n",
+               "\"kv_reserved_mb\":%.2f,\"weights_mb\":%.2f,\"load_ms\":%.1f,\"rss_mb\":%.1f}\n",
                st->prefill_ms, st->decode_ms, st->ttft_ms, (t1 - t0) * 1e3,
                st->gen_tokens > 1 ? (st->gen_tokens - 1) / (st->decode_ms / 1e3) : 0.0,
-               st->dispatches_per_token, st->barriers_per_token, st->gpu_ms_per_token, st->gpu_idle_us_per_token,
-               st->kv_touched_bytes / 1e6, st->kv_reserved_bytes / 1e6, st->arena_bytes / 1e6, st->load_ms, rss_mb());
+               st->kv_reserved_bytes / 1e6, st->weights_bytes / 1e6, st->load_ms, rss_mb());
     }
     if (o.stats || !o.json) {
-        if (o.stats) print_stats(st, "");
+        if (o.stats) print_stats(st);
         else fprintf(stderr, "[%.1f tok/s decode, %lld tokens, prefill %.0f ms, ttft %.0f ms]\n",
                      st->gen_tokens > 1 ? (st->gen_tokens - 1) / (st->decode_ms / 1e3) : 0.0,
                      (long long)st->gen_tokens, st->prefill_ms, st->ttft_ms);
@@ -252,7 +240,7 @@ static int cmd_run(int argc, char **argv) {
     free(s.text); free(ids);
     nn_ctx_free(c);
     nn_model_close(m);
-    return rc == NN_E_CTX ? 0 : 0;
+    return 0;
 }
 
 /* ---- chat ---------------------------------------------------------------------- */
@@ -306,11 +294,11 @@ static int cmd_chat(int argc, char **argv) {
         if (common < (size_t)nn_ctx_pos(c)) nn_ctx_trim(c, nn_ctx_pos(c) - (int64_t)common);
         else common = (size_t)nn_ctx_pos(c);
 
-        stream_t s = { stdout, {0}, 0, NULL, 0, 0, 0, 0 };
+        stream_t s = { stdout, {0}, 0, NULL, 0, 0, 0 };
         int rc = nn_generate(c, ids + common, n_ids - common, &o.gen, on_token, &s);
         fputc('\n', stdout); fflush(stdout);
         if (rc != NN_OK && rc != NN_E_CTX) { fprintf(stderr, "generate failed: %s\n", nn_last_error()); return 1; }
-        if (o.stats) print_stats(nn_stats(c), "");
+        if (o.stats) print_stats(nn_stats(c));
 
         const size_t n_all = n_ids + (size_t)s.n_ids;
         cached = realloc(cached, n_all * sizeof *cached);
@@ -324,99 +312,6 @@ static int cmd_chat(int argc, char **argv) {
     }
     for (size_t i = 0; i < n_turns; i++) { free(turns[i].role); free(turns[i].content); }
     free(cached);
-    nn_ctx_free(c);
-    nn_model_close(m);
-    return 0;
-}
-
-/* ---- probe: logits and greedy ids ------------------------------------------------ */
-
-static uint64_t fnv64(const void *p, size_t n) {
-    const unsigned char *b = p;
-    uint64_t h = 1469598103934665603ull;
-    for (size_t i = 0; i < n; i++) { h ^= b[i]; h *= 1099511628211ull; }
-    return h;
-}
-
-static void print_row(nn_model_t *m, const float *row, int64_t r) {
-    const int64_t V = nn_model_vocab(m);
-    int32_t top[8];
-    for (int k = 0; k < 8; k++) {
-        int32_t best = -1;
-        for (int64_t i = 0; i < V; i++) {
-            int taken = 0;
-            for (int q = 0; q < k; q++) if (top[q] == i) taken = 1;
-            if (taken) continue;
-            if (best < 0 || row[i] > row[best]) best = (int32_t)i;
-        }
-        top[k] = best;
-    }
-    double mx = row[nn_argmax(row, V)], lse = 0;
-    for (int64_t i = 0; i < V; i++) lse += exp((double)row[i] - mx);
-    lse = log(lse) + mx;
-    printf("{\"row\":%lld,\"fnv\":\"%016llx\",\"argmax\":%d,\"logsumexp\":%.5f,\"top\":[", (long long)r, (unsigned long long)fnv64(row, (size_t)V * 4), top[0], lse);
-    for (int k = 0; k < 8; k++) printf("%s[%d,%.4f]", k ? "," : "", top[k], (double)row[top[k]]);
-    printf("]}");
-}
-
-static int cmd_probe(int argc, char **argv) {
-    cli_t o;
-    const char *rows_arg = NULL, *logits_out = NULL;
-    int argc2 = 0; char *argv2[64];
-    for (int i = 0; i < argc && argc2 < 64; i++) {
-        if (strcmp(argv[i], "--rows") == 0 && i + 1 < argc) rows_arg = argv[++i];
-        else if (strcmp(argv[i], "--logits-out") == 0 && i + 1 < argc) logits_out = argv[++i];
-        else argv2[argc2++] = argv[i];
-    }
-    if (parse_common(&o, argc2, argv2) != 0) {
-        fprintf(stderr, "usage: nomnom probe <file.nnq> --prompt|--prompt-file|--ids-file ... [--rows 0,16,31|all] [-n 32] [--logits-out f.f32] [--gpu-serial] [--cpu-argmax]\n");
-        return 2;
-    }
-    nn_model_t *m = NULL;
-    if (nn_model_open(o.artifact, &o.open, &m) != NN_OK) { fprintf(stderr, "model load failed: %s\n", nn_last_error()); return 1; }
-    nn_ctx_t *c = nn_ctx_new(m, 0);
-    if (!c) { fprintf(stderr, "context: %s\n", nn_last_error()); return 1; }
-    int32_t *ids = NULL; size_t n_ids = 0;
-    if (load_prompt_ids(m, &o, &ids, &n_ids) != 0) return 1;
-    const int64_t V = nn_model_vocab(m);
-
-    const int want_all = rows_arg && (strcmp(rows_arg, "all") == 0 || logits_out);
-    if (nn_prefill(c, ids, n_ids, want_all ? -1 : 0) != NN_OK) { fprintf(stderr, "prefill: %s\n", nn_last_error()); return 1; }
-    printf("{\"prompt_tokens\":%zu,\"rows\":[", n_ids);
-    if (want_all) {
-        FILE *fo = logits_out ? fopen(logits_out, "wb") : NULL;
-        for (size_t r = 0; r < n_ids; r++) {
-            const float *row = nn_logits_row(c, r);
-            if (fo) fwrite(row, 4, (size_t)V, fo);
-        }
-        if (fo) fclose(fo);
-    }
-    int first = 1;
-    if (rows_arg && strcmp(rows_arg, "all") != 0) {
-        char *spec = strdup(rows_arg);
-        for (char *tok = strtok(spec, ","); tok; tok = strtok(NULL, ",")) {
-            int64_t r = atoll(tok);
-            if (r < 0 || (size_t)r >= n_ids) continue;
-            const float *row = want_all ? nn_logits_row(c, (size_t)r) : (r + 1 == (int64_t)n_ids ? nn_logits(c) : NULL);
-            if (!row) continue;
-            if (!first) printf(",");
-            print_row(m, row, r);
-            first = 0;
-        }
-        free(spec);
-    } else {
-        print_row(m, nn_logits(c), (int64_t)n_ids - 1);
-    }
-    printf("],\"greedy\":[");
-    stream_t s = { stdout, {0}, 0, NULL, 0, 0, 0, 1 };
-    nn_gen_params_t gp = o.gen;
-    gp.temp = 0; gp.ignore_eos = 1; gp.max_tokens = o.n_gen;
-    if (nn_generate(c, NULL, 0, &gp, on_token, &s) != NN_OK) { fprintf(stderr, "generate: %s\n", nn_last_error()); return 1; }
-    for (int i = 0; i < s.n_ids; i++) printf("%s%d", i ? "," : "", s.ids[i]);
-    printf("],\"text\":");
-    json_str(stdout, s.text ? s.text : "", s.text_len);
-    printf("}\n");
-    free(s.text); free(ids);
     nn_ctx_free(c);
     nn_model_close(m);
     return 0;
@@ -473,8 +368,7 @@ static int cmd_bench(int argc, char **argv) {
     nn_gen_params_t gp = o.gen;
     gp.ignore_eos = 1;
 
-    double dec[16], dd[16], pf[16], pf1800[16], ttft[16], idle[16], gpu_ms[16];
-    int dispatches = 0;
+    double dec[16], dd[16], pf[16], pf1800[16], ttft[16];
     for (int r = 0; r <= reps && r < 16; r++) {
         nn_ctx_reset(c);
         nn_stats_t before = *nn_stats(c);
@@ -483,9 +377,6 @@ static int cmd_bench(int argc, char **argv) {
         const nn_stats_t *st = nn_stats(c);
         double toks = (double)(st->gen_tokens - before.gen_tokens) - 1;
         dec[r] = toks / ((st->decode_ms - before.decode_ms) / 1e3);
-        idle[r] = st->gpu_idle_us_per_token;
-        gpu_ms[r] = st->gpu_ms_per_token;
-        dispatches = st->dispatches_per_token;
 
         nn_ctx_reset(c);
         before = *nn_stats(c);
@@ -509,16 +400,15 @@ static int cmd_bench(int argc, char **argv) {
         st = nn_stats(c);
         toks = (double)(st->gen_tokens - before.gen_tokens) - 1;
         dd[r] = toks / ((st->decode_ms - before.decode_ms) / 1e3);
-        if (!o.json) fprintf(stderr, "rep %d%s: decode %.1f tok/s | d%d %.1f | prefill %.1f | prefill%d %.1f | ttft %.1f ms | gpu %.3f ms/tok idle %.0f us\n",
-                             r, r == 0 ? " (warm-up)" : "", dec[r], depth, dd[r], pf[r], depth, pf1800[r], ttft[r], gpu_ms[r], idle[r]);
+        if (!o.json) fprintf(stderr, "rep %d%s: decode %.1f tok/s | d%d %.1f | prefill %.1f | prefill%d %.1f | ttft %.1f ms\n",
+                             r, r == 0 ? " (warm-up)" : "", dec[r], depth, dd[r], pf[r], depth, pf1800[r], ttft[r]);
     }
     const int n = reps < 16 ? reps : 15;
-    double *d = dec + 1, *e = dd + 1, *p = pf + 1, *q = pf1800 + 1, *t = ttft + 1, *g = gpu_ms + 1, *id = idle + 1;
+    double *d = dec + 1, *e = dd + 1, *p = pf + 1, *q = pf1800 + 1, *t = ttft + 1;
     printf("{\"decode_tps\":%.2f,\"decode_depth_tps\":%.2f,\"depth\":%d,\"prefill_tps\":%.2f,\"prefill_depth_tps\":%.2f,\"ttft_ms\":%.2f,"
-           "\"rss_gb\":%.3f,\"footprint_gb\":%.3f,\"weights_gb\":%.3f,\"load_ms\":%.1f,\"gpu_idle_us\":%.1f,\"gpu_ms_per_token\":%.4f,\"dispatches_per_token\":%d,\"reps\":%d,"
+           "\"rss_gb\":%.3f,\"footprint_gb\":%.3f,\"weights_gb\":%.3f,\"load_ms\":%.1f,\"reps\":%d,"
            "\"decode_samples\":[",
-           median(d, n), median(e, n), depth, median(p, n), median(q, n), median(t, n), rss_mb() / 1e3, footprint_mb() / 1e3, weights_gb, load_ms,
-           median(id, n), median(g, n), dispatches, n);
+           median(d, n), median(e, n), depth, median(p, n), median(q, n), median(t, n), rss_mb() / 1e3, footprint_mb() / 1e3, weights_gb, load_ms, n);
     for (int r = 1; r <= n; r++) printf("%s%.2f", r > 1 ? "," : "", dec[r]);
     printf("],\"prefill_samples\":[");
     for (int r = 1; r <= n; r++) printf("%s%.2f", r > 1 ? "," : "", pf[r]);
@@ -531,7 +421,7 @@ static int cmd_bench(int argc, char **argv) {
 
 int main(int argc, char **argv) {
     if (argc < 2) {
-        fprintf(stderr, "nomnom %s - usage: nomnom <verify|run|chat|bench|probe> ...\n", NOMNOM_VERSION);
+        fprintf(stderr, "nomnom %s - usage: nomnom <verify|run|chat|bench|serve> ...\n", NOMNOM_VERSION);
         return 2;
     }
     const char *cmd = argv[1];
@@ -541,20 +431,18 @@ int main(int argc, char **argv) {
     if (strcmp(cmd, "bench") == 0) return cmd_bench(argc - 2, argv + 2);
     if (strcmp(cmd, "serve") == 0) {
         nn_serve_opts_t so = { 0 };
-        so.artifact = NULL; so.host = "127.0.0.1"; so.port = 8080; so.slots = 1; so.ctx = 4096;
+        so.artifact = NULL; so.host = "127.0.0.1"; so.port = 8080; so.ctx = 4096;
         for (int i = 2; i < argc; i++) {
             if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) so.port = atoi(argv[++i]);
             else if (strcmp(argv[i], "--host") == 0 && i + 1 < argc) so.host = argv[++i];
             else if (strcmp(argv[i], "--ctx") == 0 && i + 1 < argc) so.ctx = atoll(argv[++i]);
-            else if (strcmp(argv[i], "--slots") == 0 && i + 1 < argc) so.slots = atoi(argv[++i]);
             else if (!so.artifact) so.artifact = argv[i];
         }
-        if (!so.artifact) { fprintf(stderr, "usage: nomnom serve <file.nnq> [--port 8080] [--host 127.0.0.1] [--ctx 4096] [--slots 1]\n"); return 2; }
+        if (!so.artifact) { fprintf(stderr, "usage: nomnom serve <file.nnq> [--port 8080] [--host 127.0.0.1] [--ctx 4096]\n"); return 2; }
         char err[1024];
         if (nn_serve(&so, err, sizeof err) != 0) { fprintf(stderr, "serve: %s\n", err); return 1; }
         return 0;
     }
-    if (strcmp(cmd, "probe") == 0) return cmd_probe(argc - 2, argv + 2);
     fprintf(stderr, "nomnom: unknown command '%s'\n", cmd);
     return 2;
 }

@@ -44,7 +44,6 @@ static const char *GOOD_HEADER =
 
 #define PAY_A_OFF 16384ull
 #define PAY_A_BYTES (64ull * 16ull * 4ull + 64ull * 2ull * 4ull)  /* A: 64*128/8 words + B: 64*2 words */
-static uint64_t pad64(uint64_t n) { return (n + 63) & ~63ull; }
 
 static void sha_hex(const void *p, size_t n, char out[65]) {
     uint8_t d[32];
@@ -69,9 +68,6 @@ static uint8_t *build_artifact(size_t *out_len, const char *header_fmt) {
     sha_hex(payB, 512, hexB);
 
     char header[4096];
-    /* PAY_A_BYTES layout: A = 64*16 uint32 words = 4096 bytes, pad to 64 ->
-     * already multiple; B = 64*2*4 = 512. Total 4608. */
-    (void)pad64;
     snprintf(header, sizeof header, header_fmt, hexA,
              (unsigned long long)PAY_A_BYTES, hexB);
     size_t hlen = strlen(header);
@@ -110,7 +106,7 @@ int main(void) {
         CHECK(open_named("good", &f, err, sizeof err) == 0, "good artifact opens");
         if (f) {
             const nnq_tensor_t *t = nnq_find(f, "blk.0.w");
-            CHECK(t != NULL && t->cls == NNQ_CLASS_Q4A_G64 && t->q_rows == 1024, "tensor table finds blk.0.w with qkv metadata");
+            CHECK(t != NULL && t->cls == NNQ_CLASS_Q4A_G64 && t->shape[0] == 64, "tensor table finds blk.0.w");
             CHECK(nnq_payload(f, t) == (const uint8_t *)f->map + 16384, "payload points into the mapping (no copy)");
             uint64_t tn = 0;
             const void *tp = nnq_tokenizer(f, &tn);
@@ -179,7 +175,7 @@ int main(void) {
               "missing keys reported all at once (hidden + rope_theta both named)");
     }
 
-    /* 6. tamper detection: kills "receipts are decoration" bug */
+    /* 6. tamper detection: kills "hashes are decoration" bug */
     {
         size_t len; uint8_t *buf = build_artifact(&len, GOOD_HEADER);
         buf[16384] ^= 0xFF;

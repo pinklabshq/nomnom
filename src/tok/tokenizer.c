@@ -210,9 +210,8 @@ struct nn_tok {
     int32_t bos_id;
     int32_t eos_ids[8];
     int n_eos;
-    uint32_t pre_tokenizer, byte_level, chat_template;
+    uint32_t chat_template;
     const char *blob_arena;
-    const char *template_text; uint32_t template_len;
     int32_t byte_token_id[256];
     unsigned char *pieces; uint32_t *piece_off;
     uint8_t *special;
@@ -300,8 +299,6 @@ int nn_tok_load(nn_tok_t **out, const void *blob, size_t len, char *err, size_t 
     if (magic != TOK1_MAGIC) { terr(err, errsz, "tokenizer blob: bad magic"); return -1; }
     if (version != 1) { terr(err, errsz, "tokenizer blob: version %u != 1", version); return -1; }
     if (kind != 0 || byte_level != 1) {
-        /* pre_tokenizer 0 = QWEN2, 1 = GPT2_BYTELEVEL, 2 = LLAMA3, 3 = SPM;
-         * all byte-level BPE variants share the merge/vocab decode path */
         terr(err, errsz, "tokenizer blob: unsupported kind=%u pre_tokenizer=%u byte_level=%u", kind, pre_tok, byte_level);
         return -1;
     }
@@ -309,8 +306,6 @@ int nn_tok_load(nn_tok_t **out, const void *blob, size_t len, char *err, size_t 
     nn_tok_t *t = calloc(1, sizeof *t);
     if (!t) { terr(err, errsz, "out of memory"); return -1; }
     build_byte_tables(t);
-    t->pre_tokenizer = pre_tok;
-    t->byte_level = byte_level;
     t->chat_template = chat_tmpl;
 
     size_t o = 24;
@@ -339,7 +334,6 @@ int nn_tok_load(nn_tok_t **out, const void *blob, size_t len, char *err, size_t 
 
     if (o + 4 > len) { terr(err, errsz, "tokenizer blob: truncated"); nn_tok_free(t); return -1; }
     uint32_t arena_len; memcpy(&arena_len, b + o, 4); o += 4;
-    t->template_text = (const char *)(b + o); t->template_len = tmpl_len;
     t->blob_arena = (const char *)(b + o + tmpl_len);
     if (o + (size_t)tmpl_len + (size_t)arena_len > len) { terr(err, errsz, "tokenizer blob: truncated"); nn_tok_free(t); return -1; }
 
@@ -444,7 +438,6 @@ const char *nn_tok_piece(const nn_tok_t *t, int32_t id, size_t *len) {
     return (const char *)t->pieces + t->piece_off[id];
 }
 int32_t nn_tok_bos(const nn_tok_t *t) { return t->bos_id; }
-int32_t nn_tok_eos(const nn_tok_t *t) { return t->n_eos ? t->eos_ids[0] : -1; }
 int nn_tok_is_eos(const nn_tok_t *t, int32_t id) {
     for (int i = 0; i < t->n_eos; i++) if (t->eos_ids[i] == id) return 1;
     return 0;

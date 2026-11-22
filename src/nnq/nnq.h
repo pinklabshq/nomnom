@@ -39,12 +39,6 @@ typedef struct {
     uint64_t    offset;      /* absolute file offset of payload          */
     uint64_t    nbytes;
     uint8_t     sha256[32];
-    double      receipt_mean_rel;
-    double      receipt_worst_rel;
-    int64_t     receipt_worst_row;
-    /* fused-tensor metadata (0 when absent) */
-    int64_t     q_rows, kv_rows;   /* role == "qkv"                     */
-    int64_t     block;             /* role == "gate_up" (64)            */
 } nnq_tensor_t;
 
 typedef struct {
@@ -66,12 +60,6 @@ typedef struct {
     char        act[16];             /* "silu" | "gelu_tanh"             */
     int         tie_embeddings;
 
-    /* provenance */
-    const char *created_utc;
-    uint64_t    tok_strlen_arena_off; /* reserved for the loader        */
-
-    int              format_version;
-    char             packer[64];
     int              fd;
     void            *map;         /* whole-file mapping                */
     size_t           map_size;
@@ -80,8 +68,6 @@ typedef struct {
     nnq_tensor_t    *tensors;
     int              n_tensors;
     char            *arena;       /* string arena the name/role/enum pointers point into */
-    /* mmap-derived convenience pointers */
-    const uint8_t   *payload_base; /* first 16 KiB boundary             */
 } nnq_file_t;
 
 /* Opens, validates and maps an artifact. Returns 0; on failure -1 with every
@@ -102,9 +88,5 @@ const void *nnq_tokenizer(const nnq_file_t *f, uint64_t *nbytes);
  * or malformed (err names every mismatching tensor). Explicit, not open-time:
  * open stays a mmap + validate, verify is what hashes. */
 int  nnq_verify_sha256(const nnq_file_t *f, char *err, size_t errsz);
-
-/* Class name <-> id. */
-const char *nnq_class_name(int cls);
-int         nnq_class_from_str(const char *s, size_t n);
 
 #endif /* NN_NNQ_H */

@@ -58,8 +58,8 @@ static inline id<MTLComputePipelineState> gt_pipeline(const char *fn, const nn_f
     return p;
 }
 
-/* dispatch (tgx, tgy) threadgroups of tg threads, wait, and return GPU seconds */
-static inline double gt_run(gt_dispatch_t d, NSUInteger tgx, NSUInteger tgy, NSUInteger tg) {
+/* dispatch (tgx, tgy) threadgroups of tg threads and wait */
+static inline void gt_run(gt_dispatch_t d, NSUInteger tgx, NSUInteger tgy, NSUInteger tg) {
     [d.enc dispatchThreadgroups:MTLSizeMake(tgx, tgy, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
     [d.enc endEncoding];
     [d.cb commit];
@@ -68,7 +68,6 @@ static inline double gt_run(gt_dispatch_t d, NSUInteger tgx, NSUInteger tgy, NSU
         fprintf(stderr, "GPU error: %s\n", d.cb.error.localizedDescription.UTF8String);
         exit(1);
     }
-    return d.cb.GPUEndTime - d.cb.GPUStartTime;
 }
 
 /* max |got - want| relative to max |want| must be <= tol */

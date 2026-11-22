@@ -1,11 +1,3 @@
-/* nnq - .nnq v2 reader: mmap once, validate everything in one pass.
- *
- * Design (design.md D2, specs/nnq-artifact):
- *   - open = mmap + validate (magic, version, alignment, bounds, header
- *     completeness); all problems reported at once;
- *   - sha256 verification is explicit (nomnom verify), open never hashes;
- *   - no tensor is ever copied or converted at load.
- */
 #include "nnq.h"
 #include "sha256.h"
 #include "../util/json.h"
@@ -61,13 +53,13 @@ static const struct { const char *name; int id; } CLASSES[] = {
     { "F32",     NNQ_CLASS_F32 },
 };
 
-const char *nnq_class_name(int cls) {
+static const char *class_name(int cls) {
     for (size_t i = 0; i < sizeof CLASSES / sizeof CLASSES[0]; i++)
         if (CLASSES[i].id == cls) return CLASSES[i].name;
     return "UNKNOWN";
 }
 
-int nnq_class_from_str(const char *s, size_t n) {
+static int class_from_str(const char *s, size_t n) {
     for (size_t i = 0; i < sizeof CLASSES / sizeof CLASSES[0]; i++)
         if (strlen(CLASSES[i].name) == n && memcmp(CLASSES[i].name, s, n) == 0) return CLASSES[i].id;
     return NNQ_CLASS_UNKNOWN;
@@ -113,7 +105,6 @@ typedef struct {
     nnq_file_t *f;
     int       have_format, have_model, have_tensors, have_tokenizer, have_provenance;
     int       version_seen;
-    int       shape_seen;
 } hdr_t;
 
 /* parse an int64 number at cursor (assumes jl_skip_ws done) */
@@ -168,7 +159,7 @@ static void parse_tensor_obj(jl_cursor *c, hdr_t *h, int idx) {
         } else if (strcmp(key, "class") == 0) {
             char cls[32]; size_t n = 0;
             if (jl_parse_string(c, cls, sizeof cls, &n) != 0 ||
-                (t->cls = nnq_class_from_str(cls, n)) == NNQ_CLASS_UNKNOWN)
+                (t->cls = class_from_str(cls, n)) == NNQ_CLASS_UNKNOWN)
                 err_add(h->err, "tensor %d (%s): unknown class", idx, t->name ? t->name : "?");
         } else if (strcmp(key, "shape") == 0) {
             t->ndim = 0;
@@ -181,7 +172,6 @@ static void parse_tensor_obj(jl_cursor *c, hdr_t *h, int idx) {
                 if (hdr_i64(c, &d) != 0) { err_add(h->err, "tensor %d: bad shape", idx); jl_skip_value(c); break; }
                 if (t->ndim < 4) t->shape[t->ndim++] = d;
             }
-            h->shape_seen = 1;
         } else if (strcmp(key, "offset") == 0) {
             { int64_t v = 0; hdr_i64(c, &v); t->offset = (uint64_t)v; }
         } else if (strcmp(key, "nbytes") == 0) {
@@ -189,24 +179,7 @@ static void parse_tensor_obj(jl_cursor *c, hdr_t *h, int idx) {
         } else if (strcmp(key, "sha256") == 0) {
             if (hdr_hex32(c, t->sha256) != 0)
                 err_add(h->err, "tensor %d (%s): bad sha256", idx, t->name ? t->name : "?");
-        } else if (strcmp(key, "receipt") == 0) {
-            /* {mean_rel, worst_rel, worst_row}; zeros legal (raw classes) */
-            char rkey[32];
-            if (jl_expect(c, '{') != 0) { err_add(h->err, "tensor %d: bad receipt", idx); jl_skip_value(c); }
-            else for (;;) {
-                int pk = jl_peek(c);
-                if (pk == '}') { jl_expect(c, '}'); break; }
-                if (pk == ',') { jl_expect(c, ','); continue; }
-                if (jl_parse_string(c, rkey, sizeof rkey, NULL) != 0 || jl_expect(c, ':') != 0) { jl_skip_value(c); continue; }
-                if (strcmp(rkey, "mean_rel") == 0) hdr_f64(c, &t->receipt_mean_rel);
-                else if (strcmp(rkey, "worst_rel") == 0) hdr_f64(c, &t->receipt_worst_rel);
-                else if (strcmp(rkey, "worst_row") == 0) hdr_i64(c, &t->receipt_worst_row);
-                else jl_skip_value(c);
-            }
-        } else if (strcmp(key, "q_rows") == 0) { hdr_i64(c, &t->q_rows); }
-        else if (strcmp(key, "kv_rows") == 0) { hdr_i64(c, &t->kv_rows); }
-        else if (strcmp(key, "block") == 0) { hdr_i64(c, &t->block); }
-        else jl_skip_value(c);
+        } else jl_skip_value(c);
     }
 }
 
@@ -246,14 +219,11 @@ static void parse_model(jl_cursor *c, hdr_t *h) {
             const char *s = hdr_str(c, h->arena);
             if (s) { snprintf(h->f->act, sizeof h->f->act, "%s", s); seen[12] = 1; }
         } else if (strcmp(key, "tie_embeddings") == 0) {
-            /* true/false */
             int64_t one = 0; double d = 0; int is_int = 0;
-            if (jl_peek(c) == 't') { /* true */ jl_skip_value(c); h->f->tie_embeddings = 1; }
+            if (jl_peek(c) == 't') { jl_skip_value(c); h->f->tie_embeddings = 1; }
             else if (jl_peek(c) == 'f') { jl_skip_value(c); h->f->tie_embeddings = 0; }
             else if (jl_parse_num(c, &one, &d, &is_int) == 0) h->f->tie_embeddings = (int)(is_int ? one : d);
             seen[13] = 1;
-        } else if (strcmp(key, "rope_scaling") == 0 || strcmp(key, "sliding_pattern") == 0) {
-            jl_skip_value(c); /* structured extras: consumed by arch.c */
         } else jl_skip_value(c);
     }
     for (size_t i = 0; i < sizeof REQUIRED_MODEL_KEYS / sizeof REQUIRED_MODEL_KEYS[0]; i++)
@@ -387,7 +357,7 @@ int nnq_open(nnq_file_t **out, const char *path, char *err, size_t errsz) {
 
     /* pass 2: full parse */
     if (f->json) {
-        hdr_t h = { &ea, &arena, f, 0, 0, 0, 0, 0, 0, 0 };
+        hdr_t h = { &ea, &arena, f, 0, 0, 0, 0, 0, 0 };
         jl_cursor c = { f->json, f->json + f->json_len };
         if (jl_expect(&c, '{') != 0) err_add(&ea, "header: expected object");
         char key[64];
@@ -410,9 +380,6 @@ int nnq_open(nnq_file_t **out, const char *path, char *err, size_t errsz) {
                             int64_t v = 0; hdr_i64(&c, &v);
                             if (v != 2) err_add(&ea, "format.version %lld != 2", (long long)v);
                             else h.version_seen = 1;
-                        } else if (strcmp(fkey, "packer") == 0) {
-                            const char *s = hdr_str(&c, &arena);
-                            if (s) snprintf(f->packer, sizeof f->packer, "%s", s);
                         } else jl_skip_value(&c);
                     }
                 } else jl_skip_value(&c);
@@ -438,17 +405,7 @@ int nnq_open(nnq_file_t **out, const char *path, char *err, size_t errsz) {
                 parse_tokenizer(&c, &h);
             } else if (strcmp(key, "provenance") == 0) {
                 h.have_provenance = 1;
-                if (jl_expect(&c, '{') == 0) {
-                    char pkey[32];
-                    for (;;) {
-                        int p2 = jl_peek(&c);
-                        if (p2 == '}') { jl_expect(&c, '}'); break; }
-                        if (p2 == ',') { jl_expect(&c, ','); continue; }
-                        if (jl_parse_string(&c, pkey, sizeof pkey, NULL) != 0 || jl_expect(&c, ':') != 0) { jl_skip_value(&c); continue; }
-                        if (strcmp(pkey, "created_utc") == 0) { f->created_utc = hdr_str(&c, &arena); }
-                        else jl_skip_value(&c);
-                    }
-                } else jl_skip_value(&c);
+                jl_skip_value(&c);
             } else jl_skip_value(&c);
         }
         if (!h.have_format) err_add(&ea, "format missing");
@@ -482,14 +439,14 @@ int nnq_open(nnq_file_t **out, const char *path, char *err, size_t errsz) {
                 if (t->nbytes != want)
                     err_add(&ea, "tensor %s: nbytes %llu != %llu for class %s [%lld][%lld]",
                             t->name, (unsigned long long)t->nbytes, (unsigned long long)want,
-                            nnq_class_name(t->cls), (long long)t->shape[0], (long long)K);
+                            class_name(t->cls), (long long)t->shape[0], (long long)K);
             }
         } else if (t->ndim == 2 && elem_size(t->cls) > 0) {
             uint64_t want = expected_bytes(t->cls, t->shape[0], t->shape[1]);
             if (t->nbytes != want)
                 err_add(&ea, "tensor %s: nbytes %llu != %llu for class %s [%lld][%lld]",
                         t->name, (unsigned long long)t->nbytes, (unsigned long long)want,
-                        nnq_class_name(t->cls), (long long)t->shape[0], (long long)t->shape[1]);
+                        class_name(t->cls), (long long)t->shape[0], (long long)t->shape[1]);
         }
     }
 
@@ -499,7 +456,6 @@ int nnq_open(nnq_file_t **out, const char *path, char *err, size_t errsz) {
 
     if (ea.n != 0) { nnq_close(f); free(arena.buf); return -1; }
     f->arena = arena.buf;   /* name/role pointers live here; freed by nnq_close */
-    f->format_version = 2;
     *out = f;
     return 0;
 }

@@ -3,7 +3,6 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* Standard FIPS 180-4 SHA-256. ctx must be 112 bytes or more. */
 typedef struct { uint32_t h[8]; uint64_t nbits; uint8_t buf[64]; size_t buflen; } nn_sha256_t;
 
 void nn_sha256_init(nn_sha256_t *c);

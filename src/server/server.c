@@ -1,8 +1,8 @@
 /* server - OpenAI-compatible HTTP/1.1 endpoint over one engine slot.
  *
  * Endpoints: POST /v1/chat/completions, POST /v1/completions (stream or not),
- * GET /v1/models, GET /health, GET /metrics.  Requests queue FIFO; the
- * running generation is never interrupted.  Body cap 8 MB -> 413.
+ * GET /v1/models, GET /health, GET /metrics. One connection is served at a
+ * time; others wait in the listen backlog. Body cap 8 MB -> 413.
  */
 #include "http.h"
 #include "nomnom/nomnom.h"
@@ -18,7 +18,6 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <unistd.h>
-
 
 #define MAX_BODY (8 * 1024 * 1024)
 #define MAX_HDRS 16384
@@ -60,7 +59,7 @@ static void jfree_fields(jval_t *v) {
     for (int64_t i = 0; i < v->arr.n; i++) jfree_fields(&v->arr.items[i]);
     free(v->arr.items);
     for (int64_t i = 0; i < v->obj.n; i++) { free(v->obj.keys[i]); jfree(v->obj.vals[i]); }
-free(v->obj.keys); free(v->obj.vals);
+    free(v->obj.keys); free(v->obj.vals);
 }
 
 static void jfree(jval_t *v) {
@@ -195,7 +194,6 @@ static int jbool(const jval_t *v, const char *key) {
 /* ---- HTTP helpers --------------------------------------------------------- */
 
 typedef struct {
-    int fd;
     char method[8], path[256];
     char *body;
     size_t body_len;
@@ -205,13 +203,12 @@ typedef struct {
 static int read_request(int fd, http_req_t *r) {
     char hdr[MAX_HDRS];
     size_t hdr_len = 0;
-    r->body = NULL; r->body_len = 0; r->fd = fd;
+    r->body = NULL; r->body_len = 0;
     int hdr_ok = 0;
     while (hdr_len < sizeof hdr - 1) {
         ssize_t n = read(fd, hdr + hdr_len, 1);
         if (n <= 0) return -1;
         hdr_len++;
-        /* detect end of headers: \r\n\r\n */
         if (hdr_len >= 4 && memcmp(hdr + hdr_len - 4, "\r\n\r\n", 4) == 0) { hdr_ok = 1; break; }
     }
     if (!hdr_ok) return -3; /* header block never terminated within MAX_HDRS */
@@ -345,7 +342,6 @@ static void handle_generate(int fd, const char *body, int chat) {
     if (max_tokens > MAX_GEN_TOKENS) max_tokens = MAX_GEN_TOKENS;
     if (S.ctx_size > 0 && max_tokens > (int32_t)S.ctx_size) max_tokens = (int32_t)S.ctx_size;
 
-    /* render prompt */
     char *prompt_text = NULL;
     if (chat) {
         const jval_t *msgs = jget(root, "messages");

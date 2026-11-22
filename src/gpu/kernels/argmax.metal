@@ -1,10 +1,6 @@
 #include "common.h"
 
-constant int fc_argmax_mutate_v [[function_constant(NN_FC_ARGMAX_MUTATE)]];
-constant int fc_argmax_mutate = is_function_constant_defined(fc_argmax_mutate_v) ? fc_argmax_mutate_v : 0;
-
 static inline bool better(float v, uint i, float bv, uint bi) {
-    if (fc_argmax_mutate == 1) return v > bv;
     return v > bv || (v == bv && i < bi);
 }
 

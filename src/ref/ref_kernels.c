@@ -1,4 +1,3 @@
-/* ref_kernels - scalar f64-accumulating references for every GPU kernel. */
 #include "ref_kernels.h"
 #include <math.h>
 

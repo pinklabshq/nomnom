@@ -1,5 +1,4 @@
-/* SHA-256 (FIPS 180-4). Compact, constant-time-safe (no table lookups on
- * secret data - weights are public, but the same code hashes receipts). */
+/* SHA-256 (FIPS 180-4). */
 #include "sha256.h"
 #include <string.h>
 
@@ -69,9 +68,8 @@ void nn_sha256_final(nn_sha256_t *c, uint8_t out[32]) {
     while (c->buflen != 56) nn_sha256_update(c, &z, 1);
     uint8_t lenb[8];
     for (int i = 0; i < 8; i++) lenb[i] = (uint8_t)(nbits >> (56 - 8*i));
-    /* update would bump nbits again; harmless, we're done */
     memcpy(c->buf + 56, lenb, 8);
-    if (c->buflen == 56) compress(c, c->buf);
+    compress(c, c->buf);
     for (int i = 0; i < 8; i++) {
         out[4*i]   = (uint8_t)(c->h[i] >> 24);
         out[4*i+1] = (uint8_t)(c->h[i] >> 16);
