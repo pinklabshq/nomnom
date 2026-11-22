@@ -1,4 +1,4 @@
-#include "gpu_test.h"
+#include "gpu/gpu_test.h"
 #include "ref/ref_kernels.h"
 
 #define RING_SLOTS 8
@@ -13,10 +13,10 @@ static void case_argmax(int64_t V, void (*tweak)(float *, int64_t), const char *
     id<MTLBuffer> lb = gt_buf(l, (size_t)V * 4), rb = gt_buf(ring, sizeof ring), sb = gt_buf(&seq0, 4);
     nn_argmax_args args = { (int32_t)V, 5, 42 };
     gt_dispatch_t d = gt_begin(gt_pipeline("argmax", NULL, 0));
-    [d.enc setBuffer:lb offset:0 atIndex:0];
-    [d.enc setBuffer:rb offset:0 atIndex:1];
-    [d.enc setBuffer:sb offset:0 atIndex:2];
-    [d.enc setBytes:&args length:sizeof args atIndex:3];
+    [d.enc setBuffer:lb offset:0 atIndex:NN_ARGMAX_BUF_LOGITS];
+    [d.enc setBuffer:rb offset:0 atIndex:NN_ARGMAX_BUF_RING];
+    [d.enc setBuffer:sb offset:0 atIndex:NN_ARGMAX_BUF_SEQ];
+    [d.enc setBytes:&args length:sizeof args atIndex:NN_ARGMAX_BUF_ARGS];
     gt_run(d, 1, 1, NN_ARGMAX_TG);
     const int32_t *r = rb.contents;
     char nm[96];
@@ -36,8 +36,8 @@ static void ties_cross(float *l, int64_t V) { (void)V; l[3072] = 7.0f; l[1040] =
 static void last_wins(float *l, int64_t V) { l[V - 1] = 100.0f; }
 static void neg(float *l, int64_t V) { for (int64_t i = 0; i < V; i++) l[i] = -1000.0f - (float)i; }
 
-int main(void) {
-    gt_init();
+int main(int argc, char **argv) {
+    gt_init(argc, argv);
     case_argmax(151936, ties, "tie 17/151000");
     case_argmax(151936, NULL, "random");
     case_argmax(151936, ties_cross, "tie 1040/3072");

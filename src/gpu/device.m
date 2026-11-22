@@ -3,43 +3,33 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-typedef struct { const char *name; const char *src; size_t len; } nn_kernel_unit_t;
-extern const nn_kernel_unit_t nn_kernel_units[];
-extern const int nn_kernel_unit_count;
 #ifdef NN_HAVE_METALLIB
 extern const unsigned char nn_metallib_data[];
 extern const size_t nn_metallib_len;
 #endif
 
-static int load_libraries(nn_gpu_t *g, char *err, size_t errsz) {
-    g->libs = [NSMutableArray new];
+static int load_library(nn_gpu_t *g, char *err, size_t errsz) {
     NSError *nserr = nil;
 #ifdef NN_HAVE_METALLIB
     dispatch_data_t data = dispatch_data_create(nn_metallib_data, nn_metallib_len, NULL,
                                                 DISPATCH_DATA_DESTRUCTOR_DEFAULT);
-    id<MTLLibrary> lib = [g->dev newLibraryWithData:data error:&nserr];
-    if (lib) { [g->libs addObject:lib]; return 0; }
+    g->lib = [g->dev newLibraryWithData:data error:&nserr];
+    if (g->lib) return 0;
 #endif
     MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
     opts.mathMode = MTLMathModeFast;
-    int bad = 0;
-    for (int i = 0; i < nn_kernel_unit_count; i++) {
-        NSString *msl = [[NSString alloc] initWithBytesNoCopy:(void *)nn_kernel_units[i].src
-                                                      length:nn_kernel_units[i].len
-                                                    encoding:NSUTF8StringEncoding
-                                                freeWhenDone:NO];
-        nserr = nil;
-        id<MTLLibrary> lib = [g->dev newLibraryWithSource:msl options:opts error:&nserr];
-        if (!lib) {
-            bad++;
-            fprintf(stderr, "nomnom: %s failed to compile:\n%s\n", nn_kernel_units[i].name,
-                    nserr.localizedDescription.UTF8String ? nserr.localizedDescription.UTF8String : "?");
-            continue;
-        }
-        [g->libs addObject:lib];
+    opts.languageVersion = MTLLanguageVersion3_2; /* bfloat needs 3.1; matches the offline -std=metal3.2 */
+    NSString *msl = [[NSString alloc] initWithBytesNoCopy:(void *)nn_kernels_msl
+                                                  length:nn_kernels_msl_len
+                                                encoding:NSUTF8StringEncoding
+                                            freeWhenDone:NO];
+    nserr = nil;
+    g->lib = [g->dev newLibraryWithSource:msl options:opts error:&nserr];
+    if (!g->lib) {
+        snprintf(err, errsz, "Metal kernels failed to compile:\n%s",
+                 nserr.localizedDescription.UTF8String ? nserr.localizedDescription.UTF8String : "?");
+        return -1;
     }
-    if (g->libs.count == 0) { snprintf(err, errsz, "no Metal kernel unit compiled"); return -1; }
-    if (bad) snprintf(err, errsz, "%d kernel unit(s) failed to compile", bad);
     return 0;
 }
 
@@ -51,7 +41,7 @@ int nn_gpu_init(nn_gpu_t **out, char *err, size_t errsz) {
     g->queue = [g->dev newCommandQueue];
     if (!g->queue) { snprintf(err, errsz, "command queue creation failed"); free(g); return -1; }
 
-    if (load_libraries(g, err, errsz) != 0) { free(g); return -1; }
+    if (load_library(g, err, errsz) != 0) { free(g); return -1; }
     g->pipes = [NSMutableDictionary new];
     *out = g;
     return 0;
@@ -60,7 +50,7 @@ int nn_gpu_init(nn_gpu_t **out, char *err, size_t errsz) {
 void nn_gpu_free(nn_gpu_t *g) {
     if (!g) return;
     g->pipes = nil;
-    g->libs = nil;
+    g->lib = nil;
     g->queue = nil;
     g->dev = nil;
     free(g);
@@ -85,11 +75,7 @@ id<MTLComputePipelineState> nn_gpu_pipeline_fc(nn_gpu_t *g, const char *fn, cons
             [cv setConstantValue:&v type:MTLDataTypeInt atIndex:(NSUInteger)fcs[i].index];
         }
     }
-    for (id<MTLLibrary> lib in g->libs) {
-        if (![lib.functionNames containsObject:name]) continue;
-        f = [lib newFunctionWithName:name constantValues:cv error:&e];
-        break;
-    }
+    if ([g->lib.functionNames containsObject:name]) f = [g->lib newFunctionWithName:name constantValues:cv error:&e];
     if (!f) {
         if (e) fprintf(stderr, "nomnom: kernel %s: %s\n", fn, e.localizedDescription.UTF8String);
         return NULL;

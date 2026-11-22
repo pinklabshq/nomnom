@@ -1,4 +1,8 @@
 # kernel | reference (tests/ref) | test file (under tests/)
 # every `kernel void <name>` in src/gpu/kernels/*.metal needs a row, and the test file must name the kernel (tests/check_kernels.sh)
-resid_rms           | nn_ref_resid_rms           | gpu/t_rms.m
 argmax              | nn_ref_argmax              | gpu/t_argmax.m
+attn_res            | nn_ref_attn_res            | gpu/t_attn_res.m
+gemv_bf16           | nn_ref_gemv_bf16           | gpu/t_gemv_bf16.m
+msg_gate_down       | nn_ref_msg_gate_down       | gpu/t_msg_gate.m
+msg_gate_out        | nn_ref_msg_gate_out        | gpu/t_msg_gate.m
+rmsnorm_w           | nn_ref_rmsnorm_w           | gpu/t_rmsnorm_w.m

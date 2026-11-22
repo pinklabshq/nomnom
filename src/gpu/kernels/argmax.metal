@@ -5,10 +5,10 @@ static inline bool better(float v, uint i, float bv, uint bi) {
 }
 
 kernel void argmax(
-    device const float *logits [[buffer(0)]],
-    device int32_t *ring [[buffer(1)]],
-    device atomic_uint *seq [[buffer(2)]],
-    constant nn_argmax_args &args [[buffer(3)]],
+    device const float *logits [[buffer(NN_ARGMAX_BUF_LOGITS)]],
+    device int32_t *ring [[buffer(NN_ARGMAX_BUF_RING)]],
+    device atomic_uint *seq [[buffer(NN_ARGMAX_BUF_SEQ)]],
+    constant nn_argmax_args &args [[buffer(NN_ARGMAX_BUF_ARGS)]],
     uint ti [[thread_position_in_threadgroup]],
     uint tpg [[threads_per_threadgroup]],
     uint sl [[thread_index_in_simdgroup]],
