@@ -11,4 +11,14 @@ void nn_sha256_final(nn_sha256_t *c, uint8_t out[32]);
 /* one-shot */
 void nn_sha256(const void *data, size_t len, uint8_t out[32]);
 
+typedef struct {
+    const void *data;
+    size_t len;
+    uint8_t digest[32];
+} nn_sha256_job_t;
+
+/* Hashes each job into its digest, jobs spread over n_threads threads
+ * (<= 0: one per online CPU). */
+void nn_sha256_jobs(nn_sha256_job_t *jobs, int n, int n_threads);
+
 #endif /* NN_SHA256_H */

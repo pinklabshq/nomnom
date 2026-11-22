@@ -6,3 +6,9 @@ gemv_bf16           | nn_ref_gemv_bf16           | gpu/t_gemv_bf16.m
 msg_gate_down       | nn_ref_msg_gate_down       | gpu/t_msg_gate.m
 msg_gate_out        | nn_ref_msg_gate_out        | gpu/t_msg_gate.m
 rmsnorm_w           | nn_ref_rmsnorm_w           | gpu/t_rmsnorm_w.m
+qr_post             | nn_ref_qr_post             | gpu/t_qkv_post.m
+kv_post             | nn_ref_kv_post             | gpu/t_qkv_post.m
+attn_dec_qk         | nn_ref_attn_logits         | gpu/t_attn_dec.m
+attn_dec_pv         | nn_ref_attn_out            | gpu/t_attn_dec.m
+attn_dec_out        | nn_ref_attn_out            | gpu/t_attn_dec.m
+sconv_res           | nn_ref_sconv_res           | gpu/t_sconv.m

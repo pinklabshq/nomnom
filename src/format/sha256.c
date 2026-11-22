@@ -1,6 +1,10 @@
 /* SHA-256 (FIPS 180-4). */
 #include "format/sha256.h"
+
+#include <pthread.h>
+#include <stdatomic.h>
 #include <string.h>
+#include <unistd.h>
 
 static uint32_t ror(uint32_t x, int n) { return (x >> n) | (x << (32 - n)); }
 
@@ -82,4 +86,30 @@ void nn_sha256(const void *data, size_t len, uint8_t out[32]) {
     nn_sha256_t c; nn_sha256_init(&c);
     nn_sha256_update(&c, data, len);
     nn_sha256_final(&c, out);
+}
+
+typedef struct {
+    nn_sha256_job_t *jobs;
+    int n;
+    _Atomic int next;
+} jobs_t;
+
+static void *jobs_worker(void *arg) {
+    jobs_t *q = arg;
+    for (int i; (i = atomic_fetch_add(&q->next, 1)) < q->n;)
+        nn_sha256(q->jobs[i].data, q->jobs[i].len, q->jobs[i].digest);
+    return NULL;
+}
+
+void nn_sha256_jobs(nn_sha256_job_t *jobs, int n, int n_threads) {
+    if (n_threads <= 0) n_threads = (int)sysconf(_SC_NPROCESSORS_ONLN);
+    if (n_threads > n) n_threads = n;
+    if (n_threads > 64) n_threads = 64;
+    jobs_t q = {.jobs = jobs, .n = n};
+    pthread_t th[64];
+    int started = 0;
+    for (; started < n_threads - 1; started++)
+        if (pthread_create(&th[started], NULL, jobs_worker, &q) != 0) break;
+    jobs_worker(&q);
+    for (int i = 0; i < started; i++) pthread_join(th[i], NULL);
 }
