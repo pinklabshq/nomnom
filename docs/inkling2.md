@@ -311,7 +311,7 @@ M5  return bf16(out)    (sum over experts in fp32)                    M:791, M:8
 
 Row layout of `w13`: the checkpoint interleaves gate and up rows. HF applies `Interleave(dim=1)` (`CM:2666`, `CML:232-251`), which maps checkpoint row `2i+j` to HF row `j·1152 + i`. HF then splits with `chunk(2)` (`M:810`). An engine reading the checkpoint directly takes even rows as gate and odd rows as up. The softcapped SwiGLU is "silu with the linear factor softcapped": `silu(g) = g·σ(g)` becomes `softcap(g,4)·σ(g)`. The sigmoid sees the raw gate.
 
-The default HF expert kernel (`grouped_mm`, `integrations/moe.py:424-537`) has the same numerics: weight × fp32 routing weight → fp32, summed in fp32, cast to bf16.
+Expert outputs are weighted by the fp32 routing weight and summed in fp32, then cast to bf16. The summation order changes the result at the bf16 level: the `eager` path sums in ascending expert id, while the default `grouped_mm` (`integrations/moe.py:424-537`) sums in selection order. Against grouped_mm, decode logits differ by up to 0.07. nomnom and `tools/ref` follow `eager`: they sort the selected ids ascending before summing.
 
 ### 3.5 Final norm, unembedding, softcap
 
@@ -425,7 +425,8 @@ dtypes in the HF reference when loaded with `dtype=bfloat16`, the documented usa
 | clip and log scale | fp32 math, bf16 result (two roundings for global q and r: after the clip, after τ) | `M:233-236` |
 | short convs (all four kinds) | fp32 math, fp32 weights (static); dynamic taps from a bf16 matmul then fp32; output bf16 | `M:363-393`, `M:428-455` |
 | cached K, V | bf16 | `M:611-612` |
-| attention logits `q·kᵀ·scale + bias` | **bf16** (bf16 matmul and add) | `M:126-130` |
+| relative-bias bank `Lrel = r·proj` | **bf16** (bf16 matmul) | `M:260-270` |
+| attention logits `q·kᵀ·scale + bias` | **bf16**, rounded three times: after `q·kᵀ`, after `×1/√d`, after `+bias` | `M:126-130` |
 | softmax incl. sink | fp32, probabilities cast to **bf16** before `·V` | `M:134-135` |
 | attention output and gate product | gate fp32 sigmoid, product rounded to bf16 | `M:541-542` |
 | `r = h + a'` and `r + m'` | fp32, then bf16 at layer end | `M:901-905`, `M:910` |
@@ -517,6 +518,8 @@ FLOPs per token, excluding attention over the context: 4.88 G MACs = **9.76 GFLO
 26. **`get_relative_distance` borrows the first full or sliding cache layer's sizes** for every visit (`M:1249-1268`). That is valid because every visit has seen the same tokens. An engine with per-visit eviction must keep the visits in lockstep.
 
 ## Appendix A. Verified streaming reference (Python)
+
+The maintained version of this reference is `tools/ref/inkling_ref.py`. It reads quantized experts lazily and is bit-exact with HF in bf16 mode (`tools/ref/selfcheck.py`). The code below is the original derivation, kept as a readable statement of the math.
 
 This is the token-by-token implementation of sections 3.1–3.5 used for the check in section 0. It reads original checkpoint names. Because the tiny verification checkpoint stores experts as dense floats, `w13_weight` and `w2_weight` here are dense matrices with the original row interleave. For the real checkpoint, substitute the dequantization from section 5. Positions start at 0, and the per-visit state is the cache from section 4.
 
@@ -641,3 +644,6 @@ def step(tok, pos):
 ```
 
 The visit indices in `run` use the HF cache layout from section 1.2. Each visit's state is independent, so the numbering is only a label.
+
+27. **HF `output_hidden_states` has 49 entries, and the last one is not visit 47's output.** Entry 48 is replaced by the final normalized state. Map `mtp_config.target_layer_ids` and per-visit dumps from decoder-layer hooks, not from that tuple.
+28. **The real checkpoint's NVFP4 `outer_scale_denominator` is 2688 in every layer**, which bf16 represents exactly, so ambiguity 3 only rounds `amax`. Engines must still read it from the file.
