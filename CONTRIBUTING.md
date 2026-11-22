@@ -15,7 +15,6 @@ nomnom targets **Apple Silicon Macs only** (NEON + Metal). Development requires:
 ```bash
 make            # build/nomnom + build/libnomnom.a
 make test       # fixture tests (model-dependent tests SKIP when no checkpoint is present)
-make ubench     # per-kernel micro-benchmarks
 ```
 
 Some tests compare against real Qwen2.5-1.5B checkpoints. Point them at local copies when you have them:
@@ -29,7 +28,7 @@ export NOMNUM_MLX_DIR=/path/to/qwen2.5-1.5b-4bit    # MLX 4-bit export
 
 1. `make test` passes (skips are fine; failures are not).
 2. Code compiles with `-Wall -Wextra -Werror` — keep it that way.
-3. Performance-relevant changes: include before/after numbers from `make ubench` or `build/nomnom bench` on your machine.
+3. Performance-relevant changes: include before/after numbers from `build/nomnom bench` on your machine.
 4. Keep the style of the surrounding code (the codebase favors plain C, few abstractions, comments that explain *why*).
 
 ## Reporting bugs

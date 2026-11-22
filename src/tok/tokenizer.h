@@ -15,6 +15,29 @@
 
 typedef struct nn_tok nn_tok_t;
 
+/* TOK1 blob, little-endian, loadable with zero JSON parsing:
+ *   u32  magic 'TOK1'
+ *   u32  version = 1
+ *   u32  kind            0 = byte-level BPE, 1 = SentencePiece BPE
+ *   u32  pre_tokenizer   0 = QWEN2, 1 = GPT2_BYTELEVEL, 2 = LLAMA3,
+ *                        3 = SPM_METASPACE
+ *   u32  byte_level      1 = GPT-2 byte<->unicode byte-level decoding
+ *   u32  chat_template   0 = chatml, 1 = llama3, 2 = llama2, 3 = gemma,
+ *                        4 = phi3, 5 = mistral
+ *   i32  bos_id          -1 = none
+ *   u32  n_eos; i32 eos[n_eos]
+ *   u32  n_vocab         base vocab entries (ids 0..n_vocab-1)
+ *   u32  n_merges
+ *   u32  n_added
+ *   u32  template_len    chat template text bytes (0 = none)
+ *   u32  merge_left[n_merges]; u32 merge_right[n_merges]
+ *   u32  added[n_added]        (u32 id, u32 special, u32 arena_off, u32 len)
+ *   u32  arena_len
+ *   u8   template[template_len]
+ *   u8   arena[arena_len]      n_vocab NUL-terminated strings in id order,
+ *                              then added-token strings
+ */
+
 /* Load from a TOK1 blob (the artifact's tokenizer section). The blob memory
  * must stay alive for the lifetime of the tokenizer (it points into the
  * artifact's mmap). */

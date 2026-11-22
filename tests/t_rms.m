@@ -41,7 +41,7 @@ static void case_rms(int64_t H, int64_t T, int skip, int gp1, int out) {
     for (int64_t t = 0; t < T; t++)
         for (int64_t k = 0; k < H; k++) {
             int64_t o = t * ld + k;
-            if (out == NN_RMS_OUT_F16) got[o] = nn_f16_to_f32(((uint16_t *)nb.contents)[o]);
+            if (out == NN_RMS_OUT_F16) got[o] = gt_f16_to_f32(((uint16_t *)nb.contents)[o]);
             else if (out == NN_RMS_OUT_BF16) got[o] = gt_bf16_to_f32(((uint16_t *)nb.contents)[o]);
             else got[o] = ((float *)nb.contents)[o];
             if (k >= H) got[o] = want[o];

@@ -7,7 +7,7 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
-      # numpy: tests/ref_quant.py + tests/ref_sample.py reference generators
+      # numpy: tests/ref_sample.py reference generator
       # (disposable runner: PEP 668 override is safe here)
       - run: python3 -m pip install --quiet --break-system-packages numpy
       - run: make

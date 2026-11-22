@@ -10,9 +10,8 @@
 #include <unistd.h>
 
 #include "nomnom/nomnom.h"
-#include "gpu/exec.h"
 #include "server/http.h"
-#include "nnq/pack.h"
+#include "nnq/nnq.h"
 
 static double now_s(void) { return (double)clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) * 1e-9; }
 
@@ -165,35 +164,17 @@ static void print_stats(const nn_stats_t *st, const char *prefix) {
             st->kv_touched_bytes / 1e6, st->kv_reserved_bytes / 1e6, st->arena_bytes / 1e6, st->load_ms, rss_mb());
 }
 
-/* ---- pack / verify --------------------------------------------------------- */
-
-static int cmd_pack(int argc, char **argv) {
-    const char *dir = NULL, *out = NULL;
-    int bits = 4, embed_bits = 0;
-    for (int i = 0; i < argc; i++) {
-        if (strcmp(argv[i], "--bits") == 0 && i + 1 < argc) bits = atoi(argv[++i]);
-        else if (strcmp(argv[i], "--embed-bits") == 0 && i + 1 < argc) embed_bits = atoi(argv[++i]);
-        else if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) out = argv[++i];
-        else if (!dir) dir = argv[i];
-    }
-    if (!dir || !out) {
-        fprintf(stderr, "usage: nomnom pack <ckpt_dir> [--bits {4,8}] [--embed-bits {4,8,16}] -o out.nnq\n");
-        return 2;
-    }
-    char err[4096] = {0};
-    nn_pack_stats_t stats;
-    if (nn_pack_hf(dir, bits, embed_bits, out, err, sizeof err, &stats) != 0) {
-        fprintf(stderr, "pack failed: %s\n", err);
-        return 1;
-    }
-    printf("packed %s: %u tensors, %.1f MB\n", out, stats.n_tensors, stats.total_bytes / 1e6);
-    return 0;
-}
+/* ---- verify ----------------------------------------------------------------- */
 
 static int cmd_verify(int argc, char **argv) {
     if (argc < 1) { fprintf(stderr, "usage: nomnom verify <file.nnq>\n"); return 2; }
     char err[4096] = {0};
-    if (nn_pack_verify(argv[0], err, sizeof err) != 0) { fprintf(stderr, "verify FAILED: %s\n", err); return 1; }
+    nnq_file_t *f = NULL;
+    if (nnq_open(&f, argv[0], err, sizeof err) != 0) { fprintf(stderr, "verify FAILED: %s\n", err); return 1; }
+    const int rc = nnq_verify_sha256(f, err, sizeof err);
+    nnq_close(f);
+    if (rc != 0) { fprintf(stderr, "verify FAILED: %s\n", err); return 1; }
+    printf("verify ok: %s\n", argv[0]);
     return 0;
 }
 
@@ -348,7 +329,7 @@ static int cmd_chat(int argc, char **argv) {
     return 0;
 }
 
-/* ---- probe: logits and greedy ids for the correctness gate and parity ---------- */
+/* ---- probe: logits and greedy ids ------------------------------------------------ */
 
 static uint64_t fnv64(const void *p, size_t n) {
     const unsigned char *b = p;
@@ -464,14 +445,12 @@ static int bench_quiet(void *user, int32_t id, const char *text, size_t len) {
 static int cmd_bench(int argc, char **argv) {
     cli_t o;
     int n_dec = 128, n_pf = 512, depth = 1800, reps = 3;
-    int timeline = 0;
     int argc2 = 0; char *argv2[64];
     for (int i = 0; i < argc && argc2 < 64; i++) {
         if (strcmp(argv[i], "--decode") == 0 && i + 1 < argc) n_dec = atoi(argv[++i]);
         else if (strcmp(argv[i], "--prefill") == 0 && i + 1 < argc) n_pf = atoi(argv[++i]);
         else if (strcmp(argv[i], "--depth") == 0 && i + 1 < argc) depth = atoi(argv[++i]);
         else if (strcmp(argv[i], "--reps") == 0 && i + 1 < argc) reps = atoi(argv[++i]);
-        else if (strcmp(argv[i], "--timeline") == 0) timeline = 1;
         else argv2[argc2++] = argv[i];
     }
     if (parse_common(&o, argc2, argv2) != 0) {
@@ -544,17 +523,6 @@ static int cmd_bench(int argc, char **argv) {
     printf("],\"prefill_samples\":[");
     for (int r = 1; r <= n; r++) printf("%s%.2f", r > 1 ? "," : "", pf[r]);
     printf("]}\n");
-    if (timeline) {
-        double kt[NN_KERNEL_COUNT] = { 0 };
-        int64_t nt = 0;
-        nn_exec_kernel_timeline(c, kt, &nt);
-        double total = 0;
-        for (int k = 0; k < NN_KERNEL_COUNT; k++) {
-            fprintf(stderr, "  %-20s %8.1f µs (includes per-CB overhead)\n", nn_kernel_name(k), kt[k]);
-            total += kt[k];
-        }
-        fprintf(stderr, "  %-20s %8.1f µs total\n", "TOTAL", total);
-    }
     free(ids);
     nn_ctx_free(c);
     nn_model_close(m);
@@ -563,11 +531,10 @@ static int cmd_bench(int argc, char **argv) {
 
 int main(int argc, char **argv) {
     if (argc < 2) {
-        fprintf(stderr, "nomnom %s - usage: nomnom <pack|verify|run|chat|bench|probe> ...\n", NOMNOM_VERSION);
+        fprintf(stderr, "nomnom %s - usage: nomnom <verify|run|chat|bench|probe> ...\n", NOMNOM_VERSION);
         return 2;
     }
     const char *cmd = argv[1];
-    if (strcmp(cmd, "pack") == 0) return cmd_pack(argc - 2, argv + 2);
     if (strcmp(cmd, "verify") == 0) return cmd_verify(argc - 2, argv + 2);
     if (strcmp(cmd, "run") == 0) return cmd_run(argc - 2, argv + 2);
     if (strcmp(cmd, "chat") == 0) return cmd_chat(argc - 2, argv + 2);

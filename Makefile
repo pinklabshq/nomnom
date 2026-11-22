@@ -2,7 +2,6 @@
 #
 #   make          build/nomnom + build/libnomnom.a (+ embedded metallib when xcrun metal exists)
 #   make test     kernel coverage gate + every fixture test (tests/t_*.c, tests/t_*.m)
-#   make ubench   build/ubench over tests/ubench_thresholds.txt
 #   make probes   hardware probes (CPU membw, GPU gpuprobe)
 
 CC         := clang
@@ -27,11 +26,10 @@ GEN_OBJS    := $(OBJ_DIR)/gen/kernels_src.o
 TEST_SRCS   := $(wildcard tests/t_*.c) $(wildcard tests/t_*.m)
 TEST_BINS   := $(patsubst tests/%.c,$(BUILD)/tests/%,$(filter %.c,$(TEST_SRCS))) \
                $(patsubst tests/%.m,$(BUILD)/tests/%,$(filter %.m,$(TEST_SRCS)))
-UBENCH_SRCS := tools/ubench.m $(wildcard tests/ubench/ub_*.m)
 
 CLI_SRCS := $(wildcard src/cli/*.c)
 
-.PHONY: all test ubench probes clean run-test tps tpsbench gate
+.PHONY: all test probes clean run-test
 .DEFAULT_GOAL := all
 
 all: $(BUILD)/nomnom $(BUILD)/libnomnom.a
@@ -99,15 +97,6 @@ run-test:
 	done; \
 	echo "$$pass ran, $$fail FAILED"; test $$fail -eq 0
 
-# ---- micro-benchmarks
-
-$(BUILD)/ubench: $(UBENCH_SRCS) $(BUILD)/libnomnom.a
-	@mkdir -p $(dir $@)
-	$(CC) $(BASE_FLAGS) $(OBJC_FLAGS) -Itests $(UBENCH_SRCS) $(BUILD)/libnomnom.a $(FRAMEWORKS) -o $@
-
-ubench: $(BUILD)/ubench
-	$(BUILD)/ubench --table tests/ubench_thresholds.txt
-
 # ---- probes
 
 probes: $(BUILD)/membw $(BUILD)/gpuprobe
@@ -121,19 +110,6 @@ $(BUILD)/membw: tools/membw.c
 $(BUILD)/gpuprobe: tools/gpuprobe.m
 	@mkdir -p $(dir $@)
 	$(CC) -O2 -fobjc-arc $(FRAMEWORKS) $< -o $@
-
-# ---- benchmark harness + dashboard
-
-tps:
-	@echo "dashboard: http://127.0.0.1:8787"
-	python3 tools/tps/server.py
-
-CHANGE ?= untitled
-tpsbench: $(BUILD)/nomnom
-	python3 tools/tps/run.py --change "$(CHANGE)" --gate --strict $(TPSARGS)
-
-gate: $(BUILD)/nomnom
-	sh tests/perf/correctness.sh check
 
 clean:
 	rm -rf $(BUILD)

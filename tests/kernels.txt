@@ -1,17 +1,4 @@
-# kernel | reference (src/ref) | test binary | ubench command
+# kernel | reference (src/ref) | test binary
 # every `kernel void <name>` in src/gpu/kernels/*.metal needs a row (tests/check_kernels.sh)
-embed_gather        | nn_ref_dequant_q4 + nn_ref_resid_rms | t_embed  | -
-gemv_q4             | nn_ref_gemv_q4             | t_gemv        | gemv_q4 <N> <K> [f32|f16|silu]
-gemv_q4_nb          | nn_ref_gemv_q4             | t_gemv        | gemv_q4_nb <N> <K> <B>
-gemv_q8             | nn_ref_gemv_q8             | t_gemv        | gemv_q8 <N> <K>
-resid_rms           | nn_ref_resid_rms           | t_rms         | -
-rope_kvstore        | nn_ref_rope_neox           | t_rope        | rope_kvstore 512
-attn_dec            | nn_ref_attn_dec            | t_attn        | attn_dec 1800
-attn_merge          | nn_ref_attn_dec            | t_attn        | attn_merge 8
-attn_prefill        | nn_ref_attn_prefill        | t_attn_prefill | attn_prefill 512 0
-argmax              | nn_ref_argmax              | t_argmax      | -
-gemm_q4_bf16        | nn_ref_gemm_q4             | t_gemm        | gemm_q4 <T> <K> <N> [32x64|64x128] [f32|bf16|silu|resid]
-gemm_q4_bf16_deq    | nn_ref_gemm_q4 (bf16-rounded W) | t_gemm   | gemm_q4_deq <T> <K> <N> [tile] [epi]   (A/B: bf16 dequant in the loader)
-gemm_bf16           | nn_ref_gemm_q4 (bf16-rounded W) | t_gemm   | gemm_bf16 <T> <K> <N> [tile] [epi]     (A/B: pre-dequantized bf16 weights)
-gemm_q8_bf16         | nn_ref_gemm_q8             | t_gemm        | gemm_q8_bf16 <T> <K> <N>
-gemv_q4_2r           | nn_ref_gemv_q4             | t_gemv        | gemv_q4_2r <N> <K>
+resid_rms           | nn_ref_resid_rms           | t_rms
+argmax              | nn_ref_argmax              | t_argmax
