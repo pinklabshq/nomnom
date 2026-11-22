@@ -21,7 +21,7 @@ make         # build/nomnom and build/libnomnom.a
 make test    # kernel coverage gate and every test program
 ```
 
-Every new Metal kernel needs a row in `tests/kernels.txt` and a test that compares it against a CPU reference in `src/ref/`.
+Every new Metal kernel needs a row in `tests/kernels.txt` and a test that compares it against a CPU reference in `tests/ref/`.
 
 ## Before you open a PR
 

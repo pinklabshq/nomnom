@@ -1,4 +1,4 @@
-#include "common.h"
+#include "gpu/kernels/common.h"
 
 static inline bool better(float v, uint i, float bv, uint bi) {
     return v > bv || (v == bv && i < bi);

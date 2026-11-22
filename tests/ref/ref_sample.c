@@ -1,12 +1,12 @@
 /* ref_sample - scalar reference for the CPU sampler.
  *
- * Same pipeline as src/sample/sampler.c and tests/ref_sample.py: penalties →
+ * Same pipeline as src/sample/sampler.c and tests/ref/ref_sample.py: penalties →
  * temperature → sort (logit desc, index asc) → top-k → top-p → min-p →
  * softmax → categorical draw. f32 arithmetic per element, f64 running sums,
  * libm expf, no shortcuts.
  */
-#include "ref_sample.h"
-#include "ref_kernels.h"
+#include "ref/ref_sample.h"
+#include "ref/ref_kernels.h"
 
 #include <math.h>
 #include <stdlib.h>

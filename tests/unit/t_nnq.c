@@ -1,11 +1,11 @@
 /* t_nnq - fixture gates for the .nnq v2 reader.
  *
  * Fixture-kills-a-bug doctrine: every case kills one named plausible bug.
- * Builds small synthetic artifacts in /tmp and drives nnq_open into each
+ * Builds small synthetic artifacts in a private temp dir and drives nnq_open into each
  * refusal path, then a good artifact through open/find/payload/verify.
  */
-#include "nnq/nnq.h"
-#include "nnq/sha256.h"
+#include "format/nnq.h"
+#include "format/sha256.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -78,26 +78,44 @@ static uint8_t *build_artifact(size_t *out_len, const char *header_fmt) {
     return buf;
 }
 
+static char g_dir[1024];
+
+static void tmp_path(char *path, size_t n, const char *name) {
+    snprintf(path, n, "%s/%s.nnq", g_dir, name);
+}
+
 static int write_tmp(const char *name, const uint8_t *buf, size_t len) {
-    char path[256];
-    snprintf(path, sizeof path, "/tmp/t_nnq_%s.nnq", name);
+    char path[1100];
+    tmp_path(path, sizeof path, name);
     FILE *fp = fopen(path, "wb");
+    if (!fp) return -1;
     fwrite(buf, 1, len, fp);
     fclose(fp);
     return 0;
 }
 
-#define TMP "/tmp/t_nnq_"
-
 static int open_named(const char *name, nnq_file_t **out, char *err, size_t errsz) {
-    char path[256];
-    snprintf(path, sizeof path, TMP "%s.nnq", name);
+    char path[1100];
+    tmp_path(path, sizeof path, name);
     return nnq_open(out, path, err, errsz);
+}
+
+static void remove_tmp(void) {
+    static const char *names[] = { "good", "badmagic", "misalign", "trunc", "missing", "tamper" };
+    char path[1100];
+    for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) {
+        tmp_path(path, sizeof path, names[i]);
+        unlink(path);
+    }
+    rmdir(g_dir);
 }
 
 int main(void) {
     char err[1024];
     nnq_file_t *f = NULL;
+    const char *tmpdir = getenv("TMPDIR");
+    snprintf(g_dir, sizeof g_dir, "%s/t_nnq.XXXXXX", tmpdir && *tmpdir ? tmpdir : "/tmp");
+    if (!mkdtemp(g_dir)) { perror("mkdtemp"); return 1; }
 
     /* 1. good artifact opens and exposes payload, tokenizer, sha verify */
     {
@@ -144,7 +162,7 @@ int main(void) {
         write_tmp("trunc", buf, len);
         free(buf);
         /* truncate the file so tensor B's payload overruns */
-        char path[256]; snprintf(path, sizeof path, TMP "trunc.nnq");
+        char path[1100]; tmp_path(path, sizeof path, "trunc");
         CHECK(truncate(path, 33000) == 0, "file truncated mid-payload");
         CHECK(open_named("trunc", &f, err, sizeof err) == -1 &&
               strstr(err, "blk.0.n") && strstr(err, "overruns"),
@@ -189,6 +207,7 @@ int main(void) {
         }
     }
 
+    remove_tmp();
     printf(g_fail ? "FAILED %d\n" : "all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

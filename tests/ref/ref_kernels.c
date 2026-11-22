@@ -1,4 +1,4 @@
-#include "ref_kernels.h"
+#include "ref/ref_kernels.h"
 #include <math.h>
 
 void nn_ref_resid_rms(const float *y, float *x, const float *gamma, int64_t H,

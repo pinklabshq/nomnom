@@ -26,7 +26,7 @@ static const char *SRC =
 "kernel void tiny(device float *y [[buffer(0)]], uint gid [[thread_position_in_grid]]) { y[gid] = y[gid] * 1.0001f + 1.0f; }\n"
 "kernel void tiny_chain(device float *y [[buffer(0)]], constant uint &k [[buffer(1)]], uint gid [[thread_position_in_grid]]) { y[gid] = y[gid] + (float)k; }\n";
 
-int main(int argc, char **argv) {
+int main(void) {
   @autoreleasepool {
     id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
     id<MTLCommandQueue> q = [dev newCommandQueue];
@@ -119,7 +119,7 @@ int main(int argc, char **argv) {
         sum_enc += now_s() - te0;
         __block double t_handler = 0;
         double t0 = now_s();
-        [cb addCompletedHandler:^(id<MTLCommandBuffer> c) { t_handler = now_s(); }];
+        [cb addCompletedHandler:^(id<MTLCommandBuffer> c) { (void)c; t_handler = now_s(); }];
         [cb commit]; [cb waitUntilCompleted];
         double t1 = now_s();
         double gpu = cb.GPUEndTime - cb.GPUStartTime;

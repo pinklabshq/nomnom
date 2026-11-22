@@ -65,7 +65,7 @@ static void test_chat(void) {
         if (!exists(path)) need = 1;
     }
     if (need) {
-        snprintf(cmd, sizeof cmd, "python3 tools/gen_chat_ref.py >/dev/null 2>&1");
+        snprintf(cmd, sizeof cmd, "python3 tests/ref/gen_chat_ref.py >/dev/null 2>&1");
         if (system(cmd) != 0) { printf("FAIL - chat reference generation\n"); g_fail++; return; }
     }
     int ok = 0;

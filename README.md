@@ -35,26 +35,30 @@ Inkling-2-Mini support is in progress. No performance numbers will be published 
 
 ```bash
 make         # build/nomnom and build/libnomnom.a
-make test    # kernel coverage gate, then every tests/t_*.c and tests/t_*.m
+make test    # kernel coverage gate, then every test under tests/unit and tests/gpu
+make check   # test + mutate + the suite again under ASan/UBSan (the local gate)
+make debug   # -O0 -g build in build/debug
+make fmt     # clang-format (brew install clang-format)
 ```
 
-`make test` first checks that every Metal kernel has a row in `tests/kernels.txt`. It then runs each test binary and prints `PASS <name>` or `FAIL <name>`, followed by the failing test's log. A test fails if any of its checks fail. The run ends with a count and exits non-zero if anything failed. No test needs a model checkpoint yet, so there is no SKIP state.
+`make test` first checks that every Metal kernel has a row in `tests/kernels.txt` and that the named test references it. It then runs each test binary and prints `PASS`, `SKIP` (the test exited 77 because an optional input such as reference fixtures is missing) or `FAIL` followed by the test's log. It exits non-zero only on a failure.
 
 ## Layout
 
 ```
 include/nomnom/   public C API
-src/api/          API implementation
-src/cli/          nomnom command-line tool
-src/gpu/          Metal device layer; kernels/ holds the .metal sources
-src/nnq/          .nnq artifact reader
-src/tok/          tokenizer and chat templates
-src/sample/       sampler
-src/ref/          CPU reference implementations used by the tests
-src/server/       HTTP server
-src/util/         JSON parser
-tests/            test programs and fixtures
-tools/            build-time code generators, reference generators, hardware probes
+src/              libnomnom.a, the runtime only
+  api/            public API implementation
+  format/         .nnq reader, sha256
+  gpu/            Metal device layer; kernels/ holds the .metal sources
+  tok/            tokenizer and chat templates
+  sample/         sampler
+  util/           JSON parser
+apps/nomnom/      the nomnom CLI and its HTTP server
+tests/            unit/ and gpu/ tests, ref/ CPU references, fixtures/
+bench/probes/     memory-bandwidth and GPU probes (make probes)
+tools/            build-time generators; ref/ holds the Python reference model
+docs/             design and format documentation
 ```
 
 ## Contributing

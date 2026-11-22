@@ -1,4 +1,4 @@
-#include "device.h"
+#include "gpu/device.h"
 
 #include <stdio.h>
 #include <stdlib.h>

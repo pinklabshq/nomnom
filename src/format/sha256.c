@@ -1,5 +1,5 @@
 /* SHA-256 (FIPS 180-4). */
-#include "sha256.h"
+#include "format/sha256.h"
 #include <string.h>
 
 static uint32_t ror(uint32_t x, int n) { return (x >> n) | (x << (32 - n)); }

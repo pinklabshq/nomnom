@@ -1,4 +1,4 @@
-# kernel | reference (src/ref) | test binary
-# every `kernel void <name>` in src/gpu/kernels/*.metal needs a row (tests/check_kernels.sh)
-resid_rms           | nn_ref_resid_rms           | t_rms
-argmax              | nn_ref_argmax              | t_argmax
+# kernel | reference (tests/ref) | test file (under tests/)
+# every `kernel void <name>` in src/gpu/kernels/*.metal needs a row, and the test file must name the kernel (tests/check_kernels.sh)
+resid_rms           | nn_ref_resid_rms           | gpu/t_rms.m
+argmax              | nn_ref_argmax              | gpu/t_argmax.m

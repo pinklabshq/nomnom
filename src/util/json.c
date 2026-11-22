@@ -1,7 +1,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
-#include "json.h"
+#include "util/json.h"
 
 int jl_skip_ws(jl_cursor *c) {
     while (c->p < c->end) {

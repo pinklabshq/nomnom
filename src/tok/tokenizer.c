@@ -1,6 +1,6 @@
 /* tok - byte-level BPE tokenizer. See tokenizer.h. */
-#include "tokenizer.h"
-#include "unicode_tables.h"
+#include "tok/tokenizer.h"
+#include "tok/unicode_tables.h"
 
 #include <stdarg.h>
 #include <stdlib.h>

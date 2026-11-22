@@ -3,9 +3,9 @@
  * Scaled logits are histogrammed into 128 buckets over [max - range, max] so only
  * the boundary region is ever collected and sorted (llama.cpp's bucket sort idea);
  * NEON for max/min, bucketing and exp. Per-element arithmetic is IEEE f32 without
- * FMA so tests/ref_sample.py reproduces every value bit-for-bit.
+ * FMA so tests/ref/ref_sample.py reproduces every value bit-for-bit.
  */
-#include "sampler.h"
+#include "sample/sampler.h"
 
 #include <arm_neon.h>
 #include <math.h>

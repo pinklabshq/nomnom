@@ -1,4 +1,4 @@
-/* tools/membw.c - measured DRAM read-bandwidth ceiling for the roofline.
+/* membw - measured DRAM read-bandwidth ceiling for the roofline.
  *
  * Decode gemv kernels are weight-STREAM readers: each worker walks a private
  * contiguous span once per token. This bench reproduces exactly that shape:

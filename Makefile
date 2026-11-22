@@ -1,117 +1,153 @@
-# nomnom - GPU-primary Metal engine. Mac-only.
+# nomnom - Metal LLM inference engine for Apple Silicon. Mac-only, GNU Make 3.81+.
 #
-#   make          build/nomnom + build/libnomnom.a (+ embedded metallib when xcrun metal exists)
-#   make test     kernel coverage gate + every fixture test (tests/t_*.c, tests/t_*.m)
-#   make probes   hardware probes (CPU membw, GPU gpuprobe)
+#   make           build/nomnom + build/libnomnom.a (metallib embedded when xcrun metal exists)
+#   make test      kernel coverage gate, then every test binary via tests/run.sh
+#   make debug     -O0 -g build in build/debug
+#   make asan      ASan + UBSan build in build/asan, then its test suite
+#   make mutate    each binary listed in tests/mutate.txt must fail when run with --mutate
+#   make check     test + mutate + asan
+#   make fmt       clang-format -i over src apps tests include
+#   make probes    build and run the hardware probes in bench/probes
+#   make clean     remove $(BUILD)
+#
+# BUILD selects the output directory, so configurations never share objects.
 
 CC         := clang
-BASE_FLAGS := -O3 -std=c11 -Wall -Wextra -Werror -Iinclude -Isrc -MMD -MP
-OBJC_FLAGS := -fobjc-arc
+BUILD      := build
+OPT        := -O3
+SAN        :=
+WARN       := -Wall -Wextra -Werror -Wshadow -Wstrict-prototypes -Wmissing-prototypes
+CFLAGS     := $(OPT) $(SAN) -std=c11 $(WARN) -Iinclude -Isrc -MMD -MP
+OBJCFLAGS  := -fobjc-arc
+LDFLAGS    := $(SAN)
 FRAMEWORKS := -framework Metal -framework Foundation
 
-BUILD   := build
-OBJ_DIR := $(BUILD)/obj
-GEN_DIR := $(BUILD)/gen
+OBJ := $(BUILD)/obj
+GEN := $(BUILD)/gen
+LIB := $(BUILD)/libnomnom.a
+REF := $(BUILD)/libnomnom_ref.a
 
-SRCS_C := $(shell find src -name '*.c')
-SRCS_M := $(shell find src -name '*.m')
-LIB_C  := $(filter-out src/cli/%,$(SRCS_C))
-LIB_M  := $(filter-out src/cli/%,$(SRCS_M))
-OBJS   := $(patsubst src/%.c,$(OBJ_DIR)/%.o,$(LIB_C)) \
-          $(patsubst src/%.m,$(OBJ_DIR)/%.o,$(LIB_M))
+LIB_SRCS := $(shell find src -name '*.c' -o -name '*.m')
+LIB_OBJS := $(addprefix $(OBJ)/,$(addsuffix .o,$(basename $(LIB_SRCS))))
+GEN_OBJS := $(OBJ)/gen/kernels_src.o
 
-KERNEL_SRCS := $(wildcard src/gpu/kernels/*.metal) $(wildcard src/gpu/kernels/*.h) src/gpu/kernel_args.h
-GEN_OBJS    := $(OBJ_DIR)/gen/kernels_src.o
+KERNEL_SRCS := $(wildcard src/gpu/kernels/*.metal src/gpu/kernels/*.h) src/gpu/kernel_args.h
 
-TEST_SRCS   := $(wildcard tests/t_*.c) $(wildcard tests/t_*.m)
-TEST_BINS   := $(patsubst tests/%.c,$(BUILD)/tests/%,$(filter %.c,$(TEST_SRCS))) \
-               $(patsubst tests/%.m,$(BUILD)/tests/%,$(filter %.m,$(TEST_SRCS)))
+CLI_SRCS := $(wildcard apps/nomnom/*.c)
+CLI_OBJS := $(patsubst %.c,$(OBJ)/%.o,$(CLI_SRCS))
 
-CLI_SRCS := $(wildcard src/cli/*.c)
+REF_SRCS := $(wildcard tests/ref/*.c)
+REF_OBJS := $(patsubst %.c,$(OBJ)/%.o,$(REF_SRCS))
 
-.PHONY: all test probes clean run-test
-.DEFAULT_GOAL := all
-
-all: $(BUILD)/nomnom $(BUILD)/libnomnom.a
-
-# ---- kernels: one translation unit, embedded as source (+ metallib when possible)
-
-$(GEN_DIR)/kernels_src.c $(GEN_DIR)/kernels_all.metal: $(KERNEL_SRCS) tools/gen_kernels_src.py
-	@mkdir -p $(GEN_DIR)
-	@python3 tools/gen_kernels_src.py
-
-$(OBJ_DIR)/gen/%.o: $(GEN_DIR)/%.c
-	@mkdir -p $(dir $@)
-	$(CC) $(BASE_FLAGS) -c $< -o $@
+UNIT_SRCS := $(wildcard tests/unit/t_*.c)
+GPU_SRCS  := $(wildcard tests/gpu/t_*.m)
+UNIT_BINS := $(patsubst tests/unit/%.c,$(BUILD)/tests/%,$(UNIT_SRCS))
+GPU_BINS  := $(patsubst tests/gpu/%.m,$(BUILD)/tests/%,$(GPU_SRCS))
+TEST_BINS := $(UNIT_BINS) $(GPU_BINS)
+TEST_OBJS := $(patsubst %.c,$(OBJ)/%.o,$(UNIT_SRCS)) $(patsubst %.m,$(OBJ)/%.o,$(GPU_SRCS))
 
 METAL_CC := $(shell xcrun --find metal 2>/dev/null)
 ifneq ($(strip $(METAL_CC)),)
-GEN_OBJS   += $(OBJ_DIR)/gen/metallib.o
-BASE_FLAGS += -DNN_HAVE_METALLIB
-$(GEN_DIR)/kernels.metallib: $(GEN_DIR)/kernels_all.metal
-	xcrun -sdk macosx metal -O2 -std=metal3.2 -c $< -o $(GEN_DIR)/kernels.air
-	xcrun -sdk macosx metallib $(GEN_DIR)/kernels.air -o $@
-$(GEN_DIR)/metallib.c: $(GEN_DIR)/kernels.metallib tools/embed_metallib.py
-	@python3 tools/embed_metallib.py $< $@
+GEN_OBJS += $(OBJ)/gen/metallib.o
+CFLAGS   += -DNN_HAVE_METALLIB
 endif
 
-# ---- library
+.PHONY: all test debug asan mutate check fmt probes clean
+.DEFAULT_GOAL := all
 
-$(BUILD)/libnomnom.a: $(OBJS) $(GEN_OBJS)
+all: $(BUILD)/nomnom $(LIB)
+
+# One stamp covers both generated files, so a parallel build runs the generator once.
+$(GEN)/kernels.stamp: $(KERNEL_SRCS) tools/gen_kernels_src.py
+	@mkdir -p $(GEN)
+	python3 tools/gen_kernels_src.py $(GEN)
+	@touch $@
+
+$(OBJ)/gen/kernels_src.o: $(GEN)/kernels.stamp
 	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -c $(GEN)/kernels_src.c -o $@
+
+$(GEN)/kernels.metallib: $(GEN)/kernels.stamp
+	xcrun -sdk macosx metal -O2 -std=metal3.2 -c $(GEN)/kernels_all.metal -o $(GEN)/kernels.air
+	xcrun -sdk macosx metallib $(GEN)/kernels.air -o $@
+
+$(GEN)/metallib.c: $(GEN)/kernels.metallib tools/embed_metallib.py
+	python3 tools/embed_metallib.py $< $@
+
+$(OBJ)/gen/metallib.o: $(GEN)/metallib.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(LIB): $(LIB_OBJS) $(GEN_OBJS)
 	@rm -f $@
 	ar rcs $@ $^
 
-$(OBJ_DIR)/%.o: src/%.c
+$(REF): $(REF_OBJS)
+	@rm -f $@
+	ar rcs $@ $^
+
+$(REF_OBJS) $(TEST_OBJS): CFLAGS += -Itests
+
+$(OBJ)/%.o: %.c
 	@mkdir -p $(dir $@)
-	$(CC) $(BASE_FLAGS) -c $< -o $@
+	$(CC) $(CFLAGS) -c $< -o $@
 
-$(OBJ_DIR)/%.o: src/%.m
+$(OBJ)/%.o: %.m
 	@mkdir -p $(dir $@)
-	$(CC) $(BASE_FLAGS) $(OBJC_FLAGS) -c $< -o $@
+	$(CC) $(CFLAGS) $(OBJCFLAGS) -c $< -o $@
 
-# ---- CLI
+$(BUILD)/nomnom: $(CLI_OBJS) $(LIB)
+	$(CC) $(LDFLAGS) $(CLI_OBJS) $(LIB) $(FRAMEWORKS) -o $@
 
-$(BUILD)/nomnom: $(CLI_SRCS) $(BUILD)/libnomnom.a
+$(UNIT_BINS): $(BUILD)/tests/%: $(OBJ)/tests/unit/%.o $(REF) $(LIB)
 	@mkdir -p $(dir $@)
-	$(CC) $(BASE_FLAGS) $(CLI_SRCS) $(BUILD)/libnomnom.a $(FRAMEWORKS) -o $@
+	$(CC) $(LDFLAGS) $^ $(FRAMEWORKS) -o $@
 
-# ---- tests
-
-$(BUILD)/tests/%: tests/%.c $(BUILD)/libnomnom.a
+$(GPU_BINS): $(BUILD)/tests/%: $(OBJ)/tests/gpu/%.o $(REF) $(LIB)
 	@mkdir -p $(dir $@)
-	$(CC) $(BASE_FLAGS) -Itests $< $(BUILD)/libnomnom.a $(FRAMEWORKS) -o $@
+	$(CC) $(LDFLAGS) $^ $(FRAMEWORKS) -o $@
 
-$(BUILD)/tests/%: tests/%.m $(BUILD)/libnomnom.a
-	@mkdir -p $(dir $@)
-	$(CC) $(BASE_FLAGS) $(OBJC_FLAGS) -Itests $< $(BUILD)/libnomnom.a $(FRAMEWORKS) -o $@
+test: $(BUILD)/nomnom $(TEST_BINS)
+	@sh tests/check_kernels.sh $(BUILD)/tests/t_kernel_list
+	@sh tests/run.sh $(TEST_BINS)
 
-test: $(BUILD)/nomnom $(TEST_BINS) run-test
+debug:
+	$(MAKE) BUILD=$(BUILD)/debug OPT='-O0 -g' all
 
-run-test:
-	@sh tests/check_kernels.sh
-	@pass=0; fail=0; \
-	for b in $(TEST_BINS); do \
-	  if $$b >$$b.log 2>&1; then pass=$$((pass+1)); echo "PASS $$(basename $$b)"; \
-	  else fail=$$((fail+1)); echo "FAIL $$(basename $$b) (log below)"; cat $$b.log; fi; \
-	done; \
-	echo "$$pass ran, $$fail FAILED"; test $$fail -eq 0
+asan:
+	$(MAKE) BUILD=$(BUILD)/asan OPT='-O1 -g' \
+		SAN='-fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer' test
 
-# ---- probes
+mutate: $(TEST_BINS)
+	@n=0; fail=0; for t in $$(cat tests/mutate.txt); do \
+		n=$$((n + 1)); b=$(BUILD)/tests/$$t; \
+		if [ ! -x $$b ]; then echo "MISSING $$t"; fail=$$((fail + 1)); \
+		elif $$b --mutate >$$b.mutate.log 2>&1; then echo "SURVIVED $$t (log: $$b.mutate.log)"; fail=$$((fail + 1)); \
+		else echo "KILLED $$t"; fi; \
+	done; echo "mutate: $$n listed, $$fail not killed"; test $$fail -eq 0
+
+check:
+	$(MAKE) test
+	$(MAKE) mutate
+	$(MAKE) asan
+
+fmt:
+	@command -v clang-format >/dev/null 2>&1 || { echo "fmt: clang-format not found (brew install clang-format)" >&2; exit 1; }
+	clang-format -i $$(find src apps tests include -name '*.[chm]' ! -name unicode_tables.h)
 
 probes: $(BUILD)/membw $(BUILD)/gpuprobe
 	$(BUILD)/membw
 	$(BUILD)/gpuprobe
 
-$(BUILD)/membw: tools/membw.c
+$(BUILD)/membw: bench/probes/membw.c
 	@mkdir -p $(dir $@)
-	$(CC) -O3 -std=c11 $< -o $@
+	$(CC) -O3 -std=c11 -Wall -Wextra -Werror $< -o $@
 
-$(BUILD)/gpuprobe: tools/gpuprobe.m
+$(BUILD)/gpuprobe: bench/probes/gpuprobe.m
 	@mkdir -p $(dir $@)
-	$(CC) -O2 -fobjc-arc $(FRAMEWORKS) $< -o $@
+	$(CC) -O2 -Wall -Wextra -Werror -fobjc-arc $(FRAMEWORKS) $< -o $@
 
 clean:
 	rm -rf $(BUILD)
 
--include $(OBJS:.o=.d) $(GEN_OBJS:.o=.d)
+-include $(LIB_OBJS:.o=.d) $(GEN_OBJS:.o=.d) $(CLI_OBJS:.o=.d) $(REF_OBJS:.o=.d) $(TEST_OBJS:.o=.d)

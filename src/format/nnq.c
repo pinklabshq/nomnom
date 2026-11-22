@@ -1,6 +1,6 @@
-#include "nnq.h"
-#include "sha256.h"
-#include "../util/json.h"
+#include "format/nnq.h"
+#include "format/sha256.h"
+#include "util/json.h"
 
 #include <stdarg.h>
 #include <fcntl.h>

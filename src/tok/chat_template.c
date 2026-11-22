@@ -1,4 +1,4 @@
-#include "chat_template.h"
+#include "tok/chat_template.h"
 
 #include <stdio.h>
 #include <stdlib.h>

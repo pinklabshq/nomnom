@@ -1,4 +1,4 @@
-/* t_sample - the CPU sampler must reproduce tests/ref_sample.py id-for-id.
+/* t_sample - the CPU sampler must reproduce tests/ref/ref_sample.py id-for-id.
  *
  * Fixtures (logits sets, parameter sets, 1000 consecutive expected ids per case)
  * are generated on first run with fixed seeds. Checks: greedy == nn_ref_argmax
@@ -60,7 +60,7 @@ static int ensure_fixtures(void) {
     struct stat st;
     if (stat(FIXDIR "/index.txt", &st) == 0) return 0;
     printf("generating sampler fixtures (fixed seeds)...\n");
-    return system("python3 tests/ref_sample.py gen " FIXDIR) != 0;
+    return system("python3 tests/ref/ref_sample.py gen " FIXDIR) != 0;
 }
 
 static int read_index(fixture_t **out) {

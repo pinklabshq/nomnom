@@ -1,4 +1,4 @@
-#include "common.h"
+#include "gpu/kernels/common.h"
 
 constant bool fc_rms_skip_resid [[function_constant(NN_FC_RMS_SKIP_RESID)]];
 constant bool fc_rms_gp1 [[function_constant(NN_FC_RMS_GAMMA_PLUS_ONE)]];
