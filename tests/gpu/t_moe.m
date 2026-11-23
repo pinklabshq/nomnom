@@ -292,6 +292,48 @@ static void case_sconv(int fmt, const char *what, int64_t D, int64_t I, int E, i
     free(y); free(cw);
 }
 
+/* The NVFP4 decoder, exhaustively, through moe_w2_acc: row r holds code r % 16 under scale byte
+ * r / 16 % 256 in column 0 (first 4096 rows) or 16 (the second scale of the chunk), zero codes
+ * under scale 1.0 elsewhere; act = e_0 + e_16, f = 1 and one slot of weight 1, so out[r] is exactly
+ * the decoded weight */
+static void case_decode(void) {
+    const int64_t N = 256 * 16, D = 2 * N, I = 32;
+    layer_t L = layer_new(NN_QFMT_NVFP4, D, I, 1, 1);
+    uint8_t *w = (uint8_t *)L.blk.contents + L.args.w2_off, *sc = (uint8_t *)L.blk.contents + L.args.w2_scale_off;
+    memset(w, 0, (size_t)gq_code_bytes(NN_QFMT_NVFP4, D, I));
+    for (int64_t r = 0; r < D; r++) {
+        const int hi = r >= N;
+        w[r * I / 2 + 8 * hi] = (uint8_t)(r % 16);
+        sc[r * 2 + hi] = (uint8_t)(r / 16 % 256);
+        sc[r * 2 + !hi] = 0x38;
+    }
+    ((float *)L.f2.contents)[0] = 1.0f;
+    float a[32] = { 0 };
+    a[0] = a[16] = 1.0f;
+    nn_route rt;
+    memset(&rt, 0, sizeof rt);
+    rt.w[0] = 1.0f;
+    id<MTLBuffer> out = gt_buf(NULL, (size_t)D * 4);
+    gt_dispatch_t d = gt_begin(moe_pipe("moe_w2_acc", NN_QFMT_NVFP4, 0));
+    [d.enc setBuffer:L.blk offset:0 atIndex:NN_MOE_BUF_W];
+    [d.enc setBuffer:L.f2 offset:0 atIndex:NN_MOE_BUF_FACTOR];
+    [d.enc setBuffer:gt_buf(&rt, sizeof rt) offset:0 atIndex:NN_MOE_BUF_ROUTE];
+    [d.enc setBuffer:gt_buf(a, sizeof a) offset:0 atIndex:NN_MOE_BUF_X];
+    [d.enc setBuffer:out offset:0 atIndex:NN_MOE_BUF_OUT];
+    [d.enc setBytes:&L.args length:sizeof L.args atIndex:NN_MOE_BUF_ARGS];
+    gt_run(d, (NSUInteger)D / NN_MOE_W2_ROWS_PER_TG, 1, NN_MOE_TG);
+    const float *o = out.contents;
+    int64_t bad = 0;
+    for (int64_t r = 0; r < D; r++) {
+        const float want = nn_ref_e2m1((uint8_t)(r % 16)) * nn_ref_e4m3((uint8_t)(r / 16 % 256));
+        const int ok = o[r] == want || (o[r] != o[r] && want != want);
+        if (!ok && bad++ < 4)
+            printf("  scale 0x%02llx (byte %d) code %lld: got %g want %g\n", r / 16 % 256, (int)(r >= N), r % 16,
+                   (double)o[r], (double)want);
+    }
+    gt_expect("decode moe nvfp4: 16 codes x 256 e4m3 scales exact, NaN scales NaN", bad == 0);
+}
+
 static int suite(int mut) {
     gt_fails = 0;
     for (int fmt = NN_QFMT_NVFP4; fmt <= NN_QFMT_MXFP8; fmt++) {
@@ -301,6 +343,7 @@ static int suite(int mut) {
         case_moe(fmt, "tiny routed", 256, 64, 16, 4, 1, mut);
         case_moe(fmt, "uneven chunks", 288, 96, 20, 5, 0, mut);
         if (mut == MUT_NONE) {
+            if (fmt == NN_QFMT_NVFP4) case_decode();
             case_sconv(fmt, "real", 2304, 1152, 128, 8);
             case_sconv(fmt, "tiny", 256, 64, 16, 4);
         }
