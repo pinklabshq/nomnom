@@ -85,9 +85,9 @@ static inline ushort mt_bits(float v) { return (ushort)(as_type<uint>(v) >> 16);
 
 /* A tile is up to NN_MOET_BM entries of one expert against NN_MOET_BN weight rows; its entries are
  * gathered rows of y (w13) or consecutive rows of act (w2), xrow_of(r) giving the X row of tile row r.
- * The simdgroups sit side by side along the weight rows, each 8 MI x 32, and a tile of at most 8
- * entries runs with MI = 1: the MMA work an expert with few tokens wastes stays small. */
-static_assert(NN_MOET_TG == NN_MOET_BN && NN_MOET_BM == 16, "simdgroups side by side; MI 1 or 2");
+ * The simdgroups sit side by side along the weight rows, each 8 MI x 32 with MI = ceil(entries / 8):
+ * the MMA work an expert with few tokens wastes stays small. */
+static_assert(NN_MOET_TG == NN_MOET_BN && NN_MOET_BM == 32, "simdgroups side by side; MI 1 to 4");
 
 template <int FMT, int MI, typename XT, typename XROW>
 static inline void mt_tile(device const uchar *base,
@@ -190,6 +190,49 @@ static inline void mt_w2(device const uchar *w,
     }
 }
 
+/* the instantiation of a tile's MI (1 to 4) */
+template <int FMT>
+static inline void mt_w13_fill(int mi,
+                               device const uchar *w,
+                               device const float *factor,
+                               device const int *list,
+                               device const int4 *tiles,
+                               constant nn_moet_args &a,
+                               device const float *y,
+                               device ushort *act,
+                               threadgroup bfloat *xs,
+                               threadgroup bfloat *ws,
+                               uint2 tg,
+                               uint tid,
+                               uint sg,
+                               uint lane) {
+    if (mi == 1) mt_w13<FMT, 1>(w, factor, list, tiles, a, y, act, xs, ws, tg, tid, sg, lane);
+    else if (mi == 2) mt_w13<FMT, 2>(w, factor, list, tiles, a, y, act, xs, ws, tg, tid, sg, lane);
+    else if (mi == 3) mt_w13<FMT, 3>(w, factor, list, tiles, a, y, act, xs, ws, tg, tid, sg, lane);
+    else mt_w13<FMT, 4>(w, factor, list, tiles, a, y, act, xs, ws, tg, tid, sg, lane);
+}
+
+template <int FMT>
+static inline void mt_w2_fill(int mi,
+                              device const uchar *w,
+                              device const float *factor,
+                              device const int *list,
+                              device const int4 *tiles,
+                              constant nn_moet_args &a,
+                              device const ushort *act,
+                              device ushort *dout,
+                              threadgroup bfloat *xs,
+                              threadgroup bfloat *ws,
+                              uint2 tg,
+                              uint tid,
+                              uint sg,
+                              uint lane) {
+    if (mi == 1) mt_w2<FMT, 1>(w, factor, list, tiles, a, act, dout, xs, ws, tg, tid, sg, lane);
+    else if (mi == 2) mt_w2<FMT, 2>(w, factor, list, tiles, a, act, dout, xs, ws, tg, tid, sg, lane);
+    else if (mi == 3) mt_w2<FMT, 3>(w, factor, list, tiles, a, act, dout, xs, ws, tg, tid, sg, lane);
+    else mt_w2<FMT, 4>(w, factor, list, tiles, a, act, dout, xs, ws, tg, tid, sg, lane);
+}
+
 kernel void moe_w13_T(device const uchar *w [[buffer(NN_MOET_BUF_W)]],
                       device const float *factor [[buffer(NN_MOET_BUF_FACTOR)]],
                       device const int *list [[buffer(NN_MOET_BUF_LIST)]],
@@ -204,14 +247,10 @@ kernel void moe_w13_T(device const uchar *w [[buffer(NN_MOET_BUF_W)]],
                       uint lane [[thread_index_in_simdgroup]]) {
     if (tg.x >= hdr.ntiles) return;
     threadgroup bfloat xs[NN_MOET_BM * gm_ld], ws[NN_MOET_BN * gm_ld];
-    const bool two = tiles[tg.x].z > 8;
-    if (fc_pf_qfmt == NN_QFMT_NVFP4) {
-        if (two) mt_w13<NN_QFMT_NVFP4, 2>(w, factor, list, tiles, a, y, act, xs, ws, tg, tid, sg, lane);
-        else mt_w13<NN_QFMT_NVFP4, 1>(w, factor, list, tiles, a, y, act, xs, ws, tg, tid, sg, lane);
-    } else {
-        if (two) mt_w13<NN_QFMT_MXFP8, 2>(w, factor, list, tiles, a, y, act, xs, ws, tg, tid, sg, lane);
-        else mt_w13<NN_QFMT_MXFP8, 1>(w, factor, list, tiles, a, y, act, xs, ws, tg, tid, sg, lane);
-    }
+    const int mi = (tiles[tg.x].z + 7) / 8;
+    if (fc_pf_qfmt == NN_QFMT_NVFP4)
+        mt_w13_fill<NN_QFMT_NVFP4>(mi, w, factor, list, tiles, a, y, act, xs, ws, tg, tid, sg, lane);
+    else mt_w13_fill<NN_QFMT_MXFP8>(mi, w, factor, list, tiles, a, y, act, xs, ws, tg, tid, sg, lane);
 }
 
 kernel void moe_w2_T(device const uchar *w [[buffer(NN_MOET_BUF_W)]],
@@ -228,14 +267,10 @@ kernel void moe_w2_T(device const uchar *w [[buffer(NN_MOET_BUF_W)]],
                      uint lane [[thread_index_in_simdgroup]]) {
     if (tg.x >= hdr.ntiles) return;
     threadgroup bfloat xs[NN_MOET_BM * gm_ld], ws[NN_MOET_BN * gm_ld];
-    const bool two = tiles[tg.x].z > 8;
-    if (fc_pf_qfmt == NN_QFMT_NVFP4) {
-        if (two) mt_w2<NN_QFMT_NVFP4, 2>(w, factor, list, tiles, a, act, dout, xs, ws, tg, tid, sg, lane);
-        else mt_w2<NN_QFMT_NVFP4, 1>(w, factor, list, tiles, a, act, dout, xs, ws, tg, tid, sg, lane);
-    } else {
-        if (two) mt_w2<NN_QFMT_MXFP8, 2>(w, factor, list, tiles, a, act, dout, xs, ws, tg, tid, sg, lane);
-        else mt_w2<NN_QFMT_MXFP8, 1>(w, factor, list, tiles, a, act, dout, xs, ws, tg, tid, sg, lane);
-    }
+    const int mi = (tiles[tg.x].z + 7) / 8;
+    if (fc_pf_qfmt == NN_QFMT_NVFP4)
+        mt_w2_fill<NN_QFMT_NVFP4>(mi, w, factor, list, tiles, a, act, dout, xs, ws, tg, tid, sg, lane);
+    else mt_w2_fill<NN_QFMT_MXFP8>(mi, w, factor, list, tiles, a, act, dout, xs, ws, tg, tid, sg, lane);
 }
 
 kernel void moe_sum(device const ushort4 *dout [[buffer(NN_MOET_BUF_X)]],

@@ -604,7 +604,7 @@ typedef struct {
 NN_ABI_SIZE(nn_moe_group_args, 20);
 
 #define NN_MGRP_TG 1024
-#define NN_MOET_BM 16
+#define NN_MOET_BM 32
 #define NN_MOET_BN 128
 #define NN_MOET_TG 128
 
