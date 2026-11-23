@@ -1,5 +1,0 @@
-<|im_start|>system
-あなたは親切なアシスタントです。<|im_end|>
-<|im_start|>user
-日本語 🇯🇵 👨‍👩‍👧 héllo — 你好，世界！ مرحبا Привет 각 é<|im_end|>
-<|im_start|>assistant

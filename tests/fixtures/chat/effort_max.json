@@ -1,0 +1,9 @@
+{
+ "reasoning_effort": "max",
+ "messages": [
+  {
+   "role": "user",
+   "content": "Hello, world!"
+  }
+ ]
+}

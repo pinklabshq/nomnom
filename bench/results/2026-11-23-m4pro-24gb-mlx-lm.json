@@ -1,0 +1,23 @@
+{
+  "date": "2026-11-23",
+  "engine": "mlx-lm",
+  "version": "e2b5bbd (ml-explore/mlx-lm PR 2086), mlx 0.32.4",
+  "weights": {
+    "file": "mlx-community/Inkling-2-Mini-4bit",
+    "format": "MLX 4bit",
+    "bytes": 17308326283
+  },
+  "machine": {
+    "chip": "Apple M4 Pro",
+    "mem_gb": 24
+  },
+  "macos": "27.2",
+  "power": "AC Power",
+  "lowpowermode": 0,
+  "pp512": 438.45,
+  "tg128": 25.21,
+  "ttft_ms": null,
+  "command": "mlx_lm.benchmark --model mlx-community/Inkling-2-Mini-4bit -p 512 -g 128 -n 5",
+  "raw": "Running warmup..\nTiming with prompt_tokens=512, generation_tokens=128, batch_size=1.\nTrial 1:  prompt_tps=439.754, generation_tps=24.475, peak_memory=18.733, total_time=6.399\nTrial 2:  prompt_tps=425.268, generation_tps=25.282, peak_memory=18.733, total_time=6.273\nTrial 3:  prompt_tps=439.275, generation_tps=25.461, peak_memory=18.734, total_time=6.197\nTrial 4:  prompt_tps=446.017, generation_tps=25.225, peak_memory=18.735, total_time=6.225\nTrial 5:  prompt_tps=441.949, generation_tps=25.589, peak_memory=18.736, total_time=6.164\nAverages: prompt_tps=438.452, generation_tps=25.206, peak_memory=18.734",
+  "notes": "powermode 2, other apps closed; warmup then 5 trials (prompt_tps 425.3-446.0, generation_tps 24.5-25.6); peak memory 18.734 GB; mlx-lm warns the model is close to the recommended working set; output checked coherent with mlx_lm.generate; mlx_lm.benchmark does not report TTFT"
+}

@@ -14,7 +14,7 @@ We want everyone participating in this project to have a harassment-free experie
 
 Project maintainers may remove, edit, or reject comments, commits, code, issues, and other contributions that violate this Code of Conduct, and may temporarily or permanently ban a contributor for behaviors they deem inappropriate, threatening, or offensive.
 
-Report issues to the maintainers by opening a private GitHub security/contact request on [pinklabshq/nomnom](https://github.com/pinklabshq/nomnom). All complaints are reviewed and handled with discretion.
+Report conduct issues privately to the project maintainers, using the contact details on their GitHub profiles (the members of the [pinklabshq](https://github.com/pinklabshq) organization). All complaints are reviewed and handled with discretion.
 
 ## Attribution
 

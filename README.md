@@ -1,77 +1,251 @@
 # nomnom
 
-[![ci](https://github.com/pinklabshq/nomnom/actions/workflows/ci.yml/badge.svg)](https://github.com/pinklabshq/nomnom/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-LLM inference engine for Apple Silicon, written in C.
+An inference engine for Apple Silicon that runs Inkling-2-Mini on a 24 GB Mac.
 
-nomnom runs dense decoder-only transformer checkpoints on the M-series CPU (NEON, int8 weight tiles) and GPU (Metal). It supports the Llama, Qwen, Mistral, Gemma, and Phi-3 families, stores models in its own packed `.nnq` artifact format, and ships a benchmark harness that measures the engine against llama.cpp and MLX on the same machine.
+nomnom runs [Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini), a 26.4B-parameter mixture-of-experts model (128 experts, 8 active per token) with a looped core: 12 of its 24 layers run three times per token, so each token makes 48 layer visits. nomnom implements that forward pass directly on the GPU instead of through a general graph framework. It is written in C11, Objective-C and Metal, links only the Metal and Foundation frameworks, and needs no Python at runtime.
 
-Build with `make`. Run the gate suite with `make test`.
+## Highlights
+
+- **Single-file model format.** `nomnom convert` packs the Hugging Face checkpoint and its tokenizer into one `.nnq` file with a SHA-256 hash for the header and for every data region; `nomnom verify` checks them ([format spec](docs/nnq-format.md)).
+- **Fits a 24 GB Mac.** The default 4-bit build stores the experts and large dense matrices as NVFP4 (14.93 GB on disk). Weights plus a full 32k-token context need about 16.2 GB, inside Metal's 19.07 GB recommended working set on a 24 GB M4 Pro, so the whole model stays resident on the GPU.
+- **Batched prefill.** Prompts run in chunks of up to 512 tokens, one command buffer per chunk, with batched GEMM and attention kernels.
+- **Pipelined greedy decode.** The GPU picks each next token itself, so the next step is queued while the CPU detokenizes and streams the current one.
+- **OpenAI-compatible server.** `POST /v1/chat/completions` and `/v1/completions`, streaming or not, with the model's reasoning returned separately as `reasoning_content`.
+- **Reference-checked.** A Python reference implementation is bit-exact with HF transformers in bf16; the engine is checked against it at every one of the 48 layer visits, and every Metal kernel against a scalar C reference ([testing](docs/testing.md)).
+
+## Benchmarks
+
+Inkling-2-Mini on an Apple M4 Pro with 24 GB, macOS 27.2, AC power, high-power mode, other applications closed. Every engine ran in the same session with a warmup and 5 trials; higher is better.
+
+| Engine | Version | Weights (format, size) | Prefill pp512 (tok/s) | Decode tg128 (tok/s) | Time to first token, 512-token prompt |
+|---|---|---|---|---|---|
+| **nomnom** | `c932f33` | `.nnq` q4 (NVFP4), 14.93 GB | **548.4** | **57.8** | **0.93 s** |
+| MLX (mlx-lm) | PR [#2086](https://github.com/ml-explore/mlx-lm/pull/2086) (`e2b5bbd`), mlx 0.32.4 | MLX 4-bit ([mlx-community/Inkling-2-Mini-4bit](https://huggingface.co/mlx-community/Inkling-2-Mini-4bit)), 17.31 GB | 438.5 | 25.2 | not reported |
+| llama.cpp | `1f8baae` | GGUF IQ4_NL ([ggml-org/Inkling-2-Mini-GGUF](https://huggingface.co/ggml-org/Inkling-2-Mini-GGUF)), 17.63 GB | 261.2 | 27.1 | not reported |
+| Ollama | 0.40.17 | nvfp4 (Ollama library, the only published variant), 20.2 GB | does not load | does not load | — |
+
+nomnom decodes 2.1x faster than llama.cpp and 2.3x faster than MLX, and prefills 2.1x and 1.25x faster. Notes from the runs:
+
+- **Memory.** On a 24 GB Mac the GPU may use 19.07 GB. MLX peaked at 18.7 GB and warns that the model is close to that limit. llama.cpp ran its benchmark, but `llama-cli` failed with a GPU out-of-memory error at a 4096-token context and worked at 1024. Ollama refuses to load the model: "model requires 18.8 GiB but only 17.3 GiB are available". nomnom runs contexts up to 32,768 tokens at 16.2 GB.
+- **Formats differ.** Each engine runs its own 4-bit build of the same checkpoint, so the weights are not bit-identical across engines. The sizes above are the files each engine loads.
+- **Time to first token.** `llama-bench` and `mlx_lm.benchmark` do not report it. Their prefill rates imply about 1.96 s and 1.17 s for 512 tokens, before the first decode step.
+- **Output checked.** Every engine that ran answered a short factual prompt correctly before its numbers were recorded.
+
+Protocol: [docs/benchmarking.md](docs/benchmarking.md). Raw records, with commands and full output: [bench/results/](bench/results/).
+
+### nomnom by milestone
+
+The same machine and protocol, 3 trials each, run back to back in one session. Each row is the engine built from that commit.
+
+| Milestone | Commit | Prefill pp512 (tok/s) | Decode tg128 (tok/s) | Time to first token |
+|---|---|---|---|---|
+| First end-to-end generation (prompts token by token) | `863ba79` | 55.0 | 47.8 | 9.30 s |
+| Fused launches, pipelined greedy decode | `10bfc98` | 63.3 | 55.7 | 8.10 s |
+| Batched prefill | `dc093f5` | 540.2 | 56.0 | 0.95 s |
+| Cheaper NVFP4 expert decode | `f6161c2` | 541.6 | 57.2 | 0.95 s |
+| Code-quality pass (no performance changes) | `c932f33` | 525.3 | 55.9 | 0.97 s |
+
+The last row and the headline nomnom row are the same build; the headline numbers come from the 5-trial run in the comparison session.
 
 ## Requirements
 
-- Apple Silicon Mac (M1 or later), macOS 13+. Development and the numbers
-  below are on an M4 Pro.
-- Xcode Command Line Tools — `xcode-select --install` (clang + Metal)
-- Python 3 only for the reference-generation tools (`pip install tokenizers transformers`)
-
-Linux/Windows are not supported: the engine depends on Metal and NEON.
-
-## Getting a model
-
-nomnom packs Hugging Face (bf16) or MLX checkpoints into its own `.nnq` format:
-
-```bash
-# example, using an ungated checkpoint
-huggingface-cli download Qwen/Qwen2.5-1.5B --local-dir models/qwen15
-build/nomnom pack models/qwen15 --bits 4 -o model.nnq
-```
-
-Supported architectures: Llama, Mistral, Qwen2, Qwen3, Gemma 2, Gemma 3, and
-Phi-3. All are dense decoders; MoE models are out of scope. The test suite is
-validated against Qwen2.5 checkpoints. The other families go through the same
-architecture layer but have had less testing.
-
-Tests that compare against real checkpoints look for them in `models/` (or set
-`NOMNUM_HF_DIR` and `NOMNUM_MLX_DIR`); they SKIP when absent.
-
-## Measured performance (M4 Pro 24 GB, Qwen2.5-1.5B Q4)
-
-```
-decode            198 tok/s   (MLX 4-bit 207.6, llama.cpp Metal Q4_0 184.5)
-decode @ d1800    175 tok/s
-prefill pp512    1958 tok/s   (llama.cpp 2369.8, MLX 2265.3)
-prefill pp1800   1829 tok/s   (MLX 2339.0)
-TTFT              260 ms
-RSS                31 MB
-GPU idle          6-7 µs/token
-dispatches/token  171
-```
+| | |
+|---|---|
+| Hardware | Apple Silicon Mac with at least 24 GB of unified memory for the 4-bit build |
+| OS | macOS 15 or later (the kernels target Metal 3.2) |
+| Toolchain | Xcode Command Line Tools (`xcode-select --install`). With full Xcode, the kernels are also compiled ahead of time into an embedded metallib; without it, they compile from source when a model is opened. |
+| Python | `python3` with its standard library, for two code generators the build runs. No packages, and none at runtime. |
+| Disk | About 20 GB for the checkpoint download and 15 GB for the `.nnq` file |
 
 ## Quick start
 
 ```bash
+# Build build/nomnom and build/libnomnom.a
 make
-make test                          # 16 fixture tests
-make ubench                        # per-kernel micro-benchmarks
-build/nomnom pack ~/models/qwen15 --bits 4 -o model.nnq
-build/nomnom run model.nnq --prompt "Hello" -n 64
-build/nomnom chat model.nnq
-build/nomnom bench model.nnq --json
-build/nomnom serve model.nnq --port 8080   # OpenAI-compatible HTTP
-build/nomnom bench model.nnq --json --timeline  # per-kernel GPU µs
+
+# Download the checkpoint (the hf command comes with: pip install -U huggingface_hub).
+# mtp.safetensors holds the speculative-decoding drafter, which nomnom does not use.
+hf download thinkingmachines/Inkling-2-Mini --exclude mtp.safetensors --local-dir ~/models/inkling-2-mini
+
+# Convert to a 4-bit .nnq file and check it
+build/nomnom convert ~/models/inkling-2-mini -o ~/models/inkling-2-mini-q4.nnq
+build/nomnom verify ~/models/inkling-2-mini-q4.nnq
+
+# Generate
+build/nomnom run ~/models/inkling-2-mini-q4.nnq --chat --prompt "Explain mixture-of-experts in two sentences."
+build/nomnom chat ~/models/inkling-2-mini-q4.nnq --effort low
+
+# Serve
+build/nomnom serve ~/models/inkling-2-mini-q4.nnq --port 8080
+
+# Benchmark
+build/nomnom bench ~/models/inkling-2-mini-q4.nnq
 ```
 
-The performance log is in `tools/tps/perf_log.md`.
+With the server running:
 
-> **Serving tip:** `serve` listens on `127.0.0.1` by default and has no
-> authentication. Only pass `--host 0.0.0.0` on a network you trust — anyone
-> who can reach the port can run generations on your machine.
+```bash
+curl -s localhost:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "messages": [{"role": "user", "content": "Hello"}],
+  "max_tokens": 256,
+  "reasoning_effort": "low"
+}'
+```
 
-## Contributing
+The reply's `choices[0].message` holds the answer in `content` and the model's reasoning in `reasoning_content`.
 
-Bug reports, kernel work, and docs are all welcome — see [CONTRIBUTING.md](CONTRIBUTING.md). Security issues: [SECURITY.md](SECURITY.md). This project follows the [Code of Conduct](CODE_OF_CONDUCT.md).
+## Usage
+
+| Command | Does | Key options |
+|---|---|---|
+| `nomnom convert <hf_dir> -o <out.nnq>` | Converts a Hugging Face checkpoint to `.nnq` | `--quant q4\|native` (default `q4`), `--threads N` |
+| `nomnom verify <file.nnq>` | Checks the file's structure and every SHA-256 hash | |
+| `nomnom run <model.nnq> --prompt <text>` | Generates text for one prompt | `--chat`, `--system`, `--effort`, `-n N` (default 256), `--temp`, `--top-k`, `--top-p`, `--min-p`, `--seed`, `--stop` (repeatable), `--ctx`, `--stats` |
+| `nomnom chat <model.nnq>` | Interactive chat, one user turn per input line; `/quit` leaves | `--system`, `--effort`, sampling options as for `run` |
+| `nomnom bench <model.nnq>` | Prefill throughput, time to first token and decode throughput | `--prompt-tokens N` (512), `--decode N` (128), `--reps R` (3, at most 50), `--json` |
+| `nomnom serve <model.nnq>` | OpenAI-compatible HTTP server: `/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health` | `--host` (127.0.0.1), `--port` (8080), `--ctx` (4096) |
+
+Each command prints its options when run without arguments; `nomnom --help` lists the commands. Generation is greedy unless `--temp` is set. The context defaults to 4096 tokens and can be raised to 32768 with `--ctx`.
+
+**Reasoning.** Inkling-2-Mini's chat template carries a thinking-effort level, and the model usually answers with a reasoning part followed by the answer. `--effort` (and `reasoning_effort` in the server) sets the level: `none`, `minimal`, `low`, `medium`, `high` (the default), `xhigh`, `max`, or a number in [0, 0.99]. `run --chat` and `chat` print only the answer to a pipe; on a terminal the reasoning is shown dimmed before it. The server returns the two parts separately as `reasoning_content` and `content`.
+
+## C API
+
+The CLI is built on `build/libnomnom.a`, whose API is declared in [`include/nomnom/nomnom.h`](include/nomnom/nomnom.h). The API is pre-1.0 and may change.
+
+```c
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "nomnom/nomnom.h"
+
+static int on_token(void *user, int32_t id, const char *text, size_t len) {
+    (void)user, (void)id;
+    fwrite(text, 1, len, stdout);
+    fflush(stdout);
+    return 0; /* nonzero stops generation */
+}
+
+int main(int argc, char **argv) {
+    if (argc != 2) {
+        fprintf(stderr, "usage: %s <model.nnq>\n", argv[0]);
+        return 2;
+    }
+    nn_model_t *m = NULL;
+    if (nn_model_open(argv[1], NULL, &m) != NN_OK) { /* NULL: 4096-token context */
+        fprintf(stderr, "open: %s\n", nn_last_error());
+        return 1;
+    }
+    nn_ctx_t *c = nn_ctx_new(m);
+    const nn_chat_msg_t msgs[] = {{"user", "Explain mixture-of-experts in two sentences."}};
+    char *prompt = c ? nn_chat_render(m, msgs, 1, "low") : NULL;
+    int32_t *ids = NULL;
+    size_t n = 0;
+    int rc = prompt ? nn_tokenize(m, prompt, strlen(prompt), &ids, &n) : NN_E_ARG;
+    if (rc == NN_OK) {
+        const nn_gen_params_t p = {.max_tokens = 512}; /* zero fields: greedy, no penalties */
+        rc = nn_generate(c, ids, n, &p, on_token, NULL);
+        printf("\n");
+    }
+    if (rc != NN_OK && rc != NN_E_CTX) fprintf(stderr, "error: %s\n", nn_last_error());
+    free(ids);
+    free(prompt);
+    nn_ctx_free(c);
+    nn_model_close(m);
+    return rc == NN_OK ? 0 : 1;
+}
+```
+
+```bash
+clang -std=c11 -Iinclude example.c build/libnomnom.a -framework Metal -framework Foundation -o example
+```
+
+This prints the reasoning and the answer as one stream. To tell them apart, track the `<|content_thinking|>` and `<|content_text|>` token ids in the callback, as `apps/nomnom/cli.c` does.
+
+## How it works
+
+1. `nn_model_open` maps the `.nnq` file and wraps it in no-copy Metal buffers; nothing is copied, and a residency set keeps every weight on the GPU.
+2. Each layer visit has its own KV cache and short-convolution state. Local-attention visits keep a 1024-row ring; global visits keep every position.
+3. A prompt runs in chunks of up to 512 tokens. Each chunk is one command buffer that runs all 48 visits over every token of the chunk with batched kernels.
+4. A decode step is one command buffer with one serial compute encoder. Routing stays on the GPU, so a token's 48 visits need no CPU round trip.
+5. Greedy decoding keeps up to two steps in flight; a step queued past the end of generation is rolled back.
+
+[docs/architecture.md](docs/architecture.md) covers the request path, memory and limits; [docs/kernels.md](docs/kernels.md) covers the kernels.
+
+**Correctness.** The forward pass is specified in [docs/inkling2.md](docs/inkling2.md), with citations into the HF transformers implementation (5.24.0). Three tiers of tests tie the engine to it: every Metal kernel against a scalar C reference, with tolerances in bf16 steps and planted bugs the tests must catch; the whole engine against the Python reference on a tiny checkpoint with the real layer pattern, comparing the hidden state and expert choices after each of the 48 visits and the logits; and the Python reference against HF transformers itself. [docs/testing.md](docs/testing.md) describes each tier.
+
+## Status and limitations
+
+- Text only. The converter skips the vision tower, and the server rejects image and audio inputs and tool calls.
+- Contexts of up to 32,768 tokens.
+- One sequence at a time. The server handles one request at a time, each from an empty context.
+- A context cannot drop positions, so `chat` re-runs the whole conversation as a prompt on every turn.
+- No speculative decoding with the MTP drafter.
+- Apple Silicon and macOS 15 or later only.
+
+[docs/architecture.md](docs/architecture.md) §8 lists where each limit is enforced.
+
+## Roadmap
+
+- **Now:** Inkling-2-Mini text generation, the 4-bit build, a single sequence, contexts up to 32k tokens.
+- **Next:** speculative decoding with the model's bundled MTP drafter; multiple concurrent sequences in the server; longer contexts; vision input.
+- **Later:** more open-weight model families on the same engine, which means generalizing the model layer, the converter and the kernels; tuning across Apple Silicon generations from M1 to M4.
+
+## Project layout
+
+```
+include/nomnom/   public C API
+src/              libnomnom.a
+  api/            model, context, generation loop
+  format/         .nnq and safetensors readers, SHA-256
+  model/          weights, per-sequence state, decode graph, batched prefill, executor
+  gpu/            Metal device layer, kernel ABI; kernels/ holds the .metal sources
+  tok/            tokenizer and chat template
+  sample/         sampler
+  util/           JSON scanner
+apps/nomnom/      the CLI: convert, verify, run, chat, bench, serve
+tests/            unit/ and gpu/ tests; ref/ holds C references and Python fixture generators
+tools/            build-time generators; ref/ holds the Python reference model
+bench/            hardware probes and recorded benchmark results
+docs/             specifications and design notes
+```
+
+## Documentation
+
+| Document | Contents |
+|---|---|
+| [docs/architecture.md](docs/architecture.md) | How the engine is organized: opening a model, context state, prefill and decode, generation, memory, limits |
+| [docs/inkling2.md](docs/inkling2.md) | The Inkling-2-Mini text forward pass, checked against HF transformers |
+| [docs/nnq-format.md](docs/nnq-format.md) | The `.nnq` file format |
+| [docs/kernels.md](docs/kernels.md) | The Metal kernels, their numerics and ABI conventions |
+| [docs/testing.md](docs/testing.md) | Test tiers, tolerances, mutation testing, fixtures |
+| [docs/benchmarking.md](docs/benchmarking.md) | Benchmark protocol and the comparison with llama.cpp and MLX |
+
+## Development
+
+```bash
+make          # build/nomnom and build/libnomnom.a
+make test     # kernel coverage gate, then every test program
+make check    # test, mutation pass, then the suite under ASan and UBSan: the gate before a PR
+make fmt      # clang-format (brew install clang-format)
+make debug    # -O0 -g build in build/debug
+make probes   # hardware probes: CPU and GPU read bandwidth, GPU dispatch latency
+```
+
+Tests that need the Python reference tooling or the real model exit as skipped when it is missing. To run them, set up the pinned tooling:
+
+```bash
+python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
+```
+
+`t_sample` uses the system `python3` with numpy instead. See [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request. This project follows the [Code of Conduct](CODE_OF_CONDUCT.md).
+
+## Security
+
+Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
 
 ## License
 

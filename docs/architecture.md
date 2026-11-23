@@ -1,0 +1,170 @@
+# Architecture
+
+nomnom runs one model, Inkling-2-Mini (`docs/inkling2.md`), on the GPU of an Apple Silicon Mac. This document describes how the code is organized and what happens between opening a model file and printing a token. It stays at the level that changes slowly. For the exact kernel sequence of a token, read `src/model/graph.h` and `src/model/graph.m`; they change as kernels are fused.
+
+## 1. Components
+
+```
+ apps/nomnom (CLI)                                         your program
+ convert verify run chat bench serve                             |
+      |        \__________________ include/nomnom/nomnom.h ______/
+      |                                     |
+      |                              build/libnomnom.a
+      |        src/api      model, context, generation loop, stop strings, stats
+      |        src/tok      tokenizer, pre-tokenizer, chat template
+      |        src/sample   CPU sampler
+      |        src/model    weights -> ctx -> graph -> exec
+      |        src/gpu      Metal device, abi.h, kv_layout.h, kernels/*.metal
+      +------> src/format   .nnq reader, safetensors reader, sha256, mmap
+               src/util     JSON scanner
+
+ tests/unit, tests/gpu      test programs, link libnomnom.a + tests/ref (C references)
+ tools/ref                  Python reference model and fixture tools (not linked)
+```
+
+**`libnomnom.a`** is the runtime. It is built from every `.c` and `.m` under `src/` plus two generated objects: the kernel source as a C string, and, when the `metal` compiler is installed, the precompiled metallib (`Makefile`, `tools/gen_kernels_src.py`, `tools/embed_metallib.py`).
+
+| Directory | Contents |
+|---|---|
+| `src/api` | `src/api/nomnom.c`: the public API in `include/nomnom/nomnom.h`. Opens the model, owns contexts, runs `nn_generate` (sampling loop, UTF-8 withholding, stop strings), keeps `nn_stats_t`. `test_hooks.h` exposes the executor context behind a public one to the tests. |
+| `src/format` | `nnq.c` (the `.nnq` reader, `docs/nnq-format.md`), `safetensors.c` (used by the converter), `sha256.c` (multithreaded region hashing), `map.c` (mmap), `json_walk.c`, `fail.c` (the readers' error helper). |
+| `src/model` | `weights.m` (file to Metal buffers), `ctx.m` (per-sequence GPU state), `graph.m` (encodes one token), `prefill.m` (encodes a chunk of prompt tokens with the batched kernels), `exec.m` (runs tokens, owns command buffers), `enc.h` (encoder helpers shared by the graph, the prefill and the context layout). |
+| `src/gpu` | `device.m` (device, queue, library, pipeline cache, no-copy wrapping, residency sets), `abi.h` (the host/kernel contract, `docs/kernels.md`), `kv_layout.h`, `kernels/` (Metal sources). |
+| `src/tok` | `tokenizer.c` (byte-level BPE over the blob in the `.nnq`), `pretok.c` (the o200k split regex, hand-written over the tables in `unicode_tables.h`), `chat_template.c`. |
+| `src/sample` | `sampler.c`: penalties, temperature, top-k, top-p, min-p, categorical draw; `nn_argmax` for greedy. |
+| `src/util` | `json.c`: streaming JSON primitives shared by the readers and the HTTP server. |
+
+**`apps/nomnom`** is the CLI (`apps/nomnom/main.c`). Each subcommand prints its usage on bad arguments:
+
+| Command | File | What it does |
+|---|---|---|
+| `nomnom convert <hf_dir> -o <out.nnq> [--quant q4\|native] [--threads N]` | `convert.c`, `quant.c`, `convert_tok.c` | Checkpoint to `.nnq`. Checks every tensor name, dtype and shape against `docs/inkling2.md` §2, requantizes for q4, writes the regions in parallel, writes the header last, fsyncs and renames into place. |
+| `nomnom verify <file.nnq>` | `cmd_verify.c` | Opens the file with full validation and checks every SHA-256. |
+| `nomnom run <model.nnq> --prompt <text> [...]` | `cmd_run.c` | One generation. `--chat` renders the prompt as a user turn and prints only the answer. |
+| `nomnom chat <model.nnq> [...]` | `cmd_chat.c` | Interactive chat, one user turn per input line. |
+| `nomnom bench <model.nnq> [...]` | `cmd_bench.c` | Prefill, TTFT and decode throughput (`docs/benchmarking.md`). |
+| `nomnom serve <model.nnq> [--host] [--port] [--ctx]` | `cmd_serve.c`, `serve.c`, `http.c` | OpenAI-compatible HTTP server: `POST /v1/chat/completions`, `POST /v1/completions` (streaming or not), `GET /v1/models`, `GET /health`. |
+
+The converter is in `apps/`, not `src/`, because the runtime never reads safetensors or quantizes.
+
+**`tests/`** holds C and Objective-C test programs, scalar C references in `tests/ref/`, and the kernel coverage files. **`tools/ref/`** is a Python implementation of the model used to produce fixtures and to check the converter. `docs/testing.md` covers both.
+
+## 2. Opening a model
+
+`nn_model_open(path, opts, &m)` in `src/api/nomnom.c` checks the options (context 1 to 32768 positions, default 4096; prefill chunk 1 to 512 tokens, default 512), then calls `nn_exec_model_open` (`src/model/exec.m`):
+
+1. **GPU init** (`src/gpu/device.m`). Creates the device and one command queue, and loads the kernel library: the embedded metallib if the build has one, otherwise the generated MSL source compiled at runtime.
+2. **Weights** (`nn_weights_open`, `src/model/weights.m`):
+   - `nnq_open` maps the file and validates the header (`docs/nnq-format.md` §7).
+   - `check_dims` rejects any configuration the graph does not implement: 24 layers, blocks of 6, loop core 6..17 with 3 passes, conv width 4, 3 query heads per KV head, the MoE activation softcaps 4 and 25 that the expert kernels hardcode, and the dimension limits the kernels assume. A file for another model fails here with `NN_E_UNSUPPORTED`.
+   - `wrap_regions` wraps the mapped file in **no-copy `MTLBuffer`s** (`newBufferWithBytesNoCopy`, shared storage, untracked hazards). A buffer always starts and ends on a region boundary, and consecutive regions share a buffer up to the device's `maxBufferLength`. Splitting only at region boundaries means no tensor or expert layer straddles two buffers.
+   - Every tensor the graph reads is resolved once to `(buffer, offset, format, factor)` and checked for format and shape; a dense MXFP8 tensor also has its ue8m0 scales checked against the range the kernels decode. The graph never looks a tensor up by name.
+   - The message queries are reordered once into a small f32 buffer `[12][4][D]` (`load_msgq`, `docs/inkling2.md` §2.1).
+   - All weight buffers go into one **residency set** committed on the queue (`nn_gpu_residency_new`, macOS 15 and later), so the whole model stays resident instead of being paged in by the first command buffer that touches it.
+3. **Pipelines** (`nn_pipes_init`, `src/model/graph.m`). Builds every pipeline the graph uses, specialized by function constants (bf16 rounding, softcap, weight format, fused epilogues). `nn_gpu_pipeline_fc` caches them by name and constant values.
+4. **Working-set check.** Weight bytes plus one context must fit in the device's `recommendedMaxWorkingSetSize`; otherwise open fails with `NN_E_UNSUPPORTED` and says how much was needed.
+5. **Tokenizer.** If the file has a tokenizer region, `nn_tok_open` validates the blob in place and the model keeps a pointer into the map.
+
+The file stays mapped until `nn_model_close`. Nothing is copied: the GPU reads the page cache.
+
+## 3. Context state
+
+`nn_ctx_new(m)` allocates the state of one sequence; a model has at most one live context (`src/model/ctx.m`). It follows `docs/inkling2.md` §4.1: every one of the 48 visits has its own caches, even though loop passes share weights.
+
+| Buffer | Storage | Contents |
+|---|---|---|
+| `kv` | private | Per visit, a K half and a V half, each bf16 `[G][rows][d]` (`src/gpu/kv_layout.h`). A **global** visit (8 of 48) is linear: `rows = ctx`, position `s` in row `s`. A **local** visit (40 of 48) is a ring: `rows = min(W, ctx)` with `W = 1024`, position `s` in row `s mod W`. |
+| `conv` | shared f32 | Per visit, four short-conv input histories (k, v, attention output, MoE output), each `[3][C]`: the last three inputs. Zeroed by `nn_ctx_reset`. |
+| `arena` | shared f32 | One token's activations: the block list `B` and running `h` as consecutive vectors (the layout `attn_res` reads), projections, attention scratch, the router output, two logits slots and two token-id slots. |
+
+The cached K is post-clip and V post-RMS, both bf16, so storing them in bf16 loses nothing (`docs/inkling2.md` §4.1). The conv histories hold bf16-valued inputs in f32.
+
+A local ring has 1024 rows, not the 1023 that HF's cache keeps, because the engine writes the current token's K and V into the ring before attending, and the window includes the current token.
+
+Contexts cannot drop positions. The short-conv states hold only the latest three inputs, so there is nothing to rewind to; `nn_ctx_reset` starts over.
+
+## 4. One token on the GPU
+
+`nn_exec_run(c, ids, n, rows)` (`src/model/exec.m`) runs `n` tokens at the next positions. For each token it creates **one command buffer**, has `nn_graph_encode` fill it with **one serial compute encoder**, and commits it. Dispatches in a serial encoder see each other's writes in order, so the graph needs no explicit barriers.
+
+The graph (`src/model/graph.m`) follows `docs/inkling2.md` §3.1:
+
+```
+embed + embed_norm                                            T1
+for v in 0..47:                                               T2-T6
+  at v = 18 and v = 30: AttnRes over [P2, P3] of the previous pass
+                        -> the 48 message vectors of the pass  T5
+  AttnRes over B ++ [h] + input norm  -> u_q, u_k, u_v        L1-L3
+      (loop passes 2-3: message gates between AttnRes and the norm)
+  q/k/v/gate/rel/sink projections                             A1-A3, A5-A6
+  attention over the visit's KV cache, appending this token   A4, A7-A8
+  output projection + attention short conv  -> r              L4-L6
+  AttnRes + MLP norm  -> y  (loop passes 2-3: message gate)   L7-L9
+  router -> top-8 ids and weights, kept in GPU memory         M1-M3
+  8 experts: w13 + activation, w2 + weighted sum + MLP conv -> h   M4-M5, L10-L11
+final AttnRes + norm, unembedding, softcap -> logits          T7-T8
+```
+
+Design points:
+
+- **Routing stays on the GPU.** The router writes expert ids and weights into the arena (`nn_route`, `src/gpu/abi.h`), and the expert kernels read them from there. The CPU never sees a routing decision, so a token's 48 visits need no CPU round trip.
+- **48 visits, one command buffer.** The loop layers 6-17 run three times with the same weights and separate caches. The graph tracks the block list `B` as a count of vectors in the arena; at the start of passes 2 and 3 it rewinds to `(h_pre, B_pre)`, which are still in place.
+- **Fusion by function constant.** Short launches dominate decode at batch 1, so the graph fuses where the numerics allow: several projections in one launch, the short convs as epilogues of the matmul that feeds them, AttnRes with the RMSNorm that follows it, and a single attention kernel per visit while the keys fit in threadgroup memory. `docs/kernels.md` lists the kernels.
+- **Logits only when needed.** During a prompt, only the last token runs the final AttnRes, norm and unembedding, unless the caller asked for every row's logits. The logits land in one of two arena slots (`pos % 2`), so the next step can start while the CPU still reads the previous one.
+
+**Prompts** run in chunks of `nn_open_opts_t.chunk` tokens (0 means 512; `src/model/prefill.m`). Each chunk is one command buffer that runs all 48 visits over every token of the chunk, visit by visit, using the batched kernels (`gemm_*`, `*_T`, `attn_prefill`). That order is exact because a visit depends only on earlier visits and earlier positions (`docs/inkling2.md` §3.6). Two chunks are in flight at once. Only the last token runs the vocabulary head unless every row's logits are requested; then the unembedding runs 64 rows at a time. Prefill scratch (213 MB at 512 tokens) is allocated on first use, and the chunk is halved until weights, contexts and scratch fit the Metal working set. `chunk = 1` runs prompts token by token through the decode graph.
+
+**Decode** has two paths.
+
+- **Greedy** (`nn_exec_greedy_submit`, `nn_exec_greedy_wait`, `nn_exec_greedy_cancel` in `src/model/exec.m`). The decode graph also runs `argmax` over the logits on the GPU (ties go to the lowest id) and writes the chosen id into the arena. A step submitted without a token reads its input from there, so the next step can be queued before the CPU has seen the current token. At most two steps are in flight. `nn_exec_greedy_wait` waits for the oldest and returns the token it picked. `nn_exec_greedy_cancel` rolls back a step that was queued behind another: it restores the conv states from a snapshot taken when the step was queued and moves the position back; the KV rows it wrote lie past the position, where the next step overwrites them.
+- **Sampled** (`nn_decode_step`). One `nn_exec_run` with `n = 1`, which waits for the command buffer; the CPU then reads the logits.
+
+## 5. Generation
+
+`nn_generate` (`src/api/nomnom.c`) is the loop the CLI and server use:
+
+1. `nn_prefill` runs the prompt; only the last row's logits are kept.
+2. The CPU picks the first token from the prompt's f32 logits in the shared arena: `nn_argmax` for greedy (ties go to the lowest id), or the sampler (`src/sample/sampler.c`) when temperature or a penalty is set. With the sampler, every later token is picked the same way. Greedy generation is pipelined: the loop submits the first token and the step after it, then each iteration waits for the oldest step's token (picked on the GPU, section 4) and queues one more step, so the GPU computes the next token while the CPU detokenizes and delivers the current one.
+3. The streaming detokenizer withholds bytes until they form complete UTF-8. Text that could be the start of a stop string is held back too. The callback gets final text only.
+4. Generation ends at EOS (unless `ignore_eos`), `max_tokens`, a stop string, the callback's request, or the context end (`NN_E_CTX`). The token that ends generation is not run through the model: in greedy mode, a step already queued for it is rolled back with `nn_exec_greedy_cancel`.
+5. Otherwise the loop repeats. With the sampler, `nn_decode_step` first runs the token. In greedy mode that step is already in flight, and the loop queues the one after it unless that step would pass `max_tokens` or the end of the context.
+
+`nn_stats` accumulates prompt and generated token counts, prefill and decode time, TTFT of the last call, load time, mapped weight bytes and reserved KV bytes. With the sampler, decode time sums the `nn_decode_step` calls. In greedy mode it is the wall time from the first submitted step to the end of the loop, including detokenization and the callback.
+
+## 6. Tokenizer and chat
+
+The tokenizer (`src/tok/tokenizer.c`) splits raw text on special tokens first (leftmost, longest), then pre-tokenizes each plain segment with the o200k regex and applies byte-level BPE. The merge order comes from token ids, so the `.nnq` carries no merge table. There is no BOS token.
+
+`nn_chat_render` (`src/tok/chat_template.c`) renders the text-only subset of the model's `chat_template.jinja`: roles system, user, assistant and tool, plus the "Thinking effort level" system line (levels `none` 0, `minimal` 0.1, `low` 0.2, `medium` 0.7, `high` 0.9 (default), `xhigh` and `max` 0.99, or a number in [0, 0.99]). The template has no generation prompt: the model writes `<|message_model|>` itself, usually followed by a `<|content_thinking|>` part and a `<|content_text|>` part, then EOS. The CLI and server tell reasoning from answer by those two special tokens (`apps/nomnom/cli.c`); the server returns the reasoning as `reasoning_content`.
+
+`nomnom chat` keeps the conversation as messages. Because a context cannot be trimmed, every turn resets the context and prefills the whole conversation again; prefill cost grows with the history.
+
+## 7. Memory
+
+For the real model converted with the default `--quant q4`:
+
+| Item | Size | Source |
+|---|---|---|
+| Weights file | 14,925,852,419 B (14.93 GB) | dense tensors 1.13 GB, experts 13.79 GB, tokenizer 2.1 MB (`docs/nnq-format.md` §8) |
+| KV, global visits | 32,768 B per context position | 8 visits x 2 (K, V) x 8 heads x 128 x 2 B (`docs/inkling2.md` §4.2) |
+| KV, local visits | 4096 B x 40 x min(ctx, 1024) | 167.8 MB once the context reaches 1024 |
+| Conv states | 3.83 MB | 48 visits x 3 x (1024 + 1024 + 2304 + 2304) x 4 B (f32) |
+| Arena | about 4-6 MB | mostly the two logits slots (2 x 200,058 x 4 B) and attention scratch that grows with ctx |
+
+`nn_ctx_bytes` in `src/model/ctx.m` computes the context total. At the default 4096 positions a context takes about 0.31 GB; at the 32,768 maximum, about 1.25 GB, of which the global KV is exactly 1 GiB.
+
+At model open the engine requires weights plus one context to fit in Metal's `recommendedMaxWorkingSetSize`. On a 24 GB M4 Pro that limit is 19.07 GB. The q4 model with a full 32k context needs about 16.2 GB, so it fits. A native (bf16 dense) build is larger; check `nomnom verify`'s file size against your machine's limit.
+
+## 8. Not supported
+
+Each of these is a deliberate limit of the current code, not a bug:
+
+| Feature | Where it stops |
+|---|---|
+| Vision and audio | The converter skips `model.visual.*` (`apps/nomnom/convert.c`); the chat template is text only; the server rejects image and audio parts and tool fields (`apps/nomnom/http.c`). |
+| MTP drafter (speculative decoding) | The drafter ships in a separate `mtp.safetensors` that the converter does not read (`docs/inkling2.md` §2.5), and there is no code for it. |
+| Context above 32k | `NN_CTX_MAX` is 32768 in `src/api/nomnom.c`. |
+| More than one context per model | A second `nn_ctx_new` fails while the first context is live. The server handles one connection at a time and starts each request from an empty context. |
+| Dropping positions | The API has only `nn_ctx_reset` (section 3). |
+| Other models | `nnq_open` requires `"model": "inkling-2-mini"`, and `check_dims` requires Inkling-2's layer layout. |
+| Weights larger than the working set | All weights stay resident; there is no expert streaming from disk. |

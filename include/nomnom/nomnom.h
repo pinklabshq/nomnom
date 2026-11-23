@@ -1,7 +1,8 @@
-/* nomnom - GPU-primary Metal inference engine for Apple Silicon.
+/* nomnom - Metal inference engine for Apple Silicon.
  *
- * One mmap'd .nnq v2 artifact, one command buffer per decode token, the
- * CPU's only per-token work is sampling. */
+ * Unless noted otherwise, functions return NN_OK or a negative NN_E_* code and
+ * set a thread-local message readable through nn_last_error(). A model and its
+ * context must be used from one thread at a time. */
 #ifndef NOMNOM_H
 #define NOMNOM_H
 
@@ -12,11 +13,11 @@
 extern "C" {
 #endif
 
-#define NOMNOM_VERSION "2.0.0"
+#define NOMNOM_VERSION "0.2.0-dev"
 
 enum {
     NN_OK = 0,
-    NN_E_IO = -1,          /* file / mmap */
+    NN_E_IO = -1,          /* file, mmap or out of memory */
     NN_E_FORMAT = -2,      /* artifact or header problem */
     NN_E_GPU = -3,         /* Metal failure */
     NN_E_CTX = -4,         /* context window exhausted */
@@ -29,40 +30,45 @@ typedef struct nn_model nn_model_t;
 typedef struct nn_ctx nn_ctx_t;
 
 typedef struct {
-    int64_t ctx;        /* positions per slot; 0 = 4096 */
-    int n_slots;        /* 0 = 1 */
-    int chunk;          /* prefill chunk; 0 = 512 */
-    int gpu_serial;     /* serial encoder without barriers (debug) */
-    int prefill_serial; /* prefill token by token through the decode path (debug) */
-    int cpu_argmax;     /* greedy on the CPU instead of the argmax kernel */
-    int verbose;        /* print the banner and memory plan to stderr */
-    int prefetch;       /* madvise(MADV_WILLNEED) the weights on open */
+    int64_t ctx; /* positions of the model's context; 0 = 4096, at most 32768 */
+    int chunk;   /* prompt tokens per batched GPU pass, 1..512; 0 = 512. 1 runs prompts token by token
+                    through the decode graph (bit-identical to decode steps; batched passes match them
+                    up to f32 summation order) */
 } nn_open_opts_t;
 
+/* A zero-initialized struct is valid: greedy decoding with every limit and
+ * penalty off. Each field's 0 means off; rep_penalty and top_p also read 1 as
+ * off. nn_generate rejects values outside the ranges below with NN_E_ARG. */
 typedef struct {
-    float temp;             /* 0 = greedy */
-    int32_t top_k;          /* 0 = off */
-    float top_p;            /* 1 = off */
-    float min_p;            /* 0 = off */
-    float rep_penalty;      /* 1 = off */
-    float freq_penalty;
-    float presence_penalty;
-    int32_t penalty_last_n;
-    uint64_t seed;
-    int32_t max_tokens;     /* 0 = until EOS or context end */
-    const char *const *stop; /* stop strings, may be NULL */
+    float temp;              /* >= 0; 0 = greedy (argmax) */
+    int32_t top_k;           /* >= 0; 0 = off */
+    float top_p;             /* [0, 1]; 0 or 1 = off */
+    float min_p;             /* [0, 1]; 0 = off */
+    float rep_penalty;       /* >= 0; 0 or 1 = off */
+    float freq_penalty;      /* logit -= freq_penalty * count in the window */
+    float presence_penalty;  /* logit -= presence_penalty if present in the window */
+    int32_t penalty_last_n;  /* >= 0; window over the most recent generated tokens; 0 = no penalty applies */
+    uint64_t seed;           /* same seed + same inputs = same tokens */
+    int32_t max_tokens;      /* >= 0; 0 = until EOS or context end */
+    const char *const *stop; /* stop strings, may be NULL; empty strings are ignored */
     int n_stop;
-    int ignore_eos;
-    int render_special;     /* emit special tokens' text */
+    int ignore_eos;     /* keep generating past EOS */
+    int render_special; /* emit special tokens' text */
 } nn_gen_params_t;
 
+/* Counters and times accumulate over the context's lifetime; nn_ctx_reset does
+ * not clear them. Times are wall-clock milliseconds. */
 typedef struct {
-    int64_t prompt_tokens, gen_tokens;
-    double load_ms, prefill_ms, decode_ms, ttft_ms;
-    double gpu_ms_per_token, gpu_idle_us_per_token;
-    int dispatches_per_token, barriers_per_token, cb_per_token;
-    int64_t weights_bytes, kv_reserved_bytes, kv_touched_bytes, arena_bytes;
-    int64_t pos;
+    int64_t prompt_tokens;     /* tokens run by nn_prefill */
+    int64_t gen_tokens;        /* tokens run by nn_decode_step; nn_generate runs all it samples but the last */
+    double load_ms;            /* nn_model_open */
+    double prefill_ms;         /* time inside nn_prefill */
+    double decode_ms;          /* time inside nn_decode_step, plus for each nn_generate the time from its first
+                                  decode step to its return, callbacks and detokenization included */
+    double ttft_ms;            /* last nn_generate call: start to first token */
+    int64_t weights_bytes;     /* mapped artifact size */
+    int64_t kv_reserved_bytes; /* GPU memory the context holds for its KV caches and conv states */
+    int64_t pos;               /* same as nn_ctx_pos */
 } nn_stats_t;
 
 typedef struct {
@@ -70,38 +76,82 @@ typedef struct {
     const char *content;
 } nn_chat_msg_t;
 
-/* return nonzero from the callback to stop generation */
+/* Called once per sampled token, EOS included, with the text that became
+ * final; len is 0 while bytes are withheld (an incomplete UTF-8 sequence or a
+ * possible stop string prefix). text is valid only during the call. Text never
+ * belongs to a special token that is not rendered: the text passed with one
+ * precedes it. When nn_generate returns NN_OK, or NN_E_CTX after its prompt
+ * ran, one last call with id -1 passes whatever is still withheld (len may be
+ * 0); other errors skip it. Return nonzero to stop generation. */
 typedef int (*nn_token_cb_t)(void *user, int32_t id, const char *text, size_t len);
 
-int  nn_model_open(const char *path, const nn_open_opts_t *opts, nn_model_t **out);
+/* opts may be NULL for defaults. The file stays mapped until nn_model_close. */
+int nn_model_open(const char *path, const nn_open_opts_t *opts, nn_model_t **out);
 void nn_model_close(nn_model_t *m);
-const char *nn_model_family(const nn_model_t *m);
-int64_t nn_model_vocab(const nn_model_t *m);
-int  nn_model_eos(const nn_model_t *m, int32_t id);
+const char *nn_model_family(const nn_model_t *m);  /* a static string; NULL for a NULL model */
+int64_t nn_model_vocab(const nn_model_t *m);       /* logits per row: the unpadded vocabulary */
+int nn_model_eos(const nn_model_t *m, int32_t id); /* nonzero if id ends generation */
 
-nn_ctx_t *nn_ctx_new(nn_model_t *m, int slot);
+/* NULL on error. A model has at most one live context: a second nn_ctx_new
+ * fails until the first is freed. Free the context before closing the model. */
+nn_ctx_t *nn_ctx_new(nn_model_t *m);
 void nn_ctx_free(nn_ctx_t *c);
-int64_t nn_ctx_pos(const nn_ctx_t *c);
-int  nn_ctx_trim(nn_ctx_t *c, int64_t n);
+int64_t nn_ctx_pos(const nn_ctx_t *c); /* tokens held in the KV cache */
+/* Drops every position. A context cannot drop only some: inkling-2-mini's
+ * short-conv states hold just the latest inputs and cannot be rewound. */
 void nn_ctx_reset(nn_ctx_t *c);
 
-/* ids/text are malloc'd; the caller frees */
-int  nn_tokenize(nn_model_t *m, const char *text, size_t len, int add_special, int32_t **ids, size_t *n);
-int  nn_detokenize(nn_model_t *m, const int32_t *ids, size_t n, char **text, size_t *len);
-char *nn_chat_render(nn_model_t *m, const nn_chat_msg_t *msgs, size_t n, int add_generation_prompt);
+/* Text functions need the model file's tokenizer region and return
+ * NN_E_UNSUPPORTED (NULL for nn_chat_render) without one. ids/text are
+ * malloc'd; the caller frees. Special tokens written in the text (e.g.
+ * "<|end_message|>") encode as themselves; nothing is added (inkling-2-mini
+ * has no BOS). Invalid UTF-8 is NN_E_TOK. nn_detokenize writes special tokens
+ * as their text. */
+int nn_tokenize(nn_model_t *m, const char *text, size_t len, int32_t **ids, size_t *n);
+int nn_detokenize(nn_model_t *m, const int32_t *ids, size_t n, char **text, size_t *len);
+/* Renders a conversation with the model's chat template. Roles: system, user,
+ * assistant, tool. reasoning_effort is a level name (none, minimal, low,
+ * medium, high, xhigh, max) or a number in [0, 0.99]; NULL is the template's
+ * default (high, 0.9). inkling-2-mini's template has no generation prompt: the
+ * model opens its reply with <|message_model|> itself, then usually a
+ * <|content_thinking|> part (its reasoning) and a <|content_text|> part (the
+ * answer), and ends with EOS. Returns a malloc'd
+ * string, or NULL on error. */
+char *nn_chat_render(nn_model_t *m, const nn_chat_msg_t *msgs, size_t n, const char *reasoning_effort);
 
-/* want_logits_rows: 0 = the last row only, -1 = every prompt row */
-int  nn_prefill(nn_ctx_t *c, const int32_t *ids, size_t n, int want_logits_rows);
-int  nn_decode_step(nn_ctx_t *c, int32_t id);
+/* Runs ids at the next positions. all_rows 0 keeps the logits of the last row
+ * only, 1 keeps every row's (read with nn_logits_row). NN_E_CTX when the
+ * context cannot hold n more tokens and NN_E_ARG for an id the model cannot
+ * embed; nothing runs in either case. NN_E_GPU leaves the context to be reset. */
+int nn_prefill(nn_ctx_t *c, const int32_t *ids, size_t n, int all_rows);
+/* Runs id at the next position and computes its logits. Errors as nn_prefill. */
+int nn_decode_step(nn_ctx_t *c, int32_t id);
+/* nn_model_vocab floats owned by the context, valid until its next prefill,
+ * decode step, generate or reset: the logits of the last token run; NULL when
+ * there are none. */
 const float *nn_logits(nn_ctx_t *c);
+/* Row `row` of the last nn_prefill call: any row in [0, n) after all_rows 1,
+ * only n - 1 after all_rows 0. NULL for other rows and after a decode step. */
 const float *nn_logits_row(nn_ctx_t *c, size_t row);
+/* Ties resolve to the smallest index; -1 when vocab <= 0. */
 int32_t nn_argmax(const float *logits, int64_t vocab);
 
-int  nn_generate(nn_ctx_t *c, const int32_t *prompt, size_t n, const nn_gen_params_t *p,
-                 nn_token_cb_t cb, void *user);
+/* Prefills prompt (n may be 0 to continue from the logits of the last
+ * prefill or decode step), then samples until EOS, a stop string, max_tokens,
+ * the context end, or the callback asks to stop. The token that ends
+ * generation is not run, so afterwards the context holds the prompt and every
+ * generated token but the last, and nn_logits still give the distribution that
+ * last token was drawn from. Output text stops just before a matched stop
+ * string; stop strings never match across a special token that is not
+ * rendered. p may be NULL for greedy defaults; cb may be NULL. Returns NN_OK
+ * when generation ends normally; NN_E_CTX when the context fills (the prompt
+ * did not fit, or tokens were generated up to the last position); NN_E_ARG for
+ * parameters outside their ranges; otherwise the errors of nn_prefill and
+ * nn_decode_step, or NN_E_IO when out of memory. */
+int nn_generate(nn_ctx_t *c, const int32_t *prompt, size_t n, const nn_gen_params_t *p, nn_token_cb_t cb, void *user);
 
-const nn_stats_t *nn_stats(nn_ctx_t *c);
-const char *nn_last_error(void);
+const nn_stats_t *nn_stats(nn_ctx_t *c); /* owned by the context */
+const char *nn_last_error(void);         /* this thread's last error; never NULL */
 
 #ifdef __cplusplus
 }

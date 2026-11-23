@@ -1,0 +1,80 @@
+/* http - the OpenAI-compatible HTTP/1.1 server (serve.c) and its request
+ * framing and parsing (http.c), which needs no model so tests/unit/t_http.c
+ * can include it. */
+#ifndef NN_HTTP_H
+#define NN_HTTP_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#define HTTP_MAX_HEADER 16384
+#define HTTP_MAX_BODY (8 << 20)
+#define HTTP_MAX_STOP 4
+
+typedef struct {
+    const char *artifact;
+    const char *host;
+    int port;
+    int64_t ctx;
+} nn_serve_opts_t;
+
+/* Serves until SIGINT or SIGTERM. 0, or -1 with err set. */
+int nn_serve(const nn_serve_opts_t *o, char *err, size_t errsz);
+
+typedef struct {
+    char method[8], path[256]; /* path without the query string */
+    int64_t content_length;    /* -1 when absent */
+    char *body;                /* malloc'd and NUL-terminated when content_length > 0 */
+    size_t body_len;
+} http_req_t;
+
+/* Length of the header block (through the blank line) at the start of buf, 0
+ * while it is incomplete. */
+size_t http_head_end(const char *buf, size_t n);
+
+/* Parses a complete header block. 0, or the HTTP status to answer with. */
+int http_parse_head(const char *buf, size_t n, http_req_t *r);
+
+/* Reads one request from fd: the header block within header_ms, the body
+ * within body_ms more. 0, -1 when the peer went away (answer nothing), or the
+ * HTTP status to answer with. */
+int http_read_request(int fd, int header_ms, int body_ms, http_req_t *r);
+
+typedef struct {
+    char *role, *content;
+} http_msg_t;
+
+typedef struct {
+    http_msg_t *msgs; /* chat */
+    size_t n_msgs;
+    char *prompt; /* completions */
+    char *stop[HTTP_MAX_STOP];
+    int n_stop;
+    char *effort; /* reasoning_effort; NULL = the template default */
+    int stream;
+    int64_t max_tokens; /* 0 = until EOS or the context end */
+    double temperature, top_p, min_p, freq_penalty, presence_penalty;
+    int64_t top_k;
+    uint64_t seed;
+} http_gen_req_t;
+
+/* Parses a /v1/chat/completions (chat) or /v1/completions body. Unknown
+ * fields are ignored; tools, images and audio are rejected. 0, or -1 with
+ * err set (answer 400). r is always safe to pass to http_gen_req_free. */
+int http_parse_gen(const char *body, size_t len, int chat, http_gen_req_t *r, char *err, size_t errsz);
+void http_gen_req_free(http_gen_req_t *r);
+
+const char *http_reason(int code); /* the status line's reason phrase */
+
+typedef struct {
+    char *p;
+    size_t len, cap;
+    int oom;
+} http_buf_t;
+
+void http_put(http_buf_t *b, const char *s, size_t n);
+void http_printf(http_buf_t *b, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+/* s[0..n) as a quoted JSON string; invalid UTF-8 becomes U+FFFD */
+void http_put_json_str(http_buf_t *b, const char *s, size_t n);
+
+#endif

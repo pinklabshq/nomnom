@@ -1,0 +1,23 @@
+{
+  "date": "2026-11-23",
+  "engine": "ollama",
+  "version": "0.40.17 (official darwin release)",
+  "weights": {
+    "file": "inkling-2-mini:latest (d183b1321cb5)",
+    "format": "nvfp4 (Ollama library; the only published variant)",
+    "bytes": 20190000000
+  },
+  "machine": {
+    "chip": "Apple M4 Pro",
+    "mem_gb": 24
+  },
+  "macos": "27.2",
+  "power": "AC Power",
+  "lowpowermode": 0,
+  "pp512": null,
+  "tg128": null,
+  "ttft_ms": null,
+  "command": "POST /api/generate {model: inkling-2-mini, raw: true, options: {num_predict: 128, temperature: 0, num_ctx: 2048}}",
+  "raw": "Load failed: model requires 18.8 GiB but only 17.3 GiB are available (after 512.0 MiB overhead)",
+  "notes": "Ollama does not load Inkling-2-Mini on a 24 GB Mac: its only variants (latest, 26b-a5b, 26b-a5b-nvfp4) are the 20.2 GB nvfp4 checkpoint, above the Metal working set. The model card recommends Apple silicon with 32 GB or more."
+}

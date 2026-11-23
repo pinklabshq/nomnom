@@ -1,0 +1,18 @@
+{
+ "messages": [
+  {
+   "role": "user",
+   "content": "Hello, world!"
+  },
+  {
+   "role": "assistant",
+   "content": "",
+   "reasoning_content": "thinking"
+  },
+  {
+   "role": "assistant",
+   "content": null,
+   "reasoning_content": "more"
+  }
+ ]
+}

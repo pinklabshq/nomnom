@@ -1,0 +1,82 @@
+/* exec - the Inkling-2-Mini executor behind include/nomnom/nomnom.h: weights resident on the GPU,
+ * per-context KV and conv state. Decode runs one command buffer per token (docs/inkling2.md §3.1);
+ * prompts run in chunks of tokens through the batched prefill kernels (§3.6), one command buffer
+ * per chunk, or token by token. Plain C. */
+#ifndef NN_EXEC_H
+#define NN_EXEC_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "nomnom/nomnom.h"
+
+typedef struct nn_exec_model nn_exec_model_t;
+typedef struct nn_exec_ctx nn_exec_ctx_t;
+
+typedef struct {
+    int64_t vocab;   /* logits per token (unpadded vocabulary) */
+    int64_t n_embed; /* embedding rows; token ids must be below this */
+    int64_t eos;
+    int64_t weights_bytes; /* file bytes wrapped into GPU buffers */
+} nn_exec_info_t;
+
+/* largest prefill chunk: embed_gather_T's ids go in through setBytes, which takes at most 4 KB */
+#define NN_CHUNK_MAX 512
+
+/* ctx positions for the model's one context; max_chunk bounds each weight buffer (0 = the device
+ * limit). Fails with NN_E_UNSUPPORTED when the weights plus a context exceed the device's
+ * recommended working set. NN_OK, or NN_E_* with err set. */
+int nn_exec_model_open(
+    nn_exec_model_t **out, const char *path, int64_t ctx, size_t max_chunk, char *err, size_t errlen);
+void nn_exec_model_close(nn_exec_model_t *m);
+const nn_exec_info_t *nn_exec_model_info(const nn_exec_model_t *m);
+/* the file's tokenizer region (src/tok/tokenizer.h), mapped as long as the model is open; NULL when it has none */
+const void *nn_exec_model_tok_blob(const nn_exec_model_t *m, size_t *len);
+
+int nn_exec_ctx_new(nn_exec_ctx_t **out, nn_exec_model_t *m, char *err, size_t errlen);
+void nn_exec_ctx_free(nn_exec_ctx_t *c);
+void nn_exec_ctx_reset(nn_exec_ctx_t *c);
+int64_t nn_exec_ctx_pos(const nn_exec_ctx_t *c);
+int64_t nn_exec_ctx_capacity(const nn_exec_ctx_t *c);
+int64_t nn_exec_ctx_kv_bytes(const nn_exec_ctx_t *c); /* KV cache plus conv states */
+
+/* Runs ids[0..n) at the next positions. With rows, token i's logits are copied to rows + i * vocab
+ * (each token then waits for the GPU); without, only the last token computes logits, readable
+ * through nn_exec_logits. NN_E_CTX when the context cannot hold n more tokens, NN_E_ARG for an id
+ * out of range (nothing runs in either case); NN_E_GPU when a command buffer fails, after which the
+ * context needs a reset. */
+int nn_exec_run(nn_exec_ctx_t *c, const int32_t *ids, size_t n, float *rows, char *err, size_t errlen);
+const float *nn_exec_logits(const nn_exec_ctx_t *c); /* f32 [vocab] of the last token run */
+
+/* nn_exec_run in chunks of up to `chunk` tokens (1..NN_CHUNK_MAX), each chunk one pass of the batched
+ * prefill kernels; chunk 1 or a single token runs token by token through nn_exec_run. The KV
+ * caches, conv states and position end as token-by-token runs leave them; logits differ from those
+ * by f32 summation order only. The first batched call allocates the prefill scratch, halving the
+ * chunk while the weights, the context and the scratch would exceed the device's recommended
+ * working set (down to token by token). With rows, every token's logits are copied out, which
+ * waits for the GPU every 64 rows. Errors as nn_exec_run. */
+int nn_exec_prefill(nn_exec_ctx_t *c, const int32_t *ids, size_t n, int chunk, float *rows, char *err, size_t errlen);
+
+/* Greedy decoding with the next token picked on the GPU, so a decode loop can keep the next step in
+ * flight while it handles the previous token. nn_exec_greedy_submit runs tok at the next position
+ * without waiting; with tok < 0 the input is the token the step at the previous position picked. At
+ * most two steps are in flight. nn_exec_greedy_wait waits for the oldest, makes its logits those of
+ * nn_exec_logits and returns the token it picked. nn_exec_greedy_cancel undoes the one step in
+ * flight, which must have been submitted while another was: the position, conv states and logits
+ * return to before it (its KV rows lie past the position, where the next step overwrites them).
+ * Errors as nn_exec_run; nn_exec_run and nn_exec_ctx_reset first wait for any step in flight. */
+int nn_exec_greedy_submit(nn_exec_ctx_t *c, int32_t tok, char *err, size_t errlen);
+int nn_exec_greedy_wait(nn_exec_ctx_t *c, int32_t *next, char *err, size_t errlen);
+int nn_exec_greedy_cancel(nn_exec_ctx_t *c, char *err, size_t errlen);
+
+/* Test hook: with trace on, every token records h after each visit, f32 [n_visits][hidden], and
+ * the router output of each visit, nn_route [n_visits] (gpu/abi.h). */
+int nn_exec_ctx_trace(nn_exec_ctx_t *c, int on);
+const float *nn_exec_trace_h(const nn_exec_ctx_t *c);
+const void *nn_exec_trace_route(const nn_exec_ctx_t *c);
+/* Batched prefill traces by position instead: h after each visit f32 [n_visits][capacity][hidden]
+ * and each visit's expert ids int32 [n_visits][capacity][k]. */
+const float *nn_exec_trace_ph(const nn_exec_ctx_t *c);
+const int32_t *nn_exec_trace_pr(const nn_exec_ctx_t *c);
+
+#endif /* NN_EXEC_H */

@@ -1,79 +1,61 @@
-#include "device.h"
+#include "gpu/device.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/mman.h>
-#include <time.h>
 #include <unistd.h>
 
-typedef struct { const char *name; const char *src; size_t len; } nn_kernel_unit_t;
-extern const nn_kernel_unit_t nn_kernel_units[];
-extern const int nn_kernel_unit_count;
 #ifdef NN_HAVE_METALLIB
 extern const unsigned char nn_metallib_data[];
 extern const size_t nn_metallib_len;
 #endif
 
-static double now_ms(void) { return (double)clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) * 1e-6; }
-
-uint32_t nn_gpu_page_size(void) { return (uint32_t)sysconf(_SC_PAGESIZE); }
-
-static int load_libraries(nn_gpu_t *g, char *err, size_t errsz) {
-    g->libs = [NSMutableArray new];
+static int load_library(nn_gpu_t *g, char *err, size_t errsz) {
     NSError *nserr = nil;
 #ifdef NN_HAVE_METALLIB
-    dispatch_data_t data = dispatch_data_create(nn_metallib_data, nn_metallib_len, NULL,
-                                                DISPATCH_DATA_DESTRUCTOR_DEFAULT);
-    id<MTLLibrary> lib = [g->dev newLibraryWithData:data error:&nserr];
-    if (lib) { [g->libs addObject:lib]; return 0; }
+    dispatch_data_t data =
+        dispatch_data_create(nn_metallib_data, nn_metallib_len, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+    g->lib = [g->dev newLibraryWithData:data error:&nserr];
+    if (g->lib) return 0;
 #endif
-    g->lib_from_source = 1;
     MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
     opts.mathMode = MTLMathModeFast;
-    int bad = 0;
-    for (int i = 0; i < nn_kernel_unit_count; i++) {
-        NSString *msl = [[NSString alloc] initWithBytesNoCopy:(void *)nn_kernel_units[i].src
-                                                      length:nn_kernel_units[i].len
-                                                    encoding:NSUTF8StringEncoding
-                                                freeWhenDone:NO];
-        nserr = nil;
-        id<MTLLibrary> lib = [g->dev newLibraryWithSource:msl options:opts error:&nserr];
-        if (!lib) {
-            bad++;
-            fprintf(stderr, "nomnom: %s failed to compile:\n%s\n", nn_kernel_units[i].name,
-                    nserr.localizedDescription.UTF8String ? nserr.localizedDescription.UTF8String : "?");
-            continue;
-        }
-        [g->libs addObject:lib];
+    opts.languageVersion = MTLLanguageVersion3_2; /* bfloat needs 3.1; matches the offline -std=metal3.2 */
+    NSString *msl = [[NSString alloc] initWithBytesNoCopy:(void *)nn_kernels_msl
+                                                   length:nn_kernels_msl_len
+                                                 encoding:NSUTF8StringEncoding
+                                             freeWhenDone:NO];
+    nserr = nil;
+    g->lib = [g->dev newLibraryWithSource:msl options:opts error:&nserr];
+    if (!g->lib) {
+        snprintf(err, errsz, "Metal kernels failed to compile:\n%s",
+                 nserr.localizedDescription.UTF8String ? nserr.localizedDescription.UTF8String : "?");
+        return -1;
     }
-    if (g->libs.count == 0) { snprintf(err, errsz, "no Metal kernel unit compiled"); return -1; }
-    if (bad) snprintf(err, errsz, "%d kernel unit(s) failed to compile", bad);
     return 0;
 }
 
 int nn_gpu_init(nn_gpu_t **out, char *err, size_t errsz) {
     *out = NULL;
-    double t0 = now_ms();
     nn_gpu_t *g = calloc(1, sizeof *g);
     g->dev = MTLCreateSystemDefaultDevice();
-    if (!g->dev) { snprintf(err, errsz, "no Metal device"); free(g); return -1; }
-    g->queue = [g->dev newCommandQueue];
-    if (!g->queue) { snprintf(err, errsz, "command queue creation failed"); free(g); return -1; }
-
-    if (load_libraries(g, err, errsz) != 0) { free(g); return -1; }
-    g->pipes = [NSMutableDictionary new];
-    g->event = [g->dev newSharedEvent];
-
-    if ([g->dev respondsToSelector:@selector(newResidencySetWithDescriptor:error:)]) {
-        MTLResidencySetDescriptor *rd = [[MTLResidencySetDescriptor alloc] init];
-        rd.label = @"nomnom";
-        rd.initialCapacity = 8;
-        NSError *rerr = nil;
-        g->residency = [g->dev newResidencySetWithDescriptor:rd error:&rerr];
-        if (g->residency) [g->queue addResidencySet:g->residency];
+    if (!g->dev) {
+        snprintf(err, errsz, "no Metal device");
+        free(g);
+        return -1;
     }
-    g->init_ms = now_ms() - t0;
+    g->queue = [g->dev newCommandQueue];
+    if (!g->queue) {
+        snprintf(err, errsz, "command queue creation failed");
+        free(g);
+        return -1;
+    }
+
+    if (load_library(g, err, errsz) != 0) {
+        free(g);
+        return -1;
+    }
+    g->pipes = [NSMutableDictionary new];
     *out = g;
     return 0;
 }
@@ -81,16 +63,10 @@ int nn_gpu_init(nn_gpu_t **out, char *err, size_t errsz) {
 void nn_gpu_free(nn_gpu_t *g) {
     if (!g) return;
     g->pipes = nil;
-    g->residency = nil;
-    g->event = nil;
-    g->libs = nil;
+    g->lib = nil;
     g->queue = nil;
     g->dev = nil;
     free(g);
-}
-
-id<MTLComputePipelineState> nn_gpu_pipeline(nn_gpu_t *g, const char *fn) {
-    return nn_gpu_pipeline_fc(g, fn, NULL, 0);
 }
 
 id<MTLComputePipelineState> nn_gpu_pipeline_fc(nn_gpu_t *g, const char *fn, const nn_fc_t *fcs, int n) {
@@ -103,21 +79,26 @@ id<MTLComputePipelineState> nn_gpu_pipeline_fc(nn_gpu_t *g, const char *fn, cons
     id<MTLFunction> f = nil;
     NSString *name = [NSString stringWithUTF8String:fn];
     MTLFunctionConstantValues *cv = [[MTLFunctionConstantValues alloc] init];
-    {
-        for (int i = 0; i < n; i++) {
-            if (fcs[i].is_bool) {
-                bool b = fcs[i].value != 0;
-                [cv setConstantValue:&b type:MTLDataTypeBool atIndex:(NSUInteger)fcs[i].index];
-            } else {
-                int32_t v = fcs[i].value;
-                [cv setConstantValue:&v type:MTLDataTypeInt atIndex:(NSUInteger)fcs[i].index];
-            }
+    for (int i = 0; i < n; i++) {
+        if (fcs[i].is_bool) {
+            bool b = fcs[i].value != 0;
+            [cv setConstantValue:&b type:MTLDataTypeBool atIndex:(NSUInteger)fcs[i].index];
+        } else {
+            int32_t v = fcs[i].value;
+            [cv setConstantValue:&v type:MTLDataTypeInt atIndex:(NSUInteger)fcs[i].index];
         }
     }
-    for (id<MTLLibrary> lib in g->libs) {
-        if (![lib.functionNames containsObject:name]) continue;
-        f = [lib newFunctionWithName:name constantValues:cv error:&e];
-        break;
+    if ([g->lib.functionNames containsObject:name]) {
+        /* Metal specializes a function even when a required constant has no value */
+        for (MTLFunctionConstant *c in [g->lib newFunctionWithName:name].functionConstantsDictionary.allValues) {
+            int set = !c.required;
+            for (int i = 0; i < n; i++) set |= (NSUInteger)fcs[i].index == c.index;
+            if (!set) {
+                fprintf(stderr, "nomnom: kernel %s: function constant %s has no value\n", fn, c.name.UTF8String);
+                return NULL;
+            }
+        }
+        f = [g->lib newFunctionWithName:name constantValues:cv error:&e];
     }
     if (!f) {
         if (e) fprintf(stderr, "nomnom: kernel %s: %s\n", fn, e.localizedDescription.UTF8String);
@@ -132,40 +113,52 @@ id<MTLComputePipelineState> nn_gpu_pipeline_fc(nn_gpu_t *g, const char *fn, cons
     return p;
 }
 
-int nn_gpu_buffer_from_mmap(nn_gpu_t *g, nn_gpu_buf_t *out, void *bytes, size_t size) {
-    size_t page = nn_gpu_page_size();
-    if (((uintptr_t)bytes & (page - 1)) != 0) return -1;
-    size_t len = (size + page - 1) & ~(page - 1);
-    if (len > g->dev.maxBufferLength) return -1;
-    id<MTLBuffer> buf = [g->dev newBufferWithBytesNoCopy:bytes
-                                                 length:len
-                                                options:MTLResourceStorageModeShared
-                                            deallocator:nil];
-    if (!buf) return -1;
-    buf.label = @"weights (mmap)";
-    out->buf = buf; out->size = len;
-    nn_gpu_residency_add(g, buf);
-    return 0;
+id<MTLBuffer> nn_gpu_wrap(nn_gpu_t *g, const void *p, size_t len) {
+    const size_t page = (size_t)getpagesize();
+    if (!p || (uintptr_t)p % page || len == 0) return nil;
+    const size_t n = (len + page - 1) / page * page;
+    if (n > g->dev.maxBufferLength) return nil;
+    return [g->dev newBufferWithBytesNoCopy:(void *)p
+                                     length:n
+                                    options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked
+                                deallocator:nil];
 }
 
-int nn_gpu_buffer_alloc(nn_gpu_t *g, nn_gpu_buf_t *out, size_t size, const char *label) {
-    const size_t page = nn_gpu_page_size();
-    size_t aligned = (size + page - 1) & ~(page - 1);
-    if (aligned == 0) aligned = page;
-    id<MTLBuffer> buf = [g->dev newBufferWithLength:aligned options:MTLResourceStorageModeShared];
-    if (!buf) return -1;
-    buf.label = [NSString stringWithUTF8String:label];
-    out->buf = buf; out->size = aligned;
-    nn_gpu_residency_add(g, buf);
-    return 0;
+id<MTLBuffer> nn_gpu_alloc(nn_gpu_t *g, size_t len, int priv) {
+    if (len == 0) len = 16;
+    if (len > g->dev.maxBufferLength) return nil;
+    id<MTLBuffer> b = [g->dev newBufferWithLength:len
+                                          options:priv ? MTLResourceStorageModePrivate : MTLResourceStorageModeShared];
+    if (b && !priv) memset(b.contents, 0, len);
+    return b;
 }
 
-void nn_gpu_residency_add(nn_gpu_t *g, id<MTLBuffer> buf) {
-    if (g->residency) [g->residency addAllocation:buf];
+id nn_gpu_residency_new(nn_gpu_t *g, NSArray<id<MTLBuffer>> *bufs, char *err, size_t errsz) {
+    if (@available(macOS 15.0, *)) {
+        MTLResidencySetDescriptor *d = [MTLResidencySetDescriptor new];
+        d.initialCapacity = bufs.count;
+        NSError *e = nil;
+        id<MTLResidencySet> set = [g->dev newResidencySetWithDescriptor:d error:&e];
+        if (!set) {
+            snprintf(err, errsz, "residency set: %s", e ? e.localizedDescription.UTF8String : "?");
+            return nil;
+        }
+        for (id<MTLBuffer> b in bufs) [set addAllocation:b];
+        [set commit];
+        [set requestResidency];
+        [g->queue addResidencySet:set];
+        return set;
+    }
+    return [NSNull null];
 }
 
-void nn_gpu_residency_commit(nn_gpu_t *g) {
-    if (!g->residency) return;
-    [g->residency commit];
-    [g->residency requestResidency];
+void nn_gpu_residency_free(nn_gpu_t *g, id set) {
+    if (@available(macOS 15.0, *)) {
+        if ([set conformsToProtocol:@protocol(MTLResidencySet)]) {
+            id<MTLResidencySet> s = set;
+            [g->queue removeResidencySet:s];
+            [s endResidency];
+            [s removeAllAllocations];
+        }
+    }
 }

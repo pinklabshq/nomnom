@@ -4,8 +4,8 @@ about: Something builds but behaves wrong, crashes, or produces bad output
 labels: bug
 ---
 
-**Machine / OS**
-e.g. M4 Pro, macOS 15.6
+**Machine**
+Mac model, memory size, macOS version (for example: M4 Pro, 24 GB, macOS 15.6)
 
 **What happened**
 
@@ -14,8 +14,12 @@ e.g. M4 Pro, macOS 15.6
 **Reproducer**
 
 ```
-# command + output
+# the command that failed and its full output
 ```
 
+**Model file**
+- `quant` value of the `.nnq` header (`q4` or `native`; `nomnom verify` prints it):
+- Does `nomnom verify <file.nnq>` pass?
+
 **Notes**
-Checkpoint (which model, bits), prompt length, anything else relevant.
+Prompt length, `--ctx`, commit (`git rev-parse HEAD`), anything else relevant.

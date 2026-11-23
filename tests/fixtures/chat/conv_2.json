@@ -1,4 +1,0 @@
-[
-  {"role": "system", "content": "You are a terse assistant. Answer in one sentence."},
-  {"role": "user", "content": "Explain byte-level BPE."}
-]

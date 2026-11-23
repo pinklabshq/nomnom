@@ -1,0 +1,27 @@
+{
+ "messages": [
+  {
+   "role": "user",
+   "content": "Hello, world!"
+  },
+  {
+   "role": "assistant",
+   "name": "planner",
+   "content": "ok"
+  },
+  {
+   "role": "tool",
+   "name": "get_weather",
+   "content": "{\"temp\": 21}"
+  },
+  {
+   "role": "tool",
+   "content": "anonymous tool output"
+  },
+  {
+   "role": "user",
+   "name": "ignored",
+   "content": "names on users are ignored"
+  }
+ ]
+}

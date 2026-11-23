@@ -1,0 +1,10 @@
+# Python reference tooling: test fixture generators and reference checks against
+# the Hugging Face implementation. The engine does not use Python at runtime; the
+# build runs tools/gen_kernels_src.py and tools/embed_metallib.py with python3 and
+# its standard library only, so none of these packages are needed to build.
+#   python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
+numpy==2.5.5
+safetensors==0.8.0
+tokenizers==0.23.3
+torch==2.15.0
+transformers==5.24.0

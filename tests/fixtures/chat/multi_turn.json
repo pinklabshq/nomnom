@@ -1,0 +1,21 @@
+{
+ "messages": [
+  {
+   "role": "user",
+   "content": "Hello, world!"
+  },
+  {
+   "role": "assistant",
+   "content": "Hi there.",
+   "reasoning_content": "Greet back."
+  },
+  {
+   "role": "user",
+   "content": "Line one\nline two\n\n  indented"
+  },
+  {
+   "role": "assistant",
+   "content": "Done."
+  }
+ ]
+}

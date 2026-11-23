@@ -1,17 +1,42 @@
-# kernel | reference (src/ref) | test binary | ubench command
-# every `kernel void <name>` in src/gpu/kernels/*.metal needs a row (tests/check_kernels.sh)
-embed_gather        | nn_ref_dequant_q4 + nn_ref_resid_rms | t_embed  | -
-gemv_q4             | nn_ref_gemv_q4             | t_gemv        | gemv_q4 <N> <K> [f32|f16|silu]
-gemv_q4_nb          | nn_ref_gemv_q4             | t_gemv        | gemv_q4_nb <N> <K> <B>
-gemv_q8             | nn_ref_gemv_q8             | t_gemv        | gemv_q8 <N> <K>
-resid_rms           | nn_ref_resid_rms           | t_rms         | -
-rope_kvstore        | nn_ref_rope_neox           | t_rope        | rope_kvstore 512
-attn_dec            | nn_ref_attn_dec            | t_attn        | attn_dec 1800
-attn_merge          | nn_ref_attn_dec            | t_attn        | attn_merge 8
-attn_prefill        | nn_ref_attn_prefill        | t_attn_prefill | attn_prefill 512 0
-argmax              | nn_ref_argmax              | t_argmax      | -
-gemm_q4_bf16        | nn_ref_gemm_q4             | t_gemm        | gemm_q4 <T> <K> <N> [32x64|64x128] [f32|bf16|silu|resid]
-gemm_q4_bf16_deq    | nn_ref_gemm_q4 (bf16-rounded W) | t_gemm   | gemm_q4_deq <T> <K> <N> [tile] [epi]   (A/B: bf16 dequant in the loader)
-gemm_bf16           | nn_ref_gemm_q4 (bf16-rounded W) | t_gemm   | gemm_bf16 <T> <K> <N> [tile] [epi]     (A/B: pre-dequantized bf16 weights)
-gemm_q8_bf16         | nn_ref_gemm_q8             | t_gemm        | gemm_q8_bf16 <T> <K> <N>
-gemv_q4_2r           | nn_ref_gemv_q4             | t_gemv        | gemv_q4_2r <N> <K>
+# kernel | reference (tests/ref) | test file (under tests/)
+# every `kernel void <name>` in src/gpu/kernels/*.metal needs a row, and the test file must name the kernel (tests/check_kernels.sh)
+argmax              | nn_ref_argmax              | gpu/t_argmax.m
+attn_res            | nn_ref_attn_res            | gpu/t_attn_res.m
+gemv_bf16           | nn_ref_gemv_bf16           | gpu/t_gemv_bf16.m
+msg_gate_down       | nn_ref_msg_gate_down       | gpu/t_msg_gate.m
+msg_gate_out        | nn_ref_msg_gate_out        | gpu/t_msg_gate.m
+rmsnorm_w           | nn_ref_rmsnorm_w           | gpu/t_rmsnorm_w.m
+qr_post             | nn_ref_qr_post             | gpu/t_qkv_post.m
+kv_post             | nn_ref_kv_post             | gpu/t_qkv_post.m
+attn_dec_qk         | nn_ref_attn_logits         | gpu/t_attn_dec.m
+attn_dec_pv         | nn_ref_attn_out            | gpu/t_attn_dec.m
+attn_dec_out        | nn_ref_attn_out            | gpu/t_attn_dec.m
+sconv_res           | nn_ref_sconv_res           | gpu/t_sconv.m
+router              | nn_ref_router              | gpu/t_router.m
+moe_w13_act         | nn_ref_gemv_q, nn_ref_swiglu_capped | gpu/t_moe.m
+moe_w2_acc          | nn_ref_moe_w2_acc          | gpu/t_moe.m
+gemv_nvfp4          | nn_ref_gemv_q              | gpu/t_gemv_q.m
+gemv_mxfp8          | nn_ref_gemv_q              | gpu/t_gemv_q.m
+embed_gather        | nn_ref_embed_gather        | gpu/t_embed.m
+msg_gate_down_q     | nn_ref_msg_gate_down_q     | gpu/t_msg_gate_q.m
+msg_gate_out_q      | nn_ref_msg_gate_out_q      | gpu/t_msg_gate_q.m
+gemv_seg_bf16       | nn_ref_gemv_bf16           | gpu/t_gemv_seg.m
+gemv_seg_nvfp4      | nn_ref_gemv_q              | gpu/t_gemv_seg.m
+attn_fused          | nn_ref_attn_out            | gpu/t_attn_fused.m
+gemm_bf16           | nn_ref_gemv_bf16           | gpu/t_gemm.m
+gemm_nvfp4          | nn_ref_gemv_q              | gpu/t_gemm.m
+gemm_mxfp8          | nn_ref_gemv_q              | gpu/t_gemm.m
+route_T             | nn_ref_route_sel           | gpu/t_moe_prefill.m
+moe_group           | nn_ref_moe_group           | gpu/t_moe_prefill.m
+moe_w13_T           | nn_ref_gemv_q              | gpu/t_moe_prefill.m
+moe_w2_T            | nn_ref_gemv_q              | gpu/t_moe_prefill.m
+moe_sum             | (f64 sum in the test)      | gpu/t_moe_prefill.m
+qr_post_T           | nn_ref_qr_post             | gpu/t_attn_prefill.m
+kv_post_T           | nn_ref_kv_post             | gpu/t_attn_prefill.m
+attn_prefill        | nn_ref_attn_query          | gpu/t_attn_prefill.m
+kv_commit           | (row copy in the test)     | gpu/t_attn_prefill.m
+sconv_res_T         | nn_ref_sconv_res           | gpu/t_prefill_misc.m
+attn_res_T          | nn_ref_attn_res            | gpu/t_prefill_misc.m
+embed_gather_T      | nn_ref_embed_gather        | gpu/t_prefill_misc.m
+msg_norm            | nn_ref_msg_gate_down       | gpu/t_prefill_misc.m
+msg_mix             | nn_ref_msg_gate_out        | gpu/t_prefill_misc.m

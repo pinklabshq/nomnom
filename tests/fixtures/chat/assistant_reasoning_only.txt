@@ -1,0 +1,1 @@
+<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>Hello, world!<|end_message|><|message_model|><|content_thinking|>thinking<|end_message|><|content_model_end_sampling|><|message_model|><|content_thinking|>more<|end_message|><|content_model_end_sampling|>

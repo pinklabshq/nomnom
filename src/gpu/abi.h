@@ -1,0 +1,748 @@
+/* abi - the host <-> Metal kernel contract: argument structs, buffer indices and
+ * function-constant indices. Included by both C (host, tests) and MSL.
+ * Activations live in device memory as f32; where docs/inkling2.md §6 rounds to bf16, kernels
+ * store bf16_round(v) (round-to-nearest-even) in that f32. Weights are row-major [N, K] in bf16 or
+ * in the NVFP4 / MXFP8 layouts below, as the .nnq file stores them. Reductions accumulate in f32. Buffer offsets bound
+ * by the host must be 16-byte aligned (kernels load 16-byte vectors). Function-constant indices are global:
+ * tools/gen_kernels_src.py concatenates every kernel into one source, which is compiled as one
+ * unit. MUTATE constants plant a known bug for tests. */
+#ifndef NN_ABI_H
+#define NN_ABI_H
+
+#ifdef __METAL_VERSION__
+#define NN_ABI_SIZE(T, n) static_assert(sizeof(T) == (n), #T " size")
+#else
+#include <stdint.h>
+#define NN_ABI_SIZE(T, n) _Static_assert(sizeof(T) == (n), #T " size")
+#endif
+
+enum nn_fc {
+    NN_FC_GEMV_ROUND = 0,      /* bool: y = bf16_round(y) */
+    NN_FC_GEMV_SOFTCAP = 1,    /* bool: y = softcap * tanh(y / softcap), applied after ROUND */
+    NN_FC_GEMV_MUTATE = 2,     /* bool */
+    NN_FC_RMSW_MUTATE = 3,     /* bool */
+    NN_FC_ATTN_RES_MUTATE = 4, /* bool */
+    NN_FC_MSG_DOWN_MUTATE = 5, /* bool */
+    NN_FC_MSG_OUT_MUTATE = 6,  /* bool */
+};
+
+/* ---- gemv_bf16 -----------------------------------------------------------
+ * y[i] = W[row0 + i, :] . x for i < N. W bf16 [*, K], x f32 [K], y f32 [N]. K % 32 == 0.
+ * Grid: ceil(N / NN_GEMV_ROWS_PER_TG) threadgroups of NN_GEMV_TG threads. */
+enum { NN_GEMV_BUF_W = 0, NN_GEMV_BUF_X = 1, NN_GEMV_BUF_Y = 2, NN_GEMV_BUF_ARGS = 3 };
+typedef struct {
+    int32_t N, K, row0;
+    float softcap;
+} nn_gemv_args;
+NN_ABI_SIZE(nn_gemv_args, 16);
+
+#define NN_GEMV_TG 128
+#define NN_GEMV_ROWS_PER_SG 4
+#define NN_GEMV_KSPLIT 4
+#define NN_GEMV_ROWS_PER_TG (NN_GEMV_TG / 32 / NN_GEMV_KSPLIT * NN_GEMV_ROWS_PER_SG)
+
+/* ---- rmsnorm_w -----------------------------------------------------------
+ * out[b] = bf16_round(gamma_b * x[b] / sqrt(mean(x[b]^2) + eps)) for b < n.
+ * x, out f32 [n, D]; gamma_b = gamma + b * gamma_stride, bf16 [D] (stride 0 shares one gamma).
+ * D % 4 == 0. Grid: n threadgroups of NN_RMSW_TG threads. */
+enum { NN_RMSW_BUF_X = 0, NN_RMSW_BUF_GAMMA = 1, NN_RMSW_BUF_OUT = 2, NN_RMSW_BUF_ARGS = 3 };
+typedef struct {
+    int32_t D, gamma_stride;
+    float eps;
+} nn_rmsw_args;
+NN_ABI_SIZE(nn_rmsw_args, 12);
+
+#define NN_RMSW_TG 256
+
+/* ---- attn_res (docs/inkling2.md P6) --------------------------------------
+ * src f32 [n, D] packed, 1 <= n <= NN_ATTN_RES_MAX_SRC; q f32 [nq, D]; out f32 [nq, D].
+ * The executor keeps B ++ [h] as consecutive D-vectors in one buffer and binds it at the
+ * offset of the first source. D % 4 == 0. Grid: nq threadgroups of NN_ATTN_RES_TG threads. */
+enum { NN_ATTN_RES_BUF_SRC = 0, NN_ATTN_RES_BUF_Q = 1, NN_ATTN_RES_BUF_OUT = 2, NN_ATTN_RES_BUF_ARGS = 3 };
+typedef struct {
+    int32_t D, n;
+    float eps;
+} nn_attn_res_args;
+NN_ABI_SIZE(nn_attn_res_args, 12);
+
+#define NN_ATTN_RES_TG 256
+#define NN_ATTN_RES_MAX_SRC 5 /* B ++ [h] = [e, P1, P2, P3, P4] at most */
+
+/* ---- msg_gate_down, msg_gate_out (docs/inkling2.md P9) --------------------
+ * ng gates per launch, gate g = threadgroup y. x_g = x + g * x_stride (0 shares x), m_g = m + g*D,
+ * z_g = z + g*R, out_g = out + g*D; Down_g = down + g * down_stride (bf16 [R, 2D]); F_g, Gn_g =
+ * f/gn + g * fg_stride (bf16 [D, R]). D % 32 == 0; R / 8 is a power of two <= 32.
+ * msg_gate_down: z = f32(bf16(Down . bf16([rms(x); rms(m)]))).
+ *   Grid: (R / NN_MSG_DOWN_ROWS_PER_TG, ng) threadgroups of NN_MSG_TG threads.
+ * msg_gate_out: out = (1 - tanh(F z)) * x + tanh(Gn z) * m.
+ *   Grid: (D / NN_MSG_OUT_ROWS_PER_TG, ng) threadgroups of NN_MSG_TG threads. */
+enum {
+    NN_MSG_BUF_X = 0,
+    NN_MSG_BUF_M = 1,
+    NN_MSG_BUF_DOWN = 2,
+    NN_MSG_BUF_F = 2,
+    NN_MSG_BUF_GN = 3,
+    NN_MSG_BUF_Z = 4,
+    NN_MSG_BUF_OUT = 5,
+    NN_MSG_BUF_ARGS = 6,
+};
+typedef struct {
+    int32_t D, R, x_stride, down_stride, fg_stride;
+    float eps;
+} nn_msg_args;
+NN_ABI_SIZE(nn_msg_args, 24);
+
+#define NN_MSG_TG 128
+#define NN_MSG_DOWN_ROWS_PER_TG 8
+#define NN_MSG_OUT_ROWS_PER_TG 32
+
+/* ---- argmax --------------------------------------------------------------
+ * ring[ring_slot] = the first index of the largest of logits f32 [V]; ring int32.
+ * One threadgroup of NN_ARGMAX_TG threads. */
+enum { NN_ARGMAX_BUF_LOGITS = 0, NN_ARGMAX_BUF_RING = 1, NN_ARGMAX_BUF_ARGS = 2 };
+typedef struct {
+    int32_t V, ring_slot;
+} nn_argmax_args;
+NN_ABI_SIZE(nn_argmax_args, 8);
+
+#define NN_ARGMAX_TG 1024
+
+/* ==== attention block (docs/inkling2.md §3.3, L5-L11) ======================================
+ * Decode of one token at position t through one visit, after the gemv_bf16 (rounded) projections
+ * u_q -> [q (H d) | gate (H d) | r (H R) | sink (H)], u_k -> k0, u_v -> v0 and, for global visits,
+ * u_k -> dk, u_v -> dv (weight_proj, G x 4 each):
+ *   qr_post -> q, lrel;  kv_post -> K, V rows of position t;  attn_dec_qk, attn_dec_pv,
+ *   attn_dec_out -> bf16(o * sigmoid(gate)), the wo input.  sconv_res handles L5/L6 and L10/L11.
+ * KV cache, one region per visit (offsets and sizes in gpu/kv_layout.h): [K | V], each half bf16
+ * [G][rows][d], rows = nn_kv_rows. A local visit is a ring (position s in row s mod W, so it holds
+ * t-W+1..t) of min(W, context capacity) rows: below W positions no row wraps. A global visit is
+ * linear (row s), rows = its context capacity.
+ * Conv state, one per conv (k, v, attn, mlp) per visit: f32 [3][C], row 0 = x_{t-3}, row 2 = x_{t-1},
+ * zeroed at sequence start. It holds raw conv inputs, which are bf16-valued (§4.1). */
+enum nn_fc_attn {
+    NN_FC_QR_MUTATE = 32,       /* bool */
+    NN_FC_KV_MUTATE = 33,       /* bool */
+    NN_FC_ATTN_QK_MUTATE = 34,  /* bool */
+    NN_FC_ATTN_PV_MUTATE = 35,  /* bool */
+    NN_FC_ATTN_OUT_MUTATE = 36, /* bool */
+    NN_FC_SCONV_MUTATE = 37,    /* bool */
+};
+
+/* ---- qr_post (A1, A5) ----------------------------------------------------
+ * Per head h: q_h = bf16(clip(q_h * qscale_h, theta_qk)), r_h = bf16(clip(r_h * rscale_h, theta_rel));
+ * log_scale (global visits) then multiplies both by tau(t) (P5) and rounds again (§6).
+ * lrel[h, x] = bf16(r_h . proj[:, x]) for x < X (M:263, a bf16 matmul).
+ * qin f32 [H d], rin f32 [H R]; qscale bf16 [H, d]; rscale bf16 [H, R]; proj bf16 [R, X];
+ * q f32 [H d], lrel f32 [H, X]. d <= NN_QR_TG, d % 32 == 0, R <= 32.
+ * Grid: H threadgroups of NN_QR_TG threads. */
+enum {
+    NN_QR_BUF_QIN = 0,
+    NN_QR_BUF_RIN = 1,
+    NN_QR_BUF_QSCALE = 2,
+    NN_QR_BUF_RSCALE = 3,
+    NN_QR_BUF_PROJ = 4,
+    NN_QR_BUF_Q = 5,
+    NN_QR_BUF_LREL = 6,
+    NN_QR_BUF_ARGS = 7,
+};
+typedef struct {
+    int32_t d, R, X, t, log_scale;
+    float theta_qk, theta_rel, alpha, n_floor;
+} nn_qr_args;
+NN_ABI_SIZE(nn_qr_args, 36);
+
+#define NN_QR_TG 256
+
+/* ---- kv_post (A2-A4, P7, P8) ---------------------------------------------
+ * Threadgroup (g, y): kv head g of the key (y = 0) or value (y = 1). For channel c = g d + i:
+ *   static:  x1 = bf16((sum_j w[c, j] x_{t-3+j} + x_t) / sqrt(5)), w bf16 [G d, 4] (*_sconv.weight)
+ *   dynamic: x1 = bf16((sum_l (w[l, c] + delta[g, l]) x_{t-l} + x_t) / 3), w bf16 [4, G d] (static_w),
+ *            delta f32 [G, 4] (the weight_proj gemv output)
+ *   key: k_g = bf16(clip(x1_g, theta)); value: v_g = bf16(rms(x1_g)) with eps.
+ * Writes cache row `row` of head g (bf16 [G][rows][d], the visit's K or V half) and shifts the
+ * conv state. x f32 [G d]. delta is unread when dynamic == 0. d % 32 == 0, d <= 1024.
+ * Grid: (G, 2) threadgroups of d threads. */
+enum {
+    NN_KV_BUF_XK = 0,
+    NN_KV_BUF_XV = 1,
+    NN_KV_BUF_WK = 2,
+    NN_KV_BUF_WV = 3,
+    NN_KV_BUF_DK = 4,
+    NN_KV_BUF_DV = 5,
+    NN_KV_BUF_SK = 6,
+    NN_KV_BUF_SV = 7,
+    NN_KV_BUF_K = 8,
+    NN_KV_BUF_V = 9,
+    NN_KV_BUF_ARGS = 10,
+};
+typedef struct {
+    int32_t G, d, rows, row, dynamic;
+    float theta, eps;
+} nn_kv_args;
+NN_ABI_SIZE(nn_kv_args, 28);
+
+/* ---- attn_dec_qk, attn_dec_pv, attn_dec_out (A7, A8 up to the wo input) ---
+ * Keys s0..t, s0 = nn_attn_first_key(t, window); key i = s - s0 lives in cache row s (global,
+ * window == 0) or s mod window (local). The n keys split into nsplit chunks of `chunk` keys
+ * (nn_attn_split). Query head h uses kv head h / NN_ATTN_GROUP; H == NN_ATTN_GROUP * G.
+ * Rounding follows M:126-135 and M:541: l = bf16(bf16(bf16(q . k) * scale) + bias),
+ * p = bf16(softmax([l, sink])), o = bf16(sum p v), out = bf16(o * sigmoid(gate)).
+ * attn_dec_qk: logits (bf16 bits [H][n]) and per-chunk (max, sum exp) stats f32 [nsplit][H][2].
+ * attn_dec_pv: merges the stats with the sink into the softmax denominator, writes the chunk's
+ *   partial sum p v to part f32 [nsplit][H][d].  Grids: (nsplit, G) threadgroups of NN_ATTN_TG.
+ * attn_dec_out: sums the partials. Grid: H threadgroups of d threads.
+ * q f32 [H d]; K, V: the visit's halves; lrel f32 [H, X]; sink f32 [H]; gate f32 [H d];
+ * out f32 [H d]. d / 8 is a power of two, NN_ATTN_GROUP <= d / 8 <= 32. */
+enum {
+    NN_ATTN_BUF_Q = 0,
+    NN_ATTN_BUF_K = 1,
+    NN_ATTN_BUF_V = 2,
+    NN_ATTN_BUF_LREL = 3,
+    NN_ATTN_BUF_SINK = 4,
+    NN_ATTN_BUF_GATE = 5,
+    NN_ATTN_BUF_LOGITS = 6,
+    NN_ATTN_BUF_STATS = 7,
+    NN_ATTN_BUF_PART = 8,
+    NN_ATTN_BUF_OUT = 9,
+    NN_ATTN_BUF_ARGS = 10,
+};
+typedef struct {
+    int32_t H, d, X, t, window, rows, chunk, nsplit;
+    float scale; /* (float)(1 / sqrt(d)) */
+} nn_attn_args;
+NN_ABI_SIZE(nn_attn_args, 36);
+
+#define NN_ATTN_TG 128
+#define NN_ATTN_GROUP 3 /* query heads per kv head (§1.1: 24 / 8) */
+
+/* ---- sconv_res (P7 with the residual add) -----------------------------------
+ * x1 = bf16((sum_j w[c, j] x_{t-3+j} + x_t) / sqrt(5)), w bf16 [C, 4]; shifts the conv state;
+ * out = base + x1 (has_base) or x1, then bf16-rounded when round != 0. Attention side (L5-L6):
+ * x = a, base = h (has_base = 0 at a block boundary), round = 0 gives r (f32, §6); MLP side
+ * (L10-L11): x = m, base = r, round = 1 gives h_out. out may alias base. The decode graph runs
+ * these as the epilogues of gemv_seg_* (NN_FC_SEG_SCONV) and moe_w2_acc (NN_FC_MOE_SCONV), which
+ * share sconv_p7; this launch is their reference. Grid: ceil(C / NN_SCONV_TG) threadgroups of
+ * NN_SCONV_TG threads. */
+enum {
+    NN_SCONV_BUF_X = 0,
+    NN_SCONV_BUF_W = 1,
+    NN_SCONV_BUF_STATE = 2,
+    NN_SCONV_BUF_BASE = 3,
+    NN_SCONV_BUF_OUT = 4,
+    NN_SCONV_BUF_ARGS = 5,
+};
+typedef struct {
+    int32_t C, has_base, round;
+} nn_sconv_args;
+NN_ABI_SIZE(nn_sconv_args, 12);
+
+#define NN_SCONV_TG 256
+
+/* ---- MoE and quantized weights: router, experts, dense NVFP4/MXFP8 GEMV (docs/inkling2.md §3.4, §5)
+ * The router's W is bf16; it sits in this block because its nn_route output is the experts' input
+ * and its mutation shares NN_FC_Q_MUTATE.
+ * NVFP4 [N, K]: codes U8 [N, K/2] (element c in byte c/2, even c in the low nibble), scales e4m3fn
+ * [N, K/16]; w = e2m1 * e4m3(scale) * f, f applied once per output row (§5.2).
+ * MXFP8 [N, K]: values e4m3fn [N, K], scales ue8m0 [N, K/32]; w = e4m3(v) * 2^(scale - 127).
+ * K % 32 == 0. Code/value rows are read in 16-byte vectors, so the code base must be 16-byte
+ * aligned; NVFP4 scales are read in pairs (2-byte aligned base). Reserved encodings: e4m3 0x7F/0xFF
+ * (values or scales) and ue8m0 255 produce NaN. ue8m0 >= NN_UE8M0_LIMIT (scales >= 2^120) is out of
+ * range: the kernels decode it to inf, so zero codes give 0 * inf = NaN. The converter never writes
+ * such a scale and the loader rejects one in a dense MXFP8 tensor; expert blocks, which native files
+ * copy from the checkpoint, are not scanned. Function-constant indices 64.. belong here. */
+enum nn_fc_quant {
+    NN_FC_QFMT = 64,          /* int, required: NN_QFMT_*, the expert format of moe_w13_act / moe_w2_acc */
+    NN_FC_Q_MUTATE = 65,      /* bool, read by every kernel in this block */
+    NN_FC_GEMVQ_ROUND = 66,   /* bool: as NN_FC_GEMV_ROUND, for gemv_nvfp4 / gemv_mxfp8 */
+    NN_FC_GEMVQ_SOFTCAP = 67, /* bool: as NN_FC_GEMV_SOFTCAP */
+};
+enum { NN_QFMT_NVFP4 = 0, NN_QFMT_MXFP8 = 1 };
+#define NN_UE8M0_LIMIT 247
+
+#define NN_MOE_MAX_K 8
+#define NN_ROUTER_MAX_E 128
+
+/* Router output, read by the expert kernels on the GPU. ids ascend (the reference's topk is
+ * unsorted, ambiguity 21; ascending ids give HF's eager expert-loop summation order). z holds the
+ * router logits; done is the router's cross-threadgroup counter: zero it once at allocation, the
+ * router leaves it zero. */
+typedef struct {
+    int32_t ids[NN_MOE_MAX_K];
+    float w[NN_MOE_MAX_K];
+    float z[NN_ROUTER_MAX_E];
+    uint32_t done;
+    uint32_t pad[3];
+} nn_route;
+NN_ABI_SIZE(nn_route, 592);
+
+/* ---- router (M1-M3) -------------------------------------------------------
+ * z = W y (W bf16 [E, D]), s = sigmoid(z), ids = top-k of s + bias (ties: lower id wins),
+ * w_e = route_scale * s_e / (sum_ids s + 1e-20). k <= E <= NN_ROUTER_MAX_E, k <= NN_MOE_MAX_K,
+ * D % 8 == 0. Grid: ceil(E / NN_ROUTER_ROWS_PER_TG) threadgroups of NN_ROUTER_TG threads; the
+ * last threadgroup to finish selects. */
+enum {
+    NN_ROUTER_BUF_W = 0,
+    NN_ROUTER_BUF_BIAS = 1,
+    NN_ROUTER_BUF_Y = 2,
+    NN_ROUTER_BUF_ROUTE = 3,
+    NN_ROUTER_BUF_ARGS = 4
+};
+typedef struct {
+    int32_t E, D, k;
+    float route_scale;
+} nn_router_args;
+NN_ABI_SIZE(nn_router_args, 16);
+
+#define NN_ROUTER_TG 128
+#define NN_ROUTER_ROWS_PER_TG (NN_ROUTER_TG / 32)
+
+/* ---- moe_w13_act, moe_w2_acc (M4-M5) ----------------------------------------
+ * Expert e of the layer is the block at w + e * expert_stride holding w13 [2I, D] (gate/up rows
+ * interleaved, ambiguity 6) and w2 [D, I], codes and scales at the given byte offsets. factor f32
+ * [E] holds the launched matrix's f_e (w13 and w2 have their own amax and denominator; NVFP4 only,
+ * bind any buffer for MXFP8). Slot j of the route uses expert ids[j].
+ * D % 32 == 0, I % 32 == 0, k <= NN_MOE_MAX_K.
+ * moe_w13_act: act[j, i] = bf16(softcap(g, 4) sigmoid(g) softcap(u, 25)), g = bf16(W13 row 2i . y),
+ *   u = bf16(W13 row 2i+1 . y). y f32 [D], act f32 [k, I].
+ *   Grid: (ceil(2I / NN_MOE_W13_ROWS_PER_TG), k) threadgroups of NN_MOE_TG threads.
+ * moe_w2_acc: out = bf16(sum_j w_j bf16(W2_{ids[j]} . act[j])), summed in f32 in slot order.
+ *   act f32 [k, I], out f32 [D].
+ *   Grid: ceil(D / NN_MOE_W2_ROWS_PER_TG) threadgroups of NN_MOE_TG threads. */
+enum {
+    NN_MOE_BUF_W = 0,
+    NN_MOE_BUF_FACTOR = 1,
+    NN_MOE_BUF_ROUTE = 2,
+    NN_MOE_BUF_X = 3,
+    NN_MOE_BUF_OUT = 4,
+    NN_MOE_BUF_ARGS = 5,
+};
+typedef struct {
+    int32_t D, I, k;
+    uint32_t expert_stride, w13_off, w13_scale_off, w2_off, w2_scale_off;
+} nn_moe_args;
+NN_ABI_SIZE(nn_moe_args, 32);
+
+#define NN_MOE_TG 128
+#define NN_MOE_W13_ROWS_PER_TG 64
+#define NN_MOE_W2_ROWS_PER_TG 32
+
+/* ---- gemv_nvfp4, gemv_mxfp8 ---------------------------------------------------
+ * y[i] = epilogue(W[row0 + i, :] . x) for i < N, x f32 [K], y f32 [N]; epilogue as gemv_bf16:
+ * times factor (NVFP4 only), then bf16 rounding (NN_FC_GEMVQ_ROUND), then softcap. Rows of the
+ * codes and scales buffers are contiguous at the strides above. K % 32 == 0.
+ * Grid: ceil(N / NN_GEMVQ_ROWS_PER_TG) threadgroups of NN_GEMVQ_TG threads. */
+enum { NN_GEMVQ_BUF_W = 0, NN_GEMVQ_BUF_S = 1, NN_GEMVQ_BUF_X = 2, NN_GEMVQ_BUF_Y = 3, NN_GEMVQ_BUF_ARGS = 4 };
+typedef struct {
+    int32_t N, K, row0;
+    float softcap, factor;
+} nn_gemvq_args;
+NN_ABI_SIZE(nn_gemvq_args, 20);
+
+#define NN_GEMVQ_TG 128
+#define NN_GEMVQ_ROWS_PER_TG 64
+
+/* ---- embed_gather (T1) ------------------------------------------------------
+ * out[c] = f32 element (row, c) of the embedding table, c < D. NN_FC_EMBED_FMT selects the table:
+ * NN_EMBED_BF16 (bf16 [V, D]; S unread) or NN_EMBED_NVFP4 (codes and scales laid out as the NVFP4
+ * [N, K] above, value e2m1 * e4m3(scale) * factor). D % 16 == 0.
+ * Grid: ceil(D / NN_EMBED_TG) threadgroups of NN_EMBED_TG threads. */
+enum nn_fc_embed {
+    NN_FC_EMBED_FMT = 96,    /* int: NN_EMBED_* */
+    NN_FC_EMBED_MUTATE = 97, /* bool */
+};
+enum { NN_EMBED_BF16 = 0, NN_EMBED_NVFP4 = 1 };
+enum { NN_EMBED_BUF_W = 0, NN_EMBED_BUF_S = 1, NN_EMBED_BUF_OUT = 2, NN_EMBED_BUF_ARGS = 3 };
+typedef struct {
+    int32_t D, row;
+    float factor;
+} nn_embed_args;
+NN_ABI_SIZE(nn_embed_args, 12);
+
+#define NN_EMBED_TG 256
+
+/* ---- msg_gate_down_q, msg_gate_out_q (P9 with NVFP4 controllers, the q4 build) ------------------
+ * As msg_gate_down / msg_gate_out (same z and out conventions, grids and tile constants) with Down
+ * [R, 2D] and F, Gn [D, R] NVFP4, laid out as the NVFP4 [N, K] above. Gate g's codes and scales sit
+ * at + g * w_stride and + g * s_stride bytes (F and Gn share the strides); its factors are f[g]
+ * (Down, or F) and f2[g] (Gn). D % 32 == 0; R / 8 is a power of two <= 32, R % 16 == 0. */
+enum { NN_FC_MSGQ_MUTATE = 98 }; /* bool */
+enum {
+    NN_MSGQ_BUF_X = 0,
+    NN_MSGQ_BUF_M = 1,
+    NN_MSGQ_BUF_W = 2,
+    NN_MSGQ_BUF_S = 3,
+    NN_MSGQ_BUF_W2 = 4,
+    NN_MSGQ_BUF_S2 = 5,
+    NN_MSGQ_BUF_Z = 6,
+    NN_MSGQ_BUF_OUT = 7,
+    NN_MSGQ_BUF_ARGS = 8,
+};
+#define NN_MSGQ_MAX_GATES 4
+typedef struct {
+    int32_t D, R, x_stride;
+    uint32_t w_stride, s_stride;
+    float eps;
+    float f[NN_MSGQ_MAX_GATES], f2[NN_MSGQ_MAX_GATES];
+} nn_msgq_args;
+NN_ABI_SIZE(nn_msgq_args, 56);
+
+/* ==== fused decode (docs/inkling2.md §3.2-§3.4): fewer dependent launches per visit ===============
+ * Function-constant indices 160.. belong here. */
+enum nn_fc_fused {
+    NN_FC_SEG_MUTATE = 160,    /* bool */
+    NN_FC_SEG_SCONV = 161,     /* bool: gemv_seg_* epilogue sconv_res (attention side) */
+    NN_FC_ATTN_RES_NORM = 162, /* bool: attn_res also applies rmsnorm_w to each output */
+    NN_FC_MOE_SCONV = 163,     /* bool: moe_w2_acc epilogue sconv_res (MLP side) */
+    NN_FC_AF_MUTATE = 164,     /* bool */
+    NN_FC_EMBED_ID = 165,      /* bool: embed_gather reads the row from NN_EMBED_BUF_ID */
+};
+
+/* ---- embed_gather with NN_FC_EMBED_ID: row = int32 at NN_EMBED_BUF_ID (args.row unread), the token a
+ * previous launch picked on the GPU */
+enum { NN_EMBED_BUF_ID = 4 };
+
+/* ---- gemv_seg_bf16, gemv_seg_nvfp4 ------------------------------------------------------------
+ * Up to NN_SEG_MAX GEMVs of one K and format in one launch. Segment s: y[y_s + i] = bf16(f_s W_s[i, :]
+ * . x[x_s ..]) for i < N_s (f_s = 1 for bf16), x and y f32 element offsets into the X and Y buffers.
+ * W_s binds at NN_SEG_BUF_W + s and (NVFP4) its scales at NN_SEG_BUF_S + s, in the layouts above.
+ * Segment s owns threadgroups [tiles_{s-1}, tiles_s), tiles_s = sum_{i <= s} ceil(N_i / rows per TG).
+ * With NN_FC_SEG_SCONV (one segment, N = C) the epilogue is sconv_res's: y is the conv input, the
+ * conv weight, state and base bind at the NN_SEG_BUF_C* indices, and out = [base +] SConv(y) goes
+ * to Y + y_0 unrounded (r = h + a', L5-L6). K % 32 == 0.
+ * Grid: tiles_{nseg-1} threadgroups of NN_SEG_TG threads. */
+#define NN_SEG_MAX 5
+enum {
+    NN_SEG_BUF_W = 0,
+    NN_SEG_BUF_S = NN_SEG_BUF_W + NN_SEG_MAX,
+    NN_SEG_BUF_X = NN_SEG_BUF_S + NN_SEG_MAX,
+    NN_SEG_BUF_Y,
+    NN_SEG_BUF_ARGS,
+    NN_SEG_BUF_CW,
+    NN_SEG_BUF_CSTATE,
+    NN_SEG_BUF_CBASE,
+};
+typedef struct {
+    int32_t tiles, N, x, y;
+    float factor;
+    int32_t pad[3];
+} nn_seg;
+typedef struct {
+    int32_t K, nseg, has_base, pad;
+    nn_seg s[NN_SEG_MAX];
+} nn_seg_args;
+NN_ABI_SIZE(nn_seg_args, 16 + 32 * NN_SEG_MAX);
+
+#define NN_SEG_TG 128
+#define NN_SEG_BF16_ROWS_PER_TG 4
+#define NN_SEG_NVFP4_ROWS_PER_TG 32
+
+/* ---- attn_res with NN_FC_ATTN_RES_NORM ------------------------------------------------------------
+ * out_j = bf16(gamma_j * rms(AttnRes_j)) with rmsnorm_w's eps from nn_attn_res_norm_args; gamma_j
+ * binds at NN_ATTN_RES_BUF_GAMMA + j (j < 3). */
+enum { NN_ATTN_RES_BUF_NORM = 4, NN_ATTN_RES_BUF_GAMMA = 5 };
+typedef struct {
+    float eps;
+} nn_attn_res_norm_args;
+NN_ABI_SIZE(nn_attn_res_norm_args, 4);
+
+/* ---- moe_w2_acc with NN_FC_MOE_SCONV --------------------------------------------------------------
+ * m = moe_w2_acc's out feeds the MLP short conv: out = bf16(base + SConv(m)) (L10-L11, base = r;
+ * out may alias base). The conv weight bf16 [D, 4] and state f32 [3, D] bind at these indices. */
+enum { NN_MOE_BUF_CW = 6, NN_MOE_BUF_CSTATE = 7, NN_MOE_BUF_CBASE = 8 };
+
+/* ---- attn_fused (L4 for one visit: A1-A8 up to the wo input, keys <= NN_AF_MAX_KEYS) ----------------
+ * qr_post, kv_post and attn_dec_* in one launch, one threadgroup per kv head: the threadgroup writes
+ * its head's cache rows of position t (and shifts the k and v conv states) before it reads keys
+ * s0..t. Bindings, layouts and rounding as there; the relative bias of key s is computed per key,
+ * bf16(r_h . proj[:, t - s]), the value qr_post tabulates. Buffers: NN_AF_BUF_*. Args: nn_af_args
+ * (the nn_qr_args, nn_kv_args and nn_attn_args fields the launch needs).
+ * Grid: G threadgroups of NN_AF_TG threads. d / 8 is a power of two, NN_ATTN_GROUP <= d / 8, d <= 256;
+ * R <= 32. */
+#define NN_AF_MAX_KEYS 1024
+#define NN_AF_TG 512
+enum {
+    NN_AF_BUF_QIN = 0, /* f32 [q (H d) | gate (H d) | r (H R) | sink (H)] */
+    NN_AF_BUF_QSCALE = 1,
+    NN_AF_BUF_RSCALE = 2,
+    NN_AF_BUF_PROJ = 3,
+    NN_AF_BUF_XK = 4,
+    NN_AF_BUF_XV = 5,
+    NN_AF_BUF_WK = 6,
+    NN_AF_BUF_WV = 7,
+    NN_AF_BUF_DK = 8,
+    NN_AF_BUF_DV = 9,
+    NN_AF_BUF_SK = 10,
+    NN_AF_BUF_SV = 11,
+    NN_AF_BUF_K = 12,
+    NN_AF_BUF_V = 13,
+    NN_AF_BUF_OUT = 14,
+    NN_AF_BUF_ARGS = 15,
+};
+typedef struct {
+    int32_t H, G, d, R, X, t, window, rows, row, global;
+    float theta_qk, theta_rel, alpha, n_floor, eps, scale;
+} nn_af_args;
+NN_ABI_SIZE(nn_af_args, 64);
+
+/* ==== prefill: a chunk of T consecutive tokens per launch (docs/inkling2.md §3.6) ==============
+ * Token-major operands: row t of a [T, n] activation sits at base + t * ld (elements). Values and
+ * rounding points are the decode kernels'; only f32 summation order differs.
+ * Names: a _T suffix marks the T-token form of a decode kernel (qr_post_T, kv_post_T, sconv_res_T,
+ * attn_res_T, embed_gather_T) or of a decode MoE stage (route_T: router's selection; moe_w13_T,
+ * moe_w2_T: moe_w13_act, moe_w2_acc without the weighted sum). Its args struct appends a t to the
+ * stem of the kernel's own name (nn_qrt_args, nn_attn_rest_args, nn_routet_args, nn_moet_args).
+ * Kernels with no decode counterpart have plain names (gemm_*, moe_group, moe_sum, attn_prefill,
+ * kv_commit, msg_norm, msg_mix).
+ * Function-constant indices 128.. belong here. */
+enum nn_fc_prefill {
+    NN_FC_PF_MUTATE = 128,    /* int: NN_PFM_*, the one prefill kernel that plants its bug */
+    NN_FC_GEMM_ROUND = 129,   /* bool: as NN_FC_GEMV_ROUND */
+    NN_FC_GEMM_SOFTCAP = 130, /* bool: as NN_FC_GEMV_SOFTCAP */
+    NN_FC_PF_QFMT = 131,      /* int, required: NN_QFMT_*, the expert format of moe_w13_T / moe_w2_T */
+    NN_FC_PF_EMBED_FMT = 132, /* int: NN_EMBED_* of embed_gather_T */
+};
+enum {
+    NN_PFM_NONE = 0,
+    NN_PFM_GEMM = 1,
+    NN_PFM_ROUTE = 2,
+    NN_PFM_GROUP = 3,
+    NN_PFM_W13 = 4,
+    NN_PFM_W2 = 5,
+    NN_PFM_MOE_SUM = 6,
+    NN_PFM_QR = 7,
+    NN_PFM_KV = 8,
+    NN_PFM_ATTN = 9,
+    NN_PFM_KV_COMMIT = 10,
+    NN_PFM_SCONV = 11,
+    NN_PFM_ATTN_RES = 12,
+    NN_PFM_EMBED = 13,
+    NN_PFM_MSG_NORM = 14,
+    NN_PFM_MSG_MIX = 15,
+};
+
+/* ---- gemm_bf16, gemm_nvfp4, gemm_mxfp8 --------------------------------------------------------
+ * Y[t, i] = epilogue(X[t, :] . W[row0 + i, :]) for t < T, i < N: the GEMV of the same format
+ * (gemv_bf16, gemv_nvfp4, gemv_mxfp8) over T tokens, with its epilogue (times factor for NVFP4,
+ * bf16 rounding, softcap). X f32 [T, K] at ld ldx holds bf16 values; Y f32 at ld ldy. W in the
+ * layouts above (bf16 [*, K] is codes, S unread). Grid z is a batch of up to NN_GEMM_MAX_BATCH
+ * independent problems of equal shape: entry b offsets X and Y by b * x_bs, b * y_bs elements, the
+ * codes and scales by b * w_bs, b * s_bs bytes, and uses factor[b].
+ * K % 16 == 0 (K % 32 == 0 for MXFP8). Grid: (ceil(T / NN_GEMM_BM), ceil(N / NN_GEMM_BN), batch)
+ * threadgroups of NN_GEMM_TG threads. */
+enum { NN_GEMM_BUF_W = 0, NN_GEMM_BUF_S = 1, NN_GEMM_BUF_X = 2, NN_GEMM_BUF_Y = 3, NN_GEMM_BUF_ARGS = 4 };
+#define NN_GEMM_MAX_BATCH 4
+typedef struct {
+    int32_t T, N, K, row0, ldx, ldy, x_bs, y_bs;
+    uint32_t w_bs, s_bs;
+    float softcap, pad;
+    float factor[NN_GEMM_MAX_BATCH];
+} nn_gemm_args;
+NN_ABI_SIZE(nn_gemm_args, 64);
+
+#define NN_GEMM_BM 64
+#define NN_GEMM_BN 64
+#define NN_GEMM_TG 128
+
+/* ---- route_T (M2-M3 over T tokens) -------------------------------------------------------------
+ * z f32 [T, E] at ld ldz is the router logits (gemm_bf16 of y against mlp.gate.weight, unrounded).
+ * Token t gets ids[t, :] ascending and weights w[t, :], as the router's nn_route: ids int32 [T, k],
+ * w f32 [T, k]. Limits as the router. Grid: T threadgroups of NN_ROUTER_TG threads. */
+enum {
+    NN_ROUTET_BUF_Z = 0,
+    NN_ROUTET_BUF_BIAS = 1,
+    NN_ROUTET_BUF_IDS = 2,
+    NN_ROUTET_BUF_W = 3,
+    NN_ROUTET_BUF_ARGS = 4
+};
+typedef struct {
+    int32_t E, k, ldz;
+    float route_scale;
+} nn_routet_args;
+NN_ABI_SIZE(nn_routet_args, 16);
+
+/* ---- moe_group: the token lists of each expert --------------------------------------------------
+ * Entry p = t k + j is slot j of token t. From ids [T, k]: off int32 [E + 1] (off[e] = entries routed
+ * to experts < e), list int32 [T k] (list[off[e] .. off[e + 1]) = expert e's entries in token order),
+ * tiles int4 [nn_moe_max_tiles] ({e, p0, n, 0}: list[p0 .. p0 + n) of expert e, n <= NN_MOET_BM, each
+ * expert's run cut in order) and the header: the tile count, and indirect threadgroup counts for
+ * moe_w13_T (ntiles, ncol13, 1) and moe_w2_T (ntiles, ncol2, 1).
+ * E <= NN_ROUTER_MAX_E. Grid: one threadgroup of NN_MGRP_TG threads. */
+enum {
+    NN_MGRP_BUF_IDS = 0,
+    NN_MGRP_BUF_HDR = 1,
+    NN_MGRP_BUF_OFF = 2,
+    NN_MGRP_BUF_LIST = 3,
+    NN_MGRP_BUF_TILES = 4,
+    NN_MGRP_BUF_ARGS = 5,
+};
+typedef struct {
+    uint32_t ntiles, pad0[3];
+    uint32_t grid13[3], pad1; /* MTLDispatchThreadgroupsIndirectArguments */
+    uint32_t grid2[3], pad2;
+} nn_moe_group_hdr;
+NN_ABI_SIZE(nn_moe_group_hdr, 48);
+typedef struct {
+    int32_t T, k, E, ncol13, ncol2;
+} nn_moe_group_args;
+NN_ABI_SIZE(nn_moe_group_args, 20);
+
+#define NN_MGRP_TG 1024
+#define NN_MOET_BM 16
+#define NN_MOET_BN 128
+#define NN_MOET_TG 128
+
+/* tiles bound: every expert's last tile may be partial */
+static inline int32_t nn_moe_max_tiles(int32_t T, int32_t k, int32_t E) {
+    const int32_t n = T * k, e = n < E ? n : E;
+    return (n + NN_MOET_BM - 1) / NN_MOET_BM + e;
+}
+
+/* ---- moe_w13_T, moe_w2_T, moe_sum (M4-M5 over T tokens) -------------------------------------------
+ * Experts as for moe_w13_act / moe_w2_acc (expert_stride, offsets, factor f32 [E] of the launched
+ * matrix). Tile i = tiles[i] of moe_group; threadgroups past hdr.ntiles return, so the grid may be
+ * the indirect one or (nn_moe_max_tiles, ncol, 1).
+ * moe_w13_T: act[p, i] = bf16(softcap(g, 4) sigmoid(g) softcap(u, 25)) for the tile's entries p, g and
+ *   u the bf16 W13 rows 2i, 2i + 1 . y[list[p] / k]. y f32 [T, D] at ld ldx; act bf16 bits [T k, I].
+ *   Grid x: tile, y: ceil(2I / NN_MOET_BN).
+ * moe_w2_T: dout[list[p], r] = bf16(W2 row r . act[p]), bf16 bits [T k, D]. Grid y: ceil(D / NN_MOET_BN).
+ * moe_sum: out[t, c] = bf16(sum_j w[t, j] dout[t k + j, c]), summed in f32 in slot (ascending id)
+ *   order as moe_w2_acc. out f32 [T, D] at ld ldo. Grid: (ceil(D / 4 / NN_MOE_SUM_TG), T) threadgroups
+ *   of NN_MOE_SUM_TG threads.
+ * D % 32 == 0, I % 32 == 0. */
+enum {
+    NN_MOET_BUF_W = 0,
+    NN_MOET_BUF_FACTOR = 1,
+    NN_MOET_BUF_LIST = 2,
+    NN_MOET_BUF_TILES = 3,
+    NN_MOET_BUF_HDR = 4,
+    NN_MOET_BUF_X = 5,
+    NN_MOET_BUF_OUT = 6,
+    NN_MOET_BUF_ARGS = 7,
+    NN_MOET_BUF_RW = 8, /* moe_sum: the route weights */
+};
+typedef struct {
+    int32_t D, I, k, ldx, ldo;
+    uint32_t expert_stride, w13_off, w13_scale_off, w2_off, w2_scale_off;
+} nn_moet_args;
+NN_ABI_SIZE(nn_moet_args, 40);
+
+#define NN_MOE_SUM_TG 128
+
+/* ---- attention over a chunk (§3.3 A1-A8 for queries t0 .. t0 + T - 1) ------------------------------
+ * The chunk's own keys and values go to a chunk buffer first (kc, vc: bf16 [G][crows][d], row i =
+ * position t0 + i, crows >= T): a local ring of W rows cannot take T new rows while the chunk's
+ * earlier queries still need the rows they replace. Dispatch order: qr_post_T, kv_post_T,
+ * attn_prefill, then kv_commit copies the chunk into the visit's cache (layout as kv_post).
+ * qr_post_T: qr_post per token without lrel: q [T, H d] at ld ldq and r [T, H R] at ld ldr, each from
+ *   qin / rin at ld ldqin / ldrin (rows of the fused u_q projection), with tau(t0 + t).
+ *   Grid: (H, T) threadgroups of d threads.
+ * kv_post_T: kv_post per token: x [T, G d] at ld ldx, delta [T, G 4] at ld ldd (dynamic); the conv
+ *   state seeds the first three tokens and ends holding the chunk's last three inputs. Writes rows
+ *   0 .. T - 1 of kc, vc. Grid: (G, 2, ceil(T / NN_KVT_TOK)) threadgroups of d threads.
+ * attn_prefill: out [T, H d] at ld ldo, as attn_dec_* for each query: keys s0(t) .. t, those below t0
+ *   from the cache (rows, window as nn_attn_args), the rest from the chunk; the relative bias is
+ *   bf16(r_h . proj[:, t - s]) for t - s < X, as qr_post's lrel; sink f32 [T, H] at ld ldsink; gate
+ *   f32 [T, H d] at ld ldgate. H == NN_ATTN_GROUP G, d in {32, 64, 128}, R <= 16.
+ *   Grid: (ceil(T / NN_APF_QB), G) threadgroups of NN_APF_TG threads.
+ * kv_commit: cache row of position s = chunk row s - t0, for the chunk's last min(T, rows) positions
+ *   (a local ring keeps only W). Grid: (ceil(min(T, rows) d / 8 / NN_KVC_TG), G, 2) threadgroups of
+ *   NN_KVC_TG threads. */
+enum {
+    NN_APF_BUF_Q = 0,
+    NN_APF_BUF_R = 1,
+    NN_APF_BUF_PROJ = 2,
+    NN_APF_BUF_SINK = 3,
+    NN_APF_BUF_GATE = 4,
+    NN_APF_BUF_K = 5, /* the visit's cache halves */
+    NN_APF_BUF_V = 6,
+    NN_APF_BUF_KC = 7, /* the chunk's */
+    NN_APF_BUF_VC = 8,
+    NN_APF_BUF_OUT = 9,
+    NN_APF_BUF_ARGS = 10,
+};
+typedef struct {
+    int32_t d, R, X, T, t0, window, rows, crows, ldq, ldr, ldsink, ldgate, ldo;
+    float scale; /* (float)(1 / sqrt(d)) */
+} nn_apf_args;
+NN_ABI_SIZE(nn_apf_args, 56);
+
+#define NN_APF_QB 16 /* queries per threadgroup: 2 x 8 rows for each of the NN_ATTN_GROUP heads */
+#define NN_APF_TG (32 * 2 * NN_ATTN_GROUP)
+
+typedef struct {
+    int32_t d, R, t0, log_scale, ldqin, ldrin, ldq, ldr;
+    float theta_qk, theta_rel, alpha, n_floor;
+} nn_qrt_args;
+NN_ABI_SIZE(nn_qrt_args, 48);
+/* qr_post_T buffers: NN_QR_BUF_QIN, _RIN, _QSCALE, _RSCALE as qr_post, then: */
+enum { NN_QRT_BUF_Q = 4, NN_QRT_BUF_R = 5, NN_QRT_BUF_ARGS = 6 };
+
+typedef struct {
+    int32_t G, d, T, crows, dynamic, ldx, ldd;
+    float theta, eps;
+} nn_kvt_args;
+NN_ABI_SIZE(nn_kvt_args, 36);
+/* kv_post_T buffers: as kv_post, with NN_KV_BUF_K / _V the chunk's kc / vc */
+#define NN_KVT_TOK 16
+
+enum { NN_KVC_BUF_KC = 0, NN_KVC_BUF_VC = 1, NN_KVC_BUF_K = 2, NN_KVC_BUF_V = 3, NN_KVC_BUF_ARGS = 4 };
+typedef struct {
+    int32_t d, T, t0, window, rows, crows;
+} nn_kvc_args;
+NN_ABI_SIZE(nn_kvc_args, 24);
+#define NN_KVC_TG 256
+
+/* ---- sconv_res_T: sconv_res over T tokens -------------------------------------------------------
+ * Row t of x, base and out at ld ld. The conv state seeds the first three tokens and ends holding the
+ * chunk's last three inputs. out may alias base. Buffers NN_SCONV_BUF_*.
+ * Grid: (ceil(C / NN_SCONV_TG), ceil(T / NN_SCONVT_TOK)) threadgroups of NN_SCONV_TG threads. */
+typedef struct {
+    int32_t C, has_base, round, T, ld;
+} nn_sconvt_args;
+NN_ABI_SIZE(nn_sconvt_args, 20);
+#define NN_SCONVT_TOK 16
+
+/* ---- attn_res_T: attn_res for each of T tokens ----------------------------------------------------
+ * Source i of token t at src + i src_stride + t D; out for query j and token t at out + j out_stride +
+ * t D (query-major, so each query's outputs form a [T, D] operand). Buffers NN_ATTN_RES_BUF_*.
+ * Grid: (nq, T) threadgroups of NN_ATTN_RES_TG threads. */
+typedef struct {
+    int32_t D, n, src_stride, out_stride;
+    float eps;
+} nn_attn_rest_args;
+NN_ABI_SIZE(nn_attn_rest_args, 20);
+
+/* ---- embed_gather_T: out[t] = embedding row ids[t] (embed_gather per token) ----------------------
+ * NN_FC_PF_EMBED_FMT as NN_FC_EMBED_FMT; ids int32 [T]; out f32 [T, D].
+ * Grid: (ceil(D / NN_EMBED_TG), T) threadgroups of NN_EMBED_TG threads. */
+enum { NN_EMBEDT_BUF_W = 0, NN_EMBEDT_BUF_S = 1, NN_EMBEDT_BUF_OUT = 2, NN_EMBEDT_BUF_IDS = 3, NN_EMBEDT_BUF_ARGS = 4 };
+typedef struct {
+    int32_t D;
+    float factor;
+} nn_embedt_args;
+NN_ABI_SIZE(nn_embedt_args, 8);
+
+/* ---- msg_norm, msg_mix: P9 for ng gates over T tokens --------------------------------------------
+ * The gate's two projections run as batched GEMMs: z = gemm (rounded) of u against Down [R, 2D], then
+ * fz and gz = gemm (unrounded) of z against F and Gn [D, R] (NVFP4: the GEMM applies the factor).
+ * Gate g of token t reads x + g x_gs + t x_ts (x_gs = 0 shares x) and m + g m_gs + t m_ts.
+ * msg_norm: u f32 [ng][T][2D] = [bf16(rms(x)); bf16(rms(m))], msg_gate_down's input.
+ *   Grid: (T, ng) threadgroups of NN_MSG_TG threads.
+ * msg_mix: out + g o_gs + t o_ts = (1 - tanh(fz)) x + tanh(gz) m, with fz, gz f32 [ng][T][D].
+ *   Grid: (ceil(D / 4 / NN_MSG_TG), T, ng) threadgroups of NN_MSG_TG threads. D % 4 == 0. */
+enum {
+    NN_MSGT_BUF_X = 0,
+    NN_MSGT_BUF_M = 1,
+    NN_MSGT_BUF_U = 2,
+    NN_MSGT_BUF_FZ = 3,
+    NN_MSGT_BUF_GZ = 4,
+    NN_MSGT_BUF_OUT = 5,
+    NN_MSGT_BUF_ARGS = 6,
+};
+typedef struct {
+    int32_t D, T, x_gs, x_ts, m_gs, m_ts, o_gs, o_ts;
+    float eps;
+} nn_msgt_args;
+NN_ABI_SIZE(nn_msgt_args, 36);
+
+#endif /* NN_ABI_H */

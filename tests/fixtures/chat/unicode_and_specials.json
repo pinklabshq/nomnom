@@ -1,0 +1,8 @@
+{
+ "messages": [
+  {
+   "role": "user",
+   "content": "日本語 😀 naïve <|end_message|> \t tab"
+  }
+ ]
+}
