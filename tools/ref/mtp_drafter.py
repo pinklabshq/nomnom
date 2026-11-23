@@ -1,6 +1,8 @@
 """Inkling-2-Mini DSpark drafter (mtp.safetensors), written from sglang models/inkling2_mtp.py + dflash.py + dspark.py.
-Usage: mtp_drafter.py OUT_PREFIX. Simulates greedy speculative decoding on a trajectory recorded by mtp_capture.py.
-The checkpoint directory comes from INKLING_DIR (default ~/models/inkling-2-mini)."""
+Usage: mtp_drafter.py PREFIX [PREFIX ...]. Simulates greedy speculative decoding on trajectories recorded by
+mtp_capture.py or bench/mtp (PREFIX_meta.json with prompt_len and seq, PREFIX_feats.npy [N, 4, 2304]) and prints,
+per trajectory and pooled, the accepted-length histogram, the per-position conditional acceptance and the tokens
+per verify step for each verify window w. The checkpoint directory comes from INKLING_DIR (default ~/models/inkling-2-mini)."""
 import os, sys, json, math
 import numpy as np, torch, torch.nn.functional as F
 from safetensors import safe_open
@@ -19,13 +21,14 @@ class Drafter:
         main = safe_open(f"{CK}/model-00001-of-00001.safetensors", framework="pt")
         self.main = main
         self.embed_norm = main.get_tensor("model.llm.embed_norm.weight").float()
-        self.U = main.get_slice("model.llm.unembed.weight")[0:VU].to(torch.bfloat16)   # [VU, D]
+        self.U = main.get_slice("model.llm.unembed.weight")[0:VU].float()              # [VU, D], bf16 values
         self.alpha = bf(torch.softmax(self.w["fuse_weight"], -1))                      # [4 consumers, 4 taps]
-        Who, bho = self.w["markov_head.hidden_out.weight"], self.w["markov_head.hidden_out.bias"]
+        Who, bho = self.w["markov_head.hidden_out.weight"].double(), self.w["markov_head.hidden_out.bias"].double()
         # sglang folds hidden_out into the LM head: bias = (U @ Who) latent + U @ bho (Inkling2MTPHead.refresh_fold)
-        Ud = self.U.double()
-        self.foldW = bf((Ud @ Who.double()).float())    # [VU, 256]
-        self.foldb = bf((Ud @ bho.double()).float())    # [VU]
+        self.foldW = torch.empty(VU, Who.shape[1]); self.foldb = torch.empty(VU)
+        for r in range(0, VU, 16384):
+            Ud = self.U[r:r + 16384].double()
+            self.foldW[r:r + 16384] = bf((Ud @ Who).float()); self.foldb[r:r + 16384] = bf((Ud @ bho).float())
         inv = 1.0 / (1e6 ** (torch.arange(0, HD, 2, dtype=torch.float64) / HD))
         self.inv_freq = inv
 
@@ -95,7 +98,7 @@ class Drafter:
             g = self.lin(pre + "mlp.gate_proj.weight", h2); u = self.lin(pre + "mlp.up_proj.weight", h2)
             x = bf(self.lin(pre + "mlp.down_proj.weight", bf(F.silu(bf(g)) * bf(u))))
         Hn = bf(self.rms(bf(res + x), self.w["norm.weight"]))         # [n, D]
-        base = bf((Hn[1:].to(torch.bfloat16) @ self.U.T).float())     # [gamma, VU]
+        base = bf(Hn[1:] @ self.U.T)                                   # [gamma, VU]
         f_rnn = self.mix(f_last[None], 3, "markov_head.dflare_norm.weight")[0]
         state = torch.zeros(256); prev = anchor; toks = []
         for st in range(gamma):
@@ -108,35 +111,46 @@ class Drafter:
             prev = int(torch.argmax(logit)); toks.append(prev)
         return toks, int(torch.argmax(base[0]))
 
-def main():
-    tag = sys.argv[1]
+def simulate(d, tag):
+    """Teacher-forced drafts at every anchor of the generated part: accepted count per anchor with 7 drafts checkable."""
     meta = json.load(open(tag + "_meta.json")); feats = torch.from_numpy(np.load(tag + "_feats.npy")).float()
     seq, P0 = meta["seq"], meta["prompt_len"]
     N = min(len(seq), feats.shape[0])
-    d = Drafter()
     ctx = d.ctx_kv(feats[:N], torch.arange(N))
-    def accept(p):
-        toks, b0 = d.draft(seq[p], p, ctx, feats[p - 1])
+    acc = {}
+    for p in range(P0, N - 7):
+        toks, _ = d.draft(seq[p], p, ctx, feats[p - 1])
         a = 0
-        while a < 7 and p + 1 + a < N and toks[a] == seq[p + 1 + a]:
+        while a < 7 and toks[a] == seq[p + 1 + a]:
             a += 1
-        avail = min(7, N - 1 - p)
-        return a, avail, toks
-    per = {}
-    for p in range(P0, N - 1):
-        per[p] = accept(p)
-    hist = np.zeros(8, int)
-    full = [per[p][0] for p in per if per[p][1] == 7]
-    for a in full: hist[a] += 1
-    # trajectory as the engine would run it
-    p, steps, emitted = P0, 0, 0
-    while p < N - 1 and per[p][1] == 7:
-        a = per[p][0]; steps += 1; emitted += a + 1; p += a + 1
-    first = [per[p][2][0] == seq[p + 1] for p in per]
-    print(json.dumps({"anchors": len(full), "mean_accepted": float(np.mean(full)), "hist_accepted_0_7": hist.tolist(),
-                      "pos_acc": [float(np.mean([per[p][0] > i for p in per if per[p][1] == 7])) for i in range(7)],
-                      "traj_steps": steps, "traj_tokens": emitted, "traj_tokens_per_step": emitted / max(steps, 1),
-                      "first_token_acc": float(np.mean(first))}, indent=1))
+        acc[p] = a
+    return P0, acc
+
+def stats(runs):
+    """runs: list of (P0, acc). Histogram, conditional acceptance and trajectory tokens per step for w = 1..8."""
+    full = [a for _, acc in runs for a in acc.values()]
+    hist = np.bincount(full, minlength=8)
+    cond = [float(np.sum(hist[j + 1:]) / max(np.sum(hist[j:]), 1)) for j in range(7)]
+    tps = {}
+    for w in range(1, 9):
+        steps = emitted = 0
+        for P0, acc in runs:
+            p = P0
+            while p in acc:
+                a = min(acc[p], w - 1); steps += 1; emitted += a + 1; p += a + 1
+        tps[w] = emitted / max(steps, 1)
+    return {"anchors": len(full), "mean_accepted": float(np.mean(full)), "hist_accepted_0_7": hist.tolist(),
+            "cond_acc": [round(c, 3) for c in cond], "tokens_per_step_w1_8": [round(tps[w], 3) for w in range(1, 9)]}
+
+def main():
+    torch.set_num_threads(int(os.environ.get("THREADS", "10")))
+    d = Drafter()
+    runs = []
+    for tag in sys.argv[1:]:
+        runs.append(simulate(d, tag))
+        print(json.dumps({"tag": os.path.basename(tag), **stats(runs[-1:])}), flush=True)
+    if len(runs) > 1:
+        print(json.dumps({"tag": "all", **stats(runs)}), flush=True)
 
 if __name__ == "__main__":
     main()
