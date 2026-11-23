@@ -204,7 +204,7 @@ msg_gate(gx_t *x, size_t xo, int32_t x_stride, size_t mo, const nn_layer_wt_t *L
         arg_w(x, dn, NN_MSG_BUF_DOWN);
         arg_a(x, x->ar->z, NN_MSG_BUF_Z);
         nn_set_bytes(x->e, &a, sizeof a, NN_MSG_BUF_ARGS);
-        nn_dispatch(x->e, x->p->msg_down, down_tg, (NSUInteger)ng, 1, NN_MSG_TG);
+        nn_dispatch(x->e, x->p->msg_down, down_tg, (NSUInteger)ng, 1, NN_MSG_DOWN_TG);
         arg_w(x, fg, NN_MSG_BUF_F);
         arg_w(x, gn, NN_MSG_BUF_GN);
         arg_a(x, out, NN_MSG_BUF_OUT);
@@ -219,7 +219,7 @@ msg_gate(gx_t *x, size_t xo, int32_t x_stride, size_t mo, const nn_layer_wt_t *L
     nn_set_buf(x->e, dn->sbuf, dn->soff, NN_MSGQ_BUF_S);
     arg_a(x, x->ar->z, NN_MSGQ_BUF_Z);
     nn_set_bytes(x->e, &a, sizeof a, NN_MSGQ_BUF_ARGS);
-    nn_dispatch(x->e, x->p->msg_down_q, down_tg, (NSUInteger)ng, 1, NN_MSG_TG);
+    nn_dispatch(x->e, x->p->msg_down_q, down_tg, (NSUInteger)ng, 1, NN_MSG_DOWN_TG);
     a.w_stride = fd;
     a.s_stride = fs;
     for (int g = 0; g < ng; g++) {
