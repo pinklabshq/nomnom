@@ -29,9 +29,9 @@ typedef struct nn_model nn_model_t;
 typedef struct nn_ctx nn_ctx_t;
 
 typedef struct {
-    int64_t ctx;  /* positions per slot; 0 = 4096 */
-    int n_slots;  /* independent contexts sharing the weights; 0 = 1 */
-    int chunk;    /* prompt tokens per prefill pass; 0 = 512 */
+    int64_t ctx;  /* positions per slot; 0 = 4096, at most 32768 */
+    int n_slots;  /* independent contexts sharing the weights; 0 = 1 (the only value supported) */
+    int chunk;    /* unused: prompts currently run one token per GPU pass */
 } nn_open_opts_t;
 
 typedef struct {
@@ -85,7 +85,9 @@ int  nn_model_eos(const nn_model_t *m, int32_t id); /* nonzero if id ends genera
 nn_ctx_t *nn_ctx_new(nn_model_t *m, int slot);
 void nn_ctx_free(nn_ctx_t *c);
 int64_t nn_ctx_pos(const nn_ctx_t *c); /* tokens held in the KV cache */
-int  nn_ctx_trim(nn_ctx_t *c, int64_t n); /* drop the last n positions */
+/* drop the last n positions; inkling-2-mini supports only n == 0 (NN_E_UNSUPPORTED otherwise)
+ * because its short-conv states hold just the latest inputs and cannot be rewound */
+int  nn_ctx_trim(nn_ctx_t *c, int64_t n);
 void nn_ctx_reset(nn_ctx_t *c);            /* drop every position */
 
 /* ids/text are malloc'd; the caller frees. add_special prepends BOS when the

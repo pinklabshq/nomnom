@@ -328,4 +328,49 @@ NN_ABI_SIZE(nn_gemvq_args, 20);
 #define NN_GEMVQ_TG 128
 #define NN_GEMVQ_ROWS_PER_TG 64
 
+/* ---- embed_gather (T1) ------------------------------------------------------
+ * out[c] = f32 element (row, c) of the embedding table, c < D. NN_FC_EMBED_FMT selects the table:
+ * NN_EMBED_BF16 (bf16 [V, D]; S unread) or NN_EMBED_NVFP4 (codes and scales laid out as the NVFP4
+ * [N, K] above, value e2m1 * e4m3(scale) * factor). D % 16 == 0.
+ * Grid: ceil(D / NN_EMBED_TG) threadgroups of NN_EMBED_TG threads. */
+enum nn_fc_embed {
+    NN_FC_EMBED_FMT = 96,    /* int: NN_EMBED_* */
+    NN_FC_EMBED_MUTATE = 97, /* bool */
+};
+enum { NN_EMBED_BF16 = 0, NN_EMBED_NVFP4 = 1 };
+enum { NN_EMBED_BUF_W = 0, NN_EMBED_BUF_S = 1, NN_EMBED_BUF_OUT = 2, NN_EMBED_BUF_ARGS = 3 };
+typedef struct {
+    int32_t D, row;
+    float factor;
+} nn_embed_args;
+NN_ABI_SIZE(nn_embed_args, 12);
+
+#define NN_EMBED_TG 256
+
+/* ---- msg_gate_down_q, msg_gate_out_q (P9 with NVFP4 controllers, the q4 build) ------------------
+ * As msg_gate_down / msg_gate_out (same z and out conventions, grids and tile constants) with Down
+ * [R, 2D] and F, Gn [D, R] NVFP4, laid out as the NVFP4 [N, K] above. Gate g's codes and scales sit
+ * at + g * w_stride and + g * s_stride bytes (F and Gn share the strides); its factors are f[g]
+ * (Down, or F) and f2[g] (Gn). D % 32 == 0; R / 8 is a power of two <= 32, R % 16 == 0. */
+enum { NN_FC_MSGQ_MUTATE = 98 }; /* bool */
+enum {
+    NN_MSGQ_BUF_X = 0,
+    NN_MSGQ_BUF_M = 1,
+    NN_MSGQ_BUF_W = 2,
+    NN_MSGQ_BUF_S = 3,
+    NN_MSGQ_BUF_W2 = 4,
+    NN_MSGQ_BUF_S2 = 5,
+    NN_MSGQ_BUF_Z = 6,
+    NN_MSGQ_BUF_OUT = 7,
+    NN_MSGQ_BUF_ARGS = 8,
+};
+#define NN_MSGQ_MAX_GATES 4
+typedef struct {
+    int32_t D, R, x_stride;
+    uint32_t w_stride, s_stride;
+    float eps;
+    float f[NN_MSGQ_MAX_GATES], f2[NN_MSGQ_MAX_GATES];
+} nn_msgq_args;
+NN_ABI_SIZE(nn_msgq_args, 56);
+
 #endif /* NN_ABI_H */

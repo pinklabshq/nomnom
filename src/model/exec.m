@@ -1,0 +1,172 @@
+#include "model/exec.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "gpu/device.h"
+#include "model/ctx.h"
+#include "model/graph.h"
+#include "model/weights.h"
+
+/* command buffers in flight during a prompt before the oldest is waited on */
+#define NN_INFLIGHT 8
+
+struct nn_exec_model {
+    nn_gpu_t *gpu;
+    nn_weights_t *w;
+    nn_pipes_t pipes;
+    nn_exec_info_t info;
+    int64_t ctx;
+};
+
+struct nn_exec_ctx {
+    nn_exec_model_t *m;
+    nn_ctx_bufs_t b;
+    int failed;
+};
+
+int nn_exec_model_open(nn_exec_model_t **out, const char *path, int64_t ctx, int n_slots, size_t max_chunk, char *err,
+                       size_t errlen) {
+    *out = NULL;
+    nn_exec_model_t *m = calloc(1, sizeof *m);
+    if (!m) {
+        snprintf(err, errlen, "out of memory");
+        return NN_E_IO;
+    }
+    m->ctx = ctx;
+    int rc = nn_gpu_init(&m->gpu, err, errlen) == 0 ? NN_OK : NN_E_GPU;
+    if (rc == NN_OK) rc = nn_weights_open(&m->w, m->gpu, path, max_chunk, err, errlen);
+    if (rc == NN_OK) rc = nn_pipes_init(&m->pipes, m->gpu, err, errlen);
+    if (rc == NN_OK) {
+        const nn_dims_t *dm = &m->w->dm;
+        const uint64_t need = (uint64_t)m->w->bytes + (uint64_t)n_slots * nn_ctx_bytes(dm, ctx);
+        const uint64_t have = m->gpu->dev.recommendedMaxWorkingSetSize;
+        if (need > have) {
+            snprintf(err, errlen,
+                     "model (%.2f GB) plus %d context(s) of %lld positions need %.2f GB, over the GPU's %.2f GB "
+                     "working set",
+                     (double)m->w->bytes / 1e9, n_slots, (long long)ctx, (double)need / 1e9, (double)have / 1e9);
+            rc = NN_E_UNSUPPORTED;
+        }
+        m->info = (nn_exec_info_t){.vocab = dm->Vu,
+                                   .n_embed = dm->V,
+                                   .eos = dm->eos,
+                                   .hidden = dm->D,
+                                   .n_experts_per_tok = dm->k,
+                                   .weights_bytes = (int64_t)m->w->bytes,
+                                   .n_visits = NN_VISITS};
+    }
+    if (rc != NN_OK) {
+        nn_exec_model_close(m);
+        return rc;
+    }
+    *out = m;
+    return NN_OK;
+}
+
+void nn_exec_model_close(nn_exec_model_t *m) {
+    if (!m) return;
+    nn_pipes_free(&m->pipes);
+    nn_weights_free(m->w, m->gpu);
+    nn_gpu_free(m->gpu);
+    free(m);
+}
+
+const nn_exec_info_t *nn_exec_model_info(const nn_exec_model_t *m) { return &m->info; }
+
+int nn_exec_ctx_new(nn_exec_ctx_t **out, nn_exec_model_t *m, char *err, size_t errlen) {
+    *out = NULL;
+    nn_exec_ctx_t *c = calloc(1, sizeof *c);
+    if (!c) {
+        snprintf(err, errlen, "out of memory");
+        return NN_E_IO;
+    }
+    c->m = m;
+    const int rc = nn_ctx_bufs_init(&c->b, m->gpu, &m->w->dm, m->ctx, err, errlen);
+    if (rc != NN_OK) {
+        free(c);
+        return rc;
+    }
+    *out = c;
+    return NN_OK;
+}
+
+void nn_exec_ctx_free(nn_exec_ctx_t *c) {
+    if (!c) return;
+    nn_ctx_bufs_free(&c->b);
+    free(c);
+}
+
+void nn_exec_ctx_reset(nn_exec_ctx_t *c) {
+    nn_ctx_bufs_reset(&c->b);
+    c->failed = 0;
+}
+
+int64_t nn_exec_ctx_pos(const nn_exec_ctx_t *c) { return c->b.pos; }
+int64_t nn_exec_ctx_capacity(const nn_exec_ctx_t *c) { return c->b.ctx; }
+int64_t nn_exec_ctx_kv_bytes(const nn_exec_ctx_t *c) { return (int64_t)(c->b.kv_bytes + c->b.conv_bytes); }
+
+static int check_cb(nn_exec_ctx_t *c, id<MTLCommandBuffer> cb, char *err, size_t errlen) {
+    [cb waitUntilCompleted];
+    if (cb.status == MTLCommandBufferStatusCompleted) return NN_OK;
+    if (!c->failed)
+        snprintf(err, errlen, "GPU command buffer failed: %s",
+                 cb.error ? cb.error.localizedDescription.UTF8String : "unknown error");
+    c->failed = 1;
+    return NN_E_GPU;
+}
+
+int nn_exec_run(nn_exec_ctx_t *c, const int32_t *ids, size_t n, float *rows, char *err, size_t errlen) {
+    const nn_exec_model_t *m = c->m;
+    if (c->failed) {
+        snprintf(err, errlen, "an earlier GPU failure left this context invalid; reset it");
+        return NN_E_GPU;
+    }
+    if ((int64_t)n > c->b.ctx - c->b.pos) {
+        snprintf(err, errlen, "%zu tokens at position %lld exceed the %lld-position context", n, (long long)c->b.pos,
+                 (long long)c->b.ctx);
+        return NN_E_CTX;
+    }
+    for (size_t i = 0; i < n; i++)
+        if (ids[i] < 0 || ids[i] >= m->info.n_embed) {
+            snprintf(err, errlen, "token id %d at index %zu is outside [0, %lld)", ids[i], i,
+                     (long long)m->info.n_embed);
+            return NN_E_ARG;
+        }
+    id<MTLCommandBuffer> fly[NN_INFLIGHT] = {nil};
+    int rc = NN_OK;
+    for (size_t i = 0; i < n && rc == NN_OK; i++) {
+        @autoreleasepool {
+            /* every buffer the graph binds is owned by the model or the context and outlives the wait */
+            id<MTLCommandBuffer> cb = [m->gpu->queue commandBufferWithUnretainedReferences];
+            nn_graph_encode(cb, &m->pipes, m->w, &c->b, ids[i], rows || i + 1 == n);
+            [cb commit];
+            if (rows) {
+                if ((rc = check_cb(c, cb, err, errlen)) == NN_OK)
+                    memcpy(rows + i * (size_t)m->info.vocab, nn_exec_logits(c), (size_t)m->info.vocab * 4);
+                continue;
+            }
+            const size_t slot = i % NN_INFLIGHT;
+            if (fly[slot]) rc = check_cb(c, fly[slot], err, errlen);
+            fly[slot] = cb;
+        }
+    }
+    for (size_t k = 0; k < NN_INFLIGHT; k++) {
+        if (!fly[k]) continue;
+        const int r = check_cb(c, fly[k], err, errlen);
+        if (rc == NN_OK) rc = r;
+        fly[k] = nil;
+    }
+    return rc;
+}
+
+const float *nn_exec_logits(const nn_exec_ctx_t *c) {
+    return (const float *)((const uint8_t *)c->b.arena.contents + c->b.ar.logits);
+}
+
+int nn_exec_ctx_trace(nn_exec_ctx_t *c, int on) { return nn_ctx_bufs_trace(&c->b, c->m->gpu, &c->m->w->dm, on); }
+
+const float *nn_exec_trace_h(const nn_exec_ctx_t *c) { return c->b.trace_h ? c->b.trace_h.contents : NULL; }
+
+const void *nn_exec_trace_route(const nn_exec_ctx_t *c) { return c->b.trace_route ? c->b.trace_route.contents : NULL; }

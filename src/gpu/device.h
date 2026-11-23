@@ -33,4 +33,17 @@ void nn_gpu_free(nn_gpu_t *g);
 /* cached per (fn, constants); NULL when the kernel is missing or fails to build */
 id<MTLComputePipelineState> nn_gpu_pipeline_fc(nn_gpu_t *g, const char *fn, const nn_fc_t *fcs, int n);
 
+/* [p, p + len) as a shared, untracked buffer without a copy, for read-only data such as a mapped
+ * file. p must be page aligned and the memory readable up to len rounded up to a page; nil on
+ * failure. The memory must outlive the buffer. */
+id<MTLBuffer> nn_gpu_wrap(nn_gpu_t *g, const void *p, size_t len);
+
+/* zero-filled shared buffer, or an uninitialized private one; nil on failure */
+id<MTLBuffer> nn_gpu_alloc(nn_gpu_t *g, size_t len, int priv);
+
+/* Keeps bufs resident for every command buffer of g's queue through a committed residency set
+ * (macOS 15+; earlier systems fall back to per-encoder residency and get NSNull). nil on failure. */
+id nn_gpu_residency_new(nn_gpu_t *g, NSArray<id<MTLBuffer>> *bufs, char *err, size_t errsz);
+void nn_gpu_residency_free(nn_gpu_t *g, id set);
+
 #endif /* NN_DEVICE_H */

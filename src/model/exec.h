@@ -1,0 +1,57 @@
+/* exec - the Inkling-2-Mini executor behind include/nomnom/nomnom.h: weights resident on the GPU,
+ * per-context KV and conv state, one command buffer per token (docs/inkling2.md §3.1). Prompts run
+ * token by token: each token's command buffer is committed without waiting for the previous one,
+ * so the CPU encodes ahead of the GPU. Plain C. */
+#ifndef NN_EXEC_H
+#define NN_EXEC_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "nomnom/nomnom.h"
+
+typedef struct nn_exec_model nn_exec_model_t;
+typedef struct nn_exec_ctx nn_exec_ctx_t;
+
+typedef struct {
+    int64_t vocab;   /* logits per token (unpadded vocabulary) */
+    int64_t n_embed; /* embedding rows; token ids must be below this */
+    int64_t eos;
+    int64_t hidden, n_experts_per_tok;
+    int64_t weights_bytes; /* file bytes wrapped into GPU buffers */
+    int n_visits;
+} nn_exec_info_t;
+
+/* ctx positions per context, n_slots contexts; max_chunk bounds each weight buffer (0 = the device
+ * limit). Fails with NN_E_UNSUPPORTED when weights plus n_slots contexts exceed the device's
+ * recommended working set. NN_OK, or NN_E_* with err set. */
+int nn_exec_model_open(nn_exec_model_t **out, const char *path, int64_t ctx, int n_slots, size_t max_chunk, char *err,
+                       size_t errlen);
+void nn_exec_model_close(nn_exec_model_t *m);
+const nn_exec_info_t *nn_exec_model_info(const nn_exec_model_t *m);
+
+int nn_exec_ctx_new(nn_exec_ctx_t **out, nn_exec_model_t *m, char *err, size_t errlen);
+void nn_exec_ctx_free(nn_exec_ctx_t *c);
+void nn_exec_ctx_reset(nn_exec_ctx_t *c);
+int64_t nn_exec_ctx_pos(const nn_exec_ctx_t *c);
+int64_t nn_exec_ctx_capacity(const nn_exec_ctx_t *c);
+int64_t nn_exec_ctx_kv_bytes(const nn_exec_ctx_t *c); /* KV cache plus conv states */
+
+/* Runs ids[0..n) at the next positions. With rows, token i's logits are copied to rows + i * vocab
+ * (each token then waits for the GPU); without, only the last token computes logits, readable
+ * through nn_exec_logits. NN_E_CTX when the context cannot hold n more tokens, NN_E_ARG for an id
+ * out of range (nothing runs in either case); NN_E_GPU when a command buffer fails, after which the
+ * context needs a reset. */
+int nn_exec_run(nn_exec_ctx_t *c, const int32_t *ids, size_t n, float *rows, char *err, size_t errlen);
+const float *nn_exec_logits(const nn_exec_ctx_t *c); /* f32 [vocab] of the last token run */
+
+/* Test hook: with trace on, every token records h after each visit, f32 [n_visits][hidden], and
+ * the router output of each visit, nn_route [n_visits] (gpu/abi.h). */
+int nn_exec_ctx_trace(nn_exec_ctx_t *c, int on);
+const float *nn_exec_trace_h(const nn_exec_ctx_t *c);
+const void *nn_exec_trace_route(const nn_exec_ctx_t *c);
+
+/* the executor context behind a public context (src/api/nomnom.c) */
+nn_exec_ctx_t *nn_ctx_exec(nn_ctx_t *c);
+
+#endif /* NN_EXEC_H */

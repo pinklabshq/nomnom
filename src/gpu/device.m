@@ -2,6 +2,8 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
 
 #ifdef NN_HAVE_METALLIB
 extern const unsigned char nn_metallib_data[];
@@ -87,4 +89,54 @@ id<MTLComputePipelineState> nn_gpu_pipeline_fc(nn_gpu_t *g, const char *fn, cons
     }
     g->pipes[key] = p;
     return p;
+}
+
+id<MTLBuffer> nn_gpu_wrap(nn_gpu_t *g, const void *p, size_t len) {
+    const size_t page = (size_t)getpagesize();
+    if (!p || (uintptr_t)p % page || len == 0) return nil;
+    const size_t n = (len + page - 1) / page * page;
+    if (n > g->dev.maxBufferLength) return nil;
+    return [g->dev newBufferWithBytesNoCopy:(void *)p
+                                     length:n
+                                    options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked
+                                deallocator:nil];
+}
+
+id<MTLBuffer> nn_gpu_alloc(nn_gpu_t *g, size_t len, int priv) {
+    if (len == 0) len = 16;
+    if (len > g->dev.maxBufferLength) return nil;
+    id<MTLBuffer> b =
+        [g->dev newBufferWithLength:len options:priv ? MTLResourceStorageModePrivate : MTLResourceStorageModeShared];
+    if (b && !priv) memset(b.contents, 0, len);
+    return b;
+}
+
+id nn_gpu_residency_new(nn_gpu_t *g, NSArray<id<MTLBuffer>> *bufs, char *err, size_t errsz) {
+    if (@available(macOS 15.0, *)) {
+        MTLResidencySetDescriptor *d = [MTLResidencySetDescriptor new];
+        d.initialCapacity = bufs.count;
+        NSError *e = nil;
+        id<MTLResidencySet> set = [g->dev newResidencySetWithDescriptor:d error:&e];
+        if (!set) {
+            snprintf(err, errsz, "residency set: %s", e ? e.localizedDescription.UTF8String : "?");
+            return nil;
+        }
+        for (id<MTLBuffer> b in bufs) [set addAllocation:b];
+        [set commit];
+        [set requestResidency];
+        [g->queue addResidencySet:set];
+        return set;
+    }
+    return [NSNull null];
+}
+
+void nn_gpu_residency_free(nn_gpu_t *g, id set) {
+    if (@available(macOS 15.0, *)) {
+        if ([set conformsToProtocol:@protocol(MTLResidencySet)]) {
+            id<MTLResidencySet> s = set;
+            [g->queue removeResidencySet:s];
+            [s endResidency];
+            [s removeAllAllocations];
+        }
+    }
 }
