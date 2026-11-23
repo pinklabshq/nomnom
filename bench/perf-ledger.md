@@ -96,3 +96,62 @@ GPU time per chunk: 935.188 ms as shipped (547.5 tok/s), 938.921 ms split. CPU e
 - Decode at short context sits at 17.7 ms of GPU time against an 11.6 ms byte floor. The 6.1 ms gap: about 2.6 ms in groups that read almost nothing (attn_res, message gates, router, argmax: small launches on every visit), 1.3 ms in attention, and about 2.0 ms of bandwidth the w2, projection and wo GEMVs leave unused (72%, 76%, 60% of 260 GB/s against 89% for w13 and 97% for the unembedding).
 - At position 2000, local attention reads 170 MB of KV at 61 GB/s and costs 2.8 ms, the largest growth with context.
 - Prefill is compute-bound: the expert GEMMs take 64.5% of a chunk at about 5.2 TFLOP/s.
+
+## 2026-11-23: decode GEMV tiles
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, macOS 27.2 |
+| Power | AC Power, `powermode 2`, no thermal or performance warning (`pmset -g therm`) |
+| Commits | before `9bbb126`, after `caf1f65` (`7de1070` shared NVFP4 row-dot core, `caf1f65` expert tiles) |
+| Model | `~/models/inkling-2-mini-q4.nnq` (q4, 14.93 GB) |
+| End to end | `nomnom bench --reps 3`, two runs each, interleaved: tg128 57.38 / 57.25 -> 60.03 / 60.12 tok/s (+4.8%); pp512 547.6 / 547.4 -> 547.9 / 547.3 tok/s, TTFT 935.0 / 935.4 -> 934.5 / 935.5 ms (prefill is untouched) |
+
+### Quality
+
+Every decode output is bit-identical to `9bbb126`: the quantized GEMVs keep their per-row summation order, checked on random inputs against the old kernels (`gemv_nvfp4` and `gemv_mxfp8` f32 outputs, 1.3M each; `gemv_seg_nvfp4`, `moe_w13_act`, `moe_w2_acc` with and without the conv epilogue, NVFP4 and MXFP8, 0.5-2M outputs each; a reordered `moe_w2_acc` shows up as about 5 differing outputs per 100k on the same inputs). `t_exec_real` reports the same numbers as before (decode max |dlogit| 3.763, mean of per-position max 1.620, 32 of 32 greedy tokens equal).
+
+| Text | Mean NLL (nats) | Perplexity | Top-1 | Time |
+|---|---:|---:|---:|---:|
+| `bench/data/origin-of-species.txt` | 1.972492 (baseline 1.972492) | 7.1886 | 53.04% | 72.9 s |
+
+### Decode, GPU time per kernel group
+
+`build/profile ~/models/inkling-2-mini-q4.nnq --bw 260`. Positions 72-135: medians of 6 runs per build, the builds interleaved (`--reps 1`); the other groups do not change. Positions 2008-2071: one run each.
+
+| Group | Before ms | After ms | MB read | After GB/s | Floor ms | Floor / ms before | Floor / ms after |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| moe w13 + act | 4.918 | 4.746 | 1146.6 | 242 | 4.410 | 90% | 93% |
+| moe w2 + acc | 3.033 | 2.654 | 573.5 | 216 | 2.206 | 73% | 83% |
+| q/k/v projections (gemv_seg) | 2.695 | 2.487 | 535.7 | 215 | 2.060 | 76% | 83% |
+| wo + conv | 1.213 | 1.169 | 191.3 | 164 | 0.736 | 61% | 63% |
+| **the four groups** | **11.859** | **11.056** | 2447.1 | 221 | 9.412 | 79% | 85% |
+| GPU time per token, as shipped | 17.648 | 16.822 | | | | | |
+
+Positions 2008-2071: w13 4.923 -> 4.746, w2 3.031 -> 2.655, projections 2.698 -> 2.486, wo 1.196 -> 1.154; as shipped 19.878 -> 19.024 ms.
+
+By commit, positions 72-135 (2 interleaved runs): `7de1070` alone gives 17.30 ms as shipped (projections 2.48, wo 1.17, w13 4.88, w2 3.03); `caf1f65` the rest.
+
+About one run in six (usually the first after an idle GPU) reports a shipped time 0.5-0.8 ms below the others, with slower groups in the split encoding and 0.33 ms of CPU encode instead of 0.12; those runs are left out of both columns.
+
+### What changed
+
+- `q_rows_dot` (NVFP4) takes the form `moe_rows_nv` had: half of `x` live at a time, both scales decoded through half. The projections and `wo` gain the occupancy the expert kernels already had.
+- `moe_w13_act`: 2 rows per lane, 32 rows per threadgroup (was 4 and 64).
+- `moe_w2_acc`: 8 simdgroups of 256 threads, one per route slot, over 8 output rows: 288 threadgroups instead of 72. Rows load with 8 lanes and sum as with 4 (`q_rows_dot` with `P = 2`).
+
+### What did not help
+
+- Measured on synthetic weights of the real shapes, 48 dispatches per command buffer: a plain streaming kernel reaches 219 GB/s on 4 MB (`wo`), 249 GB/s on 11 MB (projections), 257 GB/s on 24 MB (`w13`). The GEMVs now run at 88-96% of that stream at the same size. With the decode replaced by an XOR of the loaded words they reach about 93%; with the weights resident in the system-level cache they run at 215-250 GB/s, so decode ALU time is about two thirds of the DRAM time and the two overlap imperfectly.
+- 16 lanes per row in `gemv_seg_nvfp4` (or 8 summing lanes paired as in w2): projections -0.06 ms, `wo` +0.05 ms.
+- Split-K for `wo` (2 or 4 parts of K across simdgroups): no gain, `wo` is at the streaming kernel's time for 4 MB.
+- An 8-lane `moe_w2_acc` with its own summation order: as fast as the paired one, but `t_exec_real`'s decode steps flip position 5, where the fixture leads by 0.76.
+- `moe_w2_acc` with 4 simdgroups covering 2 slots each: 0.04 ms slower than 8. Without the pairing, 4 lanes per row stayed at the old kernel's speed or below for every tile tried (16 or 32 rows, 4 or 8 simdgroups, 2 or 3 chunks per lane in flight).
+- 1 or 4 rows per lane: 1 doubles the `x` loads per weight byte, 4 costs occupancy; both slower everywhere.
+- A 256-entry e2m1 pair table in threadgroup memory instead of the half-bits decode: 1.4-1.5x slower.
+- Each simdgroup reading 512 contiguous bytes per load (rows flattened across lanes): no gain in the XOR variant, slower with the decode.
+
+### Reading the result
+
+- The four GEMV groups went from 79% to 85% of the byte floor; decode is 16.8 ms of GPU time against 11.6 ms. What is left in these groups is mostly the ramp of each dispatch (a 4 MB stream loses 16% to it, 11 MB 4%) and the decode ALU time that does not overlap the loads. `wo` cannot reach 90% as one 4 MB dispatch.
+- The next lever on the same groups is to start reading weights before the dispatch that needs them: the latency-bound stages before the projections and `wo` (attn_res, message gates, attention: about 3.5 ms per token) leave DRAM idle, and the projections and `wo` run 10-15% faster from the system-level cache. That needs concurrent dispatch around those stages.
