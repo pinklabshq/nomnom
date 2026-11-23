@@ -510,8 +510,9 @@ void nn_graph_encode(
             PROF(&x, NN_PG_ARGMAX);
             arg_a(&x, logits, NN_ARGMAX_BUF_LOGITS);
             arg_a(&x, ar->ids, NN_ARGMAX_BUF_RING);
+            arg_a(&x, ar->amax, NN_ARGMAX_BUF_PART);
             nn_set_bytes(x.e, &aa, sizeof aa, NN_ARGMAX_BUF_ARGS);
-            nn_dispatch(x.e, p->argmax, 1, 1, 1, NN_ARGMAX_TG);
+            nn_dispatch(x.e, p->argmax, NN_ARGMAX_TGS, 1, 1, NN_ARGMAX_TG);
         }
     }
     [x.e endEncoding];

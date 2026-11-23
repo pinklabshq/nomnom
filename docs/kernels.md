@@ -170,6 +170,8 @@ One launch handles up to 4 gates (q, k, v, or mlp) of a layer: gate `g` is threa
 
 `e2m1 * e4m3` is exact in f32, so the NVFP4 embedding rounds once, when the factor is applied; the `fma` keeps fast math from reassociating that into `scale * factor` first.
 
+`argmax` splits the logits into `NN_ARGMAX_TGS` contiguous slices, one threadgroup each; the threadgroup that finishes last, found with a device-scope counter as in the router, reduces the slices' results. A single threadgroup reading the whole vocabulary took longer than that handoff. The result does not depend on the reduction order: (larger value, then lower index) is a total order.
+
 ## 3. Adding or changing a kernel
 
 1. Write the contract in `src/gpu/abi.h`: argument struct with `NN_ABI_SIZE`, buffer enum, grid, limits, rounding points with their `docs/inkling2.md` citations, and function constants in the right index range, including a `*_MUTATE` constant.

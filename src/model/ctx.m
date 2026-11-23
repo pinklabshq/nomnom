@@ -38,6 +38,7 @@ static nn_arena_t arena_layout(const nn_dims_t *m, int64_t ctx) {
     a.att_stats = nn_take(&top, nn_attn_stats_bytes((int32_t)H));
     a.att_part = nn_take(&top, nn_attn_part_bytes((int32_t)H, (int32_t)m->d));
     a.route = nn_take(&top, sizeof(nn_route));
+    a.amax = nn_take(&top, sizeof(nn_argmax_part));
     a.total = top;
     return a;
 }
