@@ -1,10 +1,12 @@
 /* nnq - .nnq v3 reader for Inkling-2-Mini.
  *
- * Layout: "NNQ3" | u32 LE version 3 | u64 LE header_len | header JSON | zero
- * padding to 16 KiB | data regions. Each region (the dense tensors, one per
- * expert layer, the tokenizer) starts 16 KiB aligned and has a sha256 in the
- * header. "quant" names how the converter treated the weights ("native" keeps
- * the checkpoint's own encodings; "q4" requantizes them, see apps/nomnom/convert.h).
+ * Layout: "NNQ3" | u32 LE version 3 | u64 LE header_len | header JSON |
+ * header sha256 | zero padding to 16 KiB | data regions. The header sha256 is
+ * the 32-byte digest of everything before it (preamble and JSON). Each region
+ * (the dense tensors, one per expert layer, the tokenizer) starts 16 KiB
+ * aligned and has a sha256 in the header. "quant" names how the converter
+ * treated the weights ("native" keeps the checkpoint's own encodings; "q4"
+ * requantizes them, see apps/nomnom/convert.c).
  *
  * A dense tensor has a format and parts, each part 256-byte aligned:
  *   bf16, f32   any shape, one "data" part
@@ -31,6 +33,7 @@
 
 #define NNQ_VERSION 3
 #define NNQ_PREAMBLE 16
+#define NNQ_HEADER_SHA 32
 #define NNQ_REGION_ALIGN 16384ull
 #define NNQ_TENSOR_ALIGN 256ull
 #define NNQ_MODEL "inkling-2-mini"
@@ -59,8 +62,6 @@ int nnq_config_check(const nnq_config_t *c, char *err, size_t errlen);
 enum { NNQ_BF16 = 1, NNQ_F32, NNQ_NVFP4, NNQ_MXFP8 };
 enum { NNQ_QUANT_NATIVE = 1, NNQ_QUANT_Q4 };
 
-/* 0 for an unknown name. */
-int nnq_format_parse(const char *name);
 const char *nnq_format_name(int format);
 
 typedef struct {
@@ -97,6 +98,7 @@ typedef struct {
     nnq_region_t *regions;  /* sorted by offset */
     int n_regions;
     uint64_t tok_offset, tok_nbytes; /* tok_nbytes 0 when the file has no tokenizer */
+    uint64_t header_len;
     const uint8_t *map;
     size_t size;
 } nnq_file_t;
@@ -111,8 +113,8 @@ const void *nnq_scales(const nnq_file_t *f, const nnq_tensor_t *t);
 const nnq_experts_t *nnq_experts(const nnq_file_t *f, int layer);
 const uint8_t *nnq_expert_block(const nnq_file_t *f, const nnq_experts_t *x, int expert);
 
-/* Hashes every region on n_threads threads (<= 0: one per CPU). NN_OK, or
- * NN_E_FORMAT naming each mismatching region. */
+/* Hashes the header and every region on n_threads threads (<= 0: one per
+ * CPU). NN_OK, or NN_E_FORMAT naming each mismatch. */
 int nnq_verify_sha256(const nnq_file_t *f, int n_threads, char *err, size_t errlen);
 
 #endif

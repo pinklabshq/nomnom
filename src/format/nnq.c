@@ -89,8 +89,7 @@ typedef struct {
 
 typedef struct {
     nnq_file_t *f;
-    uint64_t data_start;
-    unsigned top_seen, seen, part_seen;
+    unsigned top_seen, seen, part_seen, experts_seen;
     uint64_t cfg_seen;
     int cap_t, cap_r, cap_x, n_x;
     xparse_t *xs;
@@ -147,7 +146,7 @@ static int config_member(jl_cursor *c, const char *key, void *ctx, char *err, si
 
 static const char *const FORMATS[] = {NULL, "bf16", "f32", "nvfp4", "mxfp8"};
 
-int nnq_format_parse(const char *name) {
+static int format_parse(const char *name) {
     for (int i = NNQ_BF16; i <= NNQ_MXFP8; i++)
         if (strcmp(FORMATS[i], name) == 0) return i;
     return 0;
@@ -190,7 +189,7 @@ static int tensor_member(jl_cursor *c, const char *key, void *ctx, char *err, si
     } else if (strcmp(key, "format") == 0) {
         char buf[32];
         if (take(&h->seen, 2, key, err, errlen) || jw_string(c, buf, sizeof buf) != 0 ||
-            !(t->format = nnq_format_parse(buf)))
+            !(t->format = format_parse(buf)))
             return jw_fail(err, errlen, "tensor format malformed, repeated or unknown");
     } else if (strcmp(key, "shape") == 0) {
         uint64_t dims[ST_MAX_DIMS];
@@ -203,8 +202,8 @@ static int tensor_member(jl_cursor *c, const char *key, void *ctx, char *err, si
         return jw_object(c, parts_member, h, err, errlen);
     } else if (strcmp(key, "factor") == 0) {
         double v;
-        if (take(&h->seen, 16, key, err, errlen) || jw_f64(c, &v) != 0 || !isfinite((float)v))
-            return jw_fail(err, errlen, "tensor factor malformed, repeated or out of f32 range");
+        if (take(&h->seen, 16, key, err, errlen) || jw_f64(c, &v) != 0 || !isfinite((float)v) || !(v > 0))
+            return jw_fail(err, errlen, "tensor factor malformed, repeated, not positive or out of f32 range");
         t->factor = (float)v;
     } else if (jl_skip_value(c) != 0) {
         return jw_fail(err, errlen, "tensor: malformed value for \"%s\"", key);
@@ -275,7 +274,11 @@ static int expert_item(jl_cursor *c, size_t idx, void *ctx, char *err, size_t er
 }
 
 static int experts_member(jl_cursor *c, const char *key, void *ctx, char *err, size_t errlen) {
-    if (strcmp(key, "layers") == 0) return jw_array(c, expert_item, ctx, err, errlen);
+    hdr_t *h = ctx;
+    if (strcmp(key, "layers") == 0) {
+        if (take(&h->experts_seen, 1, "experts.layers", err, errlen)) return -1;
+        return jw_array(c, expert_item, ctx, err, errlen);
+    }
     return jl_skip_value(c) == 0 ? 0 : jw_fail(err, errlen, "experts: malformed value for \"%s\"", key);
 }
 
@@ -368,12 +371,17 @@ static int top_member(jl_cursor *c, const char *key, void *ctx, char *err, size_
     }
 }
 
+/* Regions are sorted by offset and disjoint, so only the last one starting at or before off can hold it. */
 static int covered(const nnq_file_t *f, uint64_t off, uint64_t n) {
-    for (int i = 0; i < f->n_regions; i++) {
-        const nnq_region_t *r = &f->regions[i];
-        if (off >= r->offset && off - r->offset <= r->nbytes && n <= r->nbytes - (off - r->offset)) return 1;
+    int lo = 0, hi = f->n_regions;
+    while (lo < hi) {
+        const int mid = lo + (hi - lo) / 2;
+        if (f->regions[mid].offset <= off) lo = mid + 1;
+        else hi = mid;
     }
-    return 0;
+    if (lo == 0) return 0;
+    const nnq_region_t *r = &f->regions[lo - 1];
+    return off - r->offset <= r->nbytes && n <= r->nbytes - (off - r->offset);
 }
 
 static int by_name(const void *a, const void *b) {
@@ -458,6 +466,13 @@ static int check_expert(nnq_file_t *f, const xparse_t *xp, char *err, size_t err
     if (!t || t->format != NNQ_F32 || t->ndim != 2 || t->shape[0] != 2 || (uint64_t)t->shape[1] != E)
         return jw_fail(err, errlen, "layer %d experts: factors \"%s\" is not an F32 [2, %llu] tensor", l, xp->factors,
                        (unsigned long long)E);
+    for (uint64_t i = 0; i < 2 * E; i++) {
+        float v;
+        memcpy(&v, f->map + t->data.off + 4 * i, sizeof v);
+        if (!isfinite(v) || !(v > 0))
+            return jw_fail(err, errlen, "layer %d experts: factor %llu in \"%s\" is not a positive finite number", l,
+                           (unsigned long long)i, xp->factors);
+    }
     f->experts[l].factors = t;
     return 0;
 }
@@ -487,10 +502,12 @@ static int parse(nnq_file_t *f, char *err, size_t errlen) {
     for (int i = 0; i < 4; i++) version |= (uint32_t)f->map[4 + i] << (8 * i);
     for (int i = 0; i < 8; i++) hlen |= (uint64_t)f->map[8 + i] << (8 * i);
     if (version != NNQ_VERSION) return jw_fail(err, errlen, "version %u, expected %d", version, NNQ_VERSION);
-    if (hlen > NNQ_HEADER_MAX || hlen > f->size - NNQ_PREAMBLE)
+    if (hlen > NNQ_HEADER_MAX || hlen + NNQ_HEADER_SHA > f->size - NNQ_PREAMBLE)
         return jw_fail(err, errlen, "header length %llu exceeds the file or the limit", (unsigned long long)hlen);
+    f->header_len = hlen;
     hdr_t h = {.f = f};
-    const uint64_t data_start = (NNQ_PREAMBLE + hlen + NNQ_REGION_ALIGN - 1) / NNQ_REGION_ALIGN * NNQ_REGION_ALIGN;
+    const uint64_t data_start =
+        (NNQ_PREAMBLE + hlen + NNQ_HEADER_SHA + NNQ_REGION_ALIGN - 1) / NNQ_REGION_ALIGN * NNQ_REGION_ALIGN;
     jl_cursor c = {(const char *)f->map + NNQ_PREAMBLE, (const char *)f->map + NNQ_PREAMBLE + hlen};
     int rc = jw_object(&c, top_member, &h, err, errlen);
     if (rc == 0 && jl_peek(&c) != -1) rc = jw_fail(err, errlen, "trailing bytes after the header object");
@@ -561,20 +578,26 @@ const uint8_t *nnq_expert_block(const nnq_file_t *f, const nnq_experts_t *x, int
 }
 
 int nnq_verify_sha256(const nnq_file_t *f, int n_threads, char *err, size_t errlen) {
-    nn_sha256_job_t *jobs = calloc((size_t)f->n_regions, sizeof *jobs);
+    const int n_jobs = f->n_regions + 1;
+    nn_sha256_job_t *jobs = calloc((size_t)n_jobs, sizeof *jobs);
     if (!jobs) return jw_fail(err, errlen, "out of memory"), NN_E_IO;
     for (int i = 0; i < f->n_regions; i++) {
         jobs[i].data = f->map + f->regions[i].offset;
         jobs[i].len = f->regions[i].nbytes;
     }
-    nn_sha256_jobs(jobs, f->n_regions, n_threads);
+    jobs[f->n_regions].data = f->map;
+    jobs[f->n_regions].len = NNQ_PREAMBLE + f->header_len;
+    nn_sha256_jobs(jobs, n_jobs, n_threads);
     int bad = 0;
     size_t used = 0;
-    for (int i = 0; i < f->n_regions; i++) {
-        if (memcmp(jobs[i].digest, f->regions[i].sha256, 32) == 0) continue;
+    for (int i = 0; i < n_jobs; i++) {
+        const int hdr = i == f->n_regions;
+        if (memcmp(jobs[i].digest, hdr ? f->map + jobs[i].len : f->regions[i].sha256, 32) == 0) continue;
         if (used < errlen) {
-            const int n = snprintf(err + used, errlen - used, "%sregion [%llu, +%llu) sha256 mismatch", bad ? "; " : "",
-                                   (unsigned long long)f->regions[i].offset, (unsigned long long)f->regions[i].nbytes);
+            const int n =
+                hdr ? snprintf(err + used, errlen - used, "%sheader sha256 mismatch", bad ? "; " : "")
+                    : snprintf(err + used, errlen - used, "%sregion [%llu, +%llu) sha256 mismatch", bad ? "; " : "",
+                               (unsigned long long)f->regions[i].offset, (unsigned long long)f->regions[i].nbytes);
             if (n > 0) used += (size_t)n;
         }
         bad++;

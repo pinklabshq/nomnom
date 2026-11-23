@@ -37,8 +37,10 @@ typedef struct {
     uint32_t version;
     uint64_t hlen; /* 0: actual length */
     uint64_t embed_off, dense_region_off, w2s_off, x_stride;
-    const char *config_extra, *format, *factors_key, *experts_extra, *tensors_extra, *quant;
-    int tamper, drop_config_key;
+    const char *config_extra, *format, *factors_key, *experts_extra, *experts_tail, *tensors_extra, *quant, *tokenizer,
+        *trailing;
+    float factor0;
+    int tamper, tamper_header, drop_config_key;
 } spec_t;
 
 static spec_t good_spec(void) {
@@ -52,8 +54,12 @@ static spec_t good_spec(void) {
                     .format = "nvfp4",
                     .factors_key = ",\"factors\":\"layers.0.mlp.experts.factor\"",
                     .experts_extra = "",
+                    .experts_tail = "",
                     .tensors_extra = QUANT_TENSORS,
-                    .quant = ",\"quant\":\"native\""};
+                    .quant = ",\"quant\":\"native\"",
+                    .tokenizer = "",
+                    .trailing = "",
+                    .factor0 = 0.5f};
 }
 
 static void hex(const uint8_t *p, size_t n, char out[65]) {
@@ -68,7 +74,7 @@ static void build(const spec_t *s) {
     uint8_t *buf = calloc(1, FILE_LEN);
     for (unsigned i = 0; i < 512; i++) buf[DENSE_OFF + i] = (uint8_t)(i * 7 + 1);
     for (unsigned i = 768; i < DENSE_LEN; i++) buf[DENSE_OFF + i] = (uint8_t)(i * 3);
-    const float factor[4] = {0.5f, 0.25f, 2.0f, 4.0f};
+    const float factor[4] = {s->factor0, 0.25f, 2.0f, 4.0f};
     memcpy(buf + DENSE_OFF + 512, factor, sizeof factor);
     for (unsigned i = 0; i < 2 * X_STRIDE; i++)
         if (i % X_STRIDE < 1856) buf[X_OFF + i] = (uint8_t)(i * 13 + 5);
@@ -78,7 +84,7 @@ static void build(const spec_t *s) {
     char header[8192];
     const int n = snprintf(
         header, sizeof header,
-        "{\"model\":\"inkling-2-mini\"%s,\"config\":{\"hidden_size\":32,%s\"num_attention_heads\":2,"
+        "{\"model\":\"inkling-2-mini\"%s%s,\"config\":{\"hidden_size\":32,%s\"num_attention_heads\":2,"
         "\"num_key_value_heads\":1,\"head_dim\":16,\"d_rel\":16,\"rel_extent\":8,\"sliding_window_size\":8,"
         "\"log_scaling_n_floor\":4,\"log_scaling_alpha\":0.1,\"rms_norm_eps\":1e-06,\"qk_l2_clip_threshold\":5,"
         "\"rel_l2_clip_threshold\":3.0,\"sconv_kernel_size\":4,\"n_layers_per_attn_res_block\":6,"
@@ -90,33 +96,41 @@ static void build(const spec_t *s) {
         "{\"name\":\"layers.0.mlp.experts.factor\",\"format\":\"f32\",\"shape\":[2,2],"
         "\"parts\":{\"data\":[16896,16]}}%s],\n"
         "\"experts\":{\"layers\":[{\"layer\":0,\"format\":\"%s\",\"offset\":32768,\"stride\":%llu,"
-        "\"w13_codes\":[0,1024],\"w13_scales\":[1024,128],\"w2_codes\":[1280,512],\"w2_scales\":[%llu,64]%s}%s]},\n"
+        "\"w13_codes\":[0,1024],\"w13_scales\":[1024,128],\"w2_codes\":[1280,512],\"w2_scales\":[%llu,64]%s}%s]%s},\n"
         "\"sha256\":[{\"offset\":%llu,\"nbytes\":1538,\"hex\":\"%s\"},{\"offset\":32768,\"nbytes\":32768,\"hex\":\"%"
-        "s\"}]}",
-        s->quant, s->drop_config_key ? "" : "\"num_hidden_layers\":1,", s->config_extra,
+        "s\"}]}%s",
+        s->quant, s->tokenizer, s->drop_config_key ? "" : "\"num_hidden_layers\":1,", s->config_extra,
         (unsigned long long)s->embed_off, s->tensors_extra, s->format, (unsigned long long)s->x_stride,
-        (unsigned long long)s->w2s_off, s->factors_key, s->experts_extra, (unsigned long long)s->dense_region_off, hd,
-        hx);
+        (unsigned long long)s->w2s_off, s->factors_key, s->experts_extra, s->experts_tail,
+        (unsigned long long)s->dense_region_off, hd, hx, s->trailing);
     memcpy(buf, s->magic, 4);
     for (int i = 0; i < 4; i++) buf[4 + i] = (uint8_t)(s->version >> (8 * i));
     const uint64_t hlen = s->hlen ? s->hlen : (uint64_t)n;
     for (int i = 0; i < 8; i++) buf[8 + i] = (uint8_t)(hlen >> (8 * i));
     memcpy(buf + NNQ_PREAMBLE, header, (size_t)n);
+    if (hlen <= FILE_LEN - NNQ_PREAMBLE - NNQ_HEADER_SHA)
+        nn_sha256(buf, NNQ_PREAMBLE + hlen, buf + NNQ_PREAMBLE + hlen);
     if (s->tamper) buf[X_OFF + X_STRIDE + 3] ^= 1;
+    if (s->tamper_header) {
+        char *eps = memmem(buf + NNQ_PREAMBLE, (size_t)n, "1e-06", 5);
+        if (eps) *eps = '2';
+    }
     FILE *fp = fopen(g_path, "wb");
     fwrite(buf, 1, FILE_LEN, fp);
     fclose(fp);
     free(buf);
 }
 
-static int open_rc(const spec_t *s) {
+/* NN_E_FORMAT with expect in the message, else prints what happened and fails. */
+static int rejected(const spec_t *s, const char *expect) {
     char err[512] = {0};
     nnq_file_t *f = NULL;
     build(s);
     const int rc = nnq_open(&f, g_path, err, sizeof err);
-    if (rc != NN_OK && !err[0]) return 99;
     nnq_close(f);
-    return rc;
+    if (rc == NN_E_FORMAT && strstr(err, expect)) return 1;
+    printf("  rc %d, err \"%s\", expected \"%s\"\n", rc, err, expect);
+    return 0;
 }
 
 int main(void) {
@@ -164,70 +178,112 @@ int main(void) {
     }
 
     spec_t s;
-#define REJECT(field_assign, what)                                                                                     \
+#define REJECT(field_assign, expect, what)                                                                             \
     do {                                                                                                               \
         s = good_spec();                                                                                               \
         field_assign;                                                                                                  \
-        CHECK(open_rc(&s) == NN_E_FORMAT, what);                                                                       \
+        CHECK(rejected(&s, expect), what);                                                                             \
     } while (0)
-    REJECT(s.magic = "NNQ2", "bad magic");
-    REJECT(s.version = 2, "bad version");
-    REJECT(s.hlen = 1ull << 40, "huge header_len");
-    REJECT(s.hlen = UINT64_MAX - 8, "header_len that wraps past the preamble");
-    REJECT(s.hlen = FILE_LEN, "header_len past the end of the file");
-    REJECT(s.embed_off = UINT64_MAX - 255, "tensor offset + nbytes overflows");
-    REJECT(s.embed_off = DENSE_OFF + 1280, "tensor running past its region");
-    REJECT(s.embed_off = DENSE_OFF + 16, "tensor not 256-byte aligned");
-    REJECT(s.dense_region_off = DENSE_OFF + 256, "misaligned region");
-    REJECT(s.dense_region_off = 0, "region overlapping the header");
-    REJECT(s.w2s_off = X_STRIDE, "expert sub-part outside the stride");
-    REJECT(s.w2s_off = 1536, "expert sub-parts overlapping");
-    REJECT(s.x_stride = 8192, "stride not a 16 KiB multiple");
-    REJECT(s.x_stride = 1ull << 63, "expert span overflows");
-    REJECT(s.format = "mxfp8", "mxfp8 sizes do not match nvfp4 spans");
-    REJECT(s.format = "q4", "unknown expert format");
-    REJECT(s.factors_key = "", "nvfp4 layer without factors");
-    REJECT(s.factors_key = ",\"factors\":\"embed.weight\"", "factors naming a non-[2, E] tensor");
-    REJECT(s.drop_config_key = 1, "missing config key");
-    REJECT(s.config_extra = ",\"hidden_size\":32", "duplicate config key");
-    REJECT(s.experts_extra = ",{\"layer\":0,\"format\":\"nvfp4\",\"offset\":32768,\"stride\":16384,"
-                             "\"w13_codes\":[0,1024],\"w13_scales\":[1024,128],\"w2_codes\":[1280,512],"
-                             "\"w2_scales\":[1792,64]}",
-           "more expert layers than layers");
-    REJECT(s.quant = "", "missing quant");
-    REJECT(s.quant = ",\"quant\":\"q3\"", "unknown quant");
+#define LAYER0_AGAIN                                                                                                   \
+    ",{\"layer\":0,\"format\":\"nvfp4\",\"offset\":32768,\"stride\":16384,\"w13_codes\":[0,1024],"                     \
+    "\"w13_scales\":[1024,128],\"w2_codes\":[1280,512],\"w2_scales\":[1792,64]}"
+    REJECT(s.magic = "NNQ2", "bad magic", "bad magic");
+    REJECT(s.version = 2, "version 2", "bad version");
+    REJECT(s.hlen = 1ull << 40, "header length", "huge header_len");
+    REJECT(s.hlen = UINT64_MAX - 8, "header length", "header_len that wraps past the preamble");
+    REJECT(s.hlen = FILE_LEN, "header length", "header_len past the end of the file");
+    REJECT(s.hlen = FILE_LEN - NNQ_PREAMBLE - NNQ_HEADER_SHA + 1, "header length",
+           "header_len leaving no room for the header sha256");
+    REJECT(s.trailing = "x", "trailing bytes", "trailing bytes after the header object");
+    REJECT(s.embed_off = (1ull << 63) - 256, "outside every hashed region", "tensor offset near INT64_MAX");
+    REJECT(s.embed_off = DENSE_OFF + 1280, "outside every hashed region", "tensor running past its region");
+    REJECT(s.embed_off = DENSE_OFF + 16, "not 256-byte aligned", "tensor not 256-byte aligned");
+    REJECT((s.dense_region_off = s.embed_off = DENSE_OFF + 256), "region [16640,", "misaligned region");
+    REJECT((s.dense_region_off = s.embed_off = 0), "region [0,", "region overlapping the header");
+    REJECT(s.w2s_off = X_STRIDE, "part 3", "expert sub-part outside the stride");
+    REJECT(s.w2s_off = 1536, "part 3", "expert sub-parts overlapping");
+    REJECT(s.x_stride = 8192, "misaligned or outside", "stride not a 16 KiB multiple");
+    REJECT(s.x_stride = 1ull << 62, "misaligned or outside", "expert span past the file");
+    REJECT(s.x_stride = 1ull << 63, "malformed \"stride\"", "stride beyond INT64_MAX");
+    REJECT(s.format = "mxfp8", "part 0", "mxfp8 sizes do not match nvfp4 spans");
+    REJECT(s.format = "q4", "unknown format \"q4\"", "unknown expert format");
+    REJECT(s.factors_key = "", "is not an F32 [2, 2] tensor", "nvfp4 layer without factors");
+    REJECT(s.factors_key = ",\"factors\":\"embed.weight\"", "is not an F32 [2, 2] tensor",
+           "factors naming a non-[2, E] tensor");
+    REJECT(s.factor0 = 0, "factor 0 in", "expert factor of 0");
+    REJECT(s.factor0 = -1, "factor 0 in", "negative expert factor");
+    REJECT(s.drop_config_key = 1, "config is missing num_hidden_layers", "missing config key");
+    REJECT(s.config_extra = ",\"hidden_size\":32", "config: duplicate key \"hidden_size\"", "duplicate config key");
+    REJECT(s.quant = ",\"quant\":\"native\",\"quant\":\"native\"", "duplicate key \"quant\"",
+           "duplicate top-level key");
+    REJECT(s.experts_extra = LAYER0_AGAIN, "2 expert layers for 1 layers", "more expert layers than layers");
+    REJECT((s.drop_config_key = 1, s.config_extra = ",\"num_hidden_layers\":2", s.experts_extra = LAYER0_AGAIN),
+           "expert layer 0 out of range or repeated", "repeated expert layer");
+    REJECT(s.experts_tail = ",\"layers\":[]", "duplicate key \"experts.layers\"", "repeated experts.layers");
+    REJECT(s.quant = "", "header needs", "missing quant");
+    REJECT(s.quant = ",\"quant\":\"q3\"", "quant is not", "unknown quant");
+    REJECT(s.tensors_extra = ",{\"name\":\"embed.weight\",\"format\":\"bf16\",\"shape\":[8,32],"
+                             "\"parts\":{\"data\":[16384,512]}}" QUANT_TENSORS,
+           "duplicate tensor embed.weight", "duplicate tensor name");
+    REJECT(s.tensors_extra = ",{\"name\":\"w\\u0000x\",\"format\":\"bf16\",\"shape\":[32],"
+                             "\"parts\":{\"data\":[17152,64]}}",
+           "tensor name malformed", "NUL inside a tensor name");
     REJECT(s.tensors_extra = ",{\"name\":\"w.q\",\"format\":\"nvfp4\",\"shape\":[4,32],"
                              "\"parts\":{\"data\":[17152,64],\"scales\":[17408,8]}}",
-           "nvfp4 tensor without a factor");
+           "takes a scales part and a factor", "nvfp4 tensor without a factor");
+    REJECT(s.tensors_extra = ",{\"name\":\"w.q\",\"format\":\"nvfp4\",\"shape\":[4,32],"
+                             "\"parts\":{\"data\":[17152,64],\"scales\":[17408,8]},\"factor\":0}",
+           "not positive", "nvfp4 tensor with a zero factor");
     REJECT(s.tensors_extra = ",{\"name\":\"w.m\",\"format\":\"mxfp8\",\"shape\":[2,32],"
                              "\"parts\":{\"data\":[17664,64],\"scales\":[17920,2]},\"factor\":1}",
-           "mxfp8 tensor with a factor");
+           "no factor", "mxfp8 tensor with a factor");
     REJECT(s.tensors_extra = ",{\"name\":\"w.b\",\"format\":\"bf16\",\"shape\":[32],"
                              "\"parts\":{\"data\":[17152,64],\"scales\":[17408,8]}}",
-           "bf16 tensor with a scales part");
+           "no scales part", "bf16 tensor with a scales part");
     REJECT(s.tensors_extra = ",{\"name\":\"w.q\",\"format\":\"nvfp4\",\"shape\":[4,32],"
                              "\"parts\":{\"data\":[17152,64],\"scales\":[17408,16]},\"factor\":1}",
-           "nvfp4 scales size mismatch");
+           "part sizes do not match", "nvfp4 scales size mismatch");
     REJECT(s.tensors_extra = ",{\"name\":\"w.q\",\"format\":\"nvfp4\",\"shape\":[4,24],"
                              "\"parts\":{\"data\":[17152,48],\"scales\":[17408,6]},\"factor\":1}",
-           "nvfp4 K not a multiple of 16");
+           "part sizes do not match", "nvfp4 K not a multiple of 16");
     REJECT(s.tensors_extra = ",{\"name\":\"w.q\",\"format\":\"nvfp4\",\"shape\":[4,32],"
                              "\"parts\":{\"data\":[17152,64],\"scales\":[17400,8]},\"factor\":1}",
-           "misaligned scales part");
+           "part 1 is not 256-byte aligned", "misaligned scales part");
     REJECT(s.tensors_extra = ",{\"name\":\"w.q\",\"format\":\"q4\",\"shape\":[4,32],\"parts\":{\"data\":[17152,64]}}",
-           "unknown tensor format");
-    REJECT((s.drop_config_key = 1, s.config_extra = ",\"num_hidden_layers\":0"), "config value out of range");
+           "tensor format", "unknown tensor format");
+    REJECT((s.drop_config_key = 1, s.config_extra = ",\"num_hidden_layers\":0"), "num_hidden_layers = 0",
+           "config value out of range");
+    REJECT(s.tokenizer = ",\"tokenizer\":{\"offset\":16640,\"nbytes\":16}", "tokenizer", "misaligned tokenizer");
+    REJECT(s.tokenizer = ",\"tokenizer\":{\"offset\":16384,\"nbytes\":0}", "tokenizer", "empty tokenizer");
+    REJECT(s.tokenizer = ",\"tokenizer\":{\"offset\":65536,\"nbytes\":16}", "tokenizer",
+           "tokenizer outside every hashed region");
 
     {
         s = good_spec();
-        s.tamper = 1;
+        s.tokenizer = ",\"tokenizer\":{\"offset\":16384,\"nbytes\":16}";
         build(&s);
         char err[512] = {0};
         nnq_file_t *f = NULL;
-        CHECK(nnq_open(&f, g_path, err, sizeof err) == NN_OK, "tampered file still opens");
+        CHECK(nnq_open(&f, g_path, err, sizeof err) == NN_OK && f->tok_offset == DENSE_OFF && f->tok_nbytes == 16,
+              "tokenizer inside a hashed region opens");
+        nnq_close(f);
+    }
+
+    for (int k = 0; k < 2; k++) {
+        s = good_spec();
+        s.tamper = !k;
+        s.tamper_header = k;
+        build(&s);
+        char err[512] = {0};
+        nnq_file_t *f = NULL;
+        CHECK(nnq_open(&f, g_path, err, sizeof err) == NN_OK,
+              k ? "file with an edited header still opens" : "tampered file still opens");
         if (f) {
-            CHECK(nnq_verify_sha256(f, 0, err, sizeof err) == NN_E_FORMAT && strstr(err, "32768"),
-                  "verify names the tampered region");
+            const int rc = nnq_verify_sha256(f, 0, err, sizeof err);
+            CHECK(rc == NN_E_FORMAT && strstr(err, k ? "header sha256 mismatch" : "region [32768,") &&
+                      !strstr(err, k ? "region" : "header"),
+                  k ? "verify names the edited header" : "verify names the tampered region");
+            if (k) CHECK(f->cfg.rms_norm_eps == 2e-6, "the edit reached the parsed config");
             nnq_close(f);
         }
     }

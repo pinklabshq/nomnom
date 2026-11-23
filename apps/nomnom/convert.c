@@ -1,5 +1,6 @@
-#include "convert.h"
-
+/* nomnom convert <hf_dir> -o <out.nnq> [--quant q4|native] [--threads N]
+ * q4 (default): dense GEMV weights and the MXFP8 expert layers become NVFP4, the unembedding
+ * MXFP8; native keeps the checkpoint's encodings. */
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
@@ -27,6 +28,11 @@
 #define WRITE_CHUNK (64ull << 20)
 
 static uint64_t align_up(uint64_t x, uint64_t a) { return (x + a - 1) / a * a; }
+
+static int oom(void) {
+    fprintf(stderr, "convert: out of memory\n");
+    return -1;
+}
 
 static int global_layer(int64_t l) { return (l + 1) % 6 == 0; } /* docs/inkling2.md §1.1 */
 
@@ -77,8 +83,6 @@ static char *read_small(const char *path, size_t *len) {
     fclose(fp);
     return buf;
 }
-
-/* ---- config.json ---- */
 
 typedef struct {
     nnq_config_t *cfg;
@@ -154,8 +158,6 @@ static int load_config(const char *dir, nnq_config_t *cfg) {
     if (rc != 0) fprintf(stderr, "convert: %s: %s\n", path, err);
     return rc;
 }
-
-/* ---- source shards ---- */
 
 typedef struct {
     st_file_t *shard[MAX_SHARDS];
@@ -249,8 +251,6 @@ static int open_sources(const char *dir, src_t *s) {
     }
     return 0;
 }
-
-/* ---- the tensors docs/inkling2.md §2 requires ---- */
 
 typedef enum { K_DENSE, K_UNEMBED, K_UQ, K_UQ_PART, K_EXPERT } kind_t;
 
@@ -435,8 +435,6 @@ static int check_tensors(wants_t *w, src_t *s) {
     return -1;
 }
 
-/* ---- output plan ---- */
-
 typedef struct {
     const void *p;
     uint64_t n;
@@ -503,7 +501,7 @@ typedef struct {
     int n_xl;
     region_t *regions;
     int n_regions;
-    uint64_t data_start, file_size;
+    uint64_t file_size;
     const uint8_t *tok;
     uint64_t tok_off, tok_len;
     int fd;
@@ -616,7 +614,7 @@ static int requant_experts(plan_t *pl, xlayer_t *xl) {
         n[k] = k % 2 ? el / 16 : el / 2;
         total += n[k] * (uint64_t)E;
     }
-    if (!(xl->owned = malloc(total))) return -1;
+    if (!(xl->owned = malloc(total))) return oom();
     uint8_t *dst[4];
     for (int k = 0; k < 4; k++) {
         xl->src[k] = dst[k] = k ? dst[k - 1] + n[k - 1] * (uint64_t)E : xl->owned;
@@ -627,7 +625,7 @@ static int requant_experts(plan_t *pl, xlayer_t *xl) {
     snprintf(xl->factors, sizeof xl->factors, "layers.%d.mlp.experts.factor", xl->layer);
     want_t fw = {.dt = ST_F32, .ndim = 2, .shape = {2, E}};
     dense_t *d = add_dense(pl, &fw, xl->factors);
-    if (!(d->owned = malloc((size_t)E * 2 * sizeof(float)))) return -1;
+    if (!(d->owned = malloc((size_t)E * 2 * sizeof(float)))) return oom();
     add_data(d, d->owned, (uint64_t)E * 2 * sizeof(float));
     for (int64_t e = 0; e < E; e++)
         for (int k = 0; k < 2; k++) {
@@ -648,7 +646,7 @@ static int build_plan(plan_t *pl, const wants_t *w, const src_t *s) {
     pl->xl = calloc((size_t)c->num_hidden_layers, sizeof *pl->xl);
     pl->regions = calloc((size_t)c->num_hidden_layers + 2, sizeof *pl->regions);
     pl->qt = calloc((size_t)w->n + (size_t)c->num_hidden_layers * 2 * (size_t)E, sizeof *pl->qt);
-    if (!pl->dense || !pl->xl || !pl->regions || !pl->qt) return -1;
+    if (!pl->dense || !pl->xl || !pl->regions || !pl->qt) return oom();
     for (int i = 0; i < w->n; i++) {
         const want_t *x = &w->v[i];
         if (x->kind == K_DENSE) {
@@ -658,7 +656,7 @@ static int build_plan(plan_t *pl, const wants_t *w, const src_t *s) {
                 continue;
             }
             qtask_t *t = quant_dense(pl, d, NNQ_NVFP4);
-            if (!t) return -1;
+            if (!t) return oom();
             add_qsrc(t, qsrc_fmt(x->dt), src_data(s, x->src), NULL, x->shape[0]);
         } else if (x->kind == K_UNEMBED) {
             /* only the first unpadded_vocab_size rows reach the logits (ambiguity 22) */
@@ -669,7 +667,7 @@ static int build_plan(plan_t *pl, const wants_t *w, const src_t *s) {
                 continue;
             }
             qtask_t *t = quant_dense(pl, d, NNQ_MXFP8);
-            if (!t) return -1;
+            if (!t) return oom();
             add_qsrc(t, NN_QSRC_BF16, src_data(s, x->src), NULL, c->unpadded_vocab_size);
         } else if (x->kind == K_UQ) {
             char name[NAME_MAX_LEN];
@@ -684,7 +682,7 @@ static int build_plan(plan_t *pl, const wants_t *w, const src_t *s) {
                 d->shape[0] += p[k]->shape[0];
             }
             qtask_t *t = NULL;
-            if (pl->q4 && quantizable(x, 16) && !(t = quant_dense(pl, d, NNQ_NVFP4))) return -1;
+            if (pl->q4 && quantizable(x, 16) && !(t = quant_dense(pl, d, NNQ_NVFP4))) return oom();
             for (int k = 0; k < 4; k++)
                 if (t) add_qsrc(t, qsrc_fmt(p[k]->dt), src_data(s, p[k]->src), NULL, p[k]->shape[0]);
                 else add_data(d, src_data(s, p[k]->src), p[k]->src->nbytes);
@@ -715,22 +713,32 @@ static int build_plan(plan_t *pl, const wants_t *w, const src_t *s) {
         snprintf(xl->factors, sizeof xl->factors, "layers.%d.mlp.experts.factor", l);
         want_t fw = {.dt = ST_F32, .ndim = 2, .shape = {2, E}};
         dense_t *d = add_dense(pl, &fw, xl->factors);
-        if (!(d->owned = malloc((size_t)E * 2 * sizeof(float)))) return -1;
+        if (!(d->owned = malloc((size_t)E * 2 * sizeof(float)))) return oom();
         for (int k = 0; k < 2; k++) {
             const char *mat = k ? "w2" : "w13";
-            snprintf(name, sizeof name, PREFIX "layers.%d.mlp.experts.%s_weight_amax", l, mat);
-            const void *amax = src_data(s, src_find(s, name, 0));
+            char amax_name[NAME_MAX_LEN];
+            snprintf(amax_name, sizeof amax_name, PREFIX "layers.%d.mlp.experts.%s_weight_amax", l, mat);
+            const void *amax = src_data(s, src_find(s, amax_name, 0));
             snprintf(name, sizeof name, PREFIX "layers.%d.mlp.experts.%s_weight_outer_scale_denominator", l, mat);
-            const float den = bf16_round(f32_at(src_data(s, src_find(s, name, 0)), 0));
             /* the reference rounds amax and the denominator to bf16 before dividing (ambiguity 3) */
-            for (int64_t e = 0; e < E; e++) d->owned[k * E + e] = bf16_round(f32_at(amax, e)) / den;
+            const float den = bf16_round(f32_at(src_data(s, src_find(s, name, 0)), 0));
+            if (!isfinite(den) || !(den > 0)) {
+                fprintf(stderr, "convert: %s is %g, not a positive finite number\n", name, den);
+                return -1;
+            }
+            for (int64_t e = 0; e < E; e++) {
+                const float fe = d->owned[k * E + e] = bf16_round(f32_at(amax, e)) / den;
+                if (!isfinite(fe) || !(fe > 0)) {
+                    fprintf(stderr, "convert: %s[%lld] gives factor %g, not a positive finite number\n", amax_name,
+                            (long long)e, fe);
+                    return -1;
+                }
+            }
         }
         add_data(d, d->owned, (uint64_t)E * 2 * sizeof(float));
     }
     return 0;
 }
-
-/* ---- q4 quantization ---- */
 
 typedef struct {
     plan_t *pl;
@@ -800,7 +808,6 @@ static int quantize_all(plan_t *pl, int n_threads) {
 
 static void layout(plan_t *pl, uint64_t data_start) {
     uint64_t off = data_start;
-    pl->data_start = data_start;
     for (int i = 0; i < pl->n_dense; i++)
         for (int k = 0; k < 2; k++) {
             piece_t *pc = &pl->dense[i].part[k];
@@ -885,8 +892,6 @@ static void render_header(const plan_t *pl, sb_t *s) {
     }
     sb_printf(s, "]}\n");
 }
-
-/* ---- writing ---- */
 
 typedef struct {
     int fd;
@@ -973,12 +978,27 @@ static void *write_worker(void *arg) {
     return NULL;
 }
 
+static int write_header(const plan_t *pl, const sb_t *hdr, region_t *r) {
+    uint8_t pre[NNQ_PREAMBLE] = {'N', 'N', 'Q', '3'};
+    for (int i = 0; i < 4; i++) pre[4 + i] = (uint8_t)((uint32_t)NNQ_VERSION >> (8 * i));
+    for (int i = 0; i < 8; i++) pre[8 + i] = (uint8_t)((uint64_t)hdr->n >> (8 * i));
+    writer_t w = {.fd = pl->fd, .r = r};
+    nn_sha256_init(&w.sha);
+    if (put(&w, pre, sizeof pre) != 0 || put(&w, hdr->p, hdr->n) != 0) return -1;
+    uint8_t digest[NNQ_HEADER_SHA];
+    nn_sha256_final(&w.sha, digest);
+    return put(&w, digest, sizeof digest);
+}
+
+static int full_sync(int fd) {
+#ifdef F_FULLFSYNC
+    if (fcntl(fd, F_FULLFSYNC) == 0) return 0;
+#endif
+    return fsync(fd);
+}
+
+/* Writes the regions, then the header that carries their hashes; closes pl->fd. */
 static int write_all(plan_t *pl, sb_t *hdr, const char *tmp, int n_threads) {
-    pl->fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    if (pl->fd < 0) {
-        fprintf(stderr, "convert: %s: %s\n", tmp, strerror(errno));
-        return -1;
-    }
     int rc = 0;
     if (ftruncate(pl->fd, (off_t)pl->file_size) != 0) {
         fprintf(stderr, "convert: %s: cannot size to %llu bytes: %s\n", tmp, (unsigned long long)pl->file_size,
@@ -1003,15 +1023,15 @@ static int write_all(plan_t *pl, sb_t *hdr, const char *tmp, int n_threads) {
     if (rc == 0) {
         const size_t want_len = hdr->n;
         render_header(pl, hdr);
-        uint8_t pre[NNQ_PREAMBLE] = {'N', 'N', 'Q', '3'};
-        for (int i = 0; i < 4; i++) pre[4 + i] = (uint8_t)((uint32_t)NNQ_VERSION >> (8 * i));
-        for (int i = 0; i < 8; i++) pre[8 + i] = (uint8_t)((uint64_t)hdr->n >> (8 * i));
+        region_t hr = {0};
         if (hdr->oom || hdr->n != want_len) {
             fprintf(stderr, "convert: header changed size after hashing\n");
             rc = -1;
-        } else if (pwrite(pl->fd, pre, sizeof pre, 0) != (ssize_t)sizeof pre ||
-                   pwrite(pl->fd, hdr->p, hdr->n, NNQ_PREAMBLE) != (ssize_t)hdr->n || fsync(pl->fd) != 0) {
-            fprintf(stderr, "convert: %s: writing the header failed: %s\n", tmp, strerror(errno));
+        } else if (write_header(pl, hdr, &hr) != 0) {
+            fprintf(stderr, "convert: %s: header %s\n", tmp, hr.err);
+            rc = -1;
+        } else if (full_sync(pl->fd) != 0) {
+            fprintf(stderr, "convert: %s: sync: %s\n", tmp, strerror(errno));
             rc = -1;
         }
     }
@@ -1020,6 +1040,45 @@ static int write_all(plan_t *pl, sb_t *hdr, const char *tmp, int n_threads) {
         rc = -1;
     }
     return rc;
+}
+
+static int create_temp(const char *out, char *tmp, size_t n, int *fd) {
+    if ((size_t)snprintf(tmp, n, "%s.XXXXXX", out) >= n) {
+        fprintf(stderr, "convert: %s: path too long\n", out);
+        return -1;
+    }
+    if ((*fd = mkstemp(tmp)) < 0) {
+        fprintf(stderr, "convert: %s: %s\n", tmp, strerror(errno));
+        return -1;
+    }
+    if (fchmod(*fd, 0644) != 0) {
+        fprintf(stderr, "convert: %s: %s\n", tmp, strerror(errno));
+        close(*fd);
+        unlink(tmp);
+        return -1;
+    }
+    return 0;
+}
+
+static int publish(const char *tmp, const char *out) {
+    if (rename(tmp, out) != 0) {
+        fprintf(stderr, "convert: %s: %s\n", out, strerror(errno));
+        return -1;
+    }
+    char dir[4096];
+    snprintf(dir, sizeof dir, "%s", out);
+    char *slash = strrchr(dir, '/');
+    if (!slash) snprintf(dir, sizeof dir, ".");
+    else if (slash == dir) dir[1] = 0;
+    else *slash = 0;
+    const int dfd = open(dir, O_RDONLY);
+    if (dfd < 0 || fsync(dfd) != 0) {
+        fprintf(stderr, "convert: %s: cannot sync the directory: %s\n", dir, strerror(errno));
+        if (dfd >= 0) close(dfd);
+        return -1;
+    }
+    close(dfd);
+    return 0;
 }
 
 static void free_plan(plan_t *pl) {
@@ -1061,10 +1120,7 @@ int cmd_convert(int argc, char **argv) {
     if (open_sources(dir, &src) != 0) return 1;
     build_wants(&w, &pl.cfg, &src);
     if (w.oom || check_tensors(&w, &src) != 0) goto done;
-    if (build_plan(&pl, &w, &src) != 0) {
-        fprintf(stderr, "convert: out of memory\n");
-        goto done;
-    }
+    if (build_plan(&pl, &w, &src) != 0) goto done;
     if (convert_tok(dir, &tok, &tok_len) < 0) goto done;
     pl.tok = tok;
     pl.tok_len = tok_len;
@@ -1075,7 +1131,7 @@ int cmd_convert(int argc, char **argv) {
     for (int iter = 0;; iter++) {
         layout(&pl, data_start);
         render_header(&pl, &hdr);
-        const uint64_t need = align_up(NNQ_PREAMBLE + hdr.n, NNQ_REGION_ALIGN);
+        const uint64_t need = align_up(NNQ_PREAMBLE + hdr.n + NNQ_HEADER_SHA, NNQ_REGION_ALIGN);
         if (hdr.oom || iter == 8) {
             fprintf(stderr, "convert: cannot lay out the header\n");
             goto done;
@@ -1083,13 +1139,8 @@ int cmd_convert(int argc, char **argv) {
         if (need <= data_start) break;
         data_start = need;
     }
-    snprintf(tmp, sizeof tmp, "%s.tmp", out);
-    if (write_all(&pl, &hdr, tmp, n_threads) != 0) {
-        unlink(tmp);
-        goto done;
-    }
-    if (rename(tmp, out) != 0) {
-        fprintf(stderr, "convert: %s: %s\n", out, strerror(errno));
+    if (create_temp(out, tmp, sizeof tmp, &pl.fd) != 0) goto done;
+    if (write_all(&pl, &hdr, tmp, n_threads) != 0 || publish(tmp, out) != 0) {
         unlink(tmp);
         goto done;
     }

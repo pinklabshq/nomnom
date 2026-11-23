@@ -31,7 +31,7 @@ size_t st_dtype_size(st_dtype_t dt) {
     return 0;
 }
 
-int st_dtype_parse(const char *name, st_dtype_t *out) {
+static int dtype_parse(const char *name, st_dtype_t *out) {
     for (size_t i = 0; i < N_DTYPES; i++)
         if (strcmp(DTYPES[i].name, name) == 0) {
             *out = DTYPES[i].dt;
@@ -53,34 +53,35 @@ typedef struct {
     int cap;
     uint64_t data_start, data_size;
     st_tensor_t *cur;
-    int have_dtype, have_shape, have_offsets;
+    unsigned seen;
     uint64_t begin, end;
 } parse_t;
 
 static int tensor_member(jl_cursor *c, const char *key, void *ctx, char *err, size_t errlen) {
     parse_t *p = ctx;
     st_tensor_t *t = p->cur;
-    if (strcmp(key, "dtype") == 0) {
+    static const char *const keys[] = {"dtype", "shape", "data_offsets"};
+    int k = 0;
+    while (k < 3 && strcmp(keys[k], key) != 0) k++;
+    if (k == 3) return jl_skip_value(c) == 0 ? 0 : jw_fail(err, errlen, "%s: malformed value for \"%s\"", t->name, key);
+    if (p->seen & (1u << k)) return jw_fail(err, errlen, "%s: duplicate key \"%s\"", t->name, key);
+    p->seen |= 1u << k;
+    if (k == 0) {
         char s[32];
         if (jw_string(c, s, sizeof s) != 0) return jw_fail(err, errlen, "%s: malformed dtype", t->name);
-        if (st_dtype_parse(s, &t->dtype) != 0) return jw_fail(err, errlen, "%s: unsupported dtype \"%s\"", t->name, s);
-        p->have_dtype = 1;
-    } else if (strcmp(key, "shape") == 0) {
+        if (dtype_parse(s, &t->dtype) != 0) return jw_fail(err, errlen, "%s: unsupported dtype \"%s\"", t->name, s);
+    } else if (k == 1) {
         uint64_t dims[ST_MAX_DIMS];
         if (jw_u64_array(c, dims, ST_MAX_DIMS, &t->ndim) != 0)
             return jw_fail(err, errlen, "%s: shape must be at most %d non-negative integers", t->name, ST_MAX_DIMS);
         for (int i = 0; i < t->ndim; i++) t->shape[i] = (int64_t)dims[i];
-        p->have_shape = 1;
-    } else if (strcmp(key, "data_offsets") == 0) {
+    } else {
         uint64_t v[2];
         int n;
         if (jw_u64_array(c, v, 2, &n) != 0 || n != 2)
             return jw_fail(err, errlen, "%s: data_offsets must be two non-negative integers", t->name);
         p->begin = v[0];
         p->end = v[1];
-        p->have_offsets = 1;
-    } else if (jl_skip_value(c) != 0) {
-        return jw_fail(err, errlen, "%s: malformed value for \"%s\"", t->name, key);
     }
     return 0;
 }
@@ -104,10 +105,9 @@ static int top_member(jl_cursor *c, const char *key, void *ctx, char *err, size_
     if (!(t->name = strdup(key))) return jw_fail(err, errlen, "out of memory");
     f->n_tensors++;
     p->cur = t;
-    p->have_dtype = p->have_shape = p->have_offsets = 0;
+    p->seen = 0;
     if (jw_object(c, tensor_member, p, err, errlen) != 0) return -1;
-    if (!p->have_dtype || !p->have_shape || !p->have_offsets)
-        return jw_fail(err, errlen, "%s: needs dtype, shape and data_offsets", t->name);
+    if (p->seen != 7) return jw_fail(err, errlen, "%s: needs dtype, shape and data_offsets", t->name);
     if (p->begin > p->end || p->end > p->data_size)
         return jw_fail(err, errlen, "%s: data_offsets [%llu, %llu] outside the %llu data bytes", t->name,
                        (unsigned long long)p->begin, (unsigned long long)p->end, (unsigned long long)p->data_size);

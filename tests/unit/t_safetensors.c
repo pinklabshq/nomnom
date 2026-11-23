@@ -107,6 +107,10 @@ int main(void) {
     rejects("{\"a\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]},"
             "\"a\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[1,2]}}",
             0, 8, "duplicate name");
+    rejects("{\"a\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1],\"data_offsets\":[1,2]}}", 0, 8,
+            "duplicate key inside a tensor entry");
+    rejects("{\"a\":{\"dtype\":\"U8\",\"dtype\":\"BF16\",\"shape\":[1],\"data_offsets\":[0,2]}}", 0, 8,
+            "duplicate dtype inside a tensor entry");
     rejects("[1,2,3]", 0, 8, "non-object JSON");
     rejects("{\"a\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]}", 0, 8, "unterminated JSON");
     rejects("{\"a\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]}} x", 0, 8, "trailing garbage");

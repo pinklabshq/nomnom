@@ -5,15 +5,17 @@
  * --quant q4 (the default): the GEMV weights are NVFP4 and the unembed MXFP8 within the
  * encoders' error bounds of the source, NVFP4 experts are still byte-identical, MXFP8 experts
  * are requantized to NVFP4 within bound, everything else is byte-identical.
- * Both: a bad checkpoint leaves no output, and an index.json pointing at a shard converts to
- * the same bytes (with one thread instead of four). Skips without the generator or venv. */
+ * Both: a bad checkpoint or a failed rename leaves no output or temp file, an index.json pointing
+ * at one shard or splitting the tensors over two converts to the same bytes (with one or two
+ * threads instead of four), and a tensor in both shards is refused. Skips without the generator
+ * or venv. */
+#include <dirent.h>
 #include <libgen.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -383,18 +385,106 @@ static int copy_renamed(const char *src, const char *dst, const char *from, cons
     size_t n;
     char err[256];
     if (nn_map_file(src, &p, &n, err, sizeof err) != NN_OK) return -1;
-    uint8_t *buf = malloc(n);
-    memcpy(buf, p, n);
+    uint8_t *buf = n >= 8 ? malloc(n) : NULL;
+    if (buf) memcpy(buf, p, n);
     nn_unmap_file(p, n);
+    if (!buf) return -1;
     uint64_t hlen = 0;
     for (int i = 0; i < 8; i++) hlen |= (uint64_t)buf[i] << (8 * i);
-    char *hit = memmem(buf + 8, hlen, from, strlen(from));
+    char *hit = hlen <= n - 8 ? memmem(buf + 8, hlen, from, strlen(from)) : NULL;
     if (hit) memcpy(hit, to, strlen(to));
     FILE *fp = fopen(dst, "wb");
     const int ok = hit && fp && fwrite(buf, 1, n, fp) == n;
     if (fp) fclose(fp);
     free(buf);
     return ok ? 0 : -1;
+}
+
+/* Copies src to dst with the n bytes at off replaced by p. */
+static int copy_patched(const char *src, const char *dst, uint64_t off, const void *p, size_t n) {
+    const uint8_t *m;
+    size_t len;
+    char err[256];
+    if (nn_map_file(src, &m, &len, err, sizeof err) != NN_OK) return -1;
+    FILE *fp = off <= len && n <= len - off ? fopen(dst, "wb") : NULL;
+    int ok = fp && fwrite(m, 1, off, fp) == off && fwrite(p, 1, n, fp) == n &&
+             fwrite(m + off + n, 1, len - off - n, fp) == len - off - n;
+    if (fp) ok &= fclose(fp) == 0;
+    nn_unmap_file(m, len);
+    return ok ? 0 : -1;
+}
+
+/* Writes the tensors of s whose index has the given parity, plus the one named extra, as one shard. */
+static int write_shard(const char *path, const st_file_t *s, int parity, const char *extra) {
+    char *hdr = NULL;
+    size_t hlen = 0;
+    FILE *h = open_memstream(&hdr, &hlen);
+    if (!h) return -1;
+    uint64_t off = 0;
+    int first = 1;
+    fputc('{', h);
+    for (int i = 0; i < s->n_tensors; i++) {
+        const st_tensor_t *t = &s->tensors[i];
+        if (i % 2 != parity && !(extra && strcmp(t->name, extra) == 0)) continue;
+        fprintf(h, "%s\"%s\":{\"dtype\":\"%s\",\"shape\":[", first ? "" : ",", t->name, st_dtype_name(t->dtype));
+        first = 0;
+        for (int k = 0; k < t->ndim; k++) fprintf(h, "%s%lld", k ? "," : "", (long long)t->shape[k]);
+        fprintf(h, "],\"data_offsets\":[%llu,%llu]}", (unsigned long long)off, (unsigned long long)(off + t->nbytes));
+        off += t->nbytes;
+    }
+    fputc('}', h);
+    fclose(h);
+    FILE *fp = fopen(path, "wb");
+    int ok = fp != NULL;
+    uint8_t pre[8];
+    for (int i = 0; i < 8; i++) pre[i] = (uint8_t)((uint64_t)hlen >> (8 * i));
+    ok = ok && fwrite(pre, 1, 8, fp) == 8 && fwrite(hdr, 1, hlen, fp) == hlen;
+    for (int i = 0; ok && i < s->n_tensors; i++) {
+        const st_tensor_t *t = &s->tensors[i];
+        if (i % 2 == parity || (extra && strcmp(t->name, extra) == 0))
+            ok = fwrite(st_data(s, t), 1, t->nbytes, fp) == t->nbytes;
+    }
+    if (fp) ok &= fclose(fp) == 0;
+    free(hdr);
+    return ok ? 0 : -1;
+}
+
+/* A two-shard checkpoint in dir/sub: even tensors in one file, odd in the other, extra in both. */
+static int make_two_shards(const char *dir, const char *sub, const st_file_t *s, const char *extra) {
+    char path[1200];
+    if (run("mkdir -p '%s/%s' && ln -sf ../hf/config.json '%s/%s/config.json'", dir, sub, dir, sub) != 0) return -1;
+    for (int k = 0; k < 2; k++) {
+        snprintf(path, sizeof path, "%s/%s/model-%05d-of-00002.safetensors", dir, sub, k + 1);
+        if (write_shard(path, s, k, extra) != 0) return -1;
+    }
+    snprintf(path, sizeof path, "%s/%s/model.safetensors.index.json", dir, sub);
+    FILE *fp = fopen(path, "w");
+    if (!fp) return -1;
+    fputs("{\"metadata\":{},\"weight_map\":{", fp);
+    for (int i = 0; i < s->n_tensors; i++)
+        fprintf(fp, "%s\"%s\":\"model-%05d-of-00002.safetensors\"", i ? "," : "", s->tensors[i].name, i % 2 + 1);
+    fputs("}}", fp);
+    return fclose(fp) == 0 ? 0 : -1;
+}
+
+/* Directory entries named "<name>" or starting "<name>.", i.e. an output or one of its temp files. */
+static int count_named(const char *dir, const char *name) {
+    DIR *d = opendir(dir);
+    if (!d) return -1;
+    const size_t n = strlen(name);
+    int count = 0;
+    for (struct dirent *e; (e = readdir(d));)
+        count += strncmp(e->d_name, name, n) == 0 && (e->d_name[n] == 0 || e->d_name[n] == '.');
+    closedir(d);
+    return count;
+}
+
+static void read_log(const char *path, char *log, size_t n) {
+    memset(log, 0, n);
+    FILE *fp = fopen(path, "r");
+    if (!fp) return;
+    fread(log, 1, n - 1, fp);
+    fclose(fp);
 }
 
 int main(int argc, char **argv) {
@@ -440,34 +530,47 @@ int main(int argc, char **argv) {
         }
         nnq_close(f);
     }
-    st_close(s);
-
     run("mkdir -p '%s/bad' && cp '%s/hf/config.json' '%s/bad/'", dir, dir, dir);
-    char src[1200], dst[1200];
+    char src[1200], dst[1200], log[8192];
     snprintf(src, sizeof src, "%s/hf/model.safetensors", dir);
     snprintf(dst, sizeof dst, "%s/bad/model.safetensors", dir);
     copy_renamed(src, dst, "\"model.llm.norm.weight\"", "\"model.llm.norm.weighX\"");
-    const int rc = run("'%s' convert '%s/bad' -o '%s/bad.nnq' 2>'%s/bad.log'", bin, dir, dir, dir);
+    int rc = run("'%s' convert '%s/bad' -o '%s/bad.nnq' 2>'%s/bad.log'", bin, dir, dir, dir);
     snprintf(path, sizeof path, "%s/bad.log", dir);
-    FILE *fp = fopen(path, "r");
-    char log[8192] = {0};
-    if (fp) {
-        fread(log, 1, sizeof log - 1, fp);
-        fclose(fp);
-    }
+    read_log(path, log, sizeof log);
     CHECK(rc == 1 && strstr(log, "missing: model.llm.norm.weight") && strstr(log, "unexpected: model.llm.norm.weighX"),
           "a renamed tensor is reported missing and unexpected");
-    snprintf(path, sizeof path, "%s/bad.nnq", dir);
-    struct stat st;
-    const int no_out = stat(path, &st) != 0;
-    snprintf(path, sizeof path, "%s/bad.nnq.tmp", dir);
-    CHECK(no_out && stat(path, &st) != 0, "a failed convert leaves neither output nor temp file");
+    CHECK(count_named(dir, "bad.nnq") == 0, "a failed convert leaves neither output nor temp file");
+
+    const st_tensor_t *den = NULL;
+    for (int l = 0; s && !den && l < 64; l++) {
+        char name[128];
+        snprintf(name, sizeof name, PREFIX "layers.%d.mlp.experts.w2_weight_outer_scale_denominator", l);
+        den = st_find(s, name);
+    }
+    const float zero = 0;
+    run("mkdir -p '%s/den' && ln -sf ../hf/config.json '%s/den/config.json'", dir, dir);
+    snprintf(dst, sizeof dst, "%s/den/model.safetensors", dir);
+    CHECK(den && copy_patched(src, dst, den->offset, &zero, sizeof zero) == 0, "write a zero outer scale denominator");
+    rc = run("'%s' convert '%s/den' -o '%s/den.nnq' 2>'%s/den.log'", bin, dir, dir, dir);
+    snprintf(path, sizeof path, "%s/den.log", dir);
+    read_log(path, log, sizeof log);
+    CHECK(rc == 1 && den && strstr(log, den->name) && strstr(log, "not a positive finite number") &&
+              count_named(dir, "den.nnq") == 0,
+          "a zero denominator is refused, naming the tensor");
+
+    run("mkdir -p '%s/isdir.nnq' && touch '%s/isdir.nnq/keep'", dir, dir);
+    rc = run("'%s' convert '%s/hf' -o '%s/isdir.nnq' --quant native 2>'%s/isdir.log' >/dev/null", bin, dir, dir, dir);
+    snprintf(path, sizeof path, "%s/isdir.log", dir);
+    read_log(path, log, sizeof log);
+    CHECK(rc == 1 && strstr(log, "isdir.nnq") && count_named(dir, "isdir.nnq") == 1,
+          "a failed rename exits 1 and leaves no temp file beside the output");
 
     run("mkdir -p '%s/shard' && ln -s ../hf/config.json '%s/shard/config.json' && "
         "ln -s ../hf/model.safetensors '%s/shard/model-00001-of-00001.safetensors'",
         dir, dir, dir);
     snprintf(path, sizeof path, "%s/shard/model.safetensors.index.json", dir);
-    fp = fopen(path, "w");
+    FILE *fp = fopen(path, "w");
     if (fp) {
         fputs("{\"metadata\":{\"total_size\":1},\"weight_map\":{\"model.llm.norm.weight\":"
               "\"model-00001-of-00001.safetensors\",\"model.llm.embed.weight\":\"model-00001-of-00001.safetensors\"}}",
@@ -479,6 +582,23 @@ int main(int argc, char **argv) {
     snprintf(src, sizeof src, "%s/q4.nnq", dir);
     snprintf(dst, sizeof dst, "%s/shard.nnq", dir);
     CHECK(same_file(src, dst), "sharded one-thread and single-file four-thread q4 conversions are byte-identical");
+
+    CHECK(s && make_two_shards(dir, "two", s, NULL) == 0 &&
+              run("'%s' convert '%s/two' -o '%s/two.nnq' --threads 2 >/dev/null", bin, dir, dir) == 0,
+          "convert a checkpoint split over two shards");
+    snprintf(dst, sizeof dst, "%s/two.nnq", dir);
+    CHECK(same_file(src, dst), "two-shard and single-file q4 conversions are byte-identical");
+
+    CHECK(s && make_two_shards(dir, "dup", s, PREFIX "norm.weight") == 0, "write shards sharing one tensor");
+    rc = run("'%s' convert '%s/dup' -o '%s/dup.nnq' 2>'%s/dup.log' >/dev/null", bin, dir, dir, dir);
+    snprintf(path, sizeof path, "%s/dup.log", dir);
+    read_log(path, log, sizeof log);
+    CHECK(rc == 1 &&
+              strstr(log, PREFIX "norm.weight is in both model-00001-of-00002.safetensors and "
+                                 "model-00002-of-00002.safetensors") &&
+              count_named(dir, "dup.nnq") == 0,
+          "a tensor in both shards is refused");
+    st_close(s);
 
     run("rm -rf '%s'", dir);
     printf("%s\n", g_fail ? "FAILED" : "all passed");
