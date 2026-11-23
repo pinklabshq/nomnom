@@ -5,74 +5,110 @@
 
 #include "cli.h"
 
-typedef struct { char *role; char *content; } turn_t;
+typedef struct {
+    nn_chat_msg_t *msgs;
+    size_t n, cap;
+} history_t;
+
+static int push(history_t *h, const char *role, const char *content) {
+    if (h->n == h->cap) {
+        const size_t cap = h->cap ? h->cap * 2 : 16;
+        nn_chat_msg_t *m = realloc(h->msgs, cap * sizeof *m);
+        if (!m) return -1;
+        h->msgs = m;
+        h->cap = cap;
+    }
+    char *s = strdup(content);
+    if (!s) return -1;
+    h->msgs[h->n++] = (nn_chat_msg_t){role, s};
+    return 0;
+}
+
+static void pop(history_t *h) { free((char *)h->msgs[--h->n].content); }
+
+/* One reply per user turn. Contexts cannot drop positions (nn_ctx_trim), so
+ * every turn resets the context and prefills the whole conversation again: the
+ * prefill cost grows with the history. */
+static int turn(nn_model_t *m, nn_ctx_t *c, history_t *h, const cli_t *o) {
+    char *text = nn_chat_render(m, h->msgs, h->n, o->effort);
+    if (!text) {
+        fprintf(stderr, "chat template: %s\n", nn_last_error());
+        return -1;
+    }
+    int32_t *ids = NULL;
+    size_t n_ids = 0;
+    int rc = nn_tokenize(m, text, strlen(text), 1, &ids, &n_ids);
+    free(text);
+    if (rc != NN_OK) {
+        fprintf(stderr, "tokenize: %s\n", nn_last_error());
+        return -1;
+    }
+    nn_ctx_reset(c);
+    printer_t pr;
+    printer_init(&pr, m, 1);
+    rc = nn_generate(c, ids, n_ids, &o->gen, print_token, &pr);
+    free(ids);
+    fputc('\n', stdout);
+    fflush(stdout);
+    if (rc == NN_E_CTX && nn_ctx_pos(c) == 0) {
+        fprintf(stderr, "the conversation (%zu tokens) no longer fits the context; start a new chat\n", n_ids);
+        pop(h);
+    } else if (rc != NN_OK && rc != NN_E_CTX) {
+        fprintf(stderr, "generate failed: %s\n", nn_last_error());
+        free(pr.answer);
+        return -1;
+    } else if (push(h, "assistant", pr.answer ? pr.answer : "") != 0) {
+        fprintf(stderr, "out of memory\n");
+        free(pr.answer);
+        return -1;
+    }
+    free(pr.answer);
+    if (o->stats) print_stats(nn_stats(c));
+    return 0;
+}
 
 int cmd_chat(int argc, char **argv) {
     cli_t o;
-    if (parse_common(&o, argc, argv) != 0) {
-        fprintf(stderr, "usage: nomnom chat <file.nnq> [--system <text>] [--message <text>] [-n N] [--temp T] ...\n");
+    if (parse_common(&o, argc, argv, 0) != 0) {
+        fprintf(stderr, "usage: nomnom chat <model.nnq> [--system <text>] [--effort <level>] [-n N (0 = until EOS)]\n"
+                        "                   [--temp T] [--top-k K] [--top-p P] [--min-p M] [--seed S] [--ctx C] "
+                        "[--stats]\n"
+                        "Reads one user turn per line; /quit or end of input leaves.\n");
         return 2;
     }
-    if (o.n_gen == 16) o.n_gen = 512;
-    o.gen.max_tokens = o.n_gen;
     nn_model_t *m = NULL;
-    if (nn_model_open(o.artifact, &o.open, &m) != NN_OK) { fprintf(stderr, "model load failed: %s\n", nn_last_error()); return 1; }
-    nn_ctx_t *c = nn_ctx_new(m, 0);
-    if (!c) { fprintf(stderr, "context: %s\n", nn_last_error()); return 1; }
-
-    turn_t turns[256];
-    size_t n_turns = 0;
-    if (o.system) { turns[n_turns].role = strdup("system"); turns[n_turns].content = strdup(o.system); n_turns++; }
-    int32_t *cached = NULL; size_t n_cached = 0;
-    const int interactive = !o.message && isatty(0);
-    char line[16384];
-    for (;;) {
-        char *user_text = NULL;
-        if (o.message) { user_text = strdup(o.message); }
-        else {
-            if (interactive) { fputs("> ", stdout); fflush(stdout); }
-            if (!fgets(line, sizeof line, stdin)) break;
-            size_t l = strlen(line);
-            while (l && (line[l - 1] == '\n' || line[l - 1] == '\r')) line[--l] = 0;
-            if (!l) continue;
-            if (strcmp(line, "/quit") == 0 || strcmp(line, "/exit") == 0) break;
-            user_text = strdup(line);
-        }
-        if (n_turns + 2 > 256) { fprintf(stderr, "too many turns\n"); break; }
-        turns[n_turns].role = strdup("user"); turns[n_turns].content = user_text; n_turns++;
-
-        nn_chat_msg_t msgs[256];
-        for (size_t i = 0; i < n_turns; i++) { msgs[i].role = turns[i].role; msgs[i].content = turns[i].content; }
-        char *rendered = nn_chat_render(m, msgs, n_turns, 1);
-        if (!rendered) { fprintf(stderr, "chat template: %s\n", nn_last_error()); return 1; }
-        int32_t *ids = NULL; size_t n_ids = 0;
-        if (nn_tokenize(m, rendered, strlen(rendered), 1, &ids, &n_ids) != NN_OK) { fprintf(stderr, "tokenize: %s\n", nn_last_error()); return 1; }
-        free(rendered);
-
-        size_t common = 0;
-        while (common < n_cached && common < n_ids && common + 1 < n_ids && cached[common] == ids[common]) common++;
-        if (common < (size_t)nn_ctx_pos(c)) nn_ctx_trim(c, nn_ctx_pos(c) - (int64_t)common);
-        else common = (size_t)nn_ctx_pos(c);
-
-        stream_t s = { stdout, {0}, 0, NULL, 0, 0, 0 };
-        int rc = nn_generate(c, ids + common, n_ids - common, &o.gen, on_token, &s);
-        fputc('\n', stdout); fflush(stdout);
-        if (rc != NN_OK && rc != NN_E_CTX) { fprintf(stderr, "generate failed: %s\n", nn_last_error()); return 1; }
-        if (o.stats) print_stats(nn_stats(c));
-
-        const size_t n_all = n_ids + (size_t)s.n_ids;
-        cached = realloc(cached, n_all * sizeof *cached);
-        memcpy(cached, ids, n_ids * sizeof *ids);
-        memcpy(cached + n_ids, s.ids, (size_t)s.n_ids * sizeof *ids);
-        n_cached = (size_t)nn_ctx_pos(c) < n_all ? (size_t)nn_ctx_pos(c) : n_all;
-        free(ids);
-
-        turns[n_turns].role = strdup("assistant"); turns[n_turns].content = s.text ? s.text : strdup(""); n_turns++;
-        if (o.message) break;
+    if (nn_model_open(o.model, &o.open, &m) != NN_OK) {
+        fprintf(stderr, "model load failed: %s\n", nn_last_error());
+        return 1;
     }
-    for (size_t i = 0; i < n_turns; i++) { free(turns[i].role); free(turns[i].content); }
-    free(cached);
+    nn_ctx_t *c = nn_ctx_new(m, 0);
+    if (!c) {
+        fprintf(stderr, "context: %s\n", nn_last_error());
+        nn_model_close(m);
+        return 1;
+    }
+    history_t h = {0};
+    int ret = 0;
+    if (o.system && push(&h, "system", o.system) != 0) ret = 1;
+    const int tty = isatty(0);
+    char *line = NULL;
+    size_t line_cap = 0;
+    while (ret == 0) {
+        if (tty) {
+            fputs("> ", stdout);
+            fflush(stdout);
+        }
+        ssize_t len = getline(&line, &line_cap, stdin);
+        if (len < 0) break;
+        while (len && (line[len - 1] == '\n' || line[len - 1] == '\r')) line[--len] = 0;
+        if (!len) continue;
+        if (!strcmp(line, "/quit") || !strcmp(line, "/exit")) break;
+        if (push(&h, "user", line) != 0 || turn(m, c, &h, &o) != 0) ret = 1;
+    }
+    free(line);
+    while (h.n) pop(&h);
+    free(h.msgs);
     nn_ctx_free(c);
     nn_model_close(m);
-    return 0;
+    return ret;
 }

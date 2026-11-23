@@ -29,6 +29,8 @@ int nn_exec_model_open(nn_exec_model_t **out, const char *path, int64_t ctx, int
                        size_t errlen);
 void nn_exec_model_close(nn_exec_model_t *m);
 const nn_exec_info_t *nn_exec_model_info(const nn_exec_model_t *m);
+/* the file's tokenizer region (src/tok/tokenizer.h), mapped as long as the model is open; NULL when it has none */
+const void *nn_exec_model_tok_blob(const nn_exec_model_t *m, size_t *len);
 
 int nn_exec_ctx_new(nn_exec_ctx_t **out, nn_exec_model_t *m, char *err, size_t errlen);
 void nn_exec_ctx_free(nn_exec_ctx_t *c);

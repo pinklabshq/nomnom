@@ -7,27 +7,43 @@
 #include "nomnom/nomnom.h"
 
 typedef struct {
-    const char *artifact, *prompt, *prompt_file, *ids_file, *message, *system;
-    int n_gen, show_ids, stats, json, chat;
+    const char *model, *prompt, *system, *effort;
+    int chat, stats;
     nn_open_opts_t open;
     nn_gen_params_t gen;
     const char *stops[8];
 } cli_t;
 
+/* Tells a chat reply's reasoning from its answer by the special tokens that
+ * open each part (nn_chat_render). */
+typedef struct {
+    int32_t think, text;
+    int thinking;
+} reply_parts_t;
+
+/* Prints generated text; in chat mode only the answer, with the reasoning
+ * dimmed on a terminal and dropped otherwise, and collects the answer. */
 typedef struct {
     FILE *out;
-    int32_t ids[8192];
-    int n_ids;
-    char *text; size_t text_len, text_cap;
-    int quiet;
-} stream_t;
+    int chat, tty;
+    reply_parts_t parts;
+    char *answer;
+    size_t len, cap;
+} printer_t;
 
 double now_s(void);
 double rss_mb(void);
-int parse_common(cli_t *o, int argc, char **argv);
+/* Options shared by run and chat; max_tokens is the default for -n. 0, or -1
+ * after printing why. */
+int parse_common(cli_t *o, int argc, char **argv, int32_t max_tokens);
 void print_stats(const nn_stats_t *st);
-int on_token(void *user, int32_t id, const char *text, size_t len);
+void reply_parts_init(reply_parts_t *r, nn_model_t *m);
+/* call after the text passed with id has been used */
+void reply_parts_step(reply_parts_t *r, int32_t id);
+void printer_init(printer_t *p, nn_model_t *m, int chat);
+int print_token(void *user, int32_t id, const char *text, size_t len); /* nn_token_cb_t over a printer_t */
 
+int cmd_convert(int argc, char **argv);
 int cmd_verify(int argc, char **argv);
 int cmd_run(int argc, char **argv);
 int cmd_chat(int argc, char **argv);

@@ -2,7 +2,6 @@
 #include <string.h>
 
 #include "cli.h"
-#include "convert.h"
 
 int main(int argc, char **argv) {
     if (argc < 2) {

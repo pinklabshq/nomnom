@@ -75,6 +75,12 @@ void nn_exec_model_close(nn_exec_model_t *m) {
 
 const nn_exec_info_t *nn_exec_model_info(const nn_exec_model_t *m) { return &m->info; }
 
+const void *nn_exec_model_tok_blob(const nn_exec_model_t *m, size_t *len) {
+    const nnq_file_t *f = m->w->f;
+    *len = (size_t)f->tok_nbytes;
+    return f->tok_nbytes ? f->map + f->tok_offset : NULL;
+}
+
 int nn_exec_ctx_new(nn_exec_ctx_t **out, nn_exec_model_t *m, char *err, size_t errlen) {
     *out = NULL;
     nn_exec_ctx_t *c = calloc(1, sizeof *c);

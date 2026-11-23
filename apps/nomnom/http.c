@@ -1,0 +1,523 @@
+#include "http.h"
+
+#include <errno.h>
+#include <math.h>
+#include <poll.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/socket.h>
+#include <time.h>
+
+#include "util/json.h"
+
+/* ---- framing ---- */
+
+size_t http_head_end(const char *buf, size_t n) {
+    for (size_t i = 3; i < n; i++)
+        if (buf[i] == '\n' && buf[i - 1] == '\r' && buf[i - 2] == '\n' && buf[i - 3] == '\r') return i + 1;
+    return 0;
+}
+
+static int token_char(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+           (c && strchr("!#$%&'*+-.^_`|~", c));
+}
+
+/* every line ends in CRLF, so the first "\r" from p starts the line end */
+static const char *line_end(const char *p) { return strchr(p, '\r'); }
+
+/* buf[0..n) must end in the blank line; parsed in a NUL-terminated copy so line scans stay in bounds */
+int http_parse_head(const char *buf, size_t n, http_req_t *r) {
+    memset(r, 0, sizeof *r);
+    r->content_length = -1;
+    if (n < 4 || n > HTTP_MAX_HEADER || memcmp(buf + n - 4, "\r\n\r\n", 4) != 0 || memchr(buf, 0, n)) return 400;
+    for (size_t i = 0; i < n; i++)
+        if ((buf[i] == '\r') != (i + 1 < n && buf[i + 1] == '\n') || (i == 0 && buf[0] == '\n')) return 400;
+    char copy[HTTP_MAX_HEADER + 1];
+    memcpy(copy, buf, n);
+    copy[n] = 0;
+    const char *p = copy, *end = copy + n - 2;
+    const char *eol = line_end(p);
+    const char *sp1 = memchr(p, ' ', (size_t)(eol - p));
+    if (!sp1 || sp1 == p || sp1 - p >= (long)sizeof r->method) return 400;
+    const char *sp2 = memchr(sp1 + 1, ' ', (size_t)(eol - sp1 - 1));
+    if (!sp2 || sp2 - sp1 - 1 >= (long)sizeof r->path || sp1[1] != '/') return 400;
+    if (eol - sp2 - 1 != 8 || (memcmp(sp2 + 1, "HTTP/1.1", 8) != 0 && memcmp(sp2 + 1, "HTTP/1.0", 8) != 0)) return 400;
+    for (const char *q = p; q < sp1; q++)
+        if (*q < 'A' || *q > 'Z') return 400;
+    memcpy(r->method, p, (size_t)(sp1 - p));
+    const char *path_end = memchr(sp1 + 1, '?', (size_t)(sp2 - sp1 - 1));
+    if (!path_end) path_end = sp2;
+    memcpy(r->path, sp1 + 1, (size_t)(path_end - sp1 - 1));
+    for (p = eol + 2; p < end; p = eol + 2) {
+        eol = line_end(p);
+        const char *colon = memchr(p, ':', (size_t)(eol - p));
+        if (!colon || colon == p) return 400;
+        for (const char *q = p; q < colon; q++)
+            if (!token_char(*q)) return 400;
+        const size_t name_len = (size_t)(colon - p);
+        const char *v = colon + 1, *ve = eol;
+        while (v < ve && (*v == ' ' || *v == '\t')) v++;
+        while (ve > v && (ve[-1] == ' ' || ve[-1] == '\t')) ve--;
+        if (name_len == 17 && strncasecmp(p, "transfer-encoding", 17) == 0) return 501;
+        if (name_len == 14 && strncasecmp(p, "content-length", 14) == 0) {
+            if (v == ve || ve - v > 18) return 400;
+            int64_t len = 0;
+            for (const char *q = v; q < ve; q++) {
+                if (*q < '0' || *q > '9') return 400;
+                len = len * 10 + (*q - '0');
+            }
+            if (r->content_length >= 0 && r->content_length != len) return 400;
+            r->content_length = len;
+        }
+    }
+    return r->content_length > HTTP_MAX_BODY ? 413 : 0;
+}
+
+static double now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1e3 + (double)ts.tv_nsec / 1e6;
+}
+
+/* recv into buf within the deadline: bytes read, 0 when the peer closed, -1 on error, -2 on timeout */
+static ssize_t recv_by(int fd, char *buf, size_t n, double deadline) {
+    for (;;) {
+        const double left = deadline - now_ms();
+        if (left <= 0) return -2;
+        struct pollfd pf = {fd, POLLIN, 0};
+        const int pr = poll(&pf, 1, (int)ceil(left));
+        if (pr == 0) return -2;
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        const ssize_t got = recv(fd, buf, n, 0);
+        if (got < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+        return got;
+    }
+}
+
+int http_read_request(int fd, int header_ms, int body_ms, http_req_t *r) {
+    memset(r, 0, sizeof *r);
+    char *buf = malloc(HTTP_MAX_HEADER);
+    if (!buf) return 500;
+    size_t n = 0, head;
+    double deadline = now_ms() + header_ms;
+    while (!(head = http_head_end(buf, n))) {
+        if (n == HTTP_MAX_HEADER) {
+            free(buf);
+            return 431;
+        }
+        const ssize_t got = recv_by(fd, buf + n, HTTP_MAX_HEADER - n, deadline);
+        if (got <= 0) {
+            free(buf);
+            return got == -2 && n ? 408 : -1;
+        }
+        n += (size_t)got;
+    }
+    int rc = http_parse_head(buf, head, r);
+    if (rc == 0 && r->content_length > 0) {
+        const size_t want = (size_t)r->content_length;
+        size_t have = n - head < want ? n - head : want;
+        if (!(r->body = malloc(want + 1))) rc = 500;
+        else memcpy(r->body, buf + head, have);
+        deadline = now_ms() + body_ms;
+        while (rc == 0 && have < want) {
+            const ssize_t got = recv_by(fd, r->body + have, want - have, deadline);
+            if (got <= 0) rc = got == -2 ? 408 : -1;
+            else have += (size_t)got;
+        }
+        if (rc == 0) {
+            r->body[want] = 0;
+            r->body_len = want;
+        } else {
+            free(r->body);
+            r->body = NULL;
+        }
+    }
+    free(buf);
+    return rc;
+}
+
+/* ---- output ---- */
+
+void http_put(http_buf_t *b, const char *s, size_t n) {
+    if (b->oom) return;
+    if (b->len + n + 1 > b->cap) {
+        size_t cap = b->cap ? b->cap : 256;
+        while (b->len + n + 1 > cap) cap *= 2;
+        char *p = realloc(b->p, cap);
+        if (!p) {
+            b->oom = 1;
+            return;
+        }
+        b->p = p;
+        b->cap = cap;
+    }
+    memcpy(b->p + b->len, s, n);
+    b->len += n;
+    b->p[b->len] = 0;
+}
+
+void http_printf(http_buf_t *b, const char *fmt, ...) {
+    char tmp[512];
+    va_list ap;
+    va_start(ap, fmt);
+    const int n = vsnprintf(tmp, sizeof tmp, fmt, ap);
+    va_end(ap);
+    if (n < 0 || (size_t)n >= sizeof tmp) b->oom = 1;
+    else http_put(b, tmp, (size_t)n);
+}
+
+/* length of the valid UTF-8 sequence at s, 0 if there is none */
+static size_t utf8_seq(const unsigned char *s, size_t n) {
+    const unsigned c = s[0];
+    size_t len;
+    unsigned lo = 0x80, hi = 0xBF;
+    if (c < 0x80) return 1;
+    if (c >= 0xC2 && c <= 0xDF) len = 2;
+    else if (c >= 0xE0 && c <= 0xEF) {
+        len = 3;
+        if (c == 0xE0) lo = 0xA0;
+        if (c == 0xED) hi = 0x9F;
+    } else if (c >= 0xF0 && c <= 0xF4) {
+        len = 4;
+        if (c == 0xF0) lo = 0x90;
+        if (c == 0xF4) hi = 0x8F;
+    } else {
+        return 0;
+    }
+    if (n < len || s[1] < lo || s[1] > hi) return 0;
+    for (size_t i = 2; i < len; i++)
+        if ((s[i] & 0xC0) != 0x80) return 0;
+    return len;
+}
+
+void http_put_json_str(http_buf_t *b, const char *s, size_t n) {
+    const unsigned char *u = (const unsigned char *)s;
+    http_put(b, "\"", 1);
+    size_t run = 0; /* bytes copied as they are, flushed lazily */
+    for (size_t i = 0; i < n;) {
+        const unsigned char c = u[i];
+        const char *esc = c == '"'    ? "\\\""
+                          : c == '\\' ? "\\\\"
+                          : c == '\n' ? "\\n"
+                          : c == '\r' ? "\\r"
+                          : c == '\t' ? "\\t"
+                          : c == '\b' ? "\\b"
+                          : c == '\f' ? "\\f"
+                                      : NULL;
+        char hex[8];
+        size_t len = 1;
+        if (!esc && (c < 0x20 || c == 0x7F)) {
+            snprintf(hex, sizeof hex, "\\u%04x", c);
+            esc = hex;
+        } else if (!esc && !(len = utf8_seq(u + i, n - i))) {
+            esc = "\\ufffd";
+            len = 1;
+        }
+        if (esc) {
+            http_put(b, s + i - run, run);
+            run = 0;
+            http_put(b, esc, strlen(esc));
+        } else {
+            run += len;
+        }
+        i += len;
+    }
+    http_put(b, s + n - run, run);
+    http_put(b, "\"", 1);
+}
+
+/* ---- request bodies ---- */
+
+typedef struct {
+    jl_cursor c;
+    char *err;
+    size_t errsz;
+} jp_t;
+
+static int bad(jp_t *j, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+static int bad(jp_t *j, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(j->err, j->errsz, fmt, ap);
+    va_end(ap);
+    return -1;
+}
+
+static int lit(jp_t *j, const char *word) {
+    const size_t n = strlen(word);
+    if (jl_peek(&j->c) < 0 || (size_t)(j->c.end - j->c.p) < n || memcmp(j->c.p, word, n) != 0) return 0;
+    j->c.p += n;
+    return 1;
+}
+
+static int str(jp_t *j, const char *field, char **out) {
+    free(*out);
+    *out = NULL;
+    if (lit(j, "null")) return 0;
+    if (jl_peek(&j->c) != '"') return bad(j, "%s must be a string", field);
+    const jl_cursor save = j->c;
+    size_t n = 0;
+    if (jl_parse_string(&j->c, NULL, 0, &n) != -2) return bad(j, "malformed string in %s", field);
+    if (!(*out = malloc(n + 1))) return bad(j, "out of memory");
+    j->c = save;
+    if (jl_parse_string(&j->c, *out, n + 1, &n) != 0) return bad(j, "malformed string in %s", field);
+    if (strlen(*out) != n) return bad(j, "%s contains a NUL character", field);
+    return 0;
+}
+
+static int num(jp_t *j, const char *field, double *out, double lo, double hi) {
+    if (lit(j, "null")) return 0;
+    double d;
+    if (jl_parse_num(&j->c, NULL, &d, NULL) != 0) return bad(j, "%s must be a number", field);
+    if (!isfinite(d) || d < lo || d > hi) return bad(j, "%s must be in [%.10g, %.10g]", field, lo, hi);
+    *out = d;
+    return 0;
+}
+
+static int integer(jp_t *j, const char *field, int64_t *out, double lo, double hi) {
+    double d = NAN;
+    if (num(j, field, &d, lo, hi) != 0) return -1;
+    if (isnan(d)) return 0;
+    if (d != floor(d)) return bad(j, "%s must be an integer", field);
+    *out = (int64_t)d;
+    return 0;
+}
+
+static int boolean(jp_t *j, const char *field, int *out) {
+    if (lit(j, "true")) *out = 1;
+    else if (lit(j, "false")) *out = 0;
+    else if (!lit(j, "null")) return bad(j, "%s must be a boolean", field);
+    return 0;
+}
+
+/* 1 if the next value is null or an empty array (consumed), 0 if it is something else (not consumed) */
+static int absent(jp_t *j) {
+    if (lit(j, "null")) return 1;
+    const jl_cursor save = j->c;
+    if (jl_expect(&j->c, '[') == 0 && jl_expect(&j->c, ']') == 0) return 1;
+    j->c = save;
+    return 0;
+}
+
+/* calls field(j, key, ctx) for each member of an object; field consumes the value */
+static int object(jp_t *j, const char *what, int (*field)(jp_t *, const char *, void *), void *ctx) {
+    if (jl_expect(&j->c, '{') != 0) return bad(j, "%s must be an object", what);
+    if (jl_peek(&j->c) == '}') return jl_expect(&j->c, '}');
+    for (;;) {
+        char *key = NULL;
+        if (str(j, "a key", &key) != 0 || !key) {
+            free(key);
+            return bad(j, "malformed object in %s", what);
+        }
+        const int rc = jl_expect(&j->c, ':') != 0 ? bad(j, "malformed object in %s", what) : field(j, key, ctx);
+        free(key);
+        if (rc != 0) return -1;
+        const int ch = jl_peek(&j->c);
+        if (ch != '}' && ch != ',') return bad(j, "malformed object in %s", what);
+        j->c.p++;
+        if (ch == '}') return 0;
+    }
+}
+
+/* calls item(j, ctx) for each element of an array */
+static int array(jp_t *j, const char *what, int (*item)(jp_t *, void *), void *ctx) {
+    if (jl_expect(&j->c, '[') != 0) return bad(j, "%s must be an array", what);
+    if (jl_peek(&j->c) == ']') return jl_expect(&j->c, ']');
+    for (;;) {
+        if (item(j, ctx) != 0) return -1;
+        const int ch = jl_peek(&j->c);
+        if (ch != ']' && ch != ',') return bad(j, "malformed array in %s", what);
+        j->c.p++;
+        if (ch == ']') return 0;
+    }
+}
+
+static int skip(jp_t *j) {
+    if (jl_skip_value(&j->c) != 0) return bad(j, "malformed JSON");
+    return 0;
+}
+
+typedef struct {
+    char *type, *text;
+} part_t;
+
+static int part_field(jp_t *j, const char *key, void *ctx) {
+    part_t *p = ctx;
+    if (!strcmp(key, "type")) return str(j, "a content part's type", &p->type);
+    if (!strcmp(key, "text")) return str(j, "a content part's text", &p->text);
+    return skip(j);
+}
+
+static int content_part(jp_t *j, void *ctx) {
+    http_buf_t *b = ctx;
+    part_t p = {0};
+    int rc = object(j, "a content part", part_field, &p);
+    if (rc == 0 && (!p.type || strcmp(p.type, "text") != 0))
+        rc = bad(j, "content part type '%s' is not supported; only text is", p.type ? p.type : "(missing)");
+    if (rc == 0) {
+        if (b->len) http_put(b, "\n", 1);
+        if (p.text) http_put(b, p.text, strlen(p.text));
+    }
+    free(p.type);
+    free(p.text);
+    return rc;
+}
+
+static int msg_field(jp_t *j, const char *key, void *ctx) {
+    http_msg_t *m = ctx;
+    if (!strcmp(key, "role")) return str(j, "role", &m->role);
+    if (!strcmp(key, "content")) {
+        if (jl_peek(&j->c) != '[') return str(j, "content", &m->content);
+        http_buf_t b = {0};
+        http_put(&b, "", 0);
+        const int rc = array(j, "content", content_part, &b);
+        free(m->content);
+        m->content = b.p;
+        return rc ? rc : b.oom ? bad(j, "out of memory") : 0;
+    }
+    if (!strcmp(key, "tool_calls") || !strcmp(key, "function_call") || !strcmp(key, "audio"))
+        return absent(j) ? 0 : bad(j, "%s in messages is not supported", key);
+    return skip(j);
+}
+
+static int message(jp_t *j, void *ctx) {
+    http_gen_req_t *r = ctx;
+    if (r->n_msgs % 16 == 0) {
+        http_msg_t *m = realloc(r->msgs, (r->n_msgs + 16) * sizeof *m);
+        if (!m) return bad(j, "out of memory");
+        r->msgs = m;
+    }
+    http_msg_t *m = &r->msgs[r->n_msgs++];
+    memset(m, 0, sizeof *m);
+    if (object(j, "a message", msg_field, m) != 0) return -1;
+    if (!m->role) return bad(j, "message %zu has no role", r->n_msgs - 1);
+    if (!strcmp(m->role, "tool") || !strcmp(m->role, "function")) return bad(j, "tool messages are not supported");
+    if (strcmp(m->role, "system") && strcmp(m->role, "developer") && strcmp(m->role, "user") &&
+        strcmp(m->role, "assistant"))
+        return bad(j, "unknown role '%s'", m->role);
+    return 0;
+}
+
+static int stop_item(jp_t *j, void *ctx) {
+    http_gen_req_t *r = ctx;
+    if (r->n_stop == HTTP_MAX_STOP) return bad(j, "stop takes at most %d strings", HTTP_MAX_STOP);
+    char *s = NULL;
+    if (str(j, "stop", &s) != 0 || !s) {
+        free(s);
+        return s ? -1 : bad(j, "stop must hold strings");
+    }
+    r->stop[r->n_stop++] = s;
+    return 0;
+}
+
+typedef struct {
+    http_gen_req_t *r;
+    int chat;
+} top_t;
+
+static void free_msgs(http_gen_req_t *r) {
+    for (size_t i = 0; i < r->n_msgs; i++) {
+        free(r->msgs[i].role);
+        free(r->msgs[i].content);
+    }
+    free(r->msgs);
+    r->msgs = NULL;
+    r->n_msgs = 0;
+}
+
+static void free_stops(http_gen_req_t *r) {
+    for (int i = 0; i < r->n_stop; i++) free(r->stop[i]);
+    r->n_stop = 0;
+}
+
+static int top_field(jp_t *j, const char *key, void *ctx) {
+    top_t *t = ctx;
+    http_gen_req_t *r = t->r;
+    if (t->chat && !strcmp(key, "messages")) {
+        free_msgs(r);
+        if (lit(j, "null")) return 0;
+        return array(j, "messages", message, r);
+    }
+    if (!t->chat && !strcmp(key, "prompt")) return str(j, "prompt", &r->prompt);
+    if (!strcmp(key, "stream")) return boolean(j, key, &r->stream);
+    if (!strcmp(key, "max_tokens") || !strcmp(key, "max_completion_tokens"))
+        return integer(j, key, &r->max_tokens, 1, 1 << 30);
+    if (!strcmp(key, "temperature")) return num(j, key, &r->temperature, 0, 2);
+    if (!strcmp(key, "top_p")) {
+        if (num(j, key, &r->top_p, 0, 1) != 0) return -1;
+        return r->top_p > 0 ? 0 : bad(j, "top_p must be in (0, 1]");
+    }
+    if (!strcmp(key, "min_p")) return num(j, key, &r->min_p, 0, 1);
+    if (!strcmp(key, "top_k")) {
+        if (integer(j, key, &r->top_k, -1, 1 << 30) != 0) return -1;
+        if (r->top_k < 0) r->top_k = 0;
+        return 0;
+    }
+    if (!strcmp(key, "frequency_penalty")) return num(j, key, &r->freq_penalty, -2, 2);
+    if (!strcmp(key, "presence_penalty")) return num(j, key, &r->presence_penalty, -2, 2);
+    if (!strcmp(key, "seed")) {
+        int64_t s = (int64_t)r->seed;
+        if (integer(j, key, &s, -9.2e18, 9.2e18) != 0) return -1;
+        r->seed = (uint64_t)s;
+        return 0;
+    }
+    if (!strcmp(key, "reasoning_effort")) return str(j, key, &r->effort);
+    if (!strcmp(key, "stop")) {
+        free_stops(r);
+        if (lit(j, "null")) return 0;
+        if (jl_peek(&j->c) == '[') return array(j, "stop", stop_item, r);
+        return stop_item(j, r);
+    }
+    if (!strcmp(key, "n")) {
+        int64_t n = 1;
+        if (integer(j, key, &n, 1, 1 << 30) != 0) return -1;
+        return n == 1 ? 0 : bad(j, "n must be 1");
+    }
+    if (!strcmp(key, "tools") || !strcmp(key, "functions") || !strcmp(key, "audio"))
+        return absent(j) ? 0 : bad(j, "the %s field is not supported", key);
+    return skip(j);
+}
+
+int http_parse_gen(const char *body, size_t len, int chat, http_gen_req_t *r, char *err, size_t errsz) {
+    memset(r, 0, sizeof *r);
+    r->top_p = 1;
+    jp_t j = {{body, body + len}, err, errsz};
+    top_t t = {r, chat};
+    if (!body || !len) return bad(&j, "the request body is empty");
+    if (object(&j, "the request body", top_field, &t) != 0) return -1;
+    if (jl_skip_ws(&j.c)) return bad(&j, "trailing data after the JSON body");
+    for (int i = 0; i < r->n_stop; i++)
+        if (!*r->stop[i]) return bad(&j, "stop strings must not be empty");
+    if (chat && !r->n_msgs) return bad(&j, "messages must be a non-empty array");
+    if (!chat && !r->prompt) return bad(&j, "prompt is required");
+    return 0;
+}
+
+void http_gen_req_free(http_gen_req_t *r) {
+    free_msgs(r);
+    free_stops(r);
+    free(r->prompt);
+    free(r->effort);
+    r->prompt = r->effort = NULL;
+}
+
+const char *http_reason(int code) {
+    switch (code) {
+    case 200: return "OK";
+    case 400: return "Bad Request";
+    case 404: return "Not Found";
+    case 405: return "Method Not Allowed";
+    case 408: return "Request Timeout";
+    case 413: return "Content Too Large";
+    case 431: return "Request Header Fields Too Large";
+    case 501: return "Not Implemented";
+    default: return "Internal Server Error";
+    }
+}

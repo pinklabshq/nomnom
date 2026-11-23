@@ -1,0 +1,276 @@
+/* t_http - the server's request framing and body parsing (apps/nomnom/http.c),
+ * without a model: header rules, body length rules, read deadlines and size
+ * caps over a socketpair, JSON bodies (escapes, unicode, malformed input,
+ * rejected features) and JSON string output. */
+#include "../../apps/nomnom/http.c"
+
+#include <pthread.h>
+#include <unistd.h>
+
+static int g_fail;
+#define CHECK(cond, ...)                                                                                               \
+    do {                                                                                                               \
+        printf((cond) ? "ok   - " : "FAIL - ");                                                                        \
+        printf(__VA_ARGS__);                                                                                           \
+        printf("\n");                                                                                                  \
+        if (!(cond)) g_fail++;                                                                                         \
+    } while (0)
+
+static int head(const char *s, http_req_t *r) { return http_parse_head(s, strlen(s), r); }
+
+static void test_head(void) {
+    http_req_t r;
+    CHECK(head("POST /v1/chat/completions?x=1 HTTP/1.1\r\nHost: a\r\nContent-Length: 12\r\n\r\n", &r) == 0 &&
+              !strcmp(r.method, "POST") && !strcmp(r.path, "/v1/chat/completions") && r.content_length == 12,
+          "request line, query stripped, Content-Length");
+    CHECK(head("GET /health HTTP/1.0\r\n\r\n", &r) == 0 && r.content_length == -1, "no headers, HTTP/1.0");
+    CHECK(head("GET /health HTTP/1.1\r\ncontent-LENGTH:  7 \r\n\r\n", &r) == 0 && r.content_length == 7,
+          "header names are case-insensitive, OWS trimmed");
+    CHECK(head("POST / HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\n", &r) == 0,
+          "equal duplicate lengths");
+    CHECK(head("POST / HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\n", &r) == 400, "conflicting lengths");
+    CHECK(head("POST / HTTP/1.1\r\nContent-Length: -1\r\n\r\n", &r) == 400, "negative length");
+    CHECK(head("POST / HTTP/1.1\r\nContent-Length: 1e3\r\n\r\n", &r) == 400, "non-digit length");
+    CHECK(head("POST / HTTP/1.1\r\nContent-Length:\r\n\r\n", &r) == 400, "empty length");
+    CHECK(head("POST / HTTP/1.1\r\nContent-Length: 99999999999999999999\r\n\r\n", &r) == 400, "huge length");
+    CHECK(head("POST / HTTP/1.1\r\nContent-Length: 8388609\r\n\r\n", &r) == 413, "8 MiB + 1 is 413");
+    CHECK(head("POST / HTTP/1.1\r\nContent-Length: 8388608\r\n\r\n", &r) == 0, "8 MiB is allowed");
+    CHECK(head("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n", &r) == 501, "chunked is 501");
+    CHECK(head("GET /health\r\n\r\n", &r) == 400, "no version");
+    CHECK(head("GET /health HTTP/2.0\r\n\r\n", &r) == 400, "HTTP/2.0");
+    CHECK(head("get /health HTTP/1.1\r\n\r\n", &r) == 400, "lowercase method");
+    CHECK(head("GET health HTTP/1.1\r\n\r\n", &r) == 400, "path without /");
+    CHECK(head("GET /h HTTP/1.1\r\nNoColon\r\n\r\n", &r) == 400, "header without colon");
+    CHECK(head("GET /h HTTP/1.1\r\nBad Name: x\r\n\r\n", &r) == 400, "space in header name");
+    CHECK(head("GET /h HTTP/1.1\r\nA: b\nContent-Length: 3\r\n\r\n", &r) == 400, "bare LF");
+    CHECK(head("GET /h HTTP/1.1\r\nA: b\rc\r\n\r\n", &r) == 400, "bare CR");
+    CHECK(head("\r\n\r\n", &r) == 400, "empty request line");
+    char big[400];
+    snprintf(big, sizeof big, "GET /%0300d HTTP/1.1\r\n\r\n", 0);
+    CHECK(head(big, &r) == 400, "path over 255 bytes");
+    const char nul[] = "GET /h HTTP/1.1\r\nA: \0\r\n\r\n";
+    CHECK(http_parse_head(nul, sizeof nul - 1, &r) == 400, "NUL in headers");
+    CHECK(http_head_end("GET / HTTP/1.1\r\n\r\nbody", 22) == 18 && http_head_end("GET / HTTP/1.1\r\n\r", 17) == 0,
+          "header end found only when complete");
+}
+
+typedef struct {
+    int fd;
+    const char *data;
+    size_t len;
+    int delay_ms; /* between the two halves */
+    int keep_open;
+} writer_t;
+
+static void *writer(void *arg) {
+    writer_t *w = arg;
+    const size_t half = w->len / 2;
+    if (write(w->fd, w->data, half) < 0) return NULL;
+    if (w->delay_ms) usleep((useconds_t)w->delay_ms * 1000);
+    if (write(w->fd, w->data + half, w->len - half) < 0) return NULL;
+    if (!w->keep_open) shutdown(w->fd, SHUT_WR);
+    return NULL;
+}
+
+/* http_read_request on one end of a socketpair while a thread writes data to the other, then shuts its
+ * writing side unless keep_open */
+static int read_req(const char *data, size_t len, int delay_ms, int header_ms, int keep_open, http_req_t *r) {
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return -100;
+    const int one = 1;
+    setsockopt(sv[0], SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+    writer_t w = {sv[0], data, len, delay_ms, keep_open};
+    pthread_t t;
+    pthread_create(&t, NULL, writer, &w);
+    const int rc = http_read_request(sv[1], header_ms, 300, r);
+    pthread_join(t, NULL);
+    close(sv[0]);
+    close(sv[1]);
+    return rc;
+}
+
+static void test_read(void) {
+    http_req_t r;
+    const char *ok = "POST /v1/completions HTTP/1.1\r\nContent-Length: 15\r\n\r\n{\"prompt\":\"hi\"}";
+    int rc = read_req(ok, strlen(ok), 50, 1000, 0, &r);
+    CHECK(rc == 0 && r.body_len == 15 && !strcmp(r.body, "{\"prompt\":\"hi\"}"), "request split over two writes");
+    free(r.body);
+
+    const char *slow = "GET /health HTTP/1.1\r\nHost: x\r\n\r\n";
+    rc = read_req(slow, strlen(slow), 400, 150, 1, &r);
+    CHECK(rc == 408, "header deadline is total: %d", rc);
+
+    const char *short_body = "POST /v1/completions HTTP/1.1\r\nContent-Length: 50\r\n\r\n{\"prompt\":";
+    rc = read_req(short_body, strlen(short_body), 0, 1000, 1, &r);
+    CHECK(rc == 408 && !r.body, "body shorter than Content-Length times out: %d", rc);
+    rc = read_req(short_body, strlen(short_body), 0, 1000, 0, &r);
+    CHECK(rc == -1 && !r.body, "body cut by the peer: %d", rc);
+
+    rc = read_req("", 0, 0, 1000, 0, &r);
+    CHECK(rc == -1, "connection closed before a byte: %d", rc);
+
+    char *huge = malloc(HTTP_MAX_HEADER + 100);
+    memset(huge, 'a', HTTP_MAX_HEADER + 100);
+    memcpy(huge, "GET / HTTP/1.1\r\nX: ", 19);
+    rc = read_req(huge, HTTP_MAX_HEADER + 100, 0, 1000, 0, &r);
+    CHECK(rc == 431, "headers over the cap: %d", rc);
+    free(huge);
+
+    const char *big = "POST / HTTP/1.1\r\nContent-Length: 9000000\r\n\r\n";
+    rc = read_req(big, strlen(big), 0, 1000, 0, &r);
+    CHECK(rc == 413 && !r.body, "oversized body refused before reading it: %d", rc);
+}
+
+static int gen(const char *body, int chat, http_gen_req_t *r, char *err) {
+    const int rc = http_parse_gen(body, body ? strlen(body) : 0, chat, r, err, 256);
+    if (rc) printf("       (%s)\n", err);
+    return rc;
+}
+
+static void test_body(void) {
+    http_gen_req_t r;
+    char err[256];
+    int rc = gen("{\"model\":\"x\",\"messages\":[{\"role\":\"system\",\"content\":\"be brief\"},"
+                 "{\"role\":\"user\",\"content\":\"hi\",\"name\":\"bob\"}],\"temperature\":0.5,\"top_p\":0.9,"
+                 "\"max_tokens\":32,\"stream\":true,\"seed\":-1,\"stop\":[\"a\",\"bc\"],\"reasoning_effort\":\"low\","
+                 "\"unknown\":{\"deep\":[1,{\"x\":\"}\"}]},\"logit_bias\":null}",
+                 1, &r, err);
+    CHECK(rc == 0 && r.n_msgs == 2 && !strcmp(r.msgs[0].role, "system") && !strcmp(r.msgs[1].content, "hi") &&
+              r.temperature == 0.5 && r.top_p == 0.9 && r.max_tokens == 32 && r.stream && r.seed == UINT64_MAX &&
+              r.n_stop == 2 && !strcmp(r.stop[1], "bc") && !strcmp(r.effort, "low"),
+          "chat body with every field, unknown fields skipped");
+    http_gen_req_free(&r);
+
+    rc = gen("{\"messages\":[{\"role\":\"user\",\"content\":\"\\\"q\\\" \\\\ \\/ \\b\\f\\n\\r\\t \\u00e9 \\u4e2d "
+             "\\ud83d\\ude00 caf\xc3\xa9\"}]}",
+             1, &r, err);
+    CHECK(rc == 0 &&
+              !strcmp(r.msgs[0].content, "\"q\" \\ / \b\f\n\r\t \xc3\xa9 \xe4\xb8\xad \xf0\x9f\x98\x80 caf\xc3\xa9"),
+          "escapes, \\u, surrogate pair, raw UTF-8");
+    http_gen_req_free(&r);
+
+    rc = gen("{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"a\"},"
+             "{\"type\":\"text\",\"text\":\"b\"}]}]}",
+             1, &r, err);
+    CHECK(rc == 0 && !strcmp(r.msgs[0].content, "a\nb"), "text content parts joined");
+    http_gen_req_free(&r);
+
+    rc = gen("{\"prompt\":\"once\",\"stop\":\"\\n\",\"max_tokens\":null,\"temperature\":null}", 0, &r, err);
+    CHECK(rc == 0 && !strcmp(r.prompt, "once") && r.n_stop == 1 && !strcmp(r.stop[0], "\n") && r.max_tokens == 0 &&
+              r.temperature == 0 && r.top_p == 1 && r.freq_penalty == 0 && r.presence_penalty == 0,
+          "completion body, single stop string, null fields keep defaults, penalties off");
+    http_gen_req_free(&r);
+
+    static const struct {
+        const char *body;
+        int chat;
+        const char *why;
+    } bad_bodies[] = {
+        {"", 1, "empty body"},
+        {"   ", 1, "whitespace body"},
+        {"[]", 1, "array body"},
+        {"{\"messages\":[]}", 1, "no messages"},
+        {"{}", 0, "no prompt"},
+        {"{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]", 1, "unterminated object"},
+        {"{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]} x", 1, "trailing data"},
+        {"{\"messages\":[{\"role\":\"user\",\"content\":\"hi}]}", 1, "unterminated string"},
+        {"{\"messages\":[{\"role\":\"user\",\"content\":\"\\ud83d\"}]}", 1, "lone high surrogate"},
+        {"{\"messages\":[{\"role\":\"user\",\"content\":\"\\udc00\"}]}", 1, "lone low surrogate"},
+        {"{\"messages\":[{\"role\":\"user\",\"content\":\"\\u12\"}]}", 1, "short \\u escape"},
+        {"{\"messages\":[{\"role\":\"user\",\"content\":\"\\x\"}]}", 1, "unknown escape"},
+        {"{\"messages\":[{\"role\":\"user\",\"content\":\"a\\u0000b\"}]}", 1, "NUL in a string"},
+        {"{\"messages\":[{\"content\":\"hi\"}]}", 1, "message without a role"},
+        {"{\"messages\":[{\"role\":\"wizard\",\"content\":\"hi\"}]}", 1, "unknown role"},
+        {"{\"messages\":[{\"role\":\"user\",\"content\":5}]}", 1, "number content"},
+        {"{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"x\"}}]}]}", 1,
+         "image part"},
+        {"{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"input_audio\"}]}]}", 1, "audio part"},
+        {"{\"messages\":[{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"1\"}]}]}", 1, "tool calls"},
+        {"{\"messages\":[{\"role\":\"tool\",\"content\":\"x\"}]}", 1, "tool message"},
+        {"{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[{\"type\":\"function\"}]}", 1, "tools"},
+        {"{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"audio\":{\"voice\":\"x\"}}", 1, "audio output"},
+        {"{\"prompt\":\"x\",\"temperature\":3}", 0, "temperature out of range"},
+        {"{\"prompt\":\"x\",\"temperature\":\"hot\"}", 0, "temperature as a string"},
+        {"{\"prompt\":\"x\",\"top_p\":0}", 0, "top_p 0"},
+        {"{\"prompt\":\"x\",\"max_tokens\":0}", 0, "max_tokens 0"},
+        {"{\"prompt\":\"x\",\"max_tokens\":1.5}", 0, "fractional max_tokens"},
+        {"{\"prompt\":\"x\",\"n\":2}", 0, "n 2"},
+        {"{\"prompt\":\"x\",\"stream\":1}", 0, "stream as a number"},
+        {"{\"prompt\":\"x\",\"stop\":[\"a\",\"b\",\"c\",\"d\",\"e\"]}", 0, "five stop strings"},
+        {"{\"prompt\":\"x\",\"stop\":[\"\"]}", 0, "empty stop string"},
+        {"{\"prompt\":[\"a\",\"b\"]}", 0, "prompt array"},
+        {"{\"prompt\":\"x\",,}", 0, "double comma"},
+        {"{\"prompt\" \"x\"}", 0, "missing colon"},
+        {"{\"prompt\":\"x\",\"frequency_penalty\":nan}", 0, "nan literal"},
+        {"{\"prompt\":tru}", 0, "bad literal"},
+    };
+    for (size_t i = 0; i < sizeof bad_bodies / sizeof bad_bodies[0]; i++) {
+        rc = gen(bad_bodies[i].body, bad_bodies[i].chat, &r, err);
+        CHECK(rc != 0 && err[0], "rejected: %s", bad_bodies[i].why);
+        http_gen_req_free(&r);
+    }
+
+    /* 8 MiB of nesting must not recurse */
+    const size_t depth = 1 << 20;
+    char *deep = malloc(2 * depth + 32);
+    size_t k = (size_t)snprintf(deep, 32, "{\"prompt\":\"x\",\"u\":");
+    memset(deep + k, '[', depth);
+    memset(deep + k + depth, ']', depth);
+    strcpy(deep + k + 2 * depth, "}");
+    rc = http_parse_gen(deep, strlen(deep), 0, &r, err, sizeof err);
+    CHECK(rc == 0 && !strcmp(r.prompt, "x"), "a million nested arrays in an unknown field");
+    http_gen_req_free(&r);
+    free(deep);
+    rc = gen("{\"prompt\":\"x\",\"prompt\":\"y\",\"stop\":\"a\",\"stop\":\"b\"}", 0, &r, err);
+    CHECK(rc == 0 && !strcmp(r.prompt, "y") && r.n_stop == 1 && !strcmp(r.stop[0], "b"), "duplicate keys: last wins");
+    http_gen_req_free(&r);
+}
+
+static void test_json_out(void) {
+    static const struct {
+        const char *in;
+        size_t n;
+        const char *out;
+    } cases[] = {
+        {"plain", 5, "\"plain\""},
+        {"q\"b\\s/", 6, "\"q\\\"b\\\\s/\""},
+        {"\n\r\t\b\f", 5, "\"\\n\\r\\t\\b\\f\""},
+        {"\x01\x1f\x7f", 3, "\"\\u0001\\u001f\\u007f\""},
+        {"a\0b", 3, "\"a\\u0000b\""},
+        {"caf\xc3\xa9 \xe4\xb8\xad \xf0\x9f\x98\x80", 14, "\"caf\xc3\xa9 \xe4\xb8\xad \xf0\x9f\x98\x80\""},
+        {"\xe2\x80\xa8", 3, "\"\xe2\x80\xa8\""},
+        {"a\xc3", 2, "\"a\\ufffd\""},
+        {"\xff\xfe", 2, "\"\\ufffd\\ufffd\""},
+        {"\xed\xa0\x80", 3, "\"\\ufffd\\ufffd\\ufffd\""},
+        {"\xc0\xaf", 2, "\"\\ufffd\\ufffd\""},
+        {"\xf4\x90\x80\x80", 4, "\"\\ufffd\\ufffd\\ufffd\\ufffd\""},
+        {"\xe4\xb8z", 3, "\"\\ufffd\\ufffdz\""},
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        http_buf_t b = {0};
+        http_put_json_str(&b, cases[i].in, cases[i].n);
+        CHECK(!b.oom && b.p && !strcmp(b.p, cases[i].out), "json output %zu: %s", i, b.p ? b.p : "(null)");
+        free(b.p);
+    }
+    http_gen_req_t r;
+    char err[256];
+    const char *s = "caf\xc3\xa9 \"x\" \\ \n \x01 \xf0\x9f\x98\x80";
+    http_buf_t b = {0};
+    http_put(&b, "{\"prompt\":", 10);
+    http_put_json_str(&b, s, strlen(s));
+    http_put(&b, "}", 1);
+    CHECK(http_parse_gen(b.p, b.len, 0, &r, err, sizeof err) == 0 && !strcmp(r.prompt, s), "output parses back");
+    http_gen_req_free(&r);
+    free(b.p);
+}
+
+int main(int argc, char **argv) {
+    (void)argv;
+    if (argc > 1) return 2;
+    test_head();
+    test_read();
+    test_body();
+    test_json_out();
+    printf(g_fail ? "FAILED %d\n" : "all passed\n", g_fail);
+    return g_fail ? 1 : 0;
+}

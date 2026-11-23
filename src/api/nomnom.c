@@ -6,6 +6,9 @@
 #include <time.h>
 
 #include "model/exec.h"
+#include "sample/sampler.h"
+#include "tok/chat_template.h"
+#include "tok/tokenizer.h"
 
 #define NN_CTX_DEFAULT 4096
 #define NN_CTX_MAX 32768
@@ -13,11 +16,6 @@
 static __thread char g_err[1024];
 
 const char *nn_last_error(void) { return g_err; }
-
-static int unsupported(void) {
-    snprintf(g_err, sizeof g_err, "no supported model architecture in this build");
-    return NN_E_UNSUPPORTED;
-}
 
 static int fail(int rc, const char *msg) {
     snprintf(g_err, sizeof g_err, "%s", msg);
@@ -32,6 +30,7 @@ static double now_ms(void) {
 
 struct nn_model {
     nn_exec_model_t *x;
+    nn_tok_t *tok; /* NULL when the file has no tokenizer region */
     int n_slots;
     int slot_used[1];
     double load_ms;
@@ -67,6 +66,18 @@ int nn_model_open(const char *path, const nn_open_opts_t *opts, nn_model_t **out
         free(m);
         return rc;
     }
+    size_t tok_len = 0;
+    const void *blob = nn_exec_model_tok_blob(m->x, &tok_len);
+    if (blob) {
+        char err[512];
+        m->tok = nn_tok_open(blob, tok_len, err, sizeof err);
+        if (!m->tok) {
+            snprintf(g_err, sizeof g_err, "%s: tokenizer region: %s", path, err);
+            nn_exec_model_close(m->x);
+            free(m);
+            return NN_E_FORMAT;
+        }
+    }
     m->n_slots = n_slots;
     m->load_ms = now_ms() - t0;
     *out = m;
@@ -75,13 +86,16 @@ int nn_model_open(const char *path, const nn_open_opts_t *opts, nn_model_t **out
 
 void nn_model_close(nn_model_t *m) {
     if (!m) return;
+    nn_tok_close(m->tok);
     nn_exec_model_close(m->x);
     free(m);
 }
 
 const char *nn_model_family(const nn_model_t *m) { return m ? "inkling-2-mini" : NULL; }
 int64_t nn_model_vocab(const nn_model_t *m) { return m ? nn_exec_model_info(m->x)->vocab : 0; }
-int nn_model_eos(const nn_model_t *m, int32_t id) { return m && id == nn_exec_model_info(m->x)->eos; }
+int nn_model_eos(const nn_model_t *m, int32_t id) {
+    return m && (id == nn_exec_model_info(m->x)->eos || (m->tok && nn_tok_is_eos(m->tok, id)));
+}
 
 nn_ctx_t *nn_ctx_new(nn_model_t *m, int slot) {
     if (!m) return fail(NN_E_ARG, "nn_ctx_new: model is NULL"), NULL;
@@ -140,32 +154,54 @@ void nn_ctx_reset(nn_ctx_t *c) {
     drop_logits(c);
 }
 
+static int need_tok(const nn_model_t *m, const char *fn) {
+    if (!m) return fail(NN_E_ARG, "model is NULL");
+    if (m->tok) return NN_OK;
+    snprintf(g_err, sizeof g_err,
+             "%s: the model file has no tokenizer; convert it again from a checkpoint with "
+             "tiktoken/tokenizer.model",
+             fn);
+    return NN_E_UNSUPPORTED;
+}
+
 int nn_tokenize(nn_model_t *m, const char *text, size_t len, int add_special, int32_t **ids, size_t *n) {
-    (void)m;
-    (void)text;
-    (void)len;
     (void)add_special;
-    (void)ids;
-    (void)n;
-    return unsupported();
+    if (!ids || !n || (!text && len)) return fail(NN_E_ARG, "nn_tokenize: NULL argument");
+    const int rc = need_tok(m, "nn_tokenize");
+    if (rc != NN_OK) return rc;
+    if (nn_tok_encode(m->tok, text ? text : "", len, ids, n, g_err, sizeof g_err) != 0) return NN_E_TOK;
+    return NN_OK;
 }
 
 int nn_detokenize(nn_model_t *m, const int32_t *ids, size_t n, char **text, size_t *len) {
-    (void)m;
-    (void)ids;
-    (void)n;
-    (void)text;
-    (void)len;
-    return unsupported();
+    if (!text || !len || (!ids && n)) return fail(NN_E_ARG, "nn_detokenize: NULL argument");
+    const int rc = need_tok(m, "nn_detokenize");
+    if (rc != NN_OK) return rc;
+    if (nn_tok_decode(m->tok, ids, n, text, len, g_err, sizeof g_err) != 0) return NN_E_TOK;
+    return NN_OK;
 }
 
-char *nn_chat_render(nn_model_t *m, const nn_chat_msg_t *msgs, size_t n, int add_generation_prompt) {
-    (void)m;
-    (void)msgs;
-    (void)n;
-    (void)add_generation_prompt;
-    unsupported();
-    return NULL;
+char *nn_chat_render(nn_model_t *m, const nn_chat_msg_t *msgs, size_t n, const char *reasoning_effort) {
+    if (!msgs && n) return fail(NN_E_ARG, "nn_chat_render: msgs is NULL"), NULL;
+    if (need_tok(m, "nn_chat_render") != NN_OK) return NULL;
+    double effort = NN_CHAT_EFFORT_DEFAULT;
+    if (reasoning_effort && nn_chat_effort(reasoning_effort, &effort) != 0) {
+        char *end;
+        effort = strtod(reasoning_effort, &end);
+        if (end == reasoning_effort || *end) {
+            snprintf(g_err, sizeof g_err, "unknown reasoning effort '%s'", reasoning_effort);
+            return NULL;
+        }
+    }
+    nn_chat_turn_t *t = calloc(n ? n : 1, sizeof *t);
+    if (!t) return fail(NN_E_IO, "out of memory"), NULL;
+    for (size_t i = 0; i < n; i++) {
+        t[i].role = msgs[i].role;
+        t[i].content = msgs[i].content;
+    }
+    char *s = nn_chat_format(t, n, effort, g_err, sizeof g_err);
+    free(t);
+    return s;
 }
 
 int nn_prefill(nn_ctx_t *c, const int32_t *ids, size_t n, int want_logits_rows) {
@@ -218,12 +254,163 @@ const nn_stats_t *nn_stats(nn_ctx_t *c) {
     return &c->st;
 }
 
+typedef struct {
+    const nn_gen_params_t *p;
+    nn_token_cb_t cb;
+    void *user;
+    char *pend; /* final text not yet passed to cb */
+    size_t len, cap;
+} gen_t;
+
+static int pend_add(gen_t *g, const char *s, size_t n) {
+    if (g->len + n + 1 > g->cap) {
+        const size_t cap = (g->len + n + 1) * 2;
+        char *p = realloc(g->pend, cap);
+        if (!p) return fail(NN_E_IO, "out of memory");
+        g->pend = p;
+        g->cap = cap;
+    }
+    memcpy(g->pend + g->len, s, n);
+    g->len += n;
+    g->pend[g->len] = 0;
+    return NN_OK;
+}
+
+/* longest suffix of pend that is a proper prefix of a stop string */
+static size_t pend_hold(const gen_t *g) {
+    size_t hold = 0;
+    for (int i = 0; i < g->p->n_stop; i++) {
+        const char *s = g->p->stop[i];
+        const size_t sl = s ? strlen(s) : 0;
+        for (size_t k = hold + 1; k < sl && k <= g->len; k++)
+            if (memcmp(g->pend + g->len - k, s, k) == 0) hold = k;
+    }
+    return hold;
+}
+
+/* cuts pend at the earliest stop string; 1 if one matched */
+static int pend_stop(gen_t *g) {
+    const char *first = NULL;
+    for (int i = 0; i < g->p->n_stop; i++) {
+        const char *s = g->p->stop[i];
+        if (!s || !*s) continue;
+        const char *hit = memmem(g->pend, g->len, s, strlen(s));
+        if (hit && (!first || hit < first)) first = hit;
+    }
+    if (!first) return 0;
+    g->len = (size_t)(first - g->pend);
+    return 1;
+}
+
+/* passes all but the last keep bytes of pend to the callback */
+static int pend_emit(gen_t *g, int32_t id, size_t keep) {
+    const size_t n = g->len - keep;
+    const int rc = g->cb ? g->cb(g->user, id, g->pend, n) : 0;
+    memmove(g->pend, g->pend + n, keep);
+    g->len = keep;
+    g->pend[g->len] = 0;
+    return rc;
+}
+
 int nn_generate(nn_ctx_t *c, const int32_t *prompt, size_t n, const nn_gen_params_t *p, nn_token_cb_t cb, void *user) {
-    (void)c;
-    (void)prompt;
-    (void)n;
-    (void)p;
-    (void)cb;
-    (void)user;
-    return unsupported();
+    static const nn_gen_params_t greedy;
+    if (!c || (!prompt && n)) return fail(NN_E_ARG, "nn_generate: NULL context or prompt");
+    if (!p) p = &greedy;
+    if (p->max_tokens < 0 || p->n_stop < 0 || (p->n_stop && !p->stop))
+        return fail(NN_E_ARG, "nn_generate: negative max_tokens or n_stop, or NULL stop");
+    nn_model_t *m = c->m;
+    if (p->n_stop && need_tok(m, "nn_generate with stop strings") != NN_OK) return NN_E_UNSUPPORTED;
+    const double t0 = now_ms();
+    if (n) {
+        const int rc = nn_prefill(c, prompt, n, 0);
+        if (rc != NN_OK) return rc;
+    } else if (!c->have_logits) {
+        return fail(NN_E_ARG, "nn_generate: no prompt and no logits to continue from");
+    }
+
+    const int64_t vocab = nn_exec_model_info(m->x)->vocab;
+    const int penalized = p->penalty_last_n > 0 && ((p->rep_penalty != 0 && p->rep_penalty != 1) ||
+                                                    p->freq_penalty != 0 || p->presence_penalty != 0);
+    const nn_sampler_params_t sp = {
+        .temp = p->temp,
+        .top_k = p->top_k,
+        .top_p = p->top_p == 0 ? 1 : p->top_p,
+        .min_p = p->min_p,
+        .rep_penalty = p->rep_penalty == 0 ? 1 : p->rep_penalty,
+        .freq_penalty = p->freq_penalty,
+        .presence_penalty = p->presence_penalty,
+        .penalty_last_n = p->penalty_last_n,
+        .seed = p->seed,
+    };
+    nn_sampler_t *smp = NULL;
+    float *scratch = NULL;
+    int32_t *recent = NULL;
+    size_t n_recent = 0, recent_cap = 0;
+    nn_detok_t *dt = NULL;
+    gen_t g = {p, cb, user, NULL, 0, 0};
+    int rc = pend_add(&g, "", 0);
+    if (rc == NN_OK && (p->temp > 0 || penalized)) {
+        smp = nn_sampler_new(&sp, vocab);
+        scratch = malloc((size_t)vocab * sizeof *scratch);
+        if (!smp || !scratch) rc = fail(NN_E_IO, "out of memory for the sampler");
+    }
+    if (rc == NN_OK && m->tok) {
+        if (!(dt = nn_detok_new(m->tok))) rc = fail(NN_E_IO, "out of memory");
+        else nn_detok_set_render_special(dt, p->render_special);
+    }
+    int stopped = 0;
+    for (int32_t i = 0; rc == NN_OK; i++) {
+        const float *l = nn_logits(c);
+        int32_t id;
+        if (smp) {
+            memcpy(scratch, l, (size_t)vocab * sizeof *scratch);
+            id = nn_sample(smp, scratch, vocab, recent, n_recent);
+        } else {
+            id = nn_argmax(l, vocab);
+        }
+        if (i == 0) c->st.ttft_ms = now_ms() - t0;
+        if (penalized) {
+            if (n_recent == recent_cap) {
+                recent_cap = recent_cap ? recent_cap * 2 : 256;
+                int32_t *r = realloc(recent, recent_cap * sizeof *r);
+                if (!r) {
+                    rc = fail(NN_E_IO, "out of memory");
+                    break;
+                }
+                recent = r;
+            }
+            recent[n_recent++] = id;
+        }
+        const int eos = !p->ignore_eos && nn_model_eos(m, id);
+        int done = eos || (p->max_tokens && i + 1 >= p->max_tokens);
+        size_t keep = 0;
+        if (dt) {
+            size_t len = 0;
+            const char *piece = nn_detok_push(dt, id, &len);
+            if (piece && len && (rc = pend_add(&g, piece, len)) != NN_OK) break;
+            if (pend_stop(&g)) done = stopped = 1;
+            else if (!done && !(nn_tok_is_special(m->tok, id) && !p->render_special)) keep = pend_hold(&g);
+        }
+        if (pend_emit(&g, id, keep)) done = 1;
+        if (done) break;
+        if (nn_exec_ctx_pos(c->x) >= nn_exec_ctx_capacity(c->x)) {
+            rc = fail(NN_E_CTX, "nn_generate: the context is full");
+            break;
+        }
+        rc = nn_decode_step(c, id);
+    }
+    if (rc == NN_OK || rc == NN_E_CTX) {
+        if (dt && !stopped) {
+            size_t len = 0;
+            const char *tail = nn_detok_flush(dt, &len);
+            if (tail && len && pend_add(&g, tail, len) == NN_OK) pend_stop(&g);
+        }
+        pend_emit(&g, -1, 0);
+    }
+    nn_detok_free(dt);
+    nn_sampler_free(smp);
+    free(scratch);
+    free(recent);
+    free(g.pend);
+    return rc;
 }
