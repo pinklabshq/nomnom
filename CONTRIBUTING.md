@@ -1,38 +1,59 @@
 # Contributing to nomnom
 
-nomnom is C11, Objective-C and Metal. Bug fixes, kernels, tests and docs are welcome. The engine is being rebuilt around Inkling-2-Mini (see the Status section of the [README](README.md)), so check open issues or ask before starting a large change.
+nomnom is C11, Objective-C and Metal. Bug fixes, kernels, tests and docs are welcome. For a large change, open an issue first so we can agree on the approach.
 
-## Platform
+Read `docs/architecture.md` before changing the engine, and `docs/inkling2.md` before changing anything that computes model math.
 
-nomnom builds and runs only on Apple Silicon Macs. You need:
+## Setup
 
-- macOS 15 or later
-- Xcode Command Line Tools (`xcode-select --install`); full Xcode to compile kernels offline into an embedded metallib
-- Python 3 with numpy for `make test`. The full reference tooling is pinned in `requirements.txt`:
+nomnom builds and runs only on Apple Silicon Macs with macOS 15 or later. You need:
+
+- Xcode Command Line Tools (`xcode-select --install`); full Xcode to compile the kernels ahead of time into an embedded metallib
+- Python 3 with numpy for `make test`, and the pinned reference tooling for the tests that use it:
 
   ```bash
   python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
   ```
 
-## Building and testing
+- For the real-model tests, the checkpoint in `~/models/inkling-2-mini` and a q4 `.nnq` at `~/models/inkling-2-mini-q4.nnq` (`docs/testing.md` §1.1)
+
+## The gate
 
 ```bash
-make         # build/nomnom and build/libnomnom.a
-make test    # kernel coverage gate and every test program
+make check
 ```
 
-Every new Metal kernel needs a row in `tests/kernels.txt` and a test that compares it against a CPU reference in `tests/ref/`.
+runs the test suite, the mutation pass and the suite again under ASan and UBSan. It must pass before you open a PR. Skipped tests are fine when you lack the model files, but if your change touches the converter, the executor or the tokenizer, run the tests that exercise them (`t_convert`, `t_exec_tiny`, `t_exec_real`, `t_generate`, `t_tok_model`) and say so in the PR.
 
-## Before you open a PR
+The code must compile without warnings under `-Wall -Wextra -Werror -Wshadow -Wstrict-prototypes -Wmissing-prototypes`. Run `make fmt` before committing.
 
-1. `make check` passes (tests, mutation pass, ASan/UBSan run).
-2. The code compiles cleanly with `-Wall -Wextra -Werror`.
-3. Performance changes include before/after numbers from a recorded run: the machine, the exact command, and its output.
-4. Comments explain why, not what. Follow the style of the surrounding code: plain C, few abstractions.
+## Kernels
+
+A Metal kernel is not done until all of these exist (`docs/kernels.md` §3):
+
+1. **A contract in `src/gpu/abi.h`**: argument struct with an `NN_ABI_SIZE` assert, named buffer indices, the grid, the limits, and the rounding points with their `docs/inkling2.md` citations. Function constants go in the index range of the kernel's block, including a `*_MUTATE` constant that plants a realistic bug.
+2. **A scalar reference in `tests/ref/`** that accumulates in f64 and rounds to bf16 exactly where the spec does.
+3. **A test in `tests/gpu/`** that compares the kernel with the reference at real and edge dimensions, with tolerances in bf16 steps (`docs/testing.md` §2.2), and fails under `--mutate`.
+4. **A row in `tests/kernels.txt`** naming the kernel, its reference and its test, and the test's name in `tests/mutate.txt`. `make test` refuses a kernel without a row.
+
+Kernel sources are concatenated into one translation unit: no file-scope `#define`s, unique helper names, and function-constant indices that no other kernel uses.
+
+A change to the numerics of the whole model (rounding points, summation order, dequantization) must keep `t_exec_tiny` passing. If it changes what the engine computes on purpose, document the deviation in `docs/inkling2.md` the way §5.2 documents the NVFP4 factor.
+
+## Performance changes
+
+Include before and after numbers from `nomnom bench` on the same machine, with the exact command, the commit, and the power state, following `docs/benchmarking.md`. A speedup that changes outputs must still pass the parity tests.
+
+## Style
+
+- Plain C, few abstractions. Follow the style of the surrounding code.
+- Comments explain why, not what: a constraint, a citation into `docs/inkling2.md`, a reason a simpler version would be wrong. Do not narrate the code.
+- No references to plans, task lists or tickets in code, comments or commit messages. A commit message says what changed and why.
+- Keep the docs true. If you change behavior that a document in `docs/` or the README describes, update the document in the same PR.
 
 ## Reporting bugs
 
-Open a [bug report](https://github.com/pinklabshq/nomnom/issues/new?template=bug_report.md) with your machine model, macOS version, the command that failed, and its output.
+Open a [bug report](https://github.com/pinklabshq/nomnom/issues/new?template=bug_report.md) with your machine model, memory size, macOS version, the command that failed and its output. For a wrong-output bug, include the `.nnq` header's `quant` value and whether `nomnom verify` passes.
 
 ## License
 

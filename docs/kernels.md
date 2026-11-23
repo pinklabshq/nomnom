@@ -1,0 +1,175 @@
+# Metal kernels
+
+Every Metal kernel nomnom has, grouped by role, with what it computes, its numerics contract and the design choices behind it. The host-side contract for each kernel (argument struct, buffer indices, grid, limits) is the block comment above it in `src/gpu/abi.h`; that file is the reference, and this document points into it.
+
+Performance numbers are deliberately absent. They change with every kernel revision and every chip. Measure with `nomnom bench` (`docs/benchmarking.md`) or a test's `--bench` flag.
+
+## 1. Conventions
+
+### 1.1 Numerics contract
+
+The parity target is the HF reference in bf16 (`docs/inkling2.md` §6). The engine reproduces every bf16 rounding point of that reference and does everything else in f32.
+
+- **Activations are f32 in device memory.** Where the reference rounds a value to bf16, the kernel stores `bf16_round(v)` (round to nearest, ties to even; `src/gpu/kernels/common.h`) in that f32. Where the reference keeps f32 (the residual `r = h + a'`, AttnRes outputs, message-gate outputs, router logits), the kernel keeps f32.
+- **Weights are decoded exactly.** bf16 widens to f32 exactly. An NVFP4 weight `e2m1 * e4m3` has at most 6 significant bits and an MXFP8 weight `e4m3 * 2^e` at most 4, so both are exact in f32 (and in bfloat, which the prefill matmuls rely on).
+- **Reductions accumulate in f32.** The tests compare against references that accumulate in f64 (`tests/ref/`). The only difference left is f32 summation order, which occasionally moves a bf16 rounding by one step.
+- **The NVFP4 factor is applied per output row**, after the f32 dot product: `y = bf16(f * sum(e4m3(scale) * sum(e2m1 * x)))`. HF rounds every dequantized weight `e2m1 * scale * f` to bf16 at load instead. Applying the exact product is the deliberate deviation of `docs/inkling2.md` §5.2: it costs nothing in the kernel and keeps tiny products out of the subnormal range. Parity fixtures for the engine come from `tools/ref` in `--exact-dequant` mode.
+- **The reference's rounding order is kept even where it costs work.** Two examples: attention logits are rounded three times (after `q.k`, after the scale, after the bias), and attention probabilities are rounded to bf16 after normalization (section 3.4).
+
+### 1.2 ABI
+
+`src/gpu/abi.h` is included by the host (C and Objective-C), the tests, and every kernel.
+
+- **Argument structs** hold only 32-bit integers and floats, with explicit padding. Each is followed by `NN_ABI_SIZE(T, n)`, a static assert of its size that runs in both the C and the MSL compiler, so host and kernel cannot disagree about a layout silently.
+- **Buffer indices** are named enums (`NN_GEMV_BUF_W`, ...). Host code never uses a bare index.
+- **Binding offsets are 16-byte aligned.** Kernels load 16-byte vectors. `.nnq` tensor parts are 256-byte aligned (`docs/nnq-format.md` §3) and arena offsets are 256-byte aligned (`src/model/ctx.m`).
+- **Function constants** specialize one kernel into variants: bf16 rounding on or off, softcap, weight format, fused epilogues, and the test-only mutation switch. `nn_gpu_pipeline_fc` (`src/gpu/device.m`) builds and caches one pipeline per (kernel, constant values) and refuses a kernel whose required constant was not given.
+- **Function-constant indices are global.** Each block of `abi.h` owns a range:
+
+  | Range | Block |
+  |---|---|
+  | 0-6 | dense GEMV, RMSNorm, AttnRes, message gates |
+  | 32-37 | decode attention, short conv |
+  | 64-67 | quantized weights: router, experts, quantized GEMV |
+  | 96-98 | embedding, quantized message gates |
+  | 128-132 | prefill |
+  | 160-165 | fused decode |
+
+  A new constant takes the next free index in its block's range.
+- **One translation unit.** `tools/gen_kernels_src.py` concatenates every `src/gpu/kernels/*.metal` file, with local `#include`s expanded once, into a single source. The offline metallib and the runtime-compile fallback both compile that same text. Consequences:
+  - Two kernels may not declare the same function-constant index, and helper names must be unique across files. Files prefix their helpers (`ad_`, `af_`, `ap_`, `gm_`, `mt_`, `q_`, `seg_`, ...).
+  - **No file-scope `#define`s** in kernel sources. A macro would leak into every file concatenated after it. Use `constant constexpr` values; include guards in the shared headers are the only `#define`s.
+- **Fast math.** The runtime compile sets `MTLMathModeFast`; the offline `metal` compile uses the compiler default, which is also fast math. Kernels therefore:
+  - never rely on infinities: max and sum-exp reductions start from `-1.0e30f`, which is safe because attention logits are bounded by the clip (`docs/inkling2.md` §3.3 notes);
+  - call `precise::exp`, `precise::tanh`, `precise::divide`, `precise::sqrt`, `precise::rsqrt` and `precise::log` wherever the result feeds a bf16 rounding point or a comparison;
+  - pin evaluation order where reassociation would change a rounding, as `embed_gather` does with an `fma(ws, factor, -0.0f)`.
+- **Mutation constants.** Every kernel except `argmax` has a `*_MUTATE` function constant (or shares its block's, such as `NN_FC_Q_MUTATE` and `NN_FC_PF_MUTATE`) that plants a known bug: a swapped nibble order, a wrong window, a dropped sink. Tests run with `--mutate` must fail (`docs/testing.md`).
+
+### 1.3 Shared headers
+
+| File | Contents |
+|---|---|
+| `src/gpu/kernels/common.h` | `bf16_round`, 8-wide bf16 unpack |
+| `src/gpu/kernels/gemv.h` | bf16 row-dot core shared by `gemv_bf16` and `gemv_seg_bf16` |
+| `src/gpu/kernels/quant.h` | e4m3, ue8m0 and e2m1 decoders and the quantized row-dot core `q_rows_dot` |
+| `src/gpu/kernels/sconv.h` | the static short conv (P7) |
+| `src/gpu/kernels/gemm.h` | the tiled simdgroup-matrix core of the prefill matmuls |
+| `src/gpu/kernels/prefill.h` | the prefill mutation switch |
+| `src/gpu/kv_layout.h` | KV cache layout and attention split sizes (host side, shared with tests) |
+
+## 2. Catalogue
+
+"Decode graph" marks kernels that `nn_pipes_init` in `src/model/graph.m` builds for the per-token graph. Prefill kernels run a chunk of `T` tokens per launch; they are tested but the graph does not use them yet (`docs/architecture.md` §4). The test for each kernel is listed in `tests/kernels.txt`.
+
+### 2.1 Dense matmuls
+
+| Kernel | File | Decode graph | Computes |
+|---|---|---|---|
+| `gemv_bf16` | `gemv_bf16.metal` | yes | `y = W x`, W bf16 `[N, K]` |
+| `gemv_nvfp4`, `gemv_mxfp8` | `gemv_q.metal` | yes | `y = W x`, W NVFP4 or MXFP8 |
+| `gemv_seg_bf16`, `gemv_seg_nvfp4` | `gemv_seg.metal` | yes | up to 5 GEMVs with the same K and format in one launch |
+| `gemm_bf16`, `gemm_nvfp4`, `gemm_mxfp8` | `gemm.metal` | no (prefill) | the GEMV of the same format over `T` tokens; grid z batches up to 4 equal-shape problems |
+
+Numerics: `y = epilogue(dot)`, where the epilogue is, in order, times the NVFP4 factor, `bf16_round` (function constant `*_ROUND`), and `softcap * tanh(y / softcap)` (`*_SOFTCAP`). The unembedding uses round then softcap: the reference's logits are a bf16 matmul output softcapped in f32 (`docs/inkling2.md` §3.5).
+
+Design:
+- `gemv_bf16` splits K over 4 simdgroups per row group. That shortens each simdgroup's chain of dependent loads, which bounds latency for the small matrices.
+- `gemv_q` gives a row 8 lanes and each lane 4 rows, so one load of `x` serves 4 rows.
+- `gemv_seg_*` exists because at batch 1 the per-visit projections (`uq_fused`, `wk`, `wv` and on global layers the two `weight_proj`) are each too small to fill the GPU. One launch over all of them does. Each segment keeps the tile shape and summation order of the single-matrix kernel, so its output is bit-identical to running that kernel on it alone. With `NN_FC_SEG_SCONV`, a one-segment launch also applies the attention short conv and the residual add (`r = [h +] SConv(a)`, unrounded) as an epilogue, which is how the output projection `wo` runs.
+- `gemm_*` stage X (bf16 values) and decoded W as bfloat in threadgroup memory and multiply on simdgroup matrices. Products are exact and sums f32, so a GEMM row equals the GEMV's result up to summation order. `half` would not work: small bf16 activations and MXFP8 weights fall into its subnormal range (`src/gpu/kernels/gemm.h`).
+
+### 2.2 Router and MoE (`docs/inkling2.md` §3.4)
+
+| Kernel | File | Decode graph | Computes |
+|---|---|---|---|
+| `router` | `router.metal` | yes | M1-M3: `z = W y` (bf16 W, f32 z), `s = sigmoid(z)`, top-8 of `s + bias`, `w = 8 s / (sum s + 1e-20)` |
+| `moe_w13_act` | `moe.metal` | yes | for each of the 8 experts: `g = bf16(W13[2i] . y)`, `u = bf16(W13[2i+1] . y)`, `act = bf16(softcap(g, 4) sigmoid(g) softcap(u, 25))` |
+| `moe_w2_acc` | `moe.metal` | yes | `out = bf16(sum_j w_j bf16(W2_j . act_j))`; with `NN_FC_MOE_SCONV` also the MLP short conv and `h = bf16(r + SConv(out))` |
+| `route_T` | `moe_prefill.metal` | no (prefill) | the router's selection for each of T tokens, from logits a GEMM computed |
+| `moe_group` | `moe_prefill.metal` | no (prefill) | per expert, the list of (token, slot) entries routed to it, in token order, cut into tiles; writes indirect dispatch sizes |
+| `moe_w13_T`, `moe_w2_T` | `moe_prefill.metal` | no (prefill) | the two expert matmuls over each expert's tile of tokens |
+| `moe_sum_T` | `moe_prefill.metal` | no (prefill) | `out[t] = bf16(sum_j w[t, j] dout[t, j])` per token |
+
+Design:
+- **Routing stays on the GPU.** The router writes ids, weights and logits into an `nn_route` struct; the expert kernels read the ids from it. One launch per visit: every threadgroup computes some expert logits, and the threadgroup that finishes last (found with a device-scope counter) sees all of them and selects.
+- **Ascending expert order.** The router emits the 8 selected ids in ascending order, ties going to the lower id. `moe_w2_acc` and `moe_sum_T` sum the weighted expert outputs in that slot order. The f32 sum is order-dependent at the bf16 level, and HF's `eager` path sums in ascending expert id (`docs/inkling2.md` §3.4); the default `grouped_mm` path does not, and differs by up to 0.07 in decode logits.
+- **The bias only selects.** Top-k uses `s + bias`; the weights use the unbiased `s` (ambiguity 21).
+- Expert weights are read straight from the `.nnq` expert block (`docs/nnq-format.md` §4.3); `w13` keeps the checkpoint's gate/up row interleave, so one lane holds a gate row and its matching up row.
+- The NVFP4 factor of each expert comes from the layer's `[2, E]` factor tensor: row 0 for `w13`, row 1 for `w2`.
+
+### 2.3 Attention, decode (`docs/inkling2.md` §3.3)
+
+| Kernel | File | Decode graph | Computes |
+|---|---|---|---|
+| `qr_post` | `qkv_post.metal` | yes, long context | A1, A5: per head, `q = bf16(clip(q * qscale))`, `r = bf16(clip(r * rscale))`, on global visits times `tau(t)` and rounded again; the bias table `lrel[h, x] = bf16(r_h . proj[:, x])` |
+| `kv_post` | `qkv_post.metal` | yes, long context | A2-A4: the static (local) or dynamic (global) short conv on the raw k and v, `k = bf16(clip(k))`, `v = bf16(rms(v))`, written to the visit's cache row; shifts the conv states |
+| `attn_dec_qk` | `attn_dec.metal` | yes, long context | logits `l = bf16(bf16(bf16(q . k) * scale) + bias)` for a chunk of keys, plus the chunk's (max, sum exp) |
+| `attn_dec_pv` | `attn_dec.metal` | yes, long context | merges all chunk stats and the sink into the global max and denominator, then `p = bf16(exp(l - M) / Z)` and the chunk's partial `sum p v` |
+| `attn_dec_out` | `attn_dec.metal` | yes, long context | sums the partials: `out = bf16(bf16(o) * sigmoid(gate))`, the `wo` input |
+| `attn_fused` | `attn_fused.metal` | yes, up to 1024 keys | all five of the above in one launch, one threadgroup per KV head |
+
+Design:
+- **Two passes, because probabilities are rounded after normalization.** The reference computes the softmax (with the sink) in f32 and casts the normalized probabilities to bf16 before multiplying by V (`M:134-135`). That rounding needs the final max and denominator before any `p` exists, so an online (single-pass, rescaling) softmax cannot reproduce it. `attn_dec_qk` writes the bf16 logits and per-chunk stats; `attn_dec_pv` first merges every chunk's stats, so its probabilities are final and the partial sums need no rescaling.
+- **Split over keys.** The keys of a long context are split into up to 128 chunks of at least 64 keys (`nn_attn_split` in `src/gpu/kv_layout.h`), so long contexts still fill the GPU. Each threadgroup reads a key row once for its 3 query heads (GQA, `NN_ATTN_GROUP`).
+- **`attn_fused` at short context.** With 1024 or fewer keys, which covers every local visit and global visits up to position 1023, the five launches are each only a few threadgroups deep, so their cost is launch latency. `attn_fused` does the whole visit per KV head: appends its head's K and V row, then attends with all logits in threadgroup memory. It keeps the same two-pass rounding. The newest key is read from the threadgroup's own copy, so the cache write needs no device-memory barrier. Beyond 1024 keys the graph uses the split path.
+- **The sink is an extra logit with a zero value vector.** It joins the max and the denominator and is dropped from the weighted sum.
+- **The relative bias is tabulated once per head** by `qr_post` (`X * R` MACs) rather than per key and head. `attn_fused` and `attn_prefill` compute it per key instead, which gives the same bf16 values.
+- **KV layout.** Each visit has a K half and a V half, bf16 `[G][rows][d]`. Local visits are rings of `W` rows (`s mod W`), global visits linear (`docs/architecture.md` §3).
+
+### 2.4 Attention, prefill
+
+| Kernel | File | Computes |
+|---|---|---|
+| `qr_post_T` | `attn_prefill.metal` | `qr_post` per token, without the bias table, with `tau(t0 + t)` |
+| `kv_post_T` | `attn_prefill.metal` | `kv_post` over a chunk, writing to a chunk buffer; the conv state seeds the first three tokens and ends holding the last three inputs |
+| `attn_prefill` | `attn_prefill.metal` | causal, windowed attention for T queries; keys before the chunk from the cache, the rest from the chunk buffer |
+| `kv_commit_T` | `attn_prefill.metal` | copies the chunk's rows into the visit's cache (a local ring keeps only the last W) |
+
+Design: the chunk's own K and V go to a separate buffer first, because a local ring of W rows cannot take T new rows while the chunk's earlier queries still need the rows they would replace. `attn_prefill` runs `S = Q K^T` and `O += P V` on simdgroup matrices with bf16 inputs (exact products, f32 sums). It keeps the post-normalization rounding with two passes over the keys: pass 1 computes each row's final max and denominator on the rounded logits, pass 2 recomputes the logits and accumulates `bf16(exp(l - M) / Z) V`.
+
+### 2.5 Short convolutions and AttnRes
+
+| Kernel | File | Decode graph | Computes |
+|---|---|---|---|
+| `sconv_res` | `sconv.metal` | no (now an epilogue) | P7: `x1 = bf16((sum_j w[c, j] x[t-3+j] + x_t) / sqrt(5))`, shifts the state; `out = [base +] x1`, rounded when asked (`r` unrounded, `h_out` rounded) |
+| `sconv_res_T` | `prefill_misc.metal` | no (prefill) | `sconv_res` over T tokens |
+| `attn_res` | `attn_res.metal` | yes | P6: `out_j = sum_i softmax_i(Q_j . rms(s_i) / sqrt(D)) rms(s_i)` over up to 5 sources; with `NN_FC_ATTN_RES_NORM`, also `bf16(gamma_j * rms(out_j))` |
+| `attn_res_T` | `prefill_misc.metal` | no (prefill) | `attn_res` for each of T tokens |
+
+Numerics: AttnRes is all f32, and the normalized sources are not rounded before the dot product (`docs/inkling2.md` §6). It uses eps 1e-6, the class default, not `rms_norm_eps` (ambiguity 25; equal for this checkpoint). The norm variant uses `rmsnorm_w`'s threadgroup size and summation order, so it is bit-identical to running the two kernels in sequence. `Q . rms(s_i)` is computed as `(Q . s_i) * inv_rms_i`, so one pass over the sources gives both norms and logits.
+
+The static conv's tap 3 multiplies the current token; the dynamic conv (inside `kv_post`) has the opposite orientation, `static_w[0]` for the current token, and divides by 3 instead of `sqrt(5)` (ambiguities 7 and 8).
+
+`sconv_res` is no longer dispatched by the decode graph: the attention-side conv runs as the `gemv_seg` epilogue and the MLP-side conv as the `moe_w2_acc` epilogue. It remains the reference implementation those epilogues are tested against.
+
+### 2.6 Loop message gates (`docs/inkling2.md` P9)
+
+| Kernel | File | Decode graph | Computes |
+|---|---|---|---|
+| `msg_gate_down` | `msg_gate.metal` | yes (bf16 controllers) | `z = f32(bf16(Down . bf16([rms(x); rms(m)])))`, Down bf16 `[64, 4608]` |
+| `msg_gate_out` | `msg_gate.metal` | yes (bf16 controllers) | `out = (1 - tanh(F z)) x + tanh(Gn z) m`, f32 |
+| `msg_gate_down_q`, `msg_gate_out_q` | `msg_gate_q.metal` | yes (q4 controllers) | the same with NVFP4 `Down`, `F`, `Gn`, each with its own factor |
+| `msg_norm_T`, `msg_mix_T` | `prefill_misc.metal` | no (prefill) | the norm-and-round input and the final mix over T tokens; the projections run as batched GEMMs |
+
+One launch handles up to 4 gates (q, k, v, or mlp) of a layer: gate `g` is threadgroup row `g`, and its matrices sit at a fixed byte stride from gate 0's. `src/model/weights.m` checks at load that the converter laid the controllers out that way. Every threadgroup of `msg_gate_down` recomputes both RMS norms (cached reads of `2 D` values) so the 64 rows of `Down` can spread over several threadgroups.
+
+### 2.7 Norms, embedding, argmax
+
+| Kernel | File | Decode graph | Computes |
+|---|---|---|---|
+| `rmsnorm_w` | `rmsnorm_w.metal` | yes | P2: `bf16(gamma * x / sqrt(mean(x^2) + eps))` for n vectors |
+| `embed_gather` | `embed.metal` | yes | T1: one embedding row as f32; bf16 widened exactly, or NVFP4 `e2m1 * scale * factor` with one rounding. With `NN_FC_EMBED_ID` the row id is read from a buffer, so a token picked on the GPU can feed the next step |
+| `embed_gather_T` | `prefill_misc.metal` | no (prefill) | `embed_gather` for T ids |
+| `argmax` | `argmax.metal` | yes | index of the largest logit, ties to the lower index, written into a ring slot followed by a sequence number |
+
+`e2m1 * e4m3` is exact in f32, so the NVFP4 embedding rounds once, when the factor is applied; the `fma` keeps fast math from reassociating that into `scale * factor` first.
+
+## 3. Adding or changing a kernel
+
+1. Write the contract in `src/gpu/abi.h`: argument struct with `NN_ABI_SIZE`, buffer enum, grid, limits, rounding points with their `docs/inkling2.md` citations, and function constants in the right index range, including a `*_MUTATE` constant.
+2. Write a scalar reference in `tests/ref/` that accumulates in f64 and rounds where the spec rounds.
+3. Write the test in `tests/gpu/`: random inputs at real and edge dimensions, comparison against the reference with a bf16-step tolerance, sentinels around outputs, and a `--mutate` mode in which the test must fail.
+4. Add a row to `tests/kernels.txt` and the test to `tests/mutate.txt`.
+5. `make check`.
+
+`docs/testing.md` explains the tolerances and the coverage gate.

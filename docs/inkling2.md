@@ -16,7 +16,7 @@ This is the contract the nomnom C/Metal engine implements for the Inkling-2-Mini
 
 Every formula below cites `M:line`. Unless a citation says otherwise, it points into `modeling_inkling2_loop.py`.
 
-**Weights file.** `model-00001-of-00001.safetensors` is not downloaded. Only a 138,710-byte partial copy exists in `.cache/huggingface/download/`, and the header needs 148,408 bytes. I parsed the 1,167 complete header entries out of the partial header. In the tensor tables, `H` means the dtype and shape came from that header. `D` means they were derived from code plus arithmetic: the summed sizes of all derived tensors equal `metadata.total_size = 19,525,870,752` from the index exactly, as section 5.3 shows.
+**Weights file.** When this spec was written the weights file was not yet downloaded, so some tensor shapes were derived (`D` below). Since then every derived shape has been checked against the downloaded checkpoint's header, and all 822 text tensors match.
 
 **Executable check.** I wrote an independent, token-by-token implementation of this spec, `appendix A`. It reads tensors by their original checkpoint names (`model.llm.*`). I ran it against the HF reference on a tiny random model: 24 layers, same layer pattern and loop schedule, `D=64`, window 8, `rel_extent` 8, `log_scaling_n_floor` 4, 21 tokens. That covers the sliding window, the relative-bias cutoff and log scaling. I saved the tiny checkpoint with HF's own reverse conversion, so its names, the row interleaving of `w13` and the split message queries all use the original layout.
 
@@ -352,7 +352,7 @@ KV per token per visit = 2 · 8 · 128 · 2 B = **4096 B** (bf16 or f16).
 | Item | Formula | Bytes |
 |---|---|---|
 | Global KV per context token | 8 visits × 4096 | **32,768 B/token** |
-| Local KV, fixed once full | 40 × 1023 × 4096 | 167,608,320 (≈160 MiB) |
+| Local KV, fixed once full | 40 × 1023 × 4096 (the reference); nomnom allocates rings of W = 1024 rows because it writes the current token's row before attending | 167,608,320 (≈160 MiB) |
 | Conv states (3 taps, bf16) | 48 × 3 × (1024+1024+2304+2304) × 2 | 1,916,928 (fp32: 3.83 MB) |
 | **Total at 32k context** (32,768 tokens) | 32,768 × 32,768 + 167.6 MB + 1.9 MB | **1,243,267,072 B ≈ 1.16 GiB** (global part exactly 1 GiB) |
 
