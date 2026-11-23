@@ -80,7 +80,8 @@ int nn_pipes_init(nn_pipes_t *p, nn_gpu_t *g, const nn_dims_t *dm, char *err, si
     PIPE(pf->sconv, "sconv_res_T", NULL, 0);
     PIPE(pf->attn_res, "attn_res_T", NULL, 0);
     PIPE(pf->msg_norm, "msg_norm", NULL, 0);
-    PIPE(pf->msg_mix, "msg_mix", NULL, 0);
+    PIPE(pf->msg_out[0], "msg_gate_out_T", NULL, 0);
+    PIPE(pf->msg_out[1], "msg_gate_out_q_T", NULL, 0);
 #undef PIPE
     if (bad) {
         snprintf(err, errlen, "Metal kernel %s is missing or failed to build", bad);

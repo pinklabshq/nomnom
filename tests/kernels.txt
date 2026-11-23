@@ -39,4 +39,5 @@ sconv_res_T         | nn_ref_sconv_res           | gpu/t_prefill_misc.m
 attn_res_T          | nn_ref_attn_res            | gpu/t_prefill_misc.m
 embed_gather_T      | nn_ref_embed_gather        | gpu/t_prefill_misc.m
 msg_norm            | nn_ref_msg_gate_down       | gpu/t_prefill_misc.m
-msg_mix             | nn_ref_msg_gate_out        | gpu/t_prefill_misc.m
+msg_gate_out_T      | nn_ref_msg_gate_out        | gpu/t_prefill_misc.m
+msg_gate_out_q_T    | nn_ref_msg_gate_out_q      | gpu/t_prefill_misc.m

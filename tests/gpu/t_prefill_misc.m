@@ -175,7 +175,7 @@ typedef struct {
     int64_t D, R, T;
     int ng, shared_x, q4;
     float *x, *m;
-    id<MTLBuffer> xb, mb, ub, zb, fzb, gzb, ob, down[2], f[2], gn[2];
+    id<MTLBuffer> xb, mb, ub, zb, ob, down[2], f[2], gn[2];
     float fd[4], ff[4], fg[4];
 } msg_t;
 
@@ -189,7 +189,7 @@ static void fill_mat(int q4, __strong id<MTLBuffer> *codes, __strong id<MTLBuffe
     }
 }
 
-/* the whole gate: msg_norm, the down GEMM (rounded), the F and Gn GEMMs, msg_mix */
+/* the whole gate: msg_norm, the down GEMM (rounded), msg_gate_out(_q)_T */
 static void encode_msg(id<MTLComputeCommandEncoder> enc, msg_t *g) {
     const int64_t D = g->D, R = g->R, T = g->T;
     const nn_msgt_args ma = {(int32_t)D,       (int32_t)T,       g->shared_x ? 0 : (int32_t)(T * D),
@@ -218,33 +218,33 @@ static void encode_msg(id<MTLComputeCommandEncoder> enc, msg_t *g) {
                       {0}};
     memcpy(a.factor, g->fd, sizeof a.factor);
     encode_gemm(enc, g->q4, g->down[0], g->down[1], g->ub, g->zb, a, g->ng, 1);
-    a = (nn_gemm_args){(int32_t)T,
-                       (int32_t)D,
-                       (int32_t)R,
-                       0,
-                       (int32_t)R,
-                       (int32_t)D,
-                       (int32_t)(T * R),
-                       (int32_t)(T * D),
-                       (uint32_t)(g->q4 ? nf / 2 : nf * 2),
-                       (uint32_t)(g->q4 ? nf / 16 : 0),
-                       0,
-                       0,
-                       {0}};
-    memcpy(a.factor, g->ff, sizeof a.factor);
-    encode_gemm(enc, g->q4, g->f[0], g->f[1], g->zb, g->fzb, a, g->ng, 0);
-    memcpy(a.factor, g->fg, sizeof a.factor);
-    encode_gemm(enc, g->q4, g->gn[0], g->gn[1], g->zb, g->gzb, a, g->ng, 0);
-    [enc setComputePipelineState:pf_pipe("msg_mix", pf_mut)];
-    [enc setBuffer:g->xb offset:0 atIndex:NN_MSGT_BUF_X];
-    [enc setBuffer:g->mb offset:0 atIndex:NN_MSGT_BUF_M];
-    [enc setBuffer:g->fzb offset:0 atIndex:NN_MSGT_BUF_FZ];
-    [enc setBuffer:g->gzb offset:0 atIndex:NN_MSGT_BUF_GZ];
-    [enc setBuffer:g->ob offset:0 atIndex:NN_MSGT_BUF_OUT];
-    [enc setBytes:&ma length:sizeof ma atIndex:NN_MSGT_BUF_ARGS];
-    [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((D / 4 + NN_MSG_TG - 1) / NN_MSG_TG), (NSUInteger)T,
-                                          (NSUInteger)g->ng)
-        threadsPerThreadgroup:MTLSizeMake(NN_MSG_TG, 1, 1)];
+    const nn_msgot_args oa = {(int32_t)D,
+                              (int32_t)R,
+                              (int32_t)T,
+                              (int32_t)(T * R),
+                              g->shared_x ? 0 : (int32_t)(T * D),
+                              (int32_t)D,
+                              (int32_t)(T * D),
+                              (int32_t)D,
+                              (int32_t)(T * D),
+                              (int32_t)D,
+                              (uint32_t)(g->q4 ? nf / 2 : nf * 2),
+                              (uint32_t)(g->q4 ? nf / 16 : 0),
+                              {g->ff[0], g->ff[1], g->ff[2], g->ff[3]},
+                              {g->fg[0], g->fg[1], g->fg[2], g->fg[3]}};
+    [enc setComputePipelineState:pf_pipe(g->q4 ? "msg_gate_out_q_T" : "msg_gate_out_T", pf_mut)];
+    [enc setBuffer:g->f[0] offset:0 atIndex:NN_MSGOT_BUF_F];
+    [enc setBuffer:g->f[1] offset:0 atIndex:NN_MSGOT_BUF_FS];
+    [enc setBuffer:g->gn[0] offset:0 atIndex:NN_MSGOT_BUF_G];
+    [enc setBuffer:g->gn[1] offset:0 atIndex:NN_MSGOT_BUF_GS];
+    [enc setBuffer:g->zb offset:0 atIndex:NN_MSGOT_BUF_Z];
+    [enc setBuffer:g->xb offset:0 atIndex:NN_MSGOT_BUF_X];
+    [enc setBuffer:g->mb offset:0 atIndex:NN_MSGOT_BUF_M];
+    [enc setBuffer:g->ob offset:0 atIndex:NN_MSGOT_BUF_OUT];
+    [enc setBytes:&oa length:sizeof oa atIndex:NN_MSGOT_BUF_ARGS];
+    [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((T + NN_GEMM_BM - 1) / NN_GEMM_BM),
+                                          (NSUInteger)((2 * D + NN_GEMM_BN - 1) / NN_GEMM_BN), (NSUInteger)g->ng)
+        threadsPerThreadgroup:MTLSizeMake(NN_GEMM_TG, 1, 1)];
 }
 
 static msg_t msg_new(int q4, int64_t D, int64_t R, int ng, int shared_x, int64_t T) {
@@ -256,8 +256,6 @@ static msg_t msg_new(int q4, int64_t D, int64_t R, int ng, int shared_x, int64_t
     g.mb = gt_buf(g.m, (size_t)(ng * T * D) * 4);
     g.ub = gt_buf(NULL, (size_t)(ng * T * 2 * D) * 4);
     g.zb = gt_buf(NULL, (size_t)(ng * T * R) * 4);
-    g.fzb = gt_buf(NULL, (size_t)(ng * T * D) * 4);
-    g.gzb = gt_buf(NULL, (size_t)(ng * T * D) * 4);
     g.ob = gt_buf(NULL, (size_t)(ng * T * D) * 4);
     /* scaled so z and the gate pre-activations land around 1 (t_msg_gate, t_msg_gate_q) */
     fill_mat(q4, &g.down[0], &g.down[1], ng * R * 2 * D, 1.7f / sqrtf((float)(2 * D)));
@@ -302,7 +300,7 @@ static void case_msg(const char *what, int q4, int64_t D, int64_t R, int ng, int
     snprintf(nm, sizeof nm, "msg_norm + gemm down %s %s D=%lld R=%lld ng=%d T=%lld", q4 ? "nvfp4" : "bf16", what,
              (long long)D, (long long)R, ng, (long long)T);
     check_z(nm, gz, wz, ng * T * R);
-    snprintf(nm, sizeof nm, "gemm F, Gn + msg_mix %s %s", q4 ? "nvfp4" : "bf16", what);
+    snprintf(nm, sizeof nm, "msg_gate_out%s_T %s", q4 ? "_q" : "", what);
     gt_check(nm, g.ob.contents, wo, ng * T * D, 5e-6);
     free(g.x);
     free(g.m);
@@ -341,6 +339,7 @@ static int suite(int mut) {
             case_msg("real q/k/v/mlp", q4, 2304, 64, 4, 0, ta[i]);
             case_msg("tiny q/k/v local", q4, 256, 16, 3, 1, ta[i]);
         }
+    case_msg("real q/k/v local, several token tiles", 0, 2304, 64, 3, 1, 150);
     return gt_fails;
 }
 
@@ -405,7 +404,7 @@ int main(int argc, char **argv) {
         bench();
         return 0;
     }
-    const int muts[5] = {NN_PFM_SCONV, NN_PFM_ATTN_RES, NN_PFM_EMBED, NN_PFM_MSG_NORM, NN_PFM_MSG_MIX};
-    const char *const what[5] = {"sconv_res_T", "attn_res_T", "embed_gather_T", "msg_norm", "msg_mix"};
+    const int muts[5] = {NN_PFM_SCONV, NN_PFM_ATTN_RES, NN_PFM_EMBED, NN_PFM_MSG_NORM, NN_PFM_MSG_OUT};
+    const char *const what[5] = {"sconv_res_T", "attn_res_T", "embed_gather_T", "msg_norm", "msg_gate_out_T"};
     return gt_suites("t_prefill_misc", suite, NN_PFM_NONE, 5, muts, what);
 }

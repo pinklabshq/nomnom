@@ -62,6 +62,16 @@ template <int FMT> static inline gm_raw gm_fetch_w16(gm_wmat m, int row, int k, 
     return r;
 }
 
+/* two matrices of one shape and format read as one with their rows interleaved: row 2 i is row i of
+ * a, row 2 i + 1 row i of b */
+struct gm_wpair {
+    gm_wmat a, b;
+};
+
+template <int FMT> static inline gm_raw gm_fetch_w16(gm_wpair m, int row, int k, int K) {
+    return gm_fetch_w16<FMT>(row % 2 ? m.b : m.a, row / 2, k, K);
+}
+
 /* Decodes a gm_fetch_w16 result to bfloat at dst. mutate swaps element pairs (an order bug). */
 template <int FMT> static inline void gm_put_w16(gm_raw r, threadgroup bfloat *dst, bool mutate) {
     threadgroup bfloat4 *d4 = (threadgroup bfloat4 *)dst;
@@ -159,12 +169,12 @@ static inline int gm_unit_row(uint tid, int i, int NT) { return (int)tid / gm_up
 
 /* The K loop of a BM x BN tile computed by NT threads, simdgroup block of 8 MI x 32 at (r0, c0): thread tid stages
  * its X units from xrow[i] (the start of X row gm_unit_row(tid, i), for those rows < BM) and its W
- * units from weight rows wrow[i]. The next step's loads are issued before this step's MMAs, so
- * memory latency overlaps the math. */
-template <int FMT, int BM, int BN, int NT, int MI, typename XT>
+ * units from weight rows wrow[i] of W (a gm_wmat or gm_wpair). The next step's loads are issued before this step's
+ * MMAs, so memory latency overlaps the math. */
+template <int FMT, int BM, int BN, int NT, int MI, typename XT, typename WM>
 static inline void gm_block(device const XT *const thread *xrow,
                             const thread int *wrow,
-                            gm_wmat W,
+                            WM W,
                             int K,
                             bool mutate,
                             threadgroup bfloat *xs,

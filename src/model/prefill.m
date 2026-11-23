@@ -34,8 +34,6 @@ nn_pf_layout_t nn_pf_layout(const nn_dims_t *m, int T) {
     a.o = nn_take(&top, t * Dq * 4);
     a.umsg = nn_take(&top, 3 * t * 2 * D * 4);
     a.z = nn_take(&top, 3 * t * (size_t)m->rank * 4);
-    a.fz = nn_take(&top, 3 * t * D * 4);
-    a.gz = nn_take(&top, 3 * t * D * 4);
     a.zr = nn_take(&top, t * (size_t)m->E * 4);
     a.rids = nn_take(&top, tk * 4);
     a.rw = nn_take(&top, tk * 4);
@@ -184,31 +182,24 @@ static void msg_gate(px_t *x, size_t xo, size_t x_gs, size_t mo, const nn_layer_
                    .s_bs = L->ctl_sstride[0]};
     for (int i = 0; i < ng; i++) g.factor[i] = L->ctl_down[c0 + i].factor;
     gemm_run(x, &g);
-    for (int k = 0; k < 2; k++) {
-        const nn_wt_t *t = k ? &L->ctl_gain[c0] : &L->ctl_forget[c0];
-        g = (gemm_in_t){.t = t,
-                        .xb = x->X,
-                        .yb = x->X,
-                        .xo = x->L.z,
-                        .yo = k ? x->L.gz : x->L.fz,
-                        .n = T,
-                        .ldx = R,
-                        .ldy = D,
-                        .batch = ng,
-                        .x_bs = T * R,
-                        .y_bs = td,
-                        .w_bs = L->ctl_stride[1],
-                        .s_bs = L->ctl_sstride[1]};
-        for (int i = 0; i < ng; i++) g.factor[i] = t[i].factor;
-        gemm_run(x, &g);
+    const nn_wt_t *F = &L->ctl_forget[c0], *Gn = &L->ctl_gain[c0];
+    nn_msgot_args oa = {D,   R,  T, T * R, (int32_t)(x_gs / 4), D, td, D, td, D, L->ctl_stride[1], L->ctl_sstride[1],
+                        {0}, {0}};
+    for (int i = 0; i < ng; i++) {
+        oa.ff[i] = F[i].factor;
+        oa.fg[i] = Gn[i].factor;
     }
-    sx(x, xo, NN_MSGT_BUF_X);
-    sx(x, mo, NN_MSGT_BUF_M);
-    sx(x, x->L.fz, NN_MSGT_BUF_FZ);
-    sx(x, x->L.gz, NN_MSGT_BUF_GZ);
-    sx(x, out, NN_MSGT_BUF_OUT);
-    nn_set_bytes(x->e, &ma, sizeof ma, NN_MSGT_BUF_ARGS);
-    nn_dispatch(x->e, x->pp->msg_mix, nn_cdiv(D / 4, NN_MSG_TG), (NSUInteger)T, (NSUInteger)ng, NN_MSG_TG);
+    sw(x, F, NN_MSGOT_BUF_F);
+    nn_set_buf(x->e, F->sbuf, F->soff, NN_MSGOT_BUF_FS);
+    sw(x, Gn, NN_MSGOT_BUF_G);
+    nn_set_buf(x->e, Gn->sbuf, Gn->soff, NN_MSGOT_BUF_GS);
+    sx(x, x->L.z, NN_MSGOT_BUF_Z);
+    sx(x, xo, NN_MSGOT_BUF_X);
+    sx(x, mo, NN_MSGOT_BUF_M);
+    sx(x, out, NN_MSGOT_BUF_OUT);
+    nn_set_bytes(x->e, &oa, sizeof oa, NN_MSGOT_BUF_ARGS);
+    nn_dispatch(x->e, x->pp->msg_out[F->fmt == NNQ_NVFP4], nn_cdiv(T, NN_GEMM_BM), nn_cdiv(2 * D, NN_GEMM_BN),
+                (NSUInteger)ng, NN_GEMM_TG);
 }
 
 /* sconv_res_T: conv input at xo, state of visit v slot s, out = [base +] SConv over S[nb] */

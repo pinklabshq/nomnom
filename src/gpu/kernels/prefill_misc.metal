@@ -1,4 +1,5 @@
 #include "gpu/kernels/attn_res.h"
+#include "gpu/kernels/gemm.h"
 #include "gpu/kernels/msg.h"
 #include "gpu/kernels/prefill.h"
 #include "gpu/kernels/quant.h"
@@ -96,26 +97,93 @@ kernel void msg_norm(device const float4 *x [[buffer(NN_MSGT_BUF_X)]],
     }
 }
 
-kernel void msg_mix(device const float4 *x [[buffer(NN_MSGT_BUF_X)]],
-                    device const float4 *m [[buffer(NN_MSGT_BUF_M)]],
-                    device const float4 *fz [[buffer(NN_MSGT_BUF_FZ)]],
-                    device const float4 *gz [[buffer(NN_MSGT_BUF_GZ)]],
-                    device float4 *out [[buffer(NN_MSGT_BUF_OUT)]],
-                    constant nn_msgt_args &a [[buffer(NN_MSGT_BUF_ARGS)]],
-                    uint3 tg [[threadgroup_position_in_grid]],
-                    uint3 tid [[thread_position_in_threadgroup]]) {
-    const uint n4 = (uint)a.D / 4, c = tg.x * NN_MSG_TG + tid.x, t = tg.y, g = tg.z;
-    if (c >= n4) return;
-    const uint zi = (g * (uint)a.T + t) * n4 + c;
-    float4 f = fz[zi], h = gz[zi];
-    if (pf_mutate == NN_PFM_MSG_MIX) {
-        const float4 s = f;
-        f = h;
-        h = s;
+/* msg_gate_out over a tile of tokens: the F and Gn GEMMs as one, with rows interleaved (gm_wpair), and
+ * the mix as the epilogue. Virtual row 2 i + j is row i of F (j = 0) or Gn (j = 1), so a lane's column
+ * pair is (fz, gz) of one output. */
+template <int FMT>
+static inline void mgo_tiles(device const uchar *fw,
+                             device const uchar *fs,
+                             device const uchar *gw,
+                             device const uchar *gs,
+                             device const float *z,
+                             device const float *x,
+                             device const float *m,
+                             device float *out,
+                             constant nn_msgot_args &a,
+                             threadgroup bfloat *xs,
+                             threadgroup bfloat *ws,
+                             uint3 tg,
+                             uint tid,
+                             uint sg,
+                             uint lane) {
+    const int g = (int)tg.z, m0 = (int)tg.x * NN_GEMM_BM, n0 = (int)tg.y * NN_GEMM_BN, R = a.R;
+    const ulong wo = (ulong)g * a.w_bs, so = (ulong)g * a.s_bs;
+    const gm_wpair W = {gm_wmat_at<FMT>(fw + wo, fs + so, R), gm_wmat_at<FMT>(gw + wo, gs + so, R)};
+    constexpr int sgn = NN_GEMM_BN / 32, XU = (NN_GEMM_BM * gm_upr + NN_GEMM_TG - 1) / NN_GEMM_TG;
+    const int r0 = (int)(sg / sgn) * 32, c0 = (int)(sg % sgn) * 32;
+    int wrow[NN_GEMM_BN * gm_upr / NN_GEMM_TG];
+    device const float *xrow[XU];
+    for (int i = 0; i < NN_GEMM_BN * gm_upr / NN_GEMM_TG; i++)
+        wrow[i] = min(n0 + gm_unit_row(tid, i, NN_GEMM_TG), 2 * a.D - 1);
+    for (int i = 0; i < XU; i++)
+        xrow[i] = z + (long)g * a.z_gs + (long)min(m0 + gm_unit_row(tid, i, NN_GEMM_TG), a.T - 1) * R;
+    simdgroup_float8x8 acc[16];
+    gm_block<FMT, NN_GEMM_BM, NN_GEMM_BN, NN_GEMM_TG, 4>(xrow, wrow, W, R, false, xs, ws, tid, r0, c0, acc);
+
+    const int fr = gm_frag_row(lane), fc = gm_frag_col(lane);
+    const float ff = FMT == NN_QFMT_NVFP4 ? a.ff[g] : 1.0f, fg = FMT == NN_QFMT_NVFP4 ? a.fg[g] : 1.0f;
+#pragma clang loop unroll(full)
+    for (int i = 0; i < 4; i++) {
+        const int t = m0 + r0 + 8 * i + fr;
+        if (t >= a.T) continue;
+#pragma clang loop unroll(full)
+        for (int j = 0; j < 4; j++) {
+            const int c = (n0 + c0 + 8 * j + fc) / 2;
+            if (c >= a.D) continue;
+            const auto v = acc[4 * i + j].thread_elements();
+            float f = FMT == NN_QFMT_NVFP4 ? v[0] * ff : v[0], h = FMT == NN_QFMT_NVFP4 ? v[1] * fg : v[1];
+            if (pf_mutate == NN_PFM_MSG_OUT) {
+                const float sw = f;
+                f = h;
+                h = sw;
+            }
+            const float xv = x[(long)g * a.x_gs + (long)t * a.x_ts + c],
+                        mv = m[(long)g * a.m_gs + (long)t * a.m_ts + c];
+            out[(long)g * a.o_gs + (long)t * a.o_ts + c] = (1.0f - precise::tanh(f)) * xv + precise::tanh(h) * mv;
+        }
     }
-    const float4 xv = x[(g * (uint)a.x_gs + t * (uint)a.x_ts) / 4 + c];
-    const float4 mv = m[(g * (uint)a.m_gs + t * (uint)a.m_ts) / 4 + c];
-    float4 o;
-    for (int i = 0; i < 4; i++) o[i] = (1.0f - precise::tanh(f[i])) * xv[i] + precise::tanh(h[i]) * mv[i];
-    out[(g * (uint)a.o_gs + t * (uint)a.o_ts) / 4 + c] = o;
+}
+
+kernel void msg_gate_out_T(device const uchar *fw [[buffer(NN_MSGOT_BUF_F)]],
+                           device const uchar *fs [[buffer(NN_MSGOT_BUF_FS)]],
+                           device const uchar *gw [[buffer(NN_MSGOT_BUF_G)]],
+                           device const uchar *gs [[buffer(NN_MSGOT_BUF_GS)]],
+                           device const float *z [[buffer(NN_MSGOT_BUF_Z)]],
+                           device const float *x [[buffer(NN_MSGOT_BUF_X)]],
+                           device const float *m [[buffer(NN_MSGOT_BUF_M)]],
+                           device float *out [[buffer(NN_MSGOT_BUF_OUT)]],
+                           constant nn_msgot_args &a [[buffer(NN_MSGOT_BUF_ARGS)]],
+                           uint3 tg [[threadgroup_position_in_grid]],
+                           uint tid [[thread_index_in_threadgroup]],
+                           uint sg [[simdgroup_index_in_threadgroup]],
+                           uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup bfloat xs[NN_GEMM_BM * gm_ld], ws[NN_GEMM_BN * gm_ld];
+    mgo_tiles<gm_bf16>(fw, fs, gw, gs, z, x, m, out, a, xs, ws, tg, tid, sg, lane);
+}
+
+kernel void msg_gate_out_q_T(device const uchar *fw [[buffer(NN_MSGOT_BUF_F)]],
+                             device const uchar *fs [[buffer(NN_MSGOT_BUF_FS)]],
+                             device const uchar *gw [[buffer(NN_MSGOT_BUF_G)]],
+                             device const uchar *gs [[buffer(NN_MSGOT_BUF_GS)]],
+                             device const float *z [[buffer(NN_MSGOT_BUF_Z)]],
+                             device const float *x [[buffer(NN_MSGOT_BUF_X)]],
+                             device const float *m [[buffer(NN_MSGOT_BUF_M)]],
+                             device float *out [[buffer(NN_MSGOT_BUF_OUT)]],
+                             constant nn_msgot_args &a [[buffer(NN_MSGOT_BUF_ARGS)]],
+                             uint3 tg [[threadgroup_position_in_grid]],
+                             uint tid [[thread_index_in_threadgroup]],
+                             uint sg [[simdgroup_index_in_threadgroup]],
+                             uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup bfloat xs[NN_GEMM_BM * gm_ld], ws[NN_GEMM_BN * gm_ld];
+    mgo_tiles<NN_QFMT_NVFP4>(fw, fs, gw, gs, z, x, m, out, a, xs, ws, tg, tid, sg, lane);
 }
