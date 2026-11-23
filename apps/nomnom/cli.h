@@ -56,6 +56,7 @@ int cmd_verify(int argc, char **argv);
 int cmd_run(int argc, char **argv);
 int cmd_chat(int argc, char **argv);
 int cmd_bench(int argc, char **argv);
+int cmd_ppl(int argc, char **argv);
 int cmd_serve(int argc, char **argv);
 
 #endif

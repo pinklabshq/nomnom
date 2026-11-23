@@ -6,6 +6,7 @@
 #include "gpu/abi.h"
 #include "gpu/kv_layout.h"
 #include "model/enc.h"
+#include "model/prof.h"
 #include "nomnom/nomnom.h"
 
 int nn_pipes_init(nn_pipes_t *p, nn_gpu_t *g, char *err, size_t errlen) {
@@ -104,6 +105,8 @@ typedef struct {
     int nb; /* |B|; h lives at S[nb] */
     int32_t t;
 } gx_t;
+
+#define PROF(x, g) NN_PROF((x)->cb, (x)->e, g)
 
 static size_t S(const gx_t *x, int i) { return x->ar->S + (size_t)i * (size_t)x->m->D * 4; }
 
@@ -341,13 +344,16 @@ static void attention(gx_t *x, const nn_layer_wt_t *L, int v, const size_t u[3],
                             {&L->wv, u[2], ar->v0},
                             {&L->k_dyn, u[1], ar->dk},
                             {&L->v_dyn, u[2], ar->dv}};
+    PROF(x, NN_PG_PROJ);
     segs(x, in, L->global ? 5 : 3, 0);
     /* A1-A8 up to o = bf16(attn * sigmoid(gate)) at ar->o */
     const attn_geo_t g = attn_geo(x, L, v);
+    PROF(x, g.n <= NN_AF_MAX_KEYS ? NN_PG_ATTN : NN_PG_ATTN_SPLIT);
     if (g.n <= NN_AF_MAX_KEYS) attention_fused(x, L, v, &g);
     else attention_split(x, L, v, &g);
 
     const seg_in_t wo = {&L->wo, ar->o, S(x, x->nb)};
+    PROF(x, NN_PG_WO);
     arg_w(x, &L->attn_sconv, NN_SEG_BUF_CW);
     nn_set_buf(x->e, x->c->conv, x->c->conv_off[v][NN_CONV_ATTN], NN_SEG_BUF_CSTATE);
     arg_a(x, S(x, x->nb), NN_SEG_BUF_CBASE);
@@ -360,6 +366,7 @@ static void moe(gx_t *x, const nn_layer_wt_t *L, int v) {
     const nn_dims_t *m = x->m;
     const nn_arena_t *ar = x->ar;
     const nn_router_args ra = {(int32_t)m->E, (int32_t)m->D, (int32_t)m->k, m->route_scale};
+    PROF(x, NN_PG_ROUTER);
     arg_w(x, &L->router_w, NN_ROUTER_BUF_W);
     arg_w(x, &L->router_b, NN_ROUTER_BUF_BIAS);
     arg_a(x, ar->y, NN_ROUTER_BUF_Y);
@@ -370,6 +377,7 @@ static void moe(gx_t *x, const nn_layer_wt_t *L, int v) {
     const nn_moe_args ma = {(int32_t)m->D, (int32_t)m->I, (int32_t)m->k, L->stride,
                             L->w13_off,    L->w13_soff,   L->w2_off,     L->w2_soff};
     const int nv = L->xfmt == NN_QFMT_NVFP4;
+    PROF(x, NN_PG_W13);
     nn_set_buf(x->e, L->xbuf, L->xoff, NN_MOE_BUF_W);
     /* MXFP8 reads no factor; any buffer satisfies the binding */
     if (nv) arg_w(x, &L->factors, NN_MOE_BUF_FACTOR);
@@ -379,6 +387,14 @@ static void moe(gx_t *x, const nn_layer_wt_t *L, int v) {
     arg_a(x, ar->act, NN_MOE_BUF_OUT);
     nn_set_bytes(x->e, &ma, sizeof ma, NN_MOE_BUF_ARGS);
     nn_dispatch(x->e, x->p->w13[L->xfmt], nn_cdiv(2 * m->I, NN_MOE_W13_ROWS_PER_TG), (NSUInteger)m->k, 1, NN_MOE_TG);
+#ifdef NN_PROFILE
+    /* w2 reuses w13's bindings, which a new encoder does not have */
+    PROF(x, NN_PG_W2);
+    nn_set_buf(x->e, L->xbuf, L->xoff, NN_MOE_BUF_W);
+    arg_a(x, ar->route, NN_MOE_BUF_FACTOR);
+    arg_a(x, ar->route, NN_MOE_BUF_ROUTE);
+    nn_set_bytes(x->e, &ma, sizeof ma, NN_MOE_BUF_ARGS);
+#endif
     if (nv) nn_set_buf(x->e, L->factors.buf, L->factors.off + (uint64_t)m->E * 4, NN_MOE_BUF_FACTOR);
     arg_a(x, ar->act, NN_MOE_BUF_X);
     arg_a(x, S(x, x->nb), NN_MOE_BUF_OUT);
@@ -397,6 +413,7 @@ static void layer(gx_t *x, int l, int v, int j) {
     size_t u[3];
     for (int i = 0; i < 3; i++) u[i] = ar->u + (L->global ? (size_t)i * row : 0);
     const size_t mo = j >= 0 ? ar->msgs + (size_t)j * 4 * row : 0;
+    PROF(x, NN_PG_ATTN_RES);
     if (l == 0) {
         rmsw(x, S(x, x->nb), &L->in_norm[0], ar->u, 1);
     } else if (j < 0) {
@@ -404,7 +421,9 @@ static void layer(gx_t *x, int l, int v, int j) {
     } else {
         attn_res(x, 0, x->nb + 1, L->attn_query.buf, L->attn_query.off, nq, ar->xa, NULL);
         /* L2: controllers attn, k, v gate q, k, v (ambiguity 12); local inputs share one x */
+        PROF(x, NN_PG_MSG);
         msg_gate(x, ar->xa, L->global ? (int32_t)x->m->D : 0, mo, L, 0, 3, ar->xg);
+        PROF(x, NN_PG_ATTN_RES);
         if (L->global) {
             for (int i = 0; i < 3; i++) rmsw(x, ar->xg + (size_t)i * row, &L->in_norm[i], u[i], 1);
         } else {
@@ -419,11 +438,14 @@ static void layer(gx_t *x, int l, int v, int j) {
     if (bd) x->nb++;
     attention(x, L, v, u, bd);
 
+    PROF(x, NN_PG_ATTN_RES);
     if (j < 0) {
         attn_res(x, 0, x->nb + 1, L->mlp_query.buf, L->mlp_query.off, 1, ar->y, &L->mlp_norm);
     } else {
         attn_res(x, 0, x->nb + 1, L->mlp_query.buf, L->mlp_query.off, 1, ar->x2, NULL);
+        PROF(x, NN_PG_MSG);
         msg_gate(x, ar->x2, 0, mo + 3 * row, L, 3, 1, ar->x2g);
+        PROF(x, NN_PG_ATTN_RES);
         rmsw(x, ar->x2g, &L->mlp_norm, ar->y, 1);
     }
     moe(x, L, v);
@@ -452,6 +474,7 @@ void nn_graph_encode(
 
     /* T1 */
     const nn_embed_args ea = {(int32_t)w->dm.D, id < 0 ? 0 : id, w->embed.factor};
+    PROF(&x, NN_PG_EMBED);
     arg_w(&x, &w->embed, NN_EMBED_BUF_W);
     nn_set_buf(x.e, w->embed.sbuf, w->embed.soff, NN_EMBED_BUF_S);
     arg_a(&x, ar->emb, NN_EMBED_BUF_OUT);
@@ -467,6 +490,7 @@ void nn_graph_encode(
             /* T5: the 4 messages of every loop layer attend over S_prev = B[2:] ++ [h] = [P2, P3] of the
              * previous pass (ambiguity 13), computed before (h, B) restart from (h_pre, B_pre), which
              * still sit untouched in S[0..1] */
+            PROF(&x, NN_PG_ATTN_RES);
             attn_res(&x, 2, x.nb - 1, w->msgq, 0, 4 * NN_LOOP_LAYERS, ar->msgs, NULL);
             x.nb = 1;
         }
@@ -477,10 +501,13 @@ void nn_graph_encode(
     if (flags & (NN_GRAPH_LOGITS | NN_GRAPH_PICK)) {
         /* T7, T8 */
         const size_t logits = ar->logits + slot * (size_t)w->dm.Vu * 4;
+        PROF(&x, NN_PG_ATTN_RES);
         attn_res(&x, 0, x.nb + 1, w->out_query.buf, w->out_query.off, 1, ar->yf, &w->norm);
+        PROF(&x, NN_PG_UNEMBED);
         nn_gemv(x.e, p, &w->unembed, c->arena, ar->yf, logits, w->dm.softcap, 1);
         if (flags & NN_GRAPH_PICK) {
             const nn_argmax_args aa = {(int32_t)w->dm.Vu, (int32_t)slot};
+            PROF(&x, NN_PG_ARGMAX);
             arg_a(&x, logits, NN_ARGMAX_BUF_LOGITS);
             arg_a(&x, ar->ids, NN_ARGMAX_BUF_RING);
             nn_set_bytes(x.e, &aa, sizeof aa, NN_ARGMAX_BUF_ARGS);

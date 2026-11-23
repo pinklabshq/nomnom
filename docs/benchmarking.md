@@ -160,3 +160,37 @@ For nomnom, start from the `--json` line of `nomnom bench`:
 | `load_ms` | `nn_model_open` time |
 
 A result without the command, the revision and the power state is not a result.
+
+## 7. Quality: `nomnom ppl`
+
+Speed changes that alter numerics (a lower precision, a different accumulation order, a fused kernel) need a quality number next to the speed number. `nomnom ppl` gives one.
+
+```
+nomnom ppl <model.nnq> [<text-file>] [--ctx N (2048)] [--chunk N (512)] [--ref-fixtures DIR] [--json]
+```
+
+The implementation is `apps/nomnom/cmd_ppl.c`.
+
+- **Perplexity.** The text is tokenized (no BOS) and cut into non-overlapping windows of `--ctx` tokens. Each window starts from an empty context and runs through `nn_prefill` with every row's logits, `--chunk` tokens per call. Row `i` predicts token `i + 1` of its window, so a window of `n` tokens scores `n - 1` predictions. The command reports the mean negative log-likelihood in nats (log-softmax over the softcapped logits, in double), `ppl = exp(mean NLL)`, top-1 next-token accuracy and the wall time.
+- **Reference agreement.** `--ref-fixtures DIR` reads a fixture written by `tools/ref/dump_fixtures.py` (`ids.i32`, `logits.f32 [T, Vu]`, `meta.txt`), runs its ids as one prefill and reports how many positions have the fixture's top-1 token, and the mean and max `|dlogit|` over every logit. Batched prefill sums in a different order from the reference, so near-tied positions can disagree (`docs/testing.md` §2.6).
+
+The evaluation text is in `bench/data/` (`bench/data/README.md` lists sources and licenses). The baseline uses `origin-of-species.txt` with the defaults; `tour-du-monde-fr.txt` (French) and `sampler-c.txt` (C) cover other domains. Compare runs only with the same file, `--ctx` and `--chunk`; the numbers are not comparable across tokenizers or models.
+
+A precision or numerics change is judged against the recorded baseline in `bench/perf-ledger.md`: report the change in mean NLL and top-1 accuracy with the speedup.
+
+## 8. Where the time goes: `make profile`
+
+`make profile` builds `build/profile` (`bench/profile/profile.m`). It is not part of the CLI or the library: it links `src/model/graph.m` and `src/model/prefill.m` compiled with `NN_PROFILE`, which turns the group marks of `src/model/prof.h` into encoder boundaries. Without `NN_PROFILE` the marks expand to nothing; the library's objects are byte-identical with or without them.
+
+```
+build/profile <model.nnq> [--pos P[,P...] (64,2000)] [--tokens N (32)] [--warmup N (8)] [--chunk T (512)] [--reps R (8)] [--bw GB/s (242)]
+```
+
+For each position `P` it prefills `P` synthetic tokens, then runs greedy decode steps. After `--warmup` steps it alternates two encodings of a step:
+
+- **As shipped.** One command buffer, one serial encoder, as `nn_graph_encode` builds it. The tool records the command buffer's GPU time and the CPU time of the encode.
+- **Split.** A new compute encoder at each change of kernel group, with GPU timestamps at the start and end of every encoder (`MTLCounterSamplingPointAtStageBoundary`; Apple GPUs do not sample at dispatch boundaries). The groups are those of `prof.h`: embed, attn_res (+norm), message gates, q/k/v projections, fused or split attention, wo + conv, router, moe_group, expert w13 + activation, expert w2 + accumulate, unembed + softcap, argmax.
+
+Each table reports the median over `N` tokens of each group's time, its share of the sum, the unique bytes the group reads (weights, KV rows, AttnRes sources), the achieved bandwidth, and the time those bytes take at `--bw` GB/s (use the figure `make probes` measures on the same machine). It then runs a `T`-token prefill chunk at position 0 with the last row's logits the same two ways and reports time, bytes and TFLOP/s per group; a chunk counts every expert as read once per visit.
+
+Splitting adds an encoder start of a few microseconds per group change (about 500 per token), so the split GPU time exceeds the shipped one; the tool prints both. Use the shares and the per-group times to choose a target, and the shipped GPU time and `nomnom bench` to measure the result.

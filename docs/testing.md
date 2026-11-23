@@ -120,7 +120,7 @@ To create its fixtures (the reference runs on the CPU, with the engine's dequant
 
 ### 2.7 Tokenizer and generation
 
-`t_tok_model` (section 2.1) checks tokenizer parity with HF on a deterministic corpus that `tests/ref/gen_tok_ref.py` builds. `t_generate` runs the public generation API on the tiny model converted with the real tokenizer: greedy `nn_generate` equals prefill plus argmax decode steps, `max_tokens`, callback stop, stop strings (including one split across tokens), the context end, sampling determinism, and that no callback text ends inside a UTF-8 sequence.
+`t_tok_model` (section 2.1) checks tokenizer parity with HF on a deterministic corpus that `tests/ref/gen_tok_ref.py` builds. `t_generate` runs the public generation API on the tiny model converted with the real tokenizer: greedy `nn_generate` equals prefill plus argmax decode steps, `max_tokens`, callback stop, stop strings (including one split across tokens), the context end, sampling determinism, and that no callback text ends inside a UTF-8 sequence. It also runs `nomnom ppl` on a digit text the tiny vocabulary covers and requires the perplexity and top-1 accuracy of the same windows scored through the public API.
 
 ### 2.8 Server
 

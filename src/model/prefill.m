@@ -6,6 +6,7 @@
 #include "gpu/abi.h"
 #include "gpu/kv_layout.h"
 #include "model/enc.h"
+#include "model/prof.h"
 
 /* columns of the fused u_q projection: [q (H d) | gate (H d) | r (H R) | sink (H)] */
 static size_t nq_cols(const nn_dims_t *m) { return (size_t)(2 * m->H * m->d + m->H * m->R + m->H); }
@@ -62,6 +63,8 @@ typedef struct {
     int T, nb; /* |B|; h lives at S[nb] */
     int32_t t0;
 } px_t;
+
+#define PROF(x, g) NN_PROF((x)->cb, (x)->e, g)
 
 /* bytes of one [T, D] slot */
 static size_t slot(const px_t *x) { return (size_t)x->T * (size_t)x->m->D * 4; }
@@ -215,6 +218,7 @@ static void attention(px_t *x, const nn_layer_wt_t *L, int v, const size_t u[3],
     const int T = x->T;
     const int32_t H = (int32_t)m->H, G = (int32_t)m->G, d = (int32_t)m->d, R = (int32_t)m->R;
     const int32_t Dq = H * d, Nq = (int32_t)nq_cols(m);
+    PROF(x, NN_PG_PROJ);
     proj(x, &L->uq, u[0], P->qg);
     proj(x, &L->wk, u[1], P->k0);
     proj(x, &L->wv, u[2], P->v0);
@@ -224,6 +228,7 @@ static void attention(px_t *x, const nn_layer_wt_t *L, int v, const size_t u[3],
     }
 
     const nn_qrt_args qa = {d, R, x->t0, L->global, Nq, Nq, Dq, H * R, m->th_qk, m->th_rel, m->alpha, (float)m->n0};
+    PROF(x, NN_PG_ATTN);
     sx(x, P->qg, NN_QR_BUF_QIN);
     sx(x, P->qg + (size_t)(2 * Dq) * 4, NN_QR_BUF_RIN);
     sw(x, &L->q_scale, NN_QR_BUF_QSCALE);
@@ -274,6 +279,7 @@ static void attention(px_t *x, const nn_layer_wt_t *L, int v, const size_t u[3],
                 NN_KVC_TG);
 
     /* L5-L6: a = wo o (bf16), r = [h +] SConv(a); a takes xa slot 0, dead since the projections */
+    PROF(x, NN_PG_WO);
     proj(x, &L->wo, P->o, P->xa);
     sconv(x, P->xa, &L->attn_sconv, v, NN_CONV_ATTN, !bd, 0);
 }
@@ -287,6 +293,7 @@ static void moe(px_t *x, const nn_layer_wt_t *L, int v, size_t yo) {
     const int32_t E = (int32_t)m->E, k = (int32_t)m->k;
     const gemm_in_t rg = {
         .t = &L->router_w, .xb = x->X, .yb = x->X, .xo = yo, .yo = P->zr, .n = T, .ldx = (int)m->D, .ldy = E};
+    PROF(x, NN_PG_ROUTER);
     gemm_run(x, &rg);
 
     const nn_routet_args ra = {E, k, E, m->route_scale};
@@ -299,6 +306,7 @@ static void moe(px_t *x, const nn_layer_wt_t *L, int v, size_t yo) {
 
     const int32_t ncol13 = (int32_t)nn_cdiv(2 * m->I, NN_MOET_BN), ncol2 = (int32_t)nn_cdiv(m->D, NN_MOET_BN);
     const nn_moe_group_args ga = {T, k, E, ncol13, ncol2};
+    PROF(x, NN_PG_MOE_GROUP);
     sx(x, P->rids, NN_MGRP_BUF_IDS);
     sx(x, P->hdr, NN_MGRP_BUF_HDR);
     sx(x, P->off, NN_MGRP_BUF_OFF);
@@ -310,6 +318,7 @@ static void moe(px_t *x, const nn_layer_wt_t *L, int v, size_t yo) {
     const nn_moet_args ma = {(int32_t)m->D, (int32_t)m->I, k,           (int32_t)m->D, (int32_t)m->D,
                              L->stride,     L->w13_off,    L->w13_soff, L->w2_off,     L->w2_soff};
     const int nv = L->xfmt == NN_QFMT_NVFP4;
+    PROF(x, NN_PG_W13);
     nn_set_buf(x->e, L->xbuf, L->xoff, NN_MOET_BUF_W);
     /* MXFP8 reads no factor; any buffer satisfies the binding */
     if (nv) sw(x, &L->factors, NN_MOET_BUF_FACTOR);
@@ -324,6 +333,16 @@ static void moe(px_t *x, const nn_layer_wt_t *L, int v, size_t yo) {
     [x->e dispatchThreadgroupsWithIndirectBuffer:x->X
                             indirectBufferOffset:P->hdr + offsetof(nn_moe_group_hdr, grid13)
                            threadsPerThreadgroup:MTLSizeMake(NN_MOET_TG, 1, 1)];
+#ifdef NN_PROFILE
+    /* w2 reuses w13's bindings, which a new encoder does not have */
+    PROF(x, NN_PG_W2);
+    nn_set_buf(x->e, L->xbuf, L->xoff, NN_MOET_BUF_W);
+    sx(x, P->rw, NN_MOET_BUF_FACTOR);
+    sx(x, P->list, NN_MOET_BUF_LIST);
+    sx(x, P->tiles, NN_MOET_BUF_TILES);
+    sx(x, P->hdr, NN_MOET_BUF_HDR);
+    nn_set_bytes(x->e, &ma, sizeof ma, NN_MOET_BUF_ARGS);
+#endif
     if (nv) nn_set_buf(x->e, L->factors.buf, L->factors.off + (uint64_t)E * 4, NN_MOET_BUF_FACTOR);
     sx(x, P->act, NN_MOET_BUF_X);
     sx(x, P->dout, NN_MOET_BUF_OUT);
@@ -350,6 +369,7 @@ static void layer(px_t *x, int l, int v, int j) {
     const int nq = L->global ? 3 : 1;
     size_t u[3];
     for (int i = 0; i < 3; i++) u[i] = P->u + (L->global ? (size_t)i * sl : 0);
+    PROF(x, NN_PG_ATTN_RES);
     if (l == 0) {
         rmsw(x, x->X, S(x, x->nb), &L->in_norm[0], x->X, P->u, x->T);
     } else {
@@ -357,7 +377,9 @@ static void layer(px_t *x, int l, int v, int j) {
         size_t xin = P->xa;
         if (j >= 0) {
             /* L2: controllers attn, k, v gate q, k, v (ambiguity 12); local inputs share one x */
+            PROF(x, NN_PG_MSG);
             msg_gate(x, P->xa, L->global ? sl : 0, P->msgs, L, 0, 3, P->xg);
+            PROF(x, NN_PG_ATTN_RES);
             xin = P->xg;
         }
         if (L->global || j < 0) {
@@ -376,10 +398,13 @@ static void layer(px_t *x, int l, int v, int j) {
 
     /* x2 takes xa slot 1 and the MLP input y u slot 0, both dead by now */
     const size_t x2 = P->xa + sl;
+    PROF(x, NN_PG_ATTN_RES);
     attn_res_bh(x, L->mlp_query.buf, L->mlp_query.off, 1, x2);
     size_t xin = x2;
     if (j >= 0) {
+        PROF(x, NN_PG_MSG);
         msg_gate(x, x2, 0, P->msgs + 3 * sl, L, 3, 1, P->xg);
+        PROF(x, NN_PG_ATTN_RES);
         xin = P->xg;
     }
     rmsw(x, x->X, xin, &L->mlp_norm, x->X, P->u, x->T);
@@ -424,6 +449,7 @@ void nn_pf_encode(id<MTLCommandBuffer> cb,
 
     /* T1 */
     const nn_embedt_args ea = {(int32_t)w->dm.D, w->embed.factor};
+    PROF(&x, NN_PG_EMBED);
     sw(&x, &w->embed, NN_EMBEDT_BUF_W);
     nn_set_buf(x.e, w->embed.sbuf, w->embed.soff, NN_EMBEDT_BUF_S);
     sx(&x, P->xa, NN_EMBEDT_BUF_OUT);
@@ -443,12 +469,14 @@ void nn_pf_encode(id<MTLCommandBuffer> cb,
             blit(&x, scratch, S(&x, 2), scratch, P->sprev, (size_t)(x.nb - 1) * slot(&x));
             x.nb = 1;
         }
+        PROF(&x, NN_PG_ATTN_RES);
         if (j >= 0)
             attn_res(&x, P->sprev, 2, slot(&x), w->msgq, (uint64_t)(4 * j) * (uint64_t)w->dm.D * 4, 4, P->msgs, T);
         layer(&x, nn_visit_layer(v), v, j);
         if (c->trace) trace(&x, v);
     }
 
+    PROF(&x, NN_PG_ATTN_RES);
     if (flags & NN_PF_ROWS) {
         /* T7 for every token: yf rows in u slot 0 for nn_pf_encode_rows */
         attn_res_bh(&x, w->out_query.buf, w->out_query.off, 1, P->xa);
@@ -460,6 +488,7 @@ void nn_pf_encode(id<MTLCommandBuffer> cb,
         attn_res(&x, S(&x, 0) + (size_t)(T - 1) * (size_t)w->dm.D * 4, x.nb + 1, slot(&x), w->out_query.buf,
                  w->out_query.off, 1, P->xa, 1);
         rmsw(&x, scratch, P->xa, &w->norm, c->arena, ar->yf, 1);
+        PROF(&x, NN_PG_UNEMBED);
         nn_gemv(x.e, p, &w->unembed, c->arena, ar->yf, lg, w->dm.softcap, 1);
     }
     [x.e endEncoding];

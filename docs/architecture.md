@@ -6,7 +6,7 @@ nomnom runs one model, Inkling-2-Mini (`docs/inkling2.md`), on the GPU of an App
 
 ```
  apps/nomnom (CLI)                                         your program
- convert verify run chat bench serve                             |
+ convert verify run chat bench ppl serve                         |
       |        \__________________ include/nomnom/nomnom.h ______/
       |                                     |
       |                              build/libnomnom.a
@@ -28,7 +28,7 @@ nomnom runs one model, Inkling-2-Mini (`docs/inkling2.md`), on the GPU of an App
 |---|---|
 | `src/api` | `src/api/nomnom.c`: the public API in `include/nomnom/nomnom.h`. Opens the model, owns contexts, runs `nn_generate` (sampling loop, UTF-8 withholding, stop strings), keeps `nn_stats_t`. `test_hooks.h` exposes the executor context behind a public one to the tests. |
 | `src/format` | `nnq.c` (the `.nnq` reader, `docs/nnq-format.md`), `safetensors.c` (used by the converter), `sha256.c` (multithreaded region hashing), `map.c` (mmap), `json_walk.c`, `fail.c` (the readers' error helper). |
-| `src/model` | `weights.m` (file to Metal buffers), `ctx.m` (per-sequence GPU state), `graph.m` (encodes one token), `prefill.m` (encodes a chunk of prompt tokens with the batched kernels), `exec.m` (runs tokens, owns command buffers), `enc.h` (encoder helpers shared by the graph, the prefill and the context layout). |
+| `src/model` | `weights.m` (file to Metal buffers), `ctx.m` (per-sequence GPU state), `graph.m` (encodes one token), `prefill.m` (encodes a chunk of prompt tokens with the batched kernels), `exec.m` (runs tokens, owns command buffers), `enc.h` (encoder helpers shared by the graph, the prefill and the context layout), `prof.h` (kernel-group marks for `make profile`; empty unless compiled with `NN_PROFILE`). |
 | `src/gpu` | `device.m` (device, queue, library, pipeline cache, no-copy wrapping, residency sets), `abi.h` (the host/kernel contract, `docs/kernels.md`), `kv_layout.h`, `kernels/` (Metal sources). |
 | `src/tok` | `tokenizer.c` (byte-level BPE over the blob in the `.nnq`), `pretok.c` (the o200k split regex, hand-written over the tables in `unicode_tables.h`), `chat_template.c`. |
 | `src/sample` | `sampler.c`: penalties, temperature, top-k, top-p, min-p, categorical draw; `nn_argmax` for greedy. |
@@ -43,6 +43,7 @@ nomnom runs one model, Inkling-2-Mini (`docs/inkling2.md`), on the GPU of an App
 | `nomnom run <model.nnq> --prompt <text> [...]` | `cmd_run.c` | One generation. `--chat` renders the prompt as a user turn and prints only the answer. |
 | `nomnom chat <model.nnq> [...]` | `cmd_chat.c` | Interactive chat, one user turn per input line. |
 | `nomnom bench <model.nnq> [...]` | `cmd_bench.c` | Prefill, TTFT and decode throughput (`docs/benchmarking.md`). |
+| `nomnom ppl <model.nnq> [<text-file>] [...]` | `cmd_ppl.c` | Perplexity and top-1 accuracy over a text, and logit agreement with `tools/ref` fixtures (`docs/benchmarking.md` §7). |
 | `nomnom serve <model.nnq> [--host] [--port] [--ctx]` | `cmd_serve.c`, `serve.c`, `http.c` | OpenAI-compatible HTTP server: `POST /v1/chat/completions`, `POST /v1/completions` (streaming or not), `GET /v1/models`, `GET /health`. |
 
 The converter is in `apps/`, not `src/`, because the runtime never reads safetensors or quantizes.

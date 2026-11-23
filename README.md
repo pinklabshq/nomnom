@@ -105,6 +105,7 @@ The reply's `choices[0].message` holds the answer in `content` and the model's r
 | `nomnom run <model.nnq> --prompt <text>` | Generates text for one prompt | `--chat`, `--system`, `--effort`, `-n N` (default 256), `--temp`, `--top-k`, `--top-p`, `--min-p`, `--seed`, `--stop` (repeatable), `--ctx`, `--stats` |
 | `nomnom chat <model.nnq>` | Interactive chat, one user turn per input line; `/quit` leaves | `--system`, `--effort`, sampling options as for `run` |
 | `nomnom bench <model.nnq>` | Prefill throughput, time to first token and decode throughput | `--prompt-tokens N` (512), `--decode N` (128), `--reps R` (3, at most 50), `--json` |
+| `nomnom ppl <model.nnq> [<text-file>]` | Perplexity, mean NLL and top-1 next-token accuracy over a text; with `--ref-fixtures DIR`, top-1 agreement and logit error against `tools/ref` fixtures | `--ctx N` (window, 2048), `--chunk N` (512), `--ref-fixtures DIR`, `--json` |
 | `nomnom serve <model.nnq>` | OpenAI-compatible HTTP server: `/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health` | `--host` (127.0.0.1), `--port` (8080), `--ctx` (4096) |
 
 Each command prints its options when run without arguments; `nomnom --help` lists the commands. Generation is greedy unless `--temp` is set. The context defaults to 4096 tokens and can be raised to 32768 with `--ctx`.
@@ -206,10 +207,10 @@ src/              libnomnom.a
   tok/            tokenizer and chat template
   sample/         sampler
   util/           JSON scanner
-apps/nomnom/      the CLI: convert, verify, run, chat, bench, serve
+apps/nomnom/      the CLI: convert, verify, run, chat, bench, ppl, serve
 tests/            unit/ and gpu/ tests; ref/ holds C references and Python fixture generators
 tools/            build-time generators; ref/ holds the Python reference model
-bench/            hardware probes and recorded benchmark results
+bench/            hardware probes, the kernel-group profiler, evaluation text, recorded results and the perf ledger
 docs/             specifications and design notes
 ```
 
@@ -233,6 +234,7 @@ make check    # test, mutation pass, then the suite under ASan and UBSan: the ga
 make fmt      # clang-format (brew install clang-format)
 make debug    # -O0 -g build in build/debug
 make probes   # hardware probes: CPU and GPU read bandwidth, GPU dispatch latency
+make profile  # build/profile: GPU time per kernel group of decode and prefill on a real model
 ```
 
 Tests that need the Python reference tooling or the real model exit as skipped when it is missing. To run them, set up the pinned tooling:

@@ -7,7 +7,8 @@
  * argmax(nn_logits) decode steps, and its text equals nn_detokenize of its ids; max_tokens, callback stop,
  * continuation from the logits left behind, stop strings (including one split across tokens and one held
  * back to the end), the context end, sampling determinism, and that no callback text ends inside an
- * incomplete UTF-8 sequence. Exits 77 without the Python reference or the tokenizer files. */
+ * incomplete UTF-8 sequence. `nomnom ppl` must report the perplexity and top-1 accuracy of the same windows
+ * scored through the public API. Exits 77 without the Python reference or the tokenizer files. */
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -285,6 +286,75 @@ static void test_ctx_end(const char *nnq) {
     nn_model_close(m);
 }
 
+/* `nomnom ppl` on digits, which the tiny vocabulary covers byte by byte, against the same windows scored here */
+static void test_ppl(const char *cli, const char *nnq, const char *dir) {
+    enum { CTX = 16, CHUNK = 8, LINES = 40 };
+    char path[1100], cmd[4096], out[1024] = {0}, text[LINES * 2 + 1];
+    for (int i = 0; i < LINES; i++) {
+        text[2 * i] = (char)('0' + (i * 7) % 10);
+        text[2 * i + 1] = '\n';
+    }
+    text[2 * LINES] = 0;
+    snprintf(path, sizeof path, "%s/ppl.txt", dir);
+    FILE *f = fopen(path, "w");
+    if (!f || fputs(text, f) < 0 || fclose(f)) {
+        CHECK(0, "write %s", path);
+        return;
+    }
+    snprintf(cmd, sizeof cmd, "'%s' ppl '%s' '%s' --ctx %d --chunk %d --json", cli, nnq, path, CTX, CHUNK);
+    FILE *p = popen(cmd, "r");
+    const size_t got = p ? fread(out, 1, sizeof out - 1, p) : 0;
+    const int rc = p ? pclose(p) : -1;
+    double nll = NAN, ppl = NAN, top1 = NAN;
+    long long evaluated = -1;
+    const char *a = strstr(out, "\"evaluated\":"), *b = strstr(out, "\"mean_nll\":"), *c = strstr(out, "\"ppl\":"),
+               *d = strstr(out, "\"top1\":");
+    if (a && b && c && d) {
+        sscanf(a + 12, "%lld", &evaluated);
+        sscanf(b + 11, "%lf", &nll);
+        sscanf(c + 6, "%lf", &ppl);
+        sscanf(d + 7, "%lf", &top1);
+    }
+    CHECK(rc == 0 && got && isfinite(nll) && isfinite(ppl) && fabs(ppl - exp(nll)) < 1e-3 * ppl,
+          "nomnom ppl runs and reports a finite perplexity: %s", out);
+
+    const nn_open_opts_t o = {.ctx = CTX, .chunk = CHUNK};
+    nn_model_t *m = NULL;
+    nn_ctx_t *cx = NULL;
+    int32_t *ids = NULL;
+    size_t n = 0;
+    if (nn_model_open(nnq, &o, &m) != NN_OK || !(cx = nn_ctx_new(m)) ||
+        nn_tokenize(m, text, strlen(text), &ids, &n) != NN_OK) {
+        CHECK(0, "ppl reference setup: %s", nn_last_error());
+        nn_ctx_free(cx);
+        nn_model_close(m);
+        return;
+    }
+    const int64_t V = nn_model_vocab(m);
+    double sum = 0;
+    long long cnt = 0, hit = 0;
+    for (size_t w0 = 0; w0 + 1 < n; w0 += CTX) {
+        const size_t len = n - w0 < CTX ? n - w0 : CTX;
+        nn_ctx_reset(cx);
+        if (nn_prefill(cx, ids + w0, len, 1) != NN_OK) break;
+        for (size_t i = 0; i + 1 < len; i++) {
+            const float *x = nn_logits_row(cx, i);
+            double mx = -INFINITY, z = 0;
+            for (int64_t k = 0; k < V; k++) mx = fmax(mx, x[k]);
+            for (int64_t k = 0; k < V; k++) z += exp(x[k] - mx);
+            sum += log(z) + mx - x[ids[w0 + i + 1]];
+            hit += nn_argmax(x, V) == ids[w0 + i + 1];
+            cnt++;
+        }
+    }
+    CHECK(evaluated == cnt && fabs(nll - sum / cnt) < 1e-5 && fabs(top1 - (double)hit / cnt) < 1e-5,
+          "ppl matches windows of %d scored through the API: %lld rows, mean nll %.6f vs %.6f, top-1 %.4f vs %.4f", CTX,
+          cnt, nll, sum / cnt, top1, (double)hit / cnt);
+    free(ids);
+    nn_ctx_free(cx);
+    nn_model_close(m);
+}
+
 int main(int argc, char **argv) {
     (void)argc;
     const char *dir = getenv("NOMNOM_INKLING_DIR");
@@ -352,6 +422,8 @@ int main(int argc, char **argv) {
         nn_model_close(m);
     }
     test_ctx_end(nnq);
+    snprintf(def, sizeof def, "%s/tests", build);
+    test_ppl(cli, nnq, def);
     printf("t_generate: %s\n", fails ? "FAILED" : "all passed");
     return fails ? 1 : 0;
 }
