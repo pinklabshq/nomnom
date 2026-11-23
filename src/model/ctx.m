@@ -95,6 +95,8 @@ void nn_ctx_bufs_free(nn_ctx_bufs_t *c) {
     c->conv = nil;
     c->trace_h = nil;
     c->trace_route = nil;
+    c->trace_ph = nil;
+    c->trace_pr = nil;
 }
 
 void nn_ctx_bufs_reset(nn_ctx_bufs_t *c) {
@@ -105,10 +107,13 @@ void nn_ctx_bufs_reset(nn_ctx_bufs_t *c) {
 
 int nn_ctx_bufs_trace(nn_ctx_bufs_t *c, nn_gpu_t *g, const nn_dims_t *dm, int on) {
     if (on && !c->trace_h) {
+        const size_t n = (size_t)NN_VISITS * (size_t)c->ctx;
         c->trace_h = nn_gpu_alloc(g, (size_t)(NN_VISITS * dm->D) * 4, 0);
         c->trace_route = nn_gpu_alloc(g, NN_VISITS * sizeof(nn_route), 0);
-        if (!c->trace_h || !c->trace_route) {
-            c->trace_h = c->trace_route = nil;
+        c->trace_ph = nn_gpu_alloc(g, n * (size_t)dm->D * 4, 0);
+        c->trace_pr = nn_gpu_alloc(g, n * (size_t)dm->k * 4, 0);
+        if (!c->trace_h || !c->trace_route || !c->trace_ph || !c->trace_pr) {
+            c->trace_h = c->trace_route = c->trace_ph = c->trace_pr = nil;
             return NN_E_GPU;
         }
     }

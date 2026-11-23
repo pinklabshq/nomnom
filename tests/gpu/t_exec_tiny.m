@@ -5,7 +5,9 @@
  * four mutant runs (tests/ref/gen_exec_noise.py), converts the checkpoint with this build's CLI in
  * native and q4 mode, runs the engine teacher-forced through the public API and compares, per
  * position: the experts each of the 48 visits selects, the hidden state after each visit and the
- * logits. Exits 77 when the Python reference is unavailable.
+ * logits. Batched prefill in chunks of 512 and 7 tokens is held to the same bounds, as the whole
+ * prompt and as half the prompt continued by decode steps; chunk 1 is the token-by-token path, which
+ * must reproduce the decode steps bit for bit. Exits 77 when the Python reference is unavailable.
  *
  * Tolerances. The engine keeps every bf16 rounding point of the reference (docs/inkling2.md §6)
  * and, with --exact-dequant fixtures, its dequantization, so whole visits come out bit-identical.
@@ -237,14 +239,15 @@ typedef struct {
     double first_steps;      /* that visit's h error in bf16 steps */
 } dist_t;
 
-static dist_t distance(const fixture_t *fx, int t, const float *h, const int32_t *ids, size_t ids_stride,
-                       const float *logits) {
+/* h of visit v at h + v * h_stride, its expert ids at ids + v * ids_stride */
+static dist_t distance(const fixture_t *fx, int t, const float *h, size_t h_stride, const int32_t *ids,
+                       size_t ids_stride, const float *logits) {
     const size_t D = (size_t)fx->D, k = (size_t)fx->k, Vu = (size_t)fx->Vu;
     dist_t d = {.first = 48};
     for (int v = 0; v < 48; v++) {
         const int32_t *want = fx->ref.router + ((size_t)t * 48 + (size_t)v) * k;
         d.routes += memcmp(ids + (size_t)v * ids_stride, want, k * 4) != 0;
-        const float *gh = h + (size_t)v * D, *wh = fx->ref.h + ((size_t)t * 48 + (size_t)v) * D;
+        const float *gh = h + (size_t)v * h_stride, *wh = fx->ref.h + ((size_t)t * 48 + (size_t)v) * D;
         double mx = 0, dm = 0;
         for (size_t i = 0; i < D; i++) {
             mx = fmax(mx, fabs((double)wh[i]));
@@ -277,7 +280,7 @@ static dist_t distance(const fixture_t *fx, int t, const float *h, const int32_t
 
 static dist_t trace_distance(const fixture_t *fx, const trace_t *r, int t) {
     const size_t o = (size_t)t * 48;
-    return distance(fx, t, r->h + o * (size_t)fx->D, r->router + o * (size_t)fx->k, (size_t)fx->k,
+    return distance(fx, t, r->h + o * (size_t)fx->D, (size_t)fx->D, r->router + o * (size_t)fx->k, (size_t)fx->k,
                     r->logits + (size_t)t * (size_t)fx->Vu);
 }
 
@@ -377,12 +380,12 @@ static void run_mutants(const fixture_t *fx, const total_t *nz) {
 }
 
 /* teacher-forced decode over the fixture ids; every visit and position against the fixture and
- * against the noise run's distance from it */
-static void run_parity(nn_model_t *m, const fixture_t *fx, const nnq_file_t *nf, float *got_logits) {
+ * against the noise run's distance from it. Returns the visits routed unlike the fixture. */
+static int run_parity(nn_model_t *m, const fixture_t *fx, const nnq_file_t *nf, float *got_logits) {
     nn_ctx_t *c = nn_ctx_new(m, 0);
     if (!c) {
         expect("nn_ctx_new", 0, "%s", nn_last_error());
-        return;
+        return 0;
     }
     nn_exec_ctx_t *x = nn_ctx_exec(c);
     expect("trace on", nn_exec_ctx_trace(x, 1) == NN_OK, " ");
@@ -412,7 +415,7 @@ static void run_parity(nn_model_t *m, const fixture_t *fx, const nnq_file_t *nf,
             gap_min = fmin(gap_min, gap);
         }
         memcpy(got_logits + (size_t)t * (size_t)Vu, nn_logits(c), (size_t)Vu * 4);
-        const dist_t de = distance(fx, t, nn_exec_trace_h(x), ids, (size_t)k, nn_logits(c));
+        const dist_t de = distance(fx, t, nn_exec_trace_h(x), (size_t)fx->D, ids, (size_t)k, nn_logits(c));
         const dist_t dn = trace_distance(fx, &fx->noise, t);
         add(&eng, t, de);
         add(&nz, t, dn);
@@ -421,7 +424,7 @@ static void run_parity(nn_model_t *m, const fixture_t *fx, const nnq_file_t *nf,
                dn.top1 ? "same" : "DIFF");
     }
     nn_ctx_free(c);
-    if (!ran) return;
+    if (!ran) return 0;
     printf("engine routing mismatches: %d visits of %d, %d within %.0e of a tie (closest gap %.3g)\n", eng.routes,
            48 * T, ties, TIE_EPS, gap_min);
     printf("bit-identical visit outputs: engine %d, noise %d of %d\n", eng.exact, nz.exact, 48 * T);
@@ -429,9 +432,103 @@ static void run_parity(nn_model_t *m, const fixture_t *fx, const nnq_file_t *nf,
     judge(&eng, &nz, T, ck);
     for (int j = 0; j < N_CHECKS; j++) expect(ck[j].name, ck[j].ok, "engine %s", ck[j].detail);
     run_mutants(fx, &nz);
+    return eng.routes;
 }
 
-/* prefill paths and context bookkeeping must reproduce the decode loop bit for bit */
+/* worst |a - b| in bf16 steps of the fixture row's largest |logit| */
+static double logit_steps(const float *a, const float *b, const float *fixture, int Vu) {
+    double mx = 0, dm = 0;
+    for (int i = 0; i < Vu; i++) {
+        mx = fmax(mx, fabs((double)fixture[i]));
+        dm = fmax(dm, fabs((double)a[i] - (double)b[i]));
+    }
+    return dm / bf16_step(mx);
+}
+
+/* position t of a batched prefill, from its by-position trace */
+static dist_t prefill_distance(const fixture_t *fx, nn_exec_ctx_t *x, int t, const float *logits) {
+    const size_t cap = (size_t)nn_exec_ctx_capacity(x), D = (size_t)fx->D, k = (size_t)fx->k;
+    return distance(fx, t, nn_exec_trace_ph(x) + (size_t)t * D, cap * D, nn_exec_trace_pr(x) + (size_t)t * k, cap * k,
+                    logits);
+}
+
+static void report(int chunk, const char *what, const total_t *e, const total_t *nz, int T) {
+    check_t ck[N_CHECKS];
+    judge(e, nz, T, ck);
+    for (int j = 0; j < N_CHECKS; j++) {
+        char name[160];
+        snprintf(name, sizeof name, "chunk %d %s: %s", chunk, what, ck[j].name);
+        expect(name, ck[j].ok, "%s", ck[j].detail);
+    }
+}
+
+/* Batched prefill (m opened with this chunk) under the bounds of the decode parity run: the whole
+ * fixture as one prompt, then its first half as a prompt and the rest as teacher-forced decode
+ * steps, whose logits must also stay within the noise of the token-by-token run's (ref). Batched
+ * prefill sums in yet another order, and a routing flip compounds through the later positions, so
+ * its routing mismatches are held to the decode run's count (dec_routes) where that exceeds the
+ * noise run's: both are distances of a correct implementation. */
+static void run_prefill(nn_model_t *m, int chunk, const fixture_t *fx, const float *ref, int dec_routes) {
+    const int T = fx->T, P = T / 2, Vu = fx->Vu, k = fx->k;
+    nn_ctx_t *c = nn_ctx_new(m, 0);
+    if (!c) {
+        expect("nn_ctx_new", 0, "%s", nn_last_error());
+        return;
+    }
+    nn_exec_ctx_t *x = nn_ctx_exec(c);
+    static total_t eng, nz;
+    memset(&nz, 0, sizeof nz);
+    for (int t = 0; t < T; t++) add(&nz, t, trace_distance(fx, &fx->noise, t));
+    if (dec_routes > nz.routes) {
+        printf("chunk %d: routing mismatches judged against the decode run's %d (noise run %d)\n", chunk, dec_routes,
+               nz.routes);
+        nz.routes = dec_routes;
+    }
+
+    memset(&eng, 0, sizeof eng);
+    int rc = nn_exec_ctx_trace(x, 1);
+    if (rc == NN_OK) rc = nn_prefill(c, fx->ids, (size_t)T, -1);
+    for (int t = 0; rc == NN_OK && t < T; t++) add(&eng, t, prefill_distance(fx, x, t, nn_logits_row(c, (size_t)t)));
+    if (rc == NN_OK) report(chunk, "prefill", &eng, &nz, T);
+    else expect("batched prefill", 0, "chunk %d: %s", chunk, nn_last_error());
+
+    nn_ctx_reset(c);
+    memset(&eng, 0, sizeof eng);
+    double serial = 0;
+    rc = nn_prefill(c, fx->ids, (size_t)P, -1);
+    for (int t = 0; rc == NN_OK && t < P; t++) add(&eng, t, prefill_distance(fx, x, t, nn_logits_row(c, (size_t)t)));
+    for (int t = P; rc == NN_OK && t < T; t++) {
+        if ((rc = nn_decode_step(c, fx->ids[t])) != NN_OK) break;
+        const nn_route *tr = nn_exec_trace_route(x);
+        int32_t ids[48 * NN_MOE_MAX_K];
+        for (int v = 0; v < 48; v++) memcpy(ids + v * k, tr[v].ids, (size_t)k * 4);
+        add(&eng, t, distance(fx, t, nn_exec_trace_h(x), (size_t)fx->D, ids, (size_t)k, nn_logits(c)));
+        const size_t o = (size_t)t * (size_t)Vu;
+        serial = fmax(serial, logit_steps(nn_logits(c), ref + o, fx->ref.logits + o, Vu));
+    }
+    if (rc != NN_OK) {
+        expect("batched prefill + decode", 0, "chunk %d: %s", chunk, nn_last_error());
+    } else {
+        char what[64], name[160];
+        snprintf(what, sizeof what, "prefill %d + decode %d", P, T - P);
+        report(chunk, what, &eng, &nz, T);
+        snprintf(name, sizeof name, "chunk %d decode after batched vs token-by-token prefill", chunk);
+        expect(name, serial <= NOISE_X * nz.l_max, "worst %.2f logit steps, %.0fx noise %.2f", serial, NOISE_X,
+               NOISE_X * nz.l_max);
+    }
+    expect("batched: pos after prefill + decode", nn_ctx_pos(c) == T, "%lld", (long long)nn_ctx_pos(c));
+    int32_t *many = calloc(64, 4);
+    many[40] = (int32_t)nn_model_vocab(m) + 100000;
+    nn_ctx_reset(c);
+    rc = nn_prefill(c, many, 64, 0);
+    expect("batched: out-of-range id rejected", rc == NN_E_ARG && nn_ctx_pos(c) == 0, "%s", nn_last_error());
+    rc = nn_prefill(c, many, 65, 0);
+    expect("batched: context overflow rejected", rc == NN_E_CTX && nn_ctx_pos(c) == 0, "%s", nn_last_error());
+    free(many);
+    nn_ctx_free(c);
+}
+
+/* prefill paths and context bookkeeping must reproduce the decode loop bit for bit (token by token) */
 static void run_api(nn_model_t *m, const fixture_t *fx, const float *ref) {
     const int T = fx->T, Vu = fx->Vu;
     const size_t row = (size_t)Vu * 4;
@@ -500,24 +597,36 @@ static void run_chunked(const char *nnq, const fixture_t *fx, const float *ref) 
     nn_exec_model_close(m);
 }
 
-/* a context shorter than the local window: local visits keep rings of ctx rows */
-static void run_short_ctx(const char *nnq, const fixture_t *fx, const float *ref) {
-    const int n = 4;
-    nn_open_opts_t o = {.ctx = n};
+/* rows of the first n fixture ids prefilled in a context of ctx positions; 0 on success */
+static int prefill_rows(const char *nnq, int64_t ctx, int chunk, const fixture_t *fx, int n, float *out) {
+    nn_open_opts_t o = {.ctx = ctx, .chunk = chunk};
     nn_model_t *m = NULL;
-    if (nn_model_open(nnq, &o, &m) != NN_OK) {
-        expect("short context: open", 0, "%s", nn_last_error());
-        return;
-    }
+    if (nn_model_open(nnq, &o, &m) != NN_OK) return -1;
     nn_ctx_t *c = nn_ctx_new(m, 0);
-    const int rc = c ? nn_prefill(c, fx->ids, (size_t)n, -1) : NN_E_GPU;
-    int same = rc == NN_OK;
-    for (int t = 0; same && t < n; t++)
-        same = nn_logits_row(c, (size_t)t) &&
-               !memcmp(nn_logits_row(c, (size_t)t), ref + (size_t)t * (size_t)fx->Vu, (size_t)fx->Vu * 4);
-    expect("4-position context: same logits", same, "rc %d %s", rc, rc == NN_OK ? "" : nn_last_error());
+    int rc = c ? nn_prefill(c, fx->ids, (size_t)n, -1) : NN_E_GPU;
+    for (int t = 0; rc == NN_OK && t < n; t++)
+        memcpy(out + (size_t)t * (size_t)fx->Vu, nn_logits_row(c, (size_t)t), (size_t)fx->Vu * 4);
     nn_ctx_free(c);
     nn_model_close(m);
+    return rc;
+}
+
+/* a context shorter than the local window: local visits keep rings of ctx rows. Token by token it
+ * gives the decode logits; in chunks of 3 (the second chunk reads the first from the short rings)
+ * those of a 64-position context in chunks of 3. */
+static void run_short_ctx(const char *nnq, const fixture_t *fx, const float *ref) {
+    const int n = 4;
+    const size_t bytes = (size_t)n * (size_t)fx->Vu * 4;
+    float *a = malloc(bytes), *b = malloc(bytes);
+    int rc = prefill_rows(nnq, n, 1, fx, n, a);
+    expect("4-position context: same logits", rc == NN_OK && !memcmp(a, ref, bytes), "rc %d %s", rc,
+           rc == NN_OK ? "" : nn_last_error());
+    rc = prefill_rows(nnq, n, 3, fx, n, a);
+    if (rc == NN_OK) rc = prefill_rows(nnq, 64, 3, fx, n, b);
+    expect("4-position context, chunk 3: same logits as 64 positions", rc == NN_OK && !memcmp(a, b, bytes), "rc %d %s",
+           rc, rc == NN_OK ? "" : nn_last_error());
+    free(a);
+    free(b);
 }
 
 static void run_timing(nn_model_t *m, const fixture_t *fx) {
@@ -547,15 +656,16 @@ static void free_fixture(fixture_t *fx) {
     for (int i = 0; i < N_MUTANTS; i++) free_trace(&fx->mut[i]);
 }
 
-/* parity of one converted file against fixtures from src; the native file also runs the API,
- * chunking and timing checks */
+/* parity of one converted file against fixtures from src: decode steps, then batched prefill in
+ * chunks of 512 and 7 (chunk 1, token by token, is the decode path); the native file also runs
+ * the API, weight-buffer and short-context checks */
 static void run_file(const char *label, const char *nnq, const char *fxdir, int exact, int full) {
     printf("== %s: %s against %s (%s dequantization)\n", label, nnq, fxdir, exact ? "exact" : "HF bf16");
     fixture_t fx = {0};
     nnq_file_t *nf = NULL;
     nn_model_t *m = NULL;
     char err[512];
-    nn_open_opts_t o = {.ctx = 64};
+    nn_open_opts_t o = {.ctx = 64, .chunk = 1};
     if (load_fixture(&fx, fxdir) != 0) {
         expect("fixtures", 0, "cannot read %s", fxdir);
     } else if (nnq_open(&nf, nnq, err, sizeof err) != NN_OK) {
@@ -567,13 +677,24 @@ static void run_file(const char *label, const char *nnq, const char *fxdir, int 
         expect("vocab", nn_model_vocab(m) == fx.Vu, "%lld", (long long)nn_model_vocab(m));
         expect("eos", nn_model_eos(m, 200006) && !nn_model_eos(m, 0), " ");
         float *logits = calloc((size_t)fx.T * (size_t)fx.Vu, 4);
-        run_parity(m, &fx, nf, logits);
+        const int dec_routes = run_parity(m, &fx, nf, logits);
         if (full) {
             run_api(m, &fx, logits);
             run_chunked(nnq, &fx, logits);
             run_short_ctx(nnq, &fx, logits);
         }
-        run_timing(m, &fx);
+        static const int chunks[2] = {512, 7};
+        for (int i = 0; i < 2; i++) {
+            nn_open_opts_t ob = {.ctx = 64, .chunk = chunks[i]};
+            nn_model_t *mb = NULL;
+            if (nn_model_open(nnq, &ob, &mb) != NN_OK) {
+                expect("nn_model_open", 0, "chunk %d: %s", chunks[i], nn_last_error());
+                continue;
+            }
+            run_prefill(mb, chunks[i], &fx, logits, dec_routes);
+            if (i == 0) run_timing(mb, &fx);
+            nn_model_close(mb);
+        }
         free(logits);
     }
     nn_model_close(m);

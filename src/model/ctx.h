@@ -33,6 +33,8 @@ typedef struct {
     size_t kv_bytes, conv_bytes;
     int trace;
     id<MTLBuffer> trace_h, trace_route; /* shared: f32 [NN_VISITS][D], nn_route [NN_VISITS] */
+    /* shared, batched prefill: h f32 [NN_VISITS][ctx][D] and expert ids int32 [NN_VISITS][ctx][k] by position */
+    id<MTLBuffer> trace_ph, trace_pr;
 } nn_ctx_bufs_t;
 
 /* KV rows per kv head of visit v: ctx for a global visit, a ring of min(W, ctx) for a local one */

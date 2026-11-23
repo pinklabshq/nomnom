@@ -31,7 +31,9 @@ typedef struct nn_ctx nn_ctx_t;
 typedef struct {
     int64_t ctx;  /* positions per slot; 0 = 4096, at most 32768 */
     int n_slots;  /* independent contexts sharing the weights; 0 = 1 (the only value supported) */
-    int chunk;    /* unused: prompts currently run one token per GPU pass */
+    int chunk;    /* prompt tokens per batched GPU pass, 1..512; 0 = 512. 1 runs prompts token by token
+                     through the decode graph (bit-identical to decode steps; batched passes match them
+                     up to f32 summation order) */
 } nn_open_opts_t;
 
 /* A zero-initialized struct is valid: greedy decoding with every limit and

@@ -11,6 +11,14 @@
 #include "model/ctx.h"
 #include "model/weights.h"
 
+/* the batched prefill kernels (model/prefill.h) */
+typedef struct {
+    id<MTLComputePipelineState> gemm[3][2][2]; /* [bf16, nvfp4, mxfp8][round][softcap] */
+    id<MTLComputePipelineState> w13[2], w2[2]; /* NN_QFMT_* */
+    id<MTLComputePipelineState> route, group, sum, qr, kv, attn, commit, sconv, attn_res, msg_norm, msg_mix;
+    id<MTLComputePipelineState> embed[2]; /* NN_EMBED_* */
+} nn_pf_pipes_t;
+
 typedef struct {
     id<MTLComputePipelineState> gemv[3][2]; /* [bf16, nvfp4, mxfp8][softcap], all bf16-rounding */
     id<MTLComputePipelineState> seg[2][2];  /* gemv_seg_[bf16, nvfp4][sconv epilogue] */
@@ -18,6 +26,7 @@ typedef struct {
     id<MTLComputePipelineState> rmsw, attn_res, attn_res_norm, msg_down, msg_out, msg_down_q, msg_out_q, qr, kv, qk,
         pv, out, attn_fused, router, argmax;
     id<MTLComputePipelineState> w13[2], w2[2]; /* NN_QFMT_*; w2 with the MLP conv epilogue */
+    nn_pf_pipes_t pf;
 } nn_pipes_t;
 
 /* NN_OK, or NN_E_GPU naming the kernel that failed to build */

@@ -12,6 +12,7 @@
 
 #define NN_CTX_DEFAULT 4096
 #define NN_CTX_MAX 32768
+#define NN_CHUNK_DEFAULT 512
 
 static __thread char g_err[1024];
 
@@ -32,6 +33,7 @@ struct nn_model {
     nn_exec_model_t *x;
     nn_tok_t *tok; /* NULL when the file has no tokenizer region */
     int n_slots;
+    int chunk;
     int slot_used[1];
     double load_ms;
 };
@@ -57,6 +59,11 @@ int nn_model_open(const char *path, const nn_open_opts_t *opts, nn_model_t **out
         snprintf(g_err, sizeof g_err, "context of %lld positions is outside [1, %d]", (long long)ctx, NN_CTX_MAX);
         return NN_E_ARG;
     }
+    const int chunk = opts && opts->chunk ? opts->chunk : NN_CHUNK_DEFAULT;
+    if (chunk < 1 || chunk > NN_CHUNK_DEFAULT) {
+        snprintf(g_err, sizeof g_err, "prefill chunk of %d tokens is outside [1, %d]", chunk, NN_CHUNK_DEFAULT);
+        return NN_E_ARG;
+    }
     if (n_slots != 1) return fail(NN_E_UNSUPPORTED, "only one context slot is supported");
     const double t0 = now_ms();
     nn_model_t *m = calloc(1, sizeof *m);
@@ -79,6 +86,7 @@ int nn_model_open(const char *path, const nn_open_opts_t *opts, nn_model_t **out
         }
     }
     m->n_slots = n_slots;
+    m->chunk = chunk;
     m->load_ms = now_ms() - t0;
     *out = m;
     return NN_OK;
@@ -218,7 +226,8 @@ int nn_prefill(nn_ctx_t *c, const int32_t *ids, size_t n, int want_logits_rows) 
         c->rows_cap = n;
     }
     const double t0 = now_ms();
-    const int rc = nn_exec_run(c->x, ids, n, want_logits_rows == -1 ? c->rows : NULL, g_err, sizeof g_err);
+    const int rc =
+        nn_exec_prefill(c->x, ids, n, c->m->chunk, want_logits_rows == -1 ? c->rows : NULL, g_err, sizeof g_err);
     if (rc != NN_OK) return rc;
     c->st.prefill_ms += now_ms() - t0;
     c->st.prompt_tokens += (int64_t)n;

@@ -52,6 +52,33 @@ int nn_pipes_init(nn_pipes_t *p, nn_gpu_t *g, char *err, size_t errlen) {
     PIPE(p->attn_fused, "attn_fused", NULL, 0);
     PIPE(p->router, "router", NULL, 0);
     PIPE(p->argmax, "argmax", NULL, 0);
+
+    static const char *const gemm_fn[3] = {"gemm_bf16", "gemm_nvfp4", "gemm_mxfp8"};
+    nn_pf_pipes_t *pf = &p->pf;
+    for (int f = 0; f < 3; f++)
+        for (int round = 0; round < 2; round++)
+            for (int cap = 0; cap < 2; cap++) {
+                nn_fc_t fc[2] = {{NN_FC_GEMM_ROUND, 1, round}, {NN_FC_GEMM_SOFTCAP, 1, cap}};
+                PIPE(pf->gemm[f][round][cap], gemm_fn[f], fc, 2);
+            }
+    for (int f = 0; f < 2; f++) {
+        nn_fc_t fq[1] = {{NN_FC_PF_QFMT, 0, f}};
+        PIPE(pf->w13[f], "moe_w13_T", fq, 1);
+        PIPE(pf->w2[f], "moe_w2_T", fq, 1);
+        nn_fc_t fe[1] = {{NN_FC_PF_EMBED_FMT, 0, f}};
+        PIPE(pf->embed[f], "embed_gather_T", fe, 1);
+    }
+    PIPE(pf->route, "route_T", NULL, 0);
+    PIPE(pf->group, "moe_group", NULL, 0);
+    PIPE(pf->sum, "moe_sum_T", NULL, 0);
+    PIPE(pf->qr, "qr_post_T", NULL, 0);
+    PIPE(pf->kv, "kv_post_T", NULL, 0);
+    PIPE(pf->attn, "attn_prefill", NULL, 0);
+    PIPE(pf->commit, "kv_commit_T", NULL, 0);
+    PIPE(pf->sconv, "sconv_res_T", NULL, 0);
+    PIPE(pf->attn_res, "attn_res_T", NULL, 0);
+    PIPE(pf->msg_norm, "msg_norm_T", NULL, 0);
+    PIPE(pf->msg_mix, "msg_mix_T", NULL, 0);
 #undef PIPE
     if (bad) {
         snprintf(err, errlen, "Metal kernel %s is missing or failed to build", bad);

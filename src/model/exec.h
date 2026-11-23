@@ -1,7 +1,7 @@
 /* exec - the Inkling-2-Mini executor behind include/nomnom/nomnom.h: weights resident on the GPU,
- * per-context KV and conv state, one command buffer per token (docs/inkling2.md §3.1). Prompts run
- * token by token: each token's command buffer is committed without waiting for the previous one,
- * so the CPU encodes ahead of the GPU. Plain C. */
+ * per-context KV and conv state. Decode runs one command buffer per token (docs/inkling2.md §3.1);
+ * prompts run in chunks of tokens through the batched prefill kernels (§3.6), one command buffer
+ * per chunk, or token by token. Plain C. */
 #ifndef NN_EXEC_H
 #define NN_EXEC_H
 
@@ -45,6 +45,16 @@ int64_t nn_exec_ctx_kv_bytes(const nn_exec_ctx_t *c); /* KV cache plus conv stat
 int nn_exec_run(nn_exec_ctx_t *c, const int32_t *ids, size_t n, float *rows, char *err, size_t errlen);
 const float *nn_exec_logits(const nn_exec_ctx_t *c); /* f32 [vocab] of the last token run */
 
+/* nn_exec_run in chunks of up to `chunk` tokens (1..512), each chunk one pass of the batched
+ * prefill kernels; chunk 1 or a single token runs token by token through nn_exec_run. The KV
+ * caches, conv states and position end as token-by-token runs leave them; logits differ from those
+ * by f32 summation order only. The first batched call allocates the prefill scratch, halving the
+ * chunk while the weights, the contexts and the scratch would exceed the device's recommended
+ * working set (down to token by token). With rows, every token's logits are copied out, which
+ * waits for the GPU every 64 rows. Errors as nn_exec_run. */
+int nn_exec_prefill(nn_exec_ctx_t *c, const int32_t *ids, size_t n, int chunk, float *rows, char *err,
+                    size_t errlen);
+
 /* Greedy decoding with the next token picked on the GPU, so a decode loop can keep the next step in
  * flight while it handles the previous token. nn_exec_greedy_submit runs tok at the next position
  * without waiting; with tok < 0 the input is the token the step at the previous position picked. At
@@ -62,6 +72,10 @@ int nn_exec_greedy_cancel(nn_exec_ctx_t *c, char *err, size_t errlen);
 int nn_exec_ctx_trace(nn_exec_ctx_t *c, int on);
 const float *nn_exec_trace_h(const nn_exec_ctx_t *c);
 const void *nn_exec_trace_route(const nn_exec_ctx_t *c);
+/* Batched prefill traces by position instead: h after each visit f32 [n_visits][capacity][hidden]
+ * and each visit's expert ids int32 [n_visits][capacity][k]. */
+const float *nn_exec_trace_ph(const nn_exec_ctx_t *c);
+const int32_t *nn_exec_trace_pr(const nn_exec_ctx_t *c);
 
 /* the executor context behind a public context (src/api/nomnom.c) */
 nn_exec_ctx_t *nn_ctx_exec(nn_ctx_t *c);
