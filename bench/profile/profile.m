@@ -369,7 +369,7 @@ int main(int argc, char **argv) {
         for (int i = 0; i < npos; i++)
             if (pos[i] + warm + 2 * ntok + 1 > ctx) ctx = pos[i] + warm + 2 * ntok + 1;
         if (nn_gpu_init(&p.g, err, sizeof err) || nn_weights_open(&p.w, p.g, path, 0, err, sizeof err) ||
-            nn_pipes_init(&p.pipes, p.g, err, sizeof err) ||
+            nn_pipes_init(&p.pipes, p.g, &p.w->dm, err, sizeof err) ||
             nn_ctx_bufs_init(&p.c, p.g, &p.w->dm, ctx, err, sizeof err)) {
             fprintf(stderr, "profile: %s\n", err[0] ? err : "GPU init failed");
             return 1;

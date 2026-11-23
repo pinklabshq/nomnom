@@ -130,7 +130,9 @@ NN_ABI_SIZE(nn_argmax_part, 2064);
  * t-W+1..t) of min(W, context capacity) rows: below W positions no row wraps. A global visit is
  * linear (row s), rows = its context capacity.
  * Conv state, one per conv (k, v, attn, mlp) per visit: f32 [3][C], row 0 = x_{t-3}, row 2 = x_{t-1},
- * zeroed at sequence start. It holds raw conv inputs, which are bf16-valued (§4.1). */
+ * zeroed at sequence start. It holds raw conv inputs, which are bf16-valued (§4.1).
+ * The head dim d and the relative-state rank R are function constants (NN_FC_HEAD_D, NN_FC_REL_R),
+ * not arguments: with them known, the per-row and per-key loops unroll. */
 enum nn_fc_attn {
     NN_FC_QR_MUTATE = 32,       /* bool */
     NN_FC_KV_MUTATE = 33,       /* bool */
@@ -138,6 +140,8 @@ enum nn_fc_attn {
     NN_FC_ATTN_PV_MUTATE = 35,  /* bool */
     NN_FC_ATTN_OUT_MUTATE = 36, /* bool */
     NN_FC_SCONV_MUTATE = 37,    /* bool */
+    NN_FC_HEAD_D = 38,          /* int: d, required by qr_post, kv_post, attn_dec_* and attn_fused */
+    NN_FC_REL_R = 39,           /* int: R, required by qr_post and attn_fused */
 };
 
 /* ---- qr_post (A1, A5) ----------------------------------------------------
@@ -158,10 +162,10 @@ enum {
     NN_QR_BUF_ARGS = 7,
 };
 typedef struct {
-    int32_t d, R, X, t, log_scale;
+    int32_t X, t, log_scale;
     float theta_qk, theta_rel, alpha, n_floor;
 } nn_qr_args;
-NN_ABI_SIZE(nn_qr_args, 36);
+NN_ABI_SIZE(nn_qr_args, 28);
 
 #define NN_QR_TG 256
 
@@ -188,10 +192,10 @@ enum {
     NN_KV_BUF_ARGS = 10,
 };
 typedef struct {
-    int32_t G, d, rows, row, dynamic;
+    int32_t G, rows, row, dynamic;
     float theta, eps;
 } nn_kv_args;
-NN_ABI_SIZE(nn_kv_args, 28);
+NN_ABI_SIZE(nn_kv_args, 24);
 
 /* ---- attn_dec_qk, attn_dec_pv, attn_dec_out (A7, A8 up to the wo input) ---
  * Keys s0..t, s0 = nn_attn_first_key(t, window); key i = s - s0 lives in cache row s (global,
@@ -219,10 +223,10 @@ enum {
     NN_ATTN_BUF_ARGS = 10,
 };
 typedef struct {
-    int32_t H, d, X, t, window, rows, chunk, nsplit;
+    int32_t H, X, t, window, rows, chunk, nsplit;
     float scale; /* (float)(1 / sqrt(d)) */
 } nn_attn_args;
-NN_ABI_SIZE(nn_attn_args, 36);
+NN_ABI_SIZE(nn_attn_args, 32);
 
 #define NN_ATTN_TG 128
 #define NN_ATTN_GROUP 3 /* query heads per kv head (§1.1: 24 / 8) */
@@ -492,10 +496,10 @@ enum {
     NN_AF_BUF_ARGS = 15,
 };
 typedef struct {
-    int32_t H, G, d, R, X, t, window, rows, row, global;
+    int32_t H, G, X, t, window, rows, row, global;
     float theta_qk, theta_rel, alpha, n_floor, eps, scale;
 } nn_af_args;
-NN_ABI_SIZE(nn_af_args, 64);
+NN_ABI_SIZE(nn_af_args, 56);
 
 /* ==== prefill: a chunk of T consecutive tokens per launch (docs/inkling2.md §3.6) ==============
  * Token-major operands: row t of a [T, n] activation sits at base + t * ld (elements). Values and

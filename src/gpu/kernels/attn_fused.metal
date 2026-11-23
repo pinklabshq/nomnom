@@ -12,7 +12,7 @@ constant constexpr uint af_maxd = 256;
 /* 8 dims (16 bytes) of row i, position s0 + i, of kv head g in a cache half */
 static inline uint4 af_row(device const bfloat *c, constant nn_af_args &a, uint g, int s0, int i, uint part) {
     return ((device const uint4 *)(c + ((ulong)g * (uint)a.rows + (uint)attn_cache_row(s0 + i, a.window)) *
-                                           (uint)a.d))[part];
+                                           (uint)attn_head_d))[part];
 }
 
 /* 8 dims (16 bytes) of key or value i: the row of position s0 + i in the cache, or for the newest key
@@ -68,7 +68,7 @@ kernel void attn_fused(device const float *qin [[buffer(NN_AF_BUF_QIN)]],
                        uint ti [[thread_position_in_threadgroup]],
                        uint sg [[simdgroup_index_in_threadgroup]],
                        uint lane [[thread_index_in_simdgroup]]) {
-    const uint d = (uint)a.d, R = (uint)a.R, H = (uint)a.H, C = (uint)a.G * d;
+    const uint d = (uint)attn_head_d, R = (uint)attn_rel_r, H = (uint)a.H, C = (uint)a.G * d;
     const int s0 = attn_first_key(a.t, a.window), n = a.t - s0 + 1;
 
     threadgroup float P[af_g][NN_AF_MAX_KEYS];

@@ -52,8 +52,8 @@ static void case_af(const char *what,
                 for (int i = 0; i < d; i++) row[i] = live ? nn_ref_f32_to_bf16(gt_frand() * (y ? 1.7f : 4.0f)) : 0x7fc0;
             }
 
-    nn_fc_t fc[1] = {{NN_FC_AF_MUTATE, 1, gt_mutate}};
-    id<MTLComputePipelineState> p = gt_pipeline("attn_fused", fc, 1);
+    nn_fc_t fc[3] = {{NN_FC_AF_MUTATE, 1, gt_mutate}, {NN_FC_HEAD_D, 0, d}, {NN_FC_REL_R, 0, R}};
+    id<MTLComputePipelineState> p = gt_pipeline("attn_fused", fc, 3);
     float *q = malloc((size_t)H * d * 4), *r = malloc((size_t)H * R * 4), *lrel = malloc((size_t)H * X * 4);
     float *kv = malloc((size_t)C * 4), *got = malloc((size_t)C * 4), *want = malloc((size_t)H * d * 4);
     for (int st = 0; st < steps; st++) {
@@ -74,8 +74,6 @@ static void case_af(const char *what,
         }
         const nn_af_args a = {H,
                               G,
-                              d,
-                              R,
                               X,
                               t,
                               window,
@@ -162,8 +160,6 @@ static void bench_af(const char *what, int32_t window, int32_t t) {
                   ob = gt_buf(NULL, (size_t)H * d * 4);
     const nn_af_args a = {H,
                           G,
-                          d,
-                          R,
                           X,
                           t,
                           window,
@@ -176,7 +172,8 @@ static void bench_af(const char *what, int32_t window, int32_t t) {
                           8192.0f,
                           GT_EPS,
                           (float)(1.0 / sqrt((double)d))};
-    id<MTLComputePipelineState> p = gt_pipeline("attn_fused", NULL, 0);
+    nn_fc_t fc[2] = {{NN_FC_HEAD_D, 0, d}, {NN_FC_REL_R, 0, R}};
+    id<MTLComputePipelineState> p = gt_pipeline("attn_fused", fc, 2);
     double best = INFINITY;
     for (int it = 0; it < 5; it++) {
         gt_dispatch_t dp = gt_begin(p);

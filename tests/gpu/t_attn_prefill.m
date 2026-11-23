@@ -227,11 +227,12 @@ static void run_decode(const chunk_t *c, id<MTLBuffer> kv, id<MTLBuffer> sk, id<
     id<MTLBuffer> w[2] = {gt_buf(c->w[0], (size_t)C * 8), gt_buf(c->w[1], (size_t)C * 8)};
     id<MTLBuffer> x[2] = {gt_buf(c->x[0], (size_t)T * C * 4), gt_buf(c->x[1], (size_t)T * C * 4)};
     id<MTLBuffer> dl[2] = {gt_buf(c->dl[0], (size_t)T * G * 16), gt_buf(c->dl[1], (size_t)T * G * 16)};
-    gt_dispatch_t g = gt_begin(gt_pipeline("qr_post", NULL, 0));
+    nn_fc_t dims[2] = {{NN_FC_HEAD_D, 0, d}, {NN_FC_REL_R, 0, R}};
+    gt_dispatch_t g = gt_begin(gt_pipeline("qr_post", dims, 2));
     for (int32_t i = 0; i < T; i++) {
         const int32_t t = c->t0 + i;
-        const nn_qr_args qa = {d, R, m->X, t, m->window == 0, GT_THETA_QK, GT_THETA_REL, GT_ALPHA, m->n_floor};
-        [g.enc setComputePipelineState:gt_pipeline("qr_post", NULL, 0)];
+        const nn_qr_args qa = {m->X, t, m->window == 0, GT_THETA_QK, GT_THETA_REL, GT_ALPHA, m->n_floor};
+        [g.enc setComputePipelineState:gt_pipeline("qr_post", dims, 2)];
         [g.enc setBuffer:qin offset:(NSUInteger)i * H * d * 4 atIndex:NN_QR_BUF_QIN];
         [g.enc setBuffer:rin offset:(NSUInteger)i * H * R * 4 atIndex:NN_QR_BUF_RIN];
         [g.enc setBuffer:qs offset:0 atIndex:NN_QR_BUF_QSCALE];
@@ -241,9 +242,9 @@ static void run_decode(const chunk_t *c, id<MTLBuffer> kv, id<MTLBuffer> sk, id<
         [g.enc setBuffer:lb offset:0 atIndex:NN_QR_BUF_LREL];
         [g.enc setBytes:&qa length:sizeof qa atIndex:NN_QR_BUF_ARGS];
         [g.enc dispatchThreadgroups:MTLSizeMake((NSUInteger)H, 1, 1) threadsPerThreadgroup:MTLSizeMake(NN_QR_TG, 1, 1)];
-        const nn_kv_args ka = {G,           d,     (int32_t)c->rows, (int32_t)nn_kv_row(t, m->window), m->window == 0,
-                               GT_THETA_QK, GT_EPS};
-        [g.enc setComputePipelineState:gt_pipeline("kv_post", NULL, 0)];
+        const nn_kv_args ka = {G,     (int32_t)c->rows, (int32_t)nn_kv_row(t, m->window), m->window == 0, GT_THETA_QK,
+                               GT_EPS};
+        [g.enc setComputePipelineState:gt_pipeline("kv_post", dims, 2)];
         [g.enc setBuffer:x[0] offset:(NSUInteger)i * C * 4 atIndex:NN_KV_BUF_XK];
         [g.enc setBuffer:x[1] offset:(NSUInteger)i * C * 4 atIndex:NN_KV_BUF_XV];
         [g.enc setBuffer:w[0] offset:0 atIndex:NN_KV_BUF_WK];
@@ -257,7 +258,7 @@ static void run_decode(const chunk_t *c, id<MTLBuffer> kv, id<MTLBuffer> sk, id<
         [g.enc setBytes:&ka length:sizeof ka atIndex:NN_KV_BUF_ARGS];
         [g.enc dispatchThreadgroups:MTLSizeMake((NSUInteger)G, 2, 1)
               threadsPerThreadgroup:MTLSizeMake((NSUInteger)d, 1, 1)];
-        nn_attn_args aa = {H, d, m->X, t, m->window, (int32_t)c->rows, 0, 0, (float)(1.0 / sqrt(d))};
+        nn_attn_args aa = {H, m->X, t, m->window, (int32_t)c->rows, 0, 0, (float)(1.0 / sqrt(d))};
         nn_attn_split(t - nn_attn_first_key(t, m->window) + 1, &aa.chunk, &aa.nsplit);
         [g.enc setBuffer:qb offset:0 atIndex:NN_ATTN_BUF_Q];
         [g.enc setBuffer:kv offset:0 atIndex:NN_ATTN_BUF_K];
@@ -271,11 +272,11 @@ static void run_decode(const chunk_t *c, id<MTLBuffer> kv, id<MTLBuffer> sk, id<
         [g.enc setBuffer:ob offset:(NSUInteger)i * H * d * 4 atIndex:NN_ATTN_BUF_OUT];
         [g.enc setBytes:&aa length:sizeof aa atIndex:NN_ATTN_BUF_ARGS];
         const MTLSize grid = MTLSizeMake((NSUInteger)aa.nsplit, (NSUInteger)G, 1);
-        [g.enc setComputePipelineState:gt_pipeline("attn_dec_qk", NULL, 0)];
+        [g.enc setComputePipelineState:gt_pipeline("attn_dec_qk", dims, 2)];
         [g.enc dispatchThreadgroups:grid threadsPerThreadgroup:MTLSizeMake(NN_ATTN_TG, 1, 1)];
-        [g.enc setComputePipelineState:gt_pipeline("attn_dec_pv", NULL, 0)];
+        [g.enc setComputePipelineState:gt_pipeline("attn_dec_pv", dims, 2)];
         [g.enc dispatchThreadgroups:grid threadsPerThreadgroup:MTLSizeMake(NN_ATTN_TG, 1, 1)];
-        [g.enc setComputePipelineState:gt_pipeline("attn_dec_out", NULL, 0)];
+        [g.enc setComputePipelineState:gt_pipeline("attn_dec_out", dims, 2)];
         [g.enc dispatchThreadgroups:MTLSizeMake((NSUInteger)H, 1, 1)
               threadsPerThreadgroup:MTLSizeMake((NSUInteger)d, 1, 1)];
     }

@@ -5,6 +5,9 @@
 
 #include "gpu/kernels/common.h"
 
+constant int attn_head_d [[function_constant(NN_FC_HEAD_D)]];
+constant int attn_rel_r [[function_constant(NN_FC_REL_R)]];
+
 /* max / sum-exp seed: fast math assumes no infinities; logits are bounded by the clip (§3.3 notes) */
 constant constexpr float attn_low = -1.0e30f;
 

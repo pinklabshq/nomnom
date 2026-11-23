@@ -23,13 +23,13 @@ The parity target is the HF reference in bf16 (`docs/inkling2.md` §6). The engi
 - **Argument structs** hold only 32-bit integers and floats, with explicit padding. Each is followed by `NN_ABI_SIZE(T, n)`, a static assert of its size that runs in both the C and the MSL compiler, so host and kernel cannot disagree about a layout silently.
 - **Buffer indices** are named enums (`NN_GEMV_BUF_W`, ...). Host code never uses a bare index.
 - **Binding offsets are 16-byte aligned.** Kernels load 16-byte vectors. `.nnq` tensor parts are 256-byte aligned (`docs/nnq-format.md` §3) and arena offsets are 256-byte aligned (`src/model/ctx.m`).
-- **Function constants** specialize one kernel into variants: bf16 rounding on or off, softcap, weight format, fused epilogues, and the test-only mutation switch. `nn_gpu_pipeline_fc` (`src/gpu/device.m`) builds and caches one pipeline per (kernel, constant values) and refuses a kernel whose required constant was not given.
+- **Function constants** specialize one kernel into variants: bf16 rounding on or off, softcap, weight format, fused epilogues, model dimensions the loops depend on, and the test-only mutation switch. `nn_gpu_pipeline_fc` (`src/gpu/device.m`) builds and caches one pipeline per (kernel, constant values) and refuses a kernel whose required constant was not given.
 - **Function-constant indices are global.** Each block of `abi.h` owns a range:
 
   | Range | Block |
   |---|---|
   | 0-6 | dense GEMV, RMSNorm, AttnRes, message gates |
-  | 32-37 | decode attention, short conv |
+  | 32-39 | decode attention, short conv |
   | 64-67 | quantized weights: router, experts, quantized GEMV |
   | 96-98 | embedding, quantized message gates |
   | 128-132 | prefill |
@@ -119,6 +119,7 @@ Design:
 - **Two passes, because probabilities are rounded after normalization.** The reference computes the softmax (with the sink) in f32 and casts the normalized probabilities to bf16 before multiplying by V (`docs/inkling2.md` §6). That rounding needs the final max and denominator before any `p` exists, so an online (single-pass, rescaling) softmax cannot reproduce it. `attn_dec_qk` writes the bf16 logits and per-chunk stats; `attn_dec_pv` first merges every chunk's stats, so its probabilities are final and the partial sums need no rescaling.
 - **Split over keys.** The keys of a long context are split into up to 128 chunks of at least 64 keys (`nn_attn_split` in `src/gpu/kv_layout.h`), so long contexts still fill the GPU. Each threadgroup reads a key row once for its 3 query heads (GQA, `NN_ATTN_GROUP`).
 - **`attn_fused` at short context.** With 1024 or fewer keys, which covers every local visit and global visits up to position 1023, the five launches are each only a few threadgroups deep, so their cost is launch latency. `attn_fused` does the whole visit per KV head: appends its head's K and V row, then attends with all logits in threadgroup memory. It keeps the same two-pass rounding. The newest key is read from the threadgroup's own copy, so the cache write needs no device-memory barrier. Beyond 1024 keys the graph uses the split path.
+- **Head dim and relative rank are compile-time.** The decode attention kernels take `d` and `R` as function constants (`NN_FC_HEAD_D`, `NN_FC_REL_R`), so the loops over a cache row's lanes and over the relative bias unroll; with `R` at run time the bias was a chain of dependent `proj` loads per key. `attn_fused` runs about a quarter faster at every key count.
 - **The sink is an extra logit with a zero value vector.** It joins the max and the denominator and is dropped from the weighted sum.
 - **The relative bias is tabulated once per head** by `qr_post` (`X * R` MACs) rather than per key and head. `attn_fused` and `attn_prefill` compute it per key instead, which gives the same bf16 values.
 - **KV layout.** Each visit has a K half and a V half, bf16 `[G][rows][d]`. Local visits are rings of `min(W, ctx)` rows (`s mod W`, `nn_kv_rows` in `src/gpu/kv_layout.h`), global visits linear (`docs/architecture.md` §3).

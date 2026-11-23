@@ -19,9 +19,9 @@ static void case_qr(const char *what, int H, int d, int R, int X, int32_t t, int
     id<MTLBuffer> qsb = gt_buf(qs, (size_t)H * d * 2), rsb = gt_buf(rs, (size_t)H * R * 2);
     id<MTLBuffer> pb = gt_buf(proj, (size_t)R * X * 2);
     id<MTLBuffer> qb = gt_buf(NULL, (size_t)H * d * 4), lb = gt_buf(NULL, (size_t)H * X * 4);
-    nn_qr_args args = {d, R, X, t, log_scale, GT_THETA_QK, GT_THETA_REL, GT_ALPHA, n_floor};
-    nn_fc_t fc[1] = {{NN_FC_QR_MUTATE, 1, mut == MUT_QR}};
-    gt_dispatch_t dp = gt_begin(gt_pipeline("qr_post", fc, 1));
+    nn_qr_args args = {X, t, log_scale, GT_THETA_QK, GT_THETA_REL, GT_ALPHA, n_floor};
+    nn_fc_t fc[3] = {{NN_FC_QR_MUTATE, 1, mut == MUT_QR}, {NN_FC_HEAD_D, 0, d}, {NN_FC_REL_R, 0, R}};
+    gt_dispatch_t dp = gt_begin(gt_pipeline("qr_post", fc, 3));
     [dp.enc setBuffer:qib offset:0 atIndex:NN_QR_BUF_QIN];
     [dp.enc setBuffer:rib offset:0 atIndex:NN_QR_BUF_RIN];
     [dp.enc setBuffer:qsb offset:0 atIndex:NN_QR_BUF_QSCALE];
@@ -69,8 +69,8 @@ case_kv(const char *what, int G, int d, int32_t window, int64_t max_ctx, int32_t
     for (size_t i = 0; i < half; i++) cp[i] = 0x7fc0; /* NaN: rows nobody wrote */
     float *state[2] = {calloc((size_t)C * 3, 4), calloc((size_t)C * 3, 4)};
     float *want = malloc((size_t)C * 4), *got = malloc((size_t)C * 4);
-    nn_fc_t fc[1] = {{NN_FC_KV_MUTATE, 1, mut == MUT_KV}};
-    id<MTLComputePipelineState> p = gt_pipeline("kv_post", fc, 1);
+    nn_fc_t fc[2] = {{NN_FC_KV_MUTATE, 1, mut == MUT_KV}, {NN_FC_HEAD_D, 0, d}};
+    id<MTLComputePipelineState> p = gt_pipeline("kv_post", fc, 2);
 
     for (int st = 0; st < steps; st++) {
         const int32_t t = t0 + st;
@@ -79,7 +79,7 @@ case_kv(const char *what, int G, int d, int32_t window, int64_t max_ctx, int32_t
             for (int c = 0; c < C; c++) x[c] = nn_ref_bf16_round(gt_frand() * 4.0f * gt_head_mult(c / d));
             for (int i = 0; i < G * 4; i++) dl[i] = nn_ref_bf16_round(gt_frand() * 0.5f);
         }
-        nn_kv_args args = {G, d, (int32_t)rows, (int32_t)nn_kv_row(t, window), dynamic, GT_THETA_QK, GT_EPS};
+        nn_kv_args args = {G, (int32_t)rows, (int32_t)nn_kv_row(t, window), dynamic, GT_THETA_QK, GT_EPS};
         gt_dispatch_t dp = gt_begin(p);
         [dp.enc setBuffer:xb[0] offset:0 atIndex:NN_KV_BUF_XK];
         [dp.enc setBuffer:xb[1] offset:0 atIndex:NN_KV_BUF_XV];

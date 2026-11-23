@@ -9,7 +9,7 @@
 #include "model/prof.h"
 #include "nomnom/nomnom.h"
 
-int nn_pipes_init(nn_pipes_t *p, nn_gpu_t *g, char *err, size_t errlen) {
+int nn_pipes_init(nn_pipes_t *p, nn_gpu_t *g, const nn_dims_t *dm, char *err, size_t errlen) {
     static const char *const gemv_fn[3] = {"gemv_bf16", "gemv_nvfp4", "gemv_mxfp8"};
     static const char *const seg_fn[2] = {"gemv_seg_bf16", "gemv_seg_nvfp4"};
     const char *bad = NULL;
@@ -45,12 +45,13 @@ int nn_pipes_init(nn_pipes_t *p, nn_gpu_t *g, char *err, size_t errlen) {
     PIPE(p->msg_out, "msg_gate_out", NULL, 0);
     PIPE(p->msg_down_q, "msg_gate_down_q", NULL, 0);
     PIPE(p->msg_out_q, "msg_gate_out_q", NULL, 0);
-    PIPE(p->qr, "qr_post", NULL, 0);
-    PIPE(p->kv, "kv_post", NULL, 0);
-    PIPE(p->qk, "attn_dec_qk", NULL, 0);
-    PIPE(p->pv, "attn_dec_pv", NULL, 0);
-    PIPE(p->out, "attn_dec_out", NULL, 0);
-    PIPE(p->attn_fused, "attn_fused", NULL, 0);
+    nn_fc_t fd[2] = {{NN_FC_HEAD_D, 0, (int32_t)dm->d}, {NN_FC_REL_R, 0, (int32_t)dm->R}};
+    PIPE(p->qr, "qr_post", fd, 2);
+    PIPE(p->kv, "kv_post", fd, 1);
+    PIPE(p->qk, "attn_dec_qk", fd, 1);
+    PIPE(p->pv, "attn_dec_pv", fd, 1);
+    PIPE(p->out, "attn_dec_out", fd, 1);
+    PIPE(p->attn_fused, "attn_fused", fd, 2);
     PIPE(p->router, "router", NULL, 0);
     PIPE(p->argmax, "argmax", NULL, 0);
 
@@ -257,11 +258,19 @@ static attn_geo_t attn_geo(const gx_t *x, const nn_layer_wt_t *L, int v) {
 static void attention_fused(gx_t *x, const nn_layer_wt_t *L, int v, const attn_geo_t *g) {
     const nn_dims_t *m = x->m;
     const nn_arena_t *ar = x->ar;
-    const nn_af_args a = {(int32_t)m->H, (int32_t)m->G,    (int32_t)m->d,
-                          (int32_t)m->R, (int32_t)m->X,    x->t,
-                          g->window,     (int32_t)g->rows, (int32_t)nn_kv_row(x->t, g->window),
-                          L->global,     m->th_qk,         m->th_rel,
-                          m->alpha,      (float)m->n0,     m->eps,
+    const nn_af_args a = {(int32_t)m->H,
+                          (int32_t)m->G,
+                          (int32_t)m->X,
+                          x->t,
+                          g->window,
+                          (int32_t)g->rows,
+                          (int32_t)nn_kv_row(x->t, g->window),
+                          L->global,
+                          m->th_qk,
+                          m->th_rel,
+                          m->alpha,
+                          (float)m->n0,
+                          m->eps,
                           g->scale};
     arg_a(x, ar->qg, NN_AF_BUF_QIN);
     arg_w(x, &L->q_scale, NN_AF_BUF_QSCALE);
@@ -289,8 +298,7 @@ static void attention_split(gx_t *x, const nn_layer_wt_t *L, int v, const attn_g
     const nn_arena_t *ar = x->ar;
     const size_t Dq = (size_t)(m->H * m->d);
     const size_t o_gate = ar->qg + Dq * 4, o_r = ar->qg + 2 * Dq * 4, o_sink = o_r + (size_t)(m->H * m->R) * 4;
-    const nn_qr_args qa = {(int32_t)m->d, (int32_t)m->R, (int32_t)m->X, x->t,        L->global,
-                           m->th_qk,      m->th_rel,     m->alpha,      (float)m->n0};
+    const nn_qr_args qa = {(int32_t)m->X, x->t, L->global, m->th_qk, m->th_rel, m->alpha, (float)m->n0};
     arg_a(x, ar->qg, NN_QR_BUF_QIN);
     arg_a(x, o_r, NN_QR_BUF_RIN);
     arg_w(x, &L->q_scale, NN_QR_BUF_QSCALE);
@@ -301,9 +309,8 @@ static void attention_split(gx_t *x, const nn_layer_wt_t *L, int v, const attn_g
     nn_set_bytes(x->e, &qa, sizeof qa, NN_QR_BUF_ARGS);
     nn_dispatch(x->e, x->p->qr, (NSUInteger)m->H, 1, 1, NN_QR_TG);
 
-    const nn_kv_args ka = {
-        (int32_t)m->G, (int32_t)m->d, (int32_t)g->rows, (int32_t)nn_kv_row(x->t, g->window), L->global,
-        m->th_qk,      m->eps};
+    const nn_kv_args ka = {(int32_t)m->G, (int32_t)g->rows, (int32_t)nn_kv_row(x->t, g->window),
+                           L->global,     m->th_qk,         m->eps};
     arg_a(x, ar->k0, NN_KV_BUF_XK);
     arg_a(x, ar->v0, NN_KV_BUF_XV);
     arg_w(x, &L->k_conv, NN_KV_BUF_WK);
@@ -317,7 +324,7 @@ static void attention_split(gx_t *x, const nn_layer_wt_t *L, int v, const attn_g
     nn_set_bytes(x->e, &ka, sizeof ka, NN_KV_BUF_ARGS);
     nn_dispatch(x->e, x->p->kv, (NSUInteger)m->G, 2, 1, (NSUInteger)m->d);
 
-    nn_attn_args aa = {(int32_t)m->H, (int32_t)m->d, (int32_t)m->X, x->t, g->window, (int32_t)g->rows, 0, 0, g->scale};
+    nn_attn_args aa = {(int32_t)m->H, (int32_t)m->X, x->t, g->window, (int32_t)g->rows, 0, 0, g->scale};
     nn_attn_split(g->n, &aa.chunk, &aa.nsplit);
     arg_a(x, ar->q, NN_ATTN_BUF_Q);
     nn_set_buf(x->e, x->c->kv, g->kv, NN_ATTN_BUF_K);

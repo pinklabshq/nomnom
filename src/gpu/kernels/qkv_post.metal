@@ -20,7 +20,7 @@ kernel void qr_post(device const float *qin [[buffer(NN_QR_BUF_QIN)]],
                     uint ti [[thread_position_in_threadgroup]],
                     uint sg [[simdgroup_index_in_threadgroup]],
                     uint lane [[thread_index_in_simdgroup]]) {
-    const uint d = (uint)a.d, R = (uint)a.R;
+    const uint d = (uint)attn_head_d, R = (uint)attn_rel_r;
     const float tau = attn_tau(a.t, a.alpha, a.n_floor);
 
     float qv = 0;
@@ -69,7 +69,7 @@ kernel void kv_post(device const float *xk [[buffer(NN_KV_BUF_XK)]],
                     uint sg [[simdgroup_index_in_threadgroup]],
                     uint lane [[thread_index_in_simdgroup]]) {
     const bool is_v = tg.y == 1;
-    const uint g = tg.x, ti = tid.x, d = (uint)a.d, C = (uint)a.G * d, c = g * d + ti;
+    const uint g = tg.x, ti = tid.x, d = (uint)attn_head_d, C = (uint)a.G * d, c = g * d + ti;
     device const float *x = is_v ? xv : xk;
     device const bfloat *w = is_v ? wv : wk;
     device float *st = is_v ? sv : sk;

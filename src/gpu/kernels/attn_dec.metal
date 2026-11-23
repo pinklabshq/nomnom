@@ -17,7 +17,8 @@ static inline int ad_first_key(constant nn_attn_args &a) {
 
 /* cache row of position s in kv head g, in uint4 (8 x bf16) units */
 static inline device const uint4 *ad_row(device const bfloat *c, constant nn_attn_args &a, uint g, int s) {
-    return (device const uint4 *)(c + ((ulong)g * (uint)a.rows + (uint)attn_cache_row(s, a.window)) * (uint)a.d);
+    return (device const uint4 *)(c +
+                                  ((ulong)g * (uint)a.rows + (uint)attn_cache_row(s, a.window)) * (uint)attn_head_d);
 }
 
 /* Logits and softmax are two passes because the reference rounds the normalized probabilities to
@@ -34,7 +35,7 @@ kernel void attn_dec_qk(device const float4 *q [[buffer(NN_ATTN_BUF_Q)]],
                         uint2 tg [[threadgroup_position_in_grid]],
                         uint sg [[simdgroup_index_in_threadgroup]],
                         uint lane [[thread_index_in_simdgroup]]) {
-    const uint g = tg.y, d = (uint)a.d, L = d / 8, part = lane % L, kps = 32 / L;
+    const uint g = tg.y, d = (uint)attn_head_d, L = d / 8, part = lane % L, kps = 32 / L;
     const int s0 = ad_first_key(a), n = a.t - s0 + 1;
     const int i0 = (int)tg.x * a.chunk, i1 = min(i0 + a.chunk, n);
 
@@ -111,7 +112,7 @@ kernel void attn_dec_pv(device const bfloat *vc [[buffer(NN_ATTN_BUF_V)]],
                         uint2 tid [[thread_position_in_threadgroup]],
                         uint sg [[simdgroup_index_in_threadgroup]],
                         uint lane [[thread_index_in_simdgroup]]) {
-    const uint g = tg.y, ti = tid.x, d = (uint)a.d, H = (uint)a.H, L = d / 8, part = lane % L, kps = 32 / L;
+    const uint g = tg.y, ti = tid.x, d = (uint)attn_head_d, H = (uint)a.H, L = d / 8, part = lane % L, kps = 32 / L;
     const int s0 = ad_first_key(a), n = a.t - s0 + 1;
     const int i0 = (int)tg.x * a.chunk, i1 = min(i0 + a.chunk, n);
 
@@ -203,7 +204,7 @@ kernel void attn_dec_out(device const float *partial [[buffer(NN_ATTN_BUF_PART)]
                          constant nn_attn_args &a [[buffer(NN_ATTN_BUF_ARGS)]],
                          uint h [[threadgroup_position_in_grid]],
                          uint ti [[thread_position_in_threadgroup]]) {
-    const uint d = (uint)a.d, e = h * d + ti, stride = (uint)a.H * d, ns = (uint)a.nsplit;
+    const uint d = (uint)attn_head_d, e = h * d + ti, stride = (uint)a.H * d, ns = (uint)a.nsplit;
     float4 o4 = 0;
     uint j = 0;
     for (; j + 4 <= ns; j += 4)

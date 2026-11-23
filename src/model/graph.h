@@ -30,7 +30,7 @@ typedef struct {
 } nn_pipes_t;
 
 /* NN_OK, or NN_E_GPU naming the kernel that failed to build */
-int nn_pipes_init(nn_pipes_t *p, nn_gpu_t *g, char *err, size_t errlen);
+int nn_pipes_init(nn_pipes_t *p, nn_gpu_t *g, const nn_dims_t *dm, char *err, size_t errlen);
 void nn_pipes_free(nn_pipes_t *p);
 
 enum { NN_GRAPH_LOGITS = 1, NN_GRAPH_PICK = 2 };
