@@ -38,7 +38,7 @@ nomnom runs one model, Inkling-2-Mini (`docs/inkling2.md`), on the GPU of an App
 
 | Command | File | What it does |
 |---|---|---|
-| `nomnom convert <hf_dir> -o <out.nnq> [--quant q4\|native] [--threads N]` | `convert.c`, `quant.c`, `convert_tok.c` | Checkpoint to `.nnq`. Checks every tensor name, dtype and shape against `docs/inkling2.md` §2, requantizes for q4, writes the regions in parallel, writes the header last, fsyncs and renames into place. |
+| `nomnom convert <hf_dir> -o <out.nnq> [--quant q4\|native] [--unembed mxfp8\|nvfp4] [--threads N]` | `convert.c`, `quant.c`, `convert_tok.c` | Checkpoint to `.nnq`. Checks every tensor name, dtype and shape against `docs/inkling2.md` §2, requantizes for q4, writes the regions in parallel, writes the header last, fsyncs and renames into place. |
 | `nomnom verify <file.nnq>` | `cmd_verify.c` | Opens the file with full validation and checks every SHA-256. |
 | `nomnom run <model.nnq> --prompt <text> [...]` | `cmd_run.c` | One generation. `--chat` renders the prompt as a user turn and prints only the answer. |
 | `nomnom chat <model.nnq> [...]` | `cmd_chat.c` | Interactive chat, one user turn per input line. |

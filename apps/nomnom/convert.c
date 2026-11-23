@@ -1,6 +1,6 @@
-/* nomnom convert <hf_dir> -o <out.nnq> [--quant q4|native] [--threads N]
+/* nomnom convert <hf_dir> -o <out.nnq> [--quant q4|native] [--unembed mxfp8|nvfp4] [--threads N]
  * q4 (default): dense GEMV weights and the MXFP8 expert layers become NVFP4, the unembedding
- * MXFP8; native keeps the checkpoint's encodings. */
+ * MXFP8 (or NVFP4 with --unembed nvfp4); native keeps the checkpoint's encodings. */
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
@@ -494,7 +494,7 @@ typedef struct {
 
 typedef struct {
     nnq_config_t cfg;
-    int q4;
+    int q4, unembed_fmt;
     qtask_t *qt;
     int n_qt;
     dense_t *dense;
@@ -664,11 +664,11 @@ static int build_plan(plan_t *pl, const wants_t *w, const src_t *s) {
             /* only the first unpadded_vocab_size rows reach the logits (ambiguity 22) */
             dense_t *d = add_dense(pl, x, NULL);
             d->shape[0] = c->unpadded_vocab_size;
-            if (!pl->q4 || !quantizable(x, 32)) {
+            if (!pl->q4 || !quantizable(x, pl->unembed_fmt == NNQ_NVFP4 ? 16 : 32)) {
                 add_data(d, src_data(s, x->src), (uint64_t)c->unpadded_vocab_size * (uint64_t)c->hidden_size * 2);
                 continue;
             }
-            qtask_t *t = quant_dense(pl, d, NNQ_MXFP8);
+            qtask_t *t = quant_dense(pl, d, pl->unembed_fmt);
             if (!t) return oom();
             add_qsrc(t, NN_QSRC_BF16, src_data(s, x->src), NULL, c->unpadded_vocab_size);
         } else if (x->kind == K_UQ) {
@@ -1099,12 +1099,13 @@ static void free_plan(plan_t *pl) {
 }
 
 int cmd_convert(int argc, char **argv) {
-    const char *dir = NULL, *out = NULL, *quant = "q4";
+    const char *dir = NULL, *out = NULL, *quant = "q4", *unembed = NULL;
     int n_threads = (int)sysconf(_SC_NPROCESSORS_ONLN), bad = 0;
     for (int i = 0; i < argc && !bad; i++) {
         const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
         if (strcmp(a, "-o") == 0 && v) out = argv[++i];
         else if (strcmp(a, "--quant") == 0 && v) quant = argv[++i];
+        else if (strcmp(a, "--unembed") == 0 && v) unembed = argv[++i];
         else if (strcmp(a, "--threads") == 0 && v) bad = cli_i32(a, argv[++i], 1, 1024, &n_threads);
         else if (a[0] != '-' && !dir) dir = a;
         else {
@@ -1116,13 +1117,24 @@ int cmd_convert(int argc, char **argv) {
         fprintf(stderr, "--quant expects q4 or native, got '%s'\n", quant);
         bad = 1;
     }
+    if (!bad && unembed && strcmp(unembed, "mxfp8") != 0 && strcmp(unembed, "nvfp4") != 0) {
+        fprintf(stderr, "--unembed expects mxfp8 or nvfp4, got '%s'\n", unembed);
+        bad = 1;
+    }
+    if (!bad && unembed && strcmp(quant, "q4") != 0) {
+        fprintf(stderr, "--unembed applies to --quant q4 only\n");
+        bad = 1;
+    }
     if (!bad && (!dir || !out)) fprintf(stderr, "missing %s\n", !dir ? "<hf_dir>" : "-o <out.nnq>");
     if (bad || !dir || !out) {
-        fprintf(stderr, "usage: nomnom convert <hf_dir> -o <out.nnq> [--quant q4|native] [--threads N]\n");
+        fprintf(
+            stderr,
+            "usage: nomnom convert <hf_dir> -o <out.nnq> [--quant q4|native] [--unembed mxfp8|nvfp4] [--threads N]\n");
         return 2;
     }
     const double t0 = now_s();
-    plan_t pl = {.q4 = strcmp(quant, "q4") == 0};
+    plan_t pl = {.q4 = strcmp(quant, "q4") == 0,
+                 .unembed_fmt = unembed && strcmp(unembed, "nvfp4") == 0 ? NNQ_NVFP4 : NNQ_MXFP8};
     src_t src;
     wants_t w = {0};
     sb_t hdr = {0};

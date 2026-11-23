@@ -4,7 +4,8 @@
  * amax/denominator (docs/inkling2.md ambiguity 3).
  * --quant q4 (the default): the GEMV weights are NVFP4 and the unembed MXFP8 within the
  * encoders' error bounds of the source, NVFP4 experts are still byte-identical, MXFP8 experts
- * are requantized to NVFP4 within bound, everything else is byte-identical.
+ * are requantized to NVFP4 within bound, everything else is byte-identical. With --unembed nvfp4
+ * the unembed is NVFP4 within bound instead; --unembed with --quant native is refused.
  * Both: a bad checkpoint or a failed rename leaves no output or temp file, an index.json pointing
  * at one shard or splitting the tensors over two converts to the same bytes (with one or two
  * threads instead of four), and a tensor in both shards is refused. Skips without the generator
@@ -243,7 +244,7 @@ static double *src_values(const st_tensor_t *t, const void *p, int64_t n) {
     return w;
 }
 
-static void check_q4(const nnq_file_t *f, const st_file_t *s) {
+static void check_q4(const nnq_file_t *f, const st_file_t *s, int unembed_nv) {
     const nnq_config_t *c = &f->cfg;
     const int64_t D = c->hidden_size, E = c->n_routed_experts, I = c->intermediate_size;
     CHECK(f->quant == NNQ_QUANT_Q4, "header quant is q4");
@@ -256,11 +257,16 @@ static void check_q4(const nnq_file_t *f, const st_file_t *s) {
         const nnq_tensor_t *o = nnq_find(f, nm);
         n_dense++;
         if (strcmp(nm, "unembed.weight") == 0) {
-            const int64_t n = c->unpadded_vocab_size * D;
+            const int64_t Vu = c->unpadded_vocab_size, n = Vu * D;
             double *w = src_values(t, st_data(s, t), n);
-            CHECK(o && o->format == NNQ_MXFP8 && o->shape[0] == c->unpadded_vocab_size && o->shape[1] == D &&
-                      mxfp8_close(nnq_data(f, o), nnq_scales(f, o), w, n, &qu),
-                  "unembed is MXFP8 over the first unpadded_vocab_size rows, within bound");
+            const int shape_ok = o && o->ndim == 2 && o->shape[0] == Vu && o->shape[1] == D;
+            if (unembed_nv)
+                CHECK(shape_ok && o->format == NNQ_NVFP4 &&
+                          nvfp4_close(nnq_data(f, o), nnq_scales(f, o), o->factor, w, Vu, D, &qu),
+                      "unembed is NVFP4 over the first unpadded_vocab_size rows, within bound, f = amax / 2688");
+            else
+                CHECK(shape_ok && o->format == NNQ_MXFP8 && mxfp8_close(nnq_data(f, o), nnq_scales(f, o), w, n, &qu),
+                      "unembed is MXFP8 over the first unpadded_vocab_size rows, within bound");
             free(w);
         } else if (q4_nvfp4_name(nm)) {
             double *w = src_values(t, st_data(s, t), t->shape[0] * t->shape[1]);
@@ -349,9 +355,10 @@ static void check_q4(const nnq_file_t *f, const st_file_t *s) {
           n_requant);
     CHECK(f->n_tensors == n_dense + n_uq + c->num_hidden_layers,
           "no tensors beyond the converted, fused and per-layer factor ones");
-    printf("  relative rms error: dense nvfp4 %.4f (worst |err|/bound %.2f), unembed mxfp8 %.4f (%.2f), "
+    printf("  relative rms error: dense nvfp4 %.4f (worst |err|/bound %.2f), unembed %s %.4f (%.2f), "
            "requantized experts %.4f (%.2f)\n",
-           qstat_rel_rms(&qd), qd.worst, qstat_rel_rms(&qu), qu.worst, qstat_rel_rms(&qx), qx.worst);
+           qstat_rel_rms(&qd), qd.worst, unembed_nv ? "nvfp4" : "mxfp8", qstat_rel_rms(&qu), qu.worst,
+           qstat_rel_rms(&qx), qx.worst);
 }
 
 static int same_file(const char *a, const char *b) {
@@ -499,11 +506,11 @@ int main(int argc, char **argv) {
     st_file_t *s = NULL;
     snprintf(path, sizeof path, "%s/hf/model.safetensors", dir);
     st_open(&s, path, err, sizeof err);
-    static const char *const quants[] = {"native", "q4"};
-    for (int q = 0; q < 2; q++) {
-        CHECK(run("'%s' convert '%s/hf' -o '%s/%s.nnq' --threads 4%s", bin, dir, dir, quants[q],
-                  q ? "" : " --quant native") == 0,
-              "convert --quant %s succeeds", quants[q]);
+    static const char *const quants[] = {"native", "q4", "q4u"};
+    static const char *const qargs[] = {" --quant native", "", " --unembed nvfp4"};
+    for (int q = 0; q < 3; q++) {
+        CHECK(run("'%s' convert '%s/hf' -o '%s/%s.nnq' --threads 4%s", bin, dir, dir, quants[q], qargs[q]) == 0,
+              "convert%s succeeds", qargs[q]);
         snprintf(path, sizeof path, "%s/%s.nnq", dir, quants[q]);
         nnq_file_t *f = NULL;
         if (nnq_open(&f, path, err, sizeof err) != NN_OK) printf("  %s\n", err);
@@ -511,17 +518,20 @@ int main(int argc, char **argv) {
         if (f && s) {
             CHECK(nnq_verify_sha256(f, 0, err, sizeof err) == NN_OK, "%s output passes sha256 verify", quants[q]);
             CHECK(run("'%s' verify '%s' >/dev/null", bin, path) == 0, "nomnom verify passes on %s", quants[q]);
-            if (q) check_q4(f, s);
+            if (q) check_q4(f, s, q == 2);
             else check_output(f, s);
         }
         nnq_close(f);
     }
+    int rc = run("'%s' convert '%s/hf' -o '%s/nu.nnq' --quant native --unembed nvfp4 2>/dev/null", bin, dir, dir);
+    CHECK(rc == 2 && count_named(dir, "nu.nnq") == 0, "--unembed with --quant native is refused");
+
     run("mkdir -p '%s/bad' && cp '%s/hf/config.json' '%s/bad/'", dir, dir, dir);
     char src[1200], dst[1200], log[8192];
     snprintf(src, sizeof src, "%s/hf/model.safetensors", dir);
     snprintf(dst, sizeof dst, "%s/bad/model.safetensors", dir);
     copy_renamed(src, dst, "\"model.llm.norm.weight\"", "\"model.llm.norm.weighX\"");
-    int rc = run("'%s' convert '%s/bad' -o '%s/bad.nnq' 2>'%s/bad.log'", bin, dir, dir, dir);
+    rc = run("'%s' convert '%s/bad' -o '%s/bad.nnq' 2>'%s/bad.log'", bin, dir, dir, dir);
     snprintf(path, sizeof path, "%s/bad.log", dir);
     read_log(path, log, sizeof log);
     CHECK(rc == 1 && strstr(log, "missing: model.llm.norm.weight") && strstr(log, "unexpected: model.llm.norm.weighX"),

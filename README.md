@@ -100,7 +100,7 @@ The reply's `choices[0].message` holds the answer in `content` and the model's r
 
 | Command | Does | Key options |
 |---|---|---|
-| `nomnom convert <hf_dir> -o <out.nnq>` | Converts a Hugging Face checkpoint to `.nnq` | `--quant q4\|native` (default `q4`), `--threads N` |
+| `nomnom convert <hf_dir> -o <out.nnq>` | Converts a Hugging Face checkpoint to `.nnq` | `--quant q4\|native` (default `q4`), `--unembed mxfp8\|nvfp4` (q4 only, default `mxfp8`), `--threads N` |
 | `nomnom verify <file.nnq>` | Checks the file's structure and every SHA-256 hash | |
 | `nomnom run <model.nnq> --prompt <text>` | Generates text for one prompt | `--chat`, `--system`, `--effort`, `-n N` (default 256), `--temp`, `--top-k`, `--top-p`, `--min-p`, `--seed`, `--stop` (repeatable), `--ctx`, `--stats` |
 | `nomnom chat <model.nnq>` | Interactive chat, one user turn per input line; `/quit` leaves | `--system`, `--effort`, sampling options as for `run` |

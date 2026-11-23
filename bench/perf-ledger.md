@@ -217,7 +217,6 @@ Measured with a paired harness (alternate tokens of one decode run encoded two w
 
 `perf` at `fb22610` (the GEMV tiles and the small-launch changes merged), AC power. `nomnom bench --reps 3`: pp512 548.4 tok/s, tg128 61.72 tok/s, TTFT 933.7 ms, against 57.8 tok/s for `c932f33` in `bench/results`. `build/profile --bw 260`: sum of decode groups 16.63 ms/token at positions 72-135 and 18.80 ms at 2008-2071. `nomnom ppl --chunk 1` on the French text: mean NLL 1.89956, the same as with the small-launch changes alone.
 
-
 ## 2026-11-23: decode attention, and overlap
 
 | | |
@@ -310,3 +309,57 @@ With `d` constant, the old `attn_dec_qk + pv + out`, which get q and the bias ta
 - Function constants for loop bounds were the lever here, not restructuring: the previous entry's `attn_fused` experiments kept `d` and `R` at run time. Any kernel whose inner loops run over a model dimension passed in its arguments is worth checking the same way; `attn_res` was not one.
 - Local attention at 2000 is 50 us per visit for 4 MB. A split over keys needs its per-threadgroup preparation out of the threadgroup: one launch that computes q, r, the bias table and the new K and V rows for all heads, then lean qk and pv kernels as `attn_dec_*` are. That is three dependent launches against one; at about 5 us of fixed cost each it could reach 35-40 us per visit, a gain of at most 0.4 ms per token at long context.
 - Overlap needs independent work, and the decode graph has none between a latency-bound kernel and the GEMV after it. A barrier-free way to make weights resident ahead of use (another queue paced by events) would pay the event and encoder cost per visit instead.
+
+## 2026-11-23: NVFP4 unembedding
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, macOS 27.2 |
+| Power | AC Power, no thermal or performance warning (`pmset -g therm`) |
+| Commit | `0d41e04` (`perf` at `04b71d1` plus `nomnom convert --unembed nvfp4`; the runtime is unchanged) |
+| Models | q4: `~/models/inkling-2-mini-q4.nnq` (14,925,852,419 B, unembedding MXFP8). q4u: `~/models/inkling-2-mini-q4u.nnq` (14,709,796,611 B), `nomnom convert ~/models/inkling-2-mini --unembed nvfp4` from the bf16 checkpoint |
+| Method | Quality runs one after another, then `nomnom bench --reps 3` as q4, q4u, q4, q4u, then `build/profile <model> --bw 260` in the same order |
+
+The two files differ only in `unembed.weight` (checked tensor by tensor: every other dense tensor and every expert region is byte-identical). The q4u unembedding is NVFP4 with one factor for the whole matrix, `amax / 2688` = 0.000235, encoded like every other dense NVFP4 matrix (`docs/nnq-format.md` §5). On the tiny checkpoint its relative rms weight error is 8.9%, against 2.7% for MXFP8.
+
+### Quality
+
+`nomnom ppl <model> <text>` with the defaults (`--ctx 2048 --chunk 512`); the `--chunk 1` row runs every token through the decode graph.
+
+| Text | q4 mean NLL | q4u mean NLL | Change | q4 ppl | q4u ppl | q4 top-1 | q4u top-1 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `origin-of-species.txt` (English) | 1.97249 | 1.97601 | +0.18% | 7.1886 | 7.2139 | 53.04% | 52.98% |
+| `tour-du-monde-fr.txt` (French) | 1.89960 | 1.90346 | +0.20% | 6.6832 | 6.7091 | 56.60% | 56.60% |
+| `sampler-c.txt` (C) | 0.52862 | 0.53035 | +0.33% | 1.6966 | 1.6995 | 87.71% | 87.66% |
+| `tour-du-monde-fr.txt`, `--chunk 1` | 1.89956 | 1.90365 | +0.22% | 6.6829 | 6.7103 | 56.58% | 56.44% |
+
+Reference agreement, `nomnom ppl <model> --ref-fixtures ~/models/fixtures/q4_chat19` (the `tools/ref` logits of the q4 file): q4 17/19, mean |Δlogit| 0.3117, max 5.0869; q4u 16/19, mean |Δlogit| 0.4363, max 5.5072.
+
+Greedy agreement: q4 decoded 160 tokens greedily (effort `low`, EOS ignored) for each of four chat prompts (a refrigerator, a C linked-list reversal, French history in French, primes above 100). Both models then ran those 640 tokens teacher-forced token by token, and the argmax of each row was compared. q4 reproduces its own greedy output at 640 of 640 rows; q4u picks the same token at 632 of 640 (98.75%), 2 misses per prompt. At the 8 misses, q4's top-1 led its runner-up by 0, 0, 0.038, 0.061, 0.061, 0.096, 0.114 and 0.154.
+
+### Speed
+
+`nomnom bench --reps 3`, medians of 3:
+
+| Model | pp512 (tok/s) | tg128 (tok/s) | TTFT (ms) |
+|---|---:|---:|---:|
+| q4 | 548.1, 548.1 | 61.92, 61.33 | 934.1, 934.2 |
+| q4u | 548.2, 548.2 | 64.95, 64.86 | 934.0, 934.0 |
+
+tg128 +5.3% (61.63 to 64.91 averaged over the two runs); prefill and TTFT do not change, because a prompt runs the unembedding once.
+
+`build/profile --bw 260`, two runs each:
+
+| | q4 | q4u |
+|---|---:|---:|
+| unembed + softcap, positions 72-135 | 1.887, 1.885 ms (475.3 MB, 252 GB/s, 97% of floor) | 1.027, 1.028 ms (259.3 MB, 253 GB/s, 97% of floor) |
+| unembed + softcap, positions 2008-2071 | 1.888, 1.886 ms | 1.026, 1.028 ms |
+| GPU time per token as shipped, positions 72-135 | 16.178, 16.427 ms | 15.540, 15.564 ms |
+| GPU time per token as shipped, positions 2008-2071 | 18.321, 18.575 ms | 17.632, 17.743 ms |
+| prefill chunk of 512, as shipped | 931.9, 931.9 ms | 931.0, 931.2 ms |
+
+The unembedding group drops by 0.86 ms per token and stays at 97% of the byte floor; the GPU time per decoded token drops by 0.64-0.89 ms.
+
+### Verdict
+
+Budget: mean NLL up at most 0.5% on every text, and fixture top-1 agreement at least q4's 17/19. NLL passes on every text (+0.18% to +0.33%), but fixture agreement is 16/19, so **q4u fails the budget**: +5.3% tg128 for +0.2-0.3% NLL and one more fixture position lost. MXFP8 stays the default; `--unembed nvfp4` remains available as an option.
