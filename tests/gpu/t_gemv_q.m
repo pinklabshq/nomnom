@@ -57,7 +57,7 @@ static void case_gemvq(int fmt, const char *what, int64_t rows, int64_t K, int64
     char nm[160];
     snprintf(nm, sizeof nm, "gemv_%s %s N=%lld K=%lld row0=%lld r=%d c=%g", fmt_name(fmt), what, (long long)N,
              (long long)K, (long long)row0, round, softcap);
-    gq_check(nm, y, v, va, N, round, softcap, GQ_TOL);
+    gt_check_dot(nm, y, v, va, N, round, softcap, GQ_TOL);
     int clean = 1;
     for (int64_t i = N; i < N + PAD; i++) clean &= y[i] == SENTINEL;
     snprintf(nm, sizeof nm, "gemv_%s %s writes only y[0..N)", fmt_name(fmt), what);

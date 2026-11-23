@@ -47,10 +47,10 @@ NN_ABI_SIZE(nn_gemv_args, 16);
  * D % 4 == 0. Grid: n threadgroups of NN_RMSW_TG threads. */
 enum { NN_RMSW_BUF_X = 0, NN_RMSW_BUF_GAMMA = 1, NN_RMSW_BUF_OUT = 2, NN_RMSW_BUF_ARGS = 3 };
 typedef struct {
-    int32_t D, n, gamma_stride;
+    int32_t D, gamma_stride;
     float eps;
 } nn_rmsw_args;
-NN_ABI_SIZE(nn_rmsw_args, 16);
+NN_ABI_SIZE(nn_rmsw_args, 12);
 
 #define NN_RMSW_TG 256
 
@@ -60,13 +60,13 @@ NN_ABI_SIZE(nn_rmsw_args, 16);
  * offset of the first source. D % 4 == 0. Grid: nq threadgroups of NN_ATTN_RES_TG threads. */
 enum { NN_ATTN_RES_BUF_SRC = 0, NN_ATTN_RES_BUF_Q = 1, NN_ATTN_RES_BUF_OUT = 2, NN_ATTN_RES_BUF_ARGS = 3 };
 typedef struct {
-    int32_t D, n, nq;
+    int32_t D, n;
     float eps;
 } nn_attn_res_args;
-NN_ABI_SIZE(nn_attn_res_args, 16);
+NN_ABI_SIZE(nn_attn_res_args, 12);
 
 #define NN_ATTN_RES_TG 256
-#define NN_ATTN_RES_MAX_SRC 6
+#define NN_ATTN_RES_MAX_SRC 5 /* B ++ [h] = [e, P1, P2, P3, P4] at most */
 
 /* ---- msg_gate_down, msg_gate_out (docs/inkling2.md P9) --------------------
  * ng gates per launch, gate g = threadgroup y. x_g = x + g * x_stride (0 shares x), m_g = m + g*D,
@@ -146,10 +146,10 @@ enum {
     NN_QR_BUF_ARGS = 7,
 };
 typedef struct {
-    int32_t H, d, R, X, t, log_scale;
+    int32_t d, R, X, t, log_scale;
     float theta_qk, theta_rel, alpha, n_floor;
 } nn_qr_args;
-NN_ABI_SIZE(nn_qr_args, 40);
+NN_ABI_SIZE(nn_qr_args, 36);
 
 #define NN_QR_TG 256
 
@@ -207,10 +207,10 @@ enum {
     NN_ATTN_BUF_ARGS = 10,
 };
 typedef struct {
-    int32_t H, G, d, X, t, window, rows, chunk, nsplit;
+    int32_t H, d, X, t, window, rows, chunk, nsplit;
     float scale; /* (float)(1 / sqrt(d)) */
 } nn_attn_args;
-NN_ABI_SIZE(nn_attn_args, 40);
+NN_ABI_SIZE(nn_attn_args, 36);
 
 #define NN_ATTN_TG 128
 #define NN_ATTN_GROUP 3 /* query heads per kv head (§1.1: 24 / 8) */
@@ -242,10 +242,10 @@ NN_ABI_SIZE(nn_sconv_args, 12);
  * MXFP8 [N, K]: values e4m3fn [N, K], scales ue8m0 [N, K/32]; w = e4m3(v) * 2^(scale - 127).
  * K % 32 == 0. Code/value rows are read in 16-byte vectors, so the code base must be 16-byte
  * aligned; NVFP4 scales are read in pairs (2-byte aligned base). Reserved encodings: e4m3 0x7F/0xFF
- * (values or scales) and ue8m0 255 produce NaN; ue8m0 >= 247 overflows to inf (the true weight
- * exceeds 2^119 there; the loader should reject it). Function-constant indices 64.. belong here. */
+ * (values or scales) and ue8m0 255 produce NaN; ue8m0 >= 247 decodes to inf (the scale is >= 2^120
+ * there, and zero codes give 0 * inf = NaN; the loader should reject it). Function-constant indices 64.. belong here. */
 enum nn_fc_quant {
-    NN_FC_QFMT = 64,          /* int: NN_QFMT_*, selects the expert format of moe_w13_act / moe_w2_acc */
+    NN_FC_QFMT = 64,          /* int, required: NN_QFMT_*, the expert format of moe_w13_act / moe_w2_acc */
     NN_FC_Q_MUTATE = 65,      /* bool, read by every kernel in this block */
     NN_FC_GEMVQ_ROUND = 66,   /* bool: as NN_FC_GEMV_ROUND, for gemv_nvfp4 / gemv_mxfp8 */
     NN_FC_GEMVQ_SOFTCAP = 67, /* bool: as NN_FC_GEMV_SOFTCAP */

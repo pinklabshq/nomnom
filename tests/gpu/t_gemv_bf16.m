@@ -19,7 +19,18 @@ static void encode_gemv(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> w, id<MT
         threadsPerThreadgroup:MTLSizeMake(NN_GEMV_TG, 1, 1)];
 }
 
-/* rows [row0, row0 + N) of a random [rows, K] weight; softcap > 0 enables the softcap epilogue */
+static void run_gemv(id<MTLBuffer> w, id<MTLBuffer> x, id<MTLBuffer> y, nn_gemv_args args, int round, int softcap) {
+    gt_dispatch_t d = gt_begin(gemv_pipe(round, softcap));
+    encode_gemv(d.enc, w, x, y, args);
+    gt_run_encoded(d);
+}
+
+/* f32 accumulation error allowance relative to sum |w x| */
+#define GEMV_TOL 2e-7
+#define SOFTCAP_ULPS 4
+
+/* rows [row0, row0 + N) of a random [rows, K] weight. softcap > 0 also runs the softcap epilogue,
+ * which must equal c tanh(p / c) of the GPU's own pre-activation p (§3.5: softcap(bf16(U y))). */
 static void case_gemv(const char *what, int64_t rows, int64_t K, int64_t row0, int64_t N, int round, float softcap) {
     if (K % 32 || row0 + N > rows) { fprintf(stderr, "bad case %s\n", what); exit(1); }
     id<MTLBuffer> wb = gt_buf(NULL, (size_t)(rows * K) * 2);
@@ -30,46 +41,45 @@ static void case_gemv(const char *what, int64_t rows, int64_t K, int64_t row0, i
     for (int64_t i = 0; i < N + PAD; i++) y[i] = SENTINEL;
 
     nn_gemv_args args = { (int32_t)N, (int32_t)K, (int32_t)row0, softcap };
-    gt_dispatch_t d = gt_begin(gemv_pipe(round, softcap > 0));
-    encode_gemv(d.enc, wb, xb, yb, args);
-    gt_run_encoded(d);
+    id<MTLBuffer> pb = softcap > 0 ? gt_buf(NULL, (size_t)N * 4) : yb;
+    run_gemv(wb, xb, pb, args, round, 0);
+    if (softcap > 0) run_gemv(wb, xb, yb, args, round, 1);
+    const float *p = pb.contents;
 
     const uint16_t *w = (const uint16_t *)wb.contents + row0 * K;
-    float *want = malloc((size_t)N * 4);
+    float *v = malloc((size_t)N * 4), *va = malloc((size_t)N * 4);
+    nn_ref_gemv_bf16(w, x, N, K, 0, 0, v);
+    for (int64_t i = 0; i < N; i++) {
+        double a = 0;
+        for (int64_t k = 0; k < K; k++) a += fabs((double)nn_ref_bf16_to_f32(w[i * K + k]) * (double)x[k]);
+        va[i] = (float)a;
+    }
     char nm[128];
-    snprintf(nm, sizeof nm, "gemv %s N=%lld K=%lld row0=%lld r=%d c=%g", what, (long long)N, (long long)K,
-             (long long)row0, round, softcap);
+    snprintf(nm, sizeof nm, "gemv %s N=%lld K=%lld row0=%lld r=%d", what, (long long)N, (long long)K,
+             (long long)row0, round);
+    gt_check_dot(nm, p, v, va, N, round, 0, GEMV_TOL);
     if (softcap > 0) {
-        /* tanh' <= 1, so one bf16 step of the rounded pre-activation bounds the output error */
-        float *pre = malloc((size_t)N * 4);
-        nn_ref_gemv_bf16(w, x, N, K, round, 0, pre);
-        nn_ref_gemv_bf16(w, x, N, K, round, softcap, want);
-        double worst = 0, worst_rel = 0;
-        int64_t bad = 0;
+        double worst = 0;
+        int64_t bad = 0, wi = 0;
         for (int64_t i = 0; i < N; i++) {
-            const double step = pre[i] == 0 ? 0 : ldexp(1.0, ilogb(pre[i]) - 7);
-            const double tol = (round ? step : 1e-6 * fabs(pre[i])) + 1e-5 * softcap;
-            const double e = fabs((double)y[i] - (double)want[i]);
-            if (!(e <= tol)) bad++;
-            if (e > worst) worst = e;
-            if (e / tol > worst_rel) worst_rel = e / tol;
+            const double c = softcap, s = c * tanh((double)p[i] / c);
+            const double ulp = s == 0 ? 0x1p-149 : ldexp(1.0, ilogb(s) - 23);
+            const double e = fabs((double)y[i] - s) / ulp;
+            if (!(e <= SOFTCAP_ULPS)) bad++;
+            if (!(e <= worst)) { worst = e; wi = i; }
         }
-        const int ok = bad == 0;
-        printf("%-44s %s  max_abs_err=%.3e (worst err/tol %.2f) bad=%lld/%lld\n", nm, ok ? "ok  " : "FAIL", worst,
-               worst_rel, (long long)bad, (long long)N);
-        if (!ok) gt_fails++;
-        free(pre);
-    } else {
-        nn_ref_gemv_bf16(w, x, N, K, round, 0, want);
-        if (round) gt_check_bf16(nm, y, want, N, 0.01);
-        else gt_check(nm, y, want, N, 1e-5);
+        snprintf(nm, sizeof nm, "gemv %s softcap %g of the GPU's p", what, softcap);
+        printf("%-44s %s  worst %.2f f32 ulps at %lld (p=%g y=%g) bad=%lld/%lld\n", nm, bad ? "FAIL" : "ok  ", worst,
+               (long long)wi, (double)p[wi], (double)y[wi], (long long)bad, (long long)N);
+        if (bad) gt_fails++;
     }
     int clean = 1;
     for (int64_t i = N; i < N + PAD; i++) clean &= y[i] == SENTINEL;
     snprintf(nm, sizeof nm, "gemv %s writes only y[0..N)", what);
     gt_expect(nm, clean);
     free(x);
-    free(want);
+    free(v);
+    free(va);
 }
 
 static int cmp_double(const void *a, const void *b) {

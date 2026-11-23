@@ -5,7 +5,7 @@ constant bool fc_msg_out_mutate [[function_constant(NN_FC_MSG_OUT_MUTATE)]];
 constant bool msg_down_mutate = is_function_constant_defined(fc_msg_down_mutate) && fc_msg_down_mutate;
 constant bool msg_out_mutate = is_function_constant_defined(fc_msg_out_mutate) && fc_msg_out_mutate;
 
-#define DOWN_RPS (NN_MSG_DOWN_ROWS_PER_TG / (NN_MSG_TG / 32))
+constant constexpr int msg_down_rps = NN_MSG_DOWN_ROWS_PER_TG / (NN_MSG_TG / 32);
 
 /* Every threadgroup recomputes both norms (2 * D reads, cached) so the R rows of Down can
  * spread over R / NN_MSG_DOWN_ROWS_PER_TG threadgroups. docs/inkling2.md §6: down_proj takes
@@ -43,23 +43,23 @@ kernel void msg_gate_down(
     device const float4 *lo = msg_down_mutate ? mg : xg, *hi = msg_down_mutate ? xg : mg;
     const float il = msg_down_mutate ? im : ix, ih = msg_down_mutate ? ix : im;
     const uint kv = (uint)a.D / 4, hx = (uint)a.D / 8;
-    const uint row0 = tg.x * NN_MSG_DOWN_ROWS_PER_TG + sg * DOWN_RPS;
+    const uint row0 = tg.x * NN_MSG_DOWN_ROWS_PER_TG + sg * msg_down_rps;
     device const uint4 *w = (device const uint4 *)(down + (ulong)g * (uint)a.down_stride) + (ulong)row0 * kv;
-    float acc[DOWN_RPS];
-    for (int r = 0; r < DOWN_RPS; r++) acc[r] = 0;
+    float acc[msg_down_rps];
+    for (int r = 0; r < msg_down_rps; r++) acc[r] = 0;
     for (uint c = lane; c < kv; c += 32) {
         const bool first = c < hx;
         device const float4 *src = first ? lo : hi;
         const uint e = 2 * (first ? c : c - hx);
         const float inv = first ? il : ih;
         const float4 u0 = bf16_round(src[e] * inv), u1 = bf16_round(src[e + 1] * inv);
-        for (int r = 0; r < DOWN_RPS; r++) {
+        for (int r = 0; r < msg_down_rps; r++) {
             float4 w0, w1;
             bf16x8(w[r * kv + c], w0, w1);
             acc[r] += dot(w0, u0) + dot(w1, u1);
         }
     }
-    for (int r = 0; r < DOWN_RPS; r++) {
+    for (int r = 0; r < msg_down_rps; r++) {
         const float v = simd_sum(acc[r]);
         if (lane == (uint)r) z[g * (uint)a.R + row0 + r] = bf16_round(v);
     }

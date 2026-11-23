@@ -56,7 +56,7 @@ kernel void router(
     threadgroup uint pi[NN_ROUTER_TG / 32], pc[NN_ROUTER_TG / 32];
     static_assert(NN_ROUTER_TG >= NN_ROUTER_MAX_E, "one thread per expert");
     const bool live = (int)tid < a.E;
-    const float st = live ? 1.0f / (1.0f + precise::exp(-rt->z[tid])) : 0.0f;
+    const float st = live ? precise::divide(1.0f, 1.0f + precise::exp(-rt->z[tid])) : 0.0f;
     const float vt = live ? st + bias[tid] : -FLT_MAX;
     float cur = vt;
     bool sel = false;
@@ -89,7 +89,7 @@ kernel void router(
     if (tid == 0) {
         float sum = 0;
         for (int j = 0; j < a.k; j++) sum += ssel[j];
-        for (int j = 0; j < a.k; j++) rt->w[j] = ssel[j] / (sum + 1e-20f) * a.route_scale;
+        for (int j = 0; j < a.k; j++) rt->w[j] = precise::divide(ssel[j], sum + 1e-20f) * a.route_scale;
         atomic_store_explicit((device atomic_uint *)&rt->done, 0u, memory_order_relaxed);
     }
 }

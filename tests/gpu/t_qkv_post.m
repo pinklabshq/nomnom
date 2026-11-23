@@ -27,7 +27,7 @@ static void case_qr(const char *what, int H, int d, int R, int X, int32_t t, int
     id<MTLBuffer> qsb = gt_buf(qs, (size_t)H * d * 2), rsb = gt_buf(rs, (size_t)H * R * 2);
     id<MTLBuffer> pb = gt_buf(proj, (size_t)R * X * 2);
     id<MTLBuffer> qb = gt_buf(NULL, (size_t)H * d * 4), lb = gt_buf(NULL, (size_t)H * X * 4);
-    nn_qr_args args = { H, d, R, X, t, log_scale, THETA_QK, THETA_REL, ALPHA, n_floor };
+    nn_qr_args args = { d, R, X, t, log_scale, THETA_QK, THETA_REL, ALPHA, n_floor };
     nn_fc_t fc[1] = { { NN_FC_QR_MUTATE, 1, mut == MUT_QR } };
     gt_dispatch_t dp = gt_begin(gt_pipeline("qr_post", fc, 1));
     [dp.enc setBuffer:qib offset:0 atIndex:NN_QR_BUF_QIN];
@@ -98,9 +98,10 @@ static void case_kv(const char *what, int G, int d, int32_t window, int64_t max_
 
         for (int y = 0; y < 2; y++) {
             nn_ref_kv_post(xb[y].contents, w[y], db[y].contents, state[y], G, d, dynamic, y, THETA_QK, EPS, want);
-            for (int g = 0; g < G; g++)
-                for (int i = 0; i < d; i++)
-                    got[g * d + i] = gt_bf16_to_f32(cp[y * half / 2 + nn_kv_row_offset(g, args.row, d, rows) / 2 + i]);
+            for (int g = 0; g < G; g++) {
+                const uint16_t *row = cp + y * half / 2 + nn_kv_row_offset(g, args.row, d, rows) / 2;
+                for (int i = 0; i < d; i++) got[g * d + i] = nn_ref_bf16_to_f32(row[i]);
+            }
             char nm[128];
             snprintf(nm, sizeof nm, "kv_post %s %s %s t=%d", y ? "v" : "k", dynamic ? "dyn" : "static", what, t);
             gt_check_bf16(nm, got, want, C, 0.01);

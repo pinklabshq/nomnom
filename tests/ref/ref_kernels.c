@@ -6,7 +6,7 @@
 uint16_t nn_ref_f32_to_bf16(float x) {
     uint32_t u;
     memcpy(&u, &x, 4);
-    if ((u & 0x7f800000u) == 0x7f800000u) return (uint16_t)(u >> 16);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return (uint16_t)((u >> 16) | 0x40);
     u += 0x7fffu + ((u >> 16) & 1u);
     return (uint16_t)(u >> 16);
 }
@@ -18,12 +18,7 @@ float nn_ref_bf16_to_f32(uint16_t b) {
     return f;
 }
 
-float nn_ref_bf16_round(float x) {
-    uint32_t u;
-    memcpy(&u, &x, 4);
-    if ((u & 0x7f800000u) == 0x7f800000u) return x;
-    return nn_ref_bf16_to_f32(nn_ref_f32_to_bf16(x));
-}
+float nn_ref_bf16_round(float x) { return nn_ref_bf16_to_f32(nn_ref_f32_to_bf16(x)); }
 
 void nn_ref_gemv_bf16(const uint16_t *w, const float *x, int64_t N, int64_t K, int round, float softcap,
                       float *y) {
@@ -105,6 +100,6 @@ void nn_ref_msg_gate_out(const float *x, const float *m, const uint16_t *f, cons
 int64_t nn_ref_argmax(const float *x, int64_t n) {
     int64_t best = 0;
     for (int64_t i = 1; i < n; i++)
-        if (x[i] > x[best]) best = i;    /* strict >: ties keep the smallest index */
+        if (x[i] > x[best]) best = i;
     return best;
 }

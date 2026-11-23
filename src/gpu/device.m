@@ -77,7 +77,18 @@ id<MTLComputePipelineState> nn_gpu_pipeline_fc(nn_gpu_t *g, const char *fn, cons
             [cv setConstantValue:&v type:MTLDataTypeInt atIndex:(NSUInteger)fcs[i].index];
         }
     }
-    if ([g->lib.functionNames containsObject:name]) f = [g->lib newFunctionWithName:name constantValues:cv error:&e];
+    if ([g->lib.functionNames containsObject:name]) {
+        /* Metal specializes a function even when a required constant has no value */
+        for (MTLFunctionConstant *c in [g->lib newFunctionWithName:name].functionConstantsDictionary.allValues) {
+            int set = !c.required;
+            for (int i = 0; i < n; i++) set |= (NSUInteger)fcs[i].index == c.index;
+            if (!set) {
+                fprintf(stderr, "nomnom: kernel %s: function constant %s has no value\n", fn, c.name.UTF8String);
+                return NULL;
+            }
+        }
+        f = [g->lib newFunctionWithName:name constantValues:cv error:&e];
+    }
     if (!f) {
         if (e) fprintf(stderr, "nomnom: kernel %s: %s\n", fn, e.localizedDescription.UTF8String);
         return NULL;

@@ -106,7 +106,7 @@ static void gemv(gx_t *x, const nn_wt_t *t, size_t xo, size_t yo, int cap) {
 
 /* n rows of D at xo, one shared gamma */
 static void rmsw(gx_t *x, size_t xo, const nn_wt_t *gamma, size_t out, int n) {
-    const nn_rmsw_args a = {(int32_t)x->m->D, n, 0, x->m->eps};
+    const nn_rmsw_args a = {(int32_t)x->m->D, 0, x->m->eps};
     arg_a(x, xo, NN_RMSW_BUF_X);
     arg_w(x, gamma, NN_RMSW_BUF_GAMMA);
     arg_a(x, out, NN_RMSW_BUF_OUT);
@@ -117,7 +117,7 @@ static void rmsw(gx_t *x, size_t xo, const nn_wt_t *gamma, size_t out, int n) {
 /* P6 over the n sources at S[first..first+n) */
 static void attn_res(gx_t *x, int first, int n, id<MTLBuffer> qb, uint64_t qo, int nq, size_t out) {
     /* ambiguity 25: the class-default eps, not rms_norm_eps */
-    const nn_attn_res_args a = {(int32_t)x->m->D, n, nq, 1e-6f};
+    const nn_attn_res_args a = {(int32_t)x->m->D, n, 1e-6f};
     arg_a(x, S(x, first), NN_ATTN_RES_BUF_SRC);
     [x->e setBuffer:qb offset:qo atIndex:NN_ATTN_RES_BUF_Q];
     arg_a(x, out, NN_ATTN_RES_BUF_OUT);
@@ -224,8 +224,8 @@ static void attention(gx_t *x, const nn_layer_wt_t *L, int v, size_t uq, size_t 
         gemv(x, &L->v_dyn, uv, ar->dv, 0);
     }
 
-    const nn_qr_args qa = {(int32_t)m->H, (int32_t)m->d, (int32_t)m->R, (int32_t)m->X, x->t,
-                           L->global,     m->th_qk,      m->th_rel,     m->alpha,      (float)m->n0};
+    const nn_qr_args qa = {(int32_t)m->d, (int32_t)m->R, (int32_t)m->X, x->t,        L->global,
+                           m->th_qk,      m->th_rel,     m->alpha,      (float)m->n0};
     arg_a(x, ar->qg, NN_QR_BUF_QIN);
     arg_a(x, o_r, NN_QR_BUF_RIN);
     arg_w(x, &L->q_scale, NN_QR_BUF_QSCALE);
@@ -255,7 +255,6 @@ static void attention(gx_t *x, const nn_layer_wt_t *L, int v, size_t uq, size_t 
     run(x, x->p->kv, (NSUInteger)m->G, 2, (NSUInteger)m->d);
 
     nn_attn_args aa = {(int32_t)m->H,
-                       (int32_t)m->G,
                        (int32_t)m->d,
                        (int32_t)m->X,
                        x->t,

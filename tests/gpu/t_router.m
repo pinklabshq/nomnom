@@ -47,9 +47,10 @@ static double selection_gap(const router_t *r, const float *z) {
     return r->E > r->k ? kth - next : INFINITY;
 }
 
-/* n launches in one command buffer, each on its own y and route buffer: the cross-threadgroup
- * counter must hand over cleanly between back-to-back launches */
-static void case_router(const char *what, router_t r, int n) {
+/* n launches in one command buffer, each on its own y, and each on its own route buffer or (shared)
+ * all on one, zeroed once as the executor allocates it. The cross-threadgroup counter must hand over
+ * cleanly between back-to-back launches; with a shared buffer only the last launch's route is left. */
+static void case_router(const char *what, router_t r, int n, int shared) {
     const nn_router_args a = { r.E, (int32_t)r.D, r.k, 8.0f };
     float *y = gt_fill_act(r.D * n, 1.0f);
     id<MTLBuffer> wb = gt_buf(r.w, (size_t)(r.E * r.D) * 2), bb = gt_buf(r.bias, (size_t)r.E * 4);
@@ -57,7 +58,7 @@ static void case_router(const char *what, router_t r, int n) {
     id<MTLBuffer> rb[64];
     gt_dispatch_t d = gt_begin(router_pipe());
     for (int i = 0; i < n; i++) {
-        rb[i] = gt_buf(NULL, sizeof(nn_route));
+        rb[i] = shared && i ? rb[0] : gt_buf(NULL, sizeof(nn_route));
         encode_router(d.enc, wb, bb, yb, (NSUInteger)(i * r.D) * 4, rb[i], a);
     }
     gt_run_encoded(d);
@@ -66,14 +67,16 @@ static void case_router(const char *what, router_t r, int n) {
     float zw[NN_ROUTER_MAX_E], ww[NN_MOE_MAX_K];
     float *zg = malloc((size_t)(n * r.E) * 4), *zr = malloc((size_t)(n * r.E) * 4);
     float *wg = malloc((size_t)(n * r.k) * 4), *wr = malloc((size_t)(n * r.k) * 4);
-    for (int i = 0; i < n; i++) {
+    const int first = shared ? n - 1 : 0, m = n - first;
+    for (int i = first; i < n; i++) {
         const nn_route *rt = rb[i].contents;
+        const int o = i - first;
         int32_t ids[NN_MOE_MAX_K];
         nn_ref_router(r.w, r.bias, y + i * r.D, r.E, r.D, r.k, 8.0f, zw, ids, ww);
-        memcpy(zg + i * r.E, rt->z, (size_t)r.E * 4);
-        memcpy(zr + i * r.E, zw, (size_t)r.E * 4);
-        memcpy(wg + i * r.k, rt->w, (size_t)r.k * 4);
-        memcpy(wr + i * r.k, ww, (size_t)r.k * 4);
+        memcpy(zg + o * r.E, rt->z, (size_t)r.E * 4);
+        memcpy(zr + o * r.E, zw, (size_t)r.E * 4);
+        memcpy(wg + o * r.k, rt->w, (size_t)r.k * 4);
+        memcpy(wr + o * r.k, ww, (size_t)r.k * 4);
         done_ok &= rt->done == 0;
         if (selection_gap(&r, zw) < 1e-5) {
             near_ties++;
@@ -83,11 +86,11 @@ static void case_router(const char *what, router_t r, int n) {
     }
     char nm[128];
     snprintf(nm, sizeof nm, "router %s E=%d D=%lld k=%d x%d: z", what, r.E, (long long)r.D, r.k, n);
-    gt_check(nm, zg, zr, n * r.E, 2e-6);
+    gt_check(nm, zg, zr, m * r.E, 2e-6);
     snprintf(nm, sizeof nm, "router %s: ids ascending = ref (%d near ties skipped)", what, near_ties);
-    gt_expect(nm, ids_ok && near_ties < n);
+    gt_expect(nm, ids_ok && near_ties < m);
     snprintf(nm, sizeof nm, "router %s: weights", what);
-    gt_check(nm, wg, wr, n * r.k, 1e-6);
+    gt_check(nm, wg, wr, m * r.k, 1e-6);
     snprintf(nm, sizeof nm, "router %s: counter left at zero", what);
     gt_expect(nm, done_ok);
     free(y); free(zg); free(zr); free(wg); free(wr);
@@ -184,9 +187,11 @@ int main(int argc, char **argv) {
         return 0;
     }
     router_t real = router_rand(128, 2304, 8), tiny = router_rand(16, 256, 4);
-    case_router("real", real, 48);
-    case_router("tiny", tiny, 48);
-    case_router("E=40 k=8", router_rand(40, 512, 8), 4);
+    case_router("real", real, 48, 0);
+    case_router("real shared", real, 48, 1);
+    case_router("tiny", tiny, 48, 0);
+    case_router("tiny shared", tiny, 48, 1);
+    case_router("E=40 k=8", router_rand(40, 512, 8), 4, 0);
     case_tie(128, 2304, 8, 20, 90);
     case_tie(16, 256, 4, 3, 4);
     return gt_finish("t_router");

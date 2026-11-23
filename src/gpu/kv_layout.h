@@ -32,7 +32,8 @@ static inline int32_t nn_attn_first_key(int32_t t, int32_t window) {
     return window && t >= window ? t - window + 1 : 0;
 }
 
-/* Chunks of at least NN_ATTN_MIN_CHUNK keys keep each threadgroup's fixed cost amortized; at most
+/* Splits nkeys >= 1 keys into nsplit chunks of `chunk` keys (the last may be short). Chunks of at
+ * least NN_ATTN_MIN_CHUNK keys keep each threadgroup's fixed cost amortized; at most
  * NN_ATTN_MAX_SPLIT chunks bound the stats and partials scratch. */
 static inline void nn_attn_split(int32_t nkeys, int32_t *chunk, int32_t *nsplit) {
     int32_t c = (nkeys + NN_ATTN_MAX_SPLIT - 1) / NN_ATTN_MAX_SPLIT;

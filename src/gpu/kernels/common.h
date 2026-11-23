@@ -5,10 +5,10 @@
 #include "gpu/abi.h"
 using namespace metal;
 
-/* f32 -> nearest bf16 (ties to even), kept in f32; inf and NaN pass through */
+/* f32 -> nearest bf16 (ties to even), kept in f32; inf passes through, NaN stays a quiet NaN */
 static inline float bf16_round(float v) {
     uint u = as_type<uint>(v);
-    if ((u & 0x7f800000u) == 0x7f800000u) return v;
+    if ((u & 0x7fffffffu) > 0x7f800000u) return as_type<float>((u | 0x400000u) & 0xffff0000u);
     u += 0x7fffu + ((u >> 16) & 1u);
     return as_type<float>(u & 0xffff0000u);
 }

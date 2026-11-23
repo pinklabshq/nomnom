@@ -33,7 +33,7 @@ static attn_t attn_new(int H, int G, int d, int X, int32_t window, int64_t max_c
 
 static nn_attn_args attn_args(const attn_t *A, int32_t t) {
     const int32_t n = t - nn_attn_first_key(t, A->window) + 1;
-    nn_attn_args a = { A->H, A->G, A->d, A->X, t, A->window, (int32_t)A->rows, 0, 0, (float)(1.0 / sqrt(A->d)) };
+    nn_attn_args a = { A->H, A->d, A->X, t, A->window, (int32_t)A->rows, 0, 0, (float)(1.0 / sqrt(A->d)) };
     nn_attn_split(n, &a.chunk, &a.nsplit);
     return a;
 }
@@ -167,7 +167,7 @@ static void case_attn(const char *what, int H, int G, int d, int X, int32_t wind
     float *want_l = malloc((size_t)H * n * 4), *got_l = malloc((size_t)H * n * 4), *want = malloc((size_t)H * d * 4);
     float *pre = malloc((size_t)H * n * 4);
     nn_ref_attn_logits(A.q.contents, kc, A.lrel.contents, H, G, d, X, t, window, A.rows, a.scale, want_l, pre);
-    for (int64_t i = 0; i < (int64_t)H * n; i++) got_l[i] = gt_bf16_to_f32(glb[i]);
+    for (int64_t i = 0; i < (int64_t)H * n; i++) got_l[i] = nn_ref_bf16_to_f32(glb[i]);
     /* the output stage takes the GPU's logits, so a logit rounding flip (allowed above) cannot leak
      * into the output check */
     nn_ref_attn_out(got_l, vc, A.sink.contents, A.gate.contents, H, G, d, t, window, A.rows, want);

@@ -9,7 +9,7 @@ static void case_rmsw(const char *what, int64_t D, int n, int per_gamma, float x
     gt_fill_bf16(gamma, ng * D, 2.0f);
     id<MTLBuffer> xb = gt_buf(x, (size_t)(n * D) * 4), gb = gt_buf(gamma, (size_t)(ng * D) * 2);
     id<MTLBuffer> ob = gt_buf(NULL, (size_t)(n * D) * 4);
-    nn_rmsw_args args = { (int32_t)D, n, per_gamma ? (int32_t)D : 0, eps };
+    nn_rmsw_args args = { (int32_t)D, per_gamma ? (int32_t)D : 0, eps };
     nn_fc_t fc[1] = { { NN_FC_RMSW_MUTATE, 1, gt_mutate } };
     gt_dispatch_t d = gt_begin(gt_pipeline("rmsnorm_w", fc, 1));
     [d.enc setBuffer:xb offset:0 atIndex:NN_RMSW_BUF_X];

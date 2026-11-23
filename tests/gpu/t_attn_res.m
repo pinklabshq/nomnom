@@ -3,13 +3,13 @@
 /* sources get per-source scales so the RMS normalization matters; qscale sets softmax sharpness */
 static void case_attn_res(const char *what, int64_t D, int n, int nq, float qscale) {
     const float eps = 1e-6f;
-    const float scales[NN_ATTN_RES_MAX_SRC] = { 1.0f, 30.0f, 0.02f, 4.0f, 0.5f, 200.0f };
+    const float scales[NN_ATTN_RES_MAX_SRC] = { 1.0f, 30.0f, 0.02f, 4.0f, 200.0f };
     float *src = gt_fill_act(n * D, 1.0f), *q = gt_fill_act(nq * D, qscale);
     for (int i = 0; i < n; i++)
         for (int64_t k = 0; k < D; k++) src[i * D + k] = nn_ref_bf16_round(src[i * D + k] * scales[i]);
     id<MTLBuffer> sb = gt_buf(src, (size_t)(n * D) * 4), qb = gt_buf(q, (size_t)(nq * D) * 4);
     id<MTLBuffer> ob = gt_buf(NULL, (size_t)(nq * D) * 4);
-    nn_attn_res_args args = { (int32_t)D, n, nq, eps };
+    nn_attn_res_args args = { (int32_t)D, n, eps };
     nn_fc_t fc[1] = { { NN_FC_ATTN_RES_MUTATE, 1, gt_mutate } };
     gt_dispatch_t d = gt_begin(gt_pipeline("attn_res", fc, 1));
     [d.enc setBuffer:sb offset:0 atIndex:NN_ATTN_RES_BUF_SRC];
@@ -34,7 +34,7 @@ int main(int argc, char **argv) {
     case_attn_res("real global", 2304, 4, 3, 1.0f);
     case_attn_res("real final", 2304, 5, 1, 4.0f);
     case_attn_res("real messages", 2304, 2, 48, 8.0f);
-    case_attn_res("real max sources", 2304, 6, 4, 2.0f);
+    case_attn_res("real max sources", 2304, NN_ATTN_RES_MAX_SRC, 4, 2.0f);
     case_attn_res("real one source", 2304, 1, 2, 1.0f);
     case_attn_res("tiny local", 256, 5, 1, 1.0f);
     case_attn_res("tiny global", 256, 3, 3, 4.0f);

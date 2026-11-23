@@ -1,7 +1,8 @@
 /* ref_attn - scalar references for the attention-block kernels (docs/inkling2.md §3.3, P7, P8).
- * Reductions accumulate in f64; elementwise steps the reference runs in f32 (scale, clip factor,
- * tau, conv tap sums, residual adds) run in f32 here too, so a mismatch means a reduction rounded
- * differently, never a different formula. bf16 rounding points follow §6. */
+ * Sums (dots, norms, conv taps) accumulate in f64, and the clip factor, softmax and gate sigmoid
+ * are evaluated in f64 and rounded to f32 once. Scale, tau, the conv divisions and residual adds run
+ * in f32 as the reference does. A mismatch therefore means the kernel rounded differently, never a
+ * different formula. bf16 rounding points follow §6. */
 #ifndef NN_REF_ATTN_H
 #define NN_REF_ATTN_H
 

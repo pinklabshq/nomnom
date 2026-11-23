@@ -6,7 +6,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* round-to-nearest-even to bf16; inf and NaN pass through */
+/* round-to-nearest-even to bf16; inf passes through, NaN stays a quiet NaN */
 uint16_t nn_ref_f32_to_bf16(float x);
 float nn_ref_bf16_to_f32(uint16_t b);
 float nn_ref_bf16_round(float x);

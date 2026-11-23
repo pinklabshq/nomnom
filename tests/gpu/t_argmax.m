@@ -1,5 +1,4 @@
 #include "gpu/gpu_test.h"
-#include "ref/ref_kernels.h"
 
 #define RING_SLOTS 8
 

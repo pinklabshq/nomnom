@@ -3,7 +3,7 @@
 constant bool fc_msgq_mutate [[function_constant(NN_FC_MSGQ_MUTATE)]];
 constant bool msgq_mutate = is_function_constant_defined(fc_msgq_mutate) && fc_msgq_mutate;
 
-#define MQ_DOWN_RPS (NN_MSG_DOWN_ROWS_PER_TG / (NN_MSG_TG / 32))
+constant constexpr int msgq_down_rps = NN_MSG_DOWN_ROWS_PER_TG / (NN_MSG_TG / 32);
 
 /* 8 NVFP4 weights (one code word) dotted with 8 inputs; the word's 16-element block scale is sc */
 static inline float mq_dot8(uint w, float sc, float4 u0, float4 u1) {
@@ -46,23 +46,23 @@ kernel void msg_gate_down_q(
     const float ix = rsqrt(ss.x / (float)a.D + a.eps), im = rsqrt(ss.y / (float)a.D + a.eps);
 
     const uint K = 2 * (uint)a.D, kc = K / 8, hx = (uint)a.D / 8;
-    const uint row0 = tg.x * NN_MSG_DOWN_ROWS_PER_TG + sg * MQ_DOWN_RPS;
+    const uint row0 = tg.x * NN_MSG_DOWN_ROWS_PER_TG + sg * msgq_down_rps;
     device const uint *codes = (device const uint *)(wc + (ulong)g * a.w_stride);
     device const uchar *scales = ws + (ulong)g * a.s_stride;
-    float acc[MQ_DOWN_RPS];
-    for (int r = 0; r < MQ_DOWN_RPS; r++) acc[r] = 0;
+    float acc[msgq_down_rps];
+    for (int r = 0; r < msgq_down_rps; r++) acc[r] = 0;
     for (uint c = lane; c < kc; c += 32) {
         const bool first = c < hx;
         device const float4 *src = first ? xg : mg;
         const uint e = 2 * (first ? c : c - hx);
         const float inv = first ? ix : im;
         const float4 u0 = bf16_round(src[e] * inv), u1 = bf16_round(src[e + 1] * inv);
-        for (int r = 0; r < MQ_DOWN_RPS; r++) {
+        for (int r = 0; r < msgq_down_rps; r++) {
             const ulong row = row0 + (uint)r;
             acc[r] += mq_dot8(codes[row * (K / 8) + c], q_e4m3(scales[row * (K / 16) + c / 2]), u0, u1);
         }
     }
-    for (int r = 0; r < MQ_DOWN_RPS; r++) {
+    for (int r = 0; r < msgq_down_rps; r++) {
         const float v = simd_sum(acc[r]);
         /* §5.2: the factor applies once per output row, then the bf16 rounding of down_proj (§6) */
         if (lane == (uint)r) z[g * (uint)a.R + row0 + r] = bf16_round(v * a.f[g]);
