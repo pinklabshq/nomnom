@@ -10,3 +10,9 @@ t_moe
 t_gemv_q
 t_embed
 t_msg_gate_q
+t_gemv_seg
+t_attn_fused
+t_gemm
+t_moe_prefill
+t_attn_prefill
+t_prefill_misc
