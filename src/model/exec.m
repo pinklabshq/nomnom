@@ -26,7 +26,7 @@ struct nn_exec_ctx {
     nn_exec_model_t *m;
     nn_ctx_bufs_t b;
     int failed;
-    int lslot; /* logits slot of the last token run */
+    int lslot;                   /* logits slot of the last token run */
     id<MTLCommandBuffer> fly[2]; /* greedy steps in flight, oldest first */
     int nfly, undoable;          /* undoable: the newest step in flight has its conv states in snap */
     id<MTLBuffer> snap;
@@ -35,8 +35,8 @@ struct nn_exec_ctx {
     int pf_req, pf_T;
 };
 
-int nn_exec_model_open(nn_exec_model_t **out, const char *path, int64_t ctx, int n_slots, size_t max_chunk, char *err,
-                       size_t errlen) {
+int nn_exec_model_open(
+    nn_exec_model_t **out, const char *path, int64_t ctx, int n_slots, size_t max_chunk, char *err, size_t errlen) {
     *out = NULL;
     nn_exec_model_t *m = calloc(1, sizeof *m);
     if (!m) {
@@ -240,8 +240,7 @@ static int pf_head(nn_exec_ctx_t *c, char *err, size_t errlen) {
     return NN_OK;
 }
 
-int nn_exec_prefill(nn_exec_ctx_t *c, const int32_t *ids, size_t n, int chunk, float *rows, char *err,
-                    size_t errlen) {
+int nn_exec_prefill(nn_exec_ctx_t *c, const int32_t *ids, size_t n, int chunk, float *rows, char *err, size_t errlen) {
     const nn_exec_model_t *m = c->m;
     if (chunk < 1 || chunk > NN_PF_MAX_T) {
         snprintf(err, errlen, "prefill chunk %d is outside [1, %d]", chunk, NN_PF_MAX_T);
@@ -262,7 +261,9 @@ int nn_exec_prefill(nn_exec_ctx_t *c, const int32_t *ids, size_t n, int chunk, f
             /* every buffer the encoder binds is owned by the model or the context and outlives the wait */
             id<MTLCommandBuffer> cb = [m->gpu->queue commandBufferWithUnretainedReferences];
             nn_pf_encode(cb, &m->pipes, m->w, &c->b, c->pf, ids + i, T,
-                         rows ? NN_PF_ROWS : i + (size_t)T == n ? NN_PF_LOGITS : 0);
+                         rows                 ? NN_PF_ROWS
+                         : i + (size_t)T == n ? NN_PF_LOGITS
+                                              : 0);
             [cb commit];
             if (fly[k % 2]) rc = check_cb(c, fly[k % 2], err, errlen);
             fly[k % 2] = cb;
@@ -305,9 +306,9 @@ int nn_exec_greedy_submit(nn_exec_ctx_t *c, int32_t tok, char *err, size_t errle
         return NN_E_CTX;
     }
     if (tok >= m->info.n_embed || c->nfly == 2) {
-        snprintf(err, errlen, c->nfly == 2 ? "two greedy steps are already in flight"
-                                           : "token id %d is outside [0, %lld)",
-                 tok, (long long)m->info.n_embed);
+        snprintf(err, errlen,
+                 c->nfly == 2 ? "two greedy steps are already in flight" : "token id %d is outside [0, %lld)", tok,
+                 (long long)m->info.n_embed);
         return NN_E_ARG;
     }
     @autoreleasepool {

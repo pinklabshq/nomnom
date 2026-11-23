@@ -9,3 +9,4 @@ AllowShortBlocksOnASingleLine: Always
 AllowShortCaseLabelsOnASingleLine: true
 SortIncludes: Never
 ObjCBlockIndentWidth: 4
+BinPackParameters: OnePerLine

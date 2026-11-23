@@ -18,7 +18,7 @@ typedef struct {
 static uint32_t align16(int64_t n) { return (uint32_t)((n + 15) & ~15); }
 
 static layer_t layer_new(int fmt, int64_t D, int64_t I, int E, int k) {
-    layer_t L = { fmt, E, k, D, I, { (int32_t)D, (int32_t)I, k, 0, 0, 0, 0, 0 }, nil, nil, nil };
+    layer_t L = {fmt, E, k, D, I, {(int32_t)D, (int32_t)I, k, 0, 0, 0, 0, 0}, nil, nil, nil};
     L.args.w13_scale_off = (uint32_t)gq_code_bytes(fmt, 2 * I, D);
     L.args.w2_off = align16(L.args.w13_scale_off + gq_scale_bytes(fmt, 2 * I, D));
     L.args.w2_scale_off = L.args.w2_off + (uint32_t)gq_code_bytes(fmt, D, I);
@@ -45,15 +45,15 @@ static layer_t layer_new(int fmt, int64_t D, int64_t I, int E, int k) {
 static nn_ref_qmat expert_mat(const layer_t *L, int e, int w2) {
     const uint8_t *b = (const uint8_t *)L->blk.contents + (size_t)e * L->args.expert_stride;
     const float *f = (w2 ? L->f2 : L->f13).contents;
-    if (w2) return (nn_ref_qmat){ L->fmt, L->D, L->I, b + L->args.w2_off, b + L->args.w2_scale_off, f[e] };
-    return (nn_ref_qmat){ L->fmt, 2 * L->I, L->D, b, b + L->args.w13_scale_off, f[e] };
+    if (w2) return (nn_ref_qmat){L->fmt, L->D, L->I, b + L->args.w2_off, b + L->args.w2_scale_off, f[e]};
+    return (nn_ref_qmat){L->fmt, 2 * L->I, L->D, b, b + L->args.w13_scale_off, f[e]};
 }
 
 /* k distinct ascending ids including 0 and E - 1 (block-offset edges); weights sum to 8 */
 static nn_route route_rand(int E, int k) {
     nn_route r;
     memset(&r, 0, sizeof r);
-    int used[NN_ROUTER_MAX_E] = { 0 };
+    int used[NN_ROUTER_MAX_E] = {0};
     used[0] = used[E - 1] = 1;
     for (int n = 2; n < k;) {
         const int e = (int)(gq_bits() % (uint64_t)E);
@@ -71,12 +71,18 @@ static nn_route route_rand(int E, int k) {
 }
 
 static id<MTLComputePipelineState> moe_pipe(const char *fn, int fmt, int mutate) {
-    nn_fc_t fc[2] = { { NN_FC_QFMT, 0, fmt }, { NN_FC_Q_MUTATE, 1, mutate } };
+    nn_fc_t fc[2] = {{NN_FC_QFMT, 0, fmt}, {NN_FC_Q_MUTATE, 1, mutate}};
     return gt_pipeline(fn, fc, 2);
 }
 
-static void encode_moe(id<MTLComputeCommandEncoder> enc, const layer_t *L, id<MTLBuffer> route, NSUInteger route_off,
-                       id<MTLBuffer> y, id<MTLBuffer> act, id<MTLBuffer> out, id<MTLComputePipelineState> p13,
+static void encode_moe(id<MTLComputeCommandEncoder> enc,
+                       const layer_t *L,
+                       id<MTLBuffer> route,
+                       NSUInteger route_off,
+                       id<MTLBuffer> y,
+                       id<MTLBuffer> act,
+                       id<MTLBuffer> out,
+                       id<MTLComputePipelineState> p13,
                        id<MTLComputePipelineState> p2) {
     [enc setComputePipelineState:p13];
     [enc setBuffer:L->blk offset:0 atIndex:NN_MOE_BUF_W];
@@ -112,7 +118,8 @@ static float bf16_next(float x) {
 }
 
 /* Every act[j, i] must be bf16(p(g, u)), p evaluated to within 1e-6 relative (f32 tanh/exp), for
- * some bf16 g, u between the bf16 roundings of the exact gate/up dots -+ GQ_TOL * sum|w y|. Returns failures; *flips counts outputs that differ from the nominal reference. */
+ * some bf16 g, u between the bf16 roundings of the exact gate/up dots -+ GQ_TOL * sum|w y|. Returns failures; *flips
+ * counts outputs that differ from the nominal reference. */
 static int64_t check_act(const layer_t *L, const nn_route *rt, const float *y, const float *act, int64_t *flips) {
     const int64_t I = L->I;
     float *gu = malloc((size_t)(2 * I) * 4), *ga = malloc((size_t)(2 * I) * 4);
@@ -133,12 +140,12 @@ static int64_t check_act(const layer_t *L, const nn_route *rt, const float *y, c
                 ok = got >= bf16_at(lo - 1e-6 * fabs(lo)) && got <= bf16_at(hi + 1e-6 * fabs(hi));
             }
             ok &= on_bf16_grid(got);
-            if (!ok && bad++ < 3)
-                printf("  act[%d, %lld] = %g: g %.9g u %.9g\n", j, (long long)i, (double)got, g, u);
+            if (!ok && bad++ < 3) printf("  act[%d, %lld] = %g: g %.9g u %.9g\n", j, (long long)i, (double)got, g, u);
             *flips += got != nn_ref_swiglu_capped(bf16_at(g), bf16_at(u));
         }
     }
-    free(gu); free(ga);
+    free(gu);
+    free(ga);
     return bad;
 }
 
@@ -170,7 +177,9 @@ static int64_t check_out(const layer_t *L, const nn_route *rt, const float *act,
         if (!ok && bad++ < 3) printf("  out[%lld] = %g: admissible [%g, %g]\n", (long long)r, (double)got, lo, hi);
         *flips += got != nom[r];
     }
-    free(d); free(da); free(nom);
+    free(d);
+    free(da);
+    free(nom);
     return bad;
 }
 
@@ -198,21 +207,23 @@ static void case_moe(int fmt, const char *what, int64_t D, int64_t I, int E, int
         float *bias = malloc((size_t)E * 4);
         gt_fill_bf16(rw, E * D, 0.05f);
         for (int e = 0; e < E; e++) bias[e] = 0.1f * gt_frand();
-        const nn_router_args ra = { E, (int32_t)D, k, 8.0f };
-        nn_fc_t fc[1] = { { NN_FC_Q_MUTATE, 1, 0 } };
+        const nn_router_args ra = {E, (int32_t)D, k, 8.0f};
+        nn_fc_t fc[1] = {{NN_FC_Q_MUTATE, 1, 0}};
         [d.enc setComputePipelineState:gt_pipeline("router", fc, 1)];
         [d.enc setBuffer:gt_buf(rw, (size_t)(E * D) * 2) offset:0 atIndex:NN_ROUTER_BUF_W];
         [d.enc setBuffer:gt_buf(bias, (size_t)E * 4) offset:0 atIndex:NN_ROUTER_BUF_BIAS];
         [d.enc setBuffer:yb offset:0 atIndex:NN_ROUTER_BUF_Y];
         [d.enc setBuffer:rb offset:0 atIndex:NN_ROUTER_BUF_ROUTE];
         [d.enc setBytes:&ra length:sizeof ra atIndex:NN_ROUTER_BUF_ARGS];
-        [d.enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(E + NN_ROUTER_ROWS_PER_TG - 1) / NN_ROUTER_ROWS_PER_TG, 1, 1)
-              threadsPerThreadgroup:MTLSizeMake(NN_ROUTER_TG, 1, 1)];
+        [d.enc
+             dispatchThreadgroups:MTLSizeMake((NSUInteger)(E + NN_ROUTER_ROWS_PER_TG - 1) / NN_ROUTER_ROWS_PER_TG, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(NN_ROUTER_TG, 1, 1)];
         int32_t ids[NN_MOE_MAX_K];
         float w[NN_MOE_MAX_K];
         nn_ref_router(rw, bias, y, E, D, k, 8.0f, NULL, ids, w);
         memcpy(r0.ids, ids, sizeof ids);
-        free(rw); free(bias);
+        free(rw);
+        free(bias);
     }
     encode_moe(d.enc, &L, rb, 0, yb, act, out, moe_pipe("moe_w13_act", fmt, mut == MUT_W13),
                moe_pipe("moe_w2_acc", fmt, mut == MUT_W2));
@@ -249,11 +260,12 @@ static void case_sconv(int fmt, const char *what, int64_t D, int64_t I, int E, i
     float *y = gt_fill_act(D, 1.0f);
     uint16_t *cw = malloc((size_t)D * 8);
     gt_fill_bf16(cw, D * 4, 0.7f);
-    id<MTLBuffer> yb = gt_buf(y, (size_t)D * 4), act = gt_buf(NULL, (size_t)(k * I) * 4), m = gt_buf(NULL, (size_t)D * 4);
+    id<MTLBuffer> yb = gt_buf(y, (size_t)D * 4), act = gt_buf(NULL, (size_t)(k * I) * 4),
+                  m = gt_buf(NULL, (size_t)D * 4);
     id<MTLBuffer> cwb = gt_buf(cw, (size_t)D * 8), s1 = gt_buf(NULL, (size_t)D * 12), s2 = gt_buf(NULL, (size_t)D * 12);
     id<MTLBuffer> two = gt_buf(NULL, (size_t)D * 4), one = gt_buf(NULL, (size_t)D * 4);
-    nn_fc_t fc[3] = { { NN_FC_QFMT, 0, fmt }, { NN_FC_Q_MUTATE, 1, 0 }, { NN_FC_MOE_SCONV, 1, 1 } };
-    const nn_sconv_args sa = { (int32_t)D, 1, 1 };
+    nn_fc_t fc[3] = {{NN_FC_QFMT, 0, fmt}, {NN_FC_Q_MUTATE, 1, 0}, {NN_FC_MOE_SCONV, 1, 1}};
+    const nn_sconv_args sa = {(int32_t)D, 1, 1};
     int same = 1;
     for (int st = 0; st < 3; st++) {
         nn_route r = route_rand(E, k);
@@ -289,7 +301,8 @@ static void case_sconv(int fmt, const char *what, int64_t D, int64_t I, int E, i
     snprintf(nm, sizeof nm, "moe_w2_acc %s sconv epilogue %s = moe_w2_acc + sconv_res",
              fmt == NN_QFMT_NVFP4 ? "nvfp4" : "mxfp8", what);
     gt_expect(nm, same);
-    free(y); free(cw);
+    free(y);
+    free(cw);
 }
 
 /* The NVFP4 decoder, exhaustively, through moe_w2_acc: row r holds code r % 16 under scale byte
@@ -308,7 +321,7 @@ static void case_decode(void) {
         sc[r * 2 + !hi] = 0x38;
     }
     ((float *)L.f2.contents)[0] = 1.0f;
-    float a[32] = { 0 };
+    float a[32] = {0};
     a[0] = a[16] = 1.0f;
     nn_route rt;
     memset(&rt, 0, sizeof rt);
@@ -361,11 +374,12 @@ static void bench_moe(int fmt) {
     for (int v = 0; v < VISITS; v++) routes[v] = route_rand(128, 8);
     id<MTLBuffer> rb = gt_buf(routes, sizeof routes);
     float *y = gt_fill_act(D, 1.0f);
-    id<MTLBuffer> yb = gt_buf(y, (size_t)D * 4), act = gt_buf(NULL, (size_t)(8 * I) * 4), out = gt_buf(NULL, (size_t)D * 4);
+    id<MTLBuffer> yb = gt_buf(y, (size_t)D * 4), act = gt_buf(NULL, (size_t)(8 * I) * 4),
+                  out = gt_buf(NULL, (size_t)D * 4);
     id<MTLComputePipelineState> p13 = moe_pipe("moe_w13_act", fmt, 0), p2 = moe_pipe("moe_w2_acc", fmt, 0);
     const double b13 = (double)(gq_code_bytes(fmt, 2 * I, D) + gq_scale_bytes(fmt, 2 * I, D)) * 8;
     const double b2 = (double)(gq_code_bytes(fmt, D, I) + gq_scale_bytes(fmt, D, I)) * 8;
-    const char *names[3] = { "w13+w2", "w13", "w2" };
+    const char *names[3] = {"w13+w2", "w13", "w2"};
     for (int which = 0; which < 3; which++) {
         double best = INFINITY;
         for (int it = -1; it < 9; it++) {
@@ -383,15 +397,16 @@ static void bench_moe(int fmt) {
                     [d.enc dispatchThreadgroups:MTLSizeMake((NSUInteger)D / NN_MOE_W2_ROWS_PER_TG, 1, 1)
                           threadsPerThreadgroup:MTLSizeMake(NN_MOE_TG, 1, 1)];
                 } else {
-                    encode_moe(d.enc, &L, rb, (NSUInteger)v * sizeof(nn_route), yb, act, out, p13, which == 0 ? p2 : nil);
+                    encode_moe(d.enc, &L, rb, (NSUInteger)v * sizeof(nn_route), yb, act, out, p13,
+                               which == 0 ? p2 : nil);
                 }
             }
             gt_run_encoded(d);
             if (it >= 0) best = fmin(best, (d.cb.GPUEndTime - d.cb.GPUStartTime) / VISITS);
         }
         const double bytes = which == 0 ? b13 + b2 : which == 1 ? b13 : b2;
-        printf("bench moe %s %-6s k=8  %6.2f MB/visit  %7.1f us  %6.1f GB/s\n", fmt == NN_QFMT_NVFP4 ? "nvfp4" : "mxfp8",
-               names[which], bytes / 1e6, best * 1e6, bytes / best / 1e9);
+        printf("bench moe %s %-6s k=8  %6.2f MB/visit  %7.1f us  %6.1f GB/s\n",
+               fmt == NN_QFMT_NVFP4 ? "nvfp4" : "mxfp8", names[which], bytes / 1e6, best * 1e6, bytes / best / 1e9);
     }
     free(y);
 }

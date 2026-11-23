@@ -4,15 +4,14 @@ constant bool fc_rmsw_mutate [[function_constant(NN_FC_RMSW_MUTATE)]];
 constant bool rmsw_mutate = is_function_constant_defined(fc_rmsw_mutate) && fc_rmsw_mutate;
 
 /* docs/inkling2.md P2: gamma * rms(x) is taken in f32, then rounded to bf16 */
-kernel void rmsnorm_w(
-    device const float4 *x [[buffer(NN_RMSW_BUF_X)]],
-    device const bfloat4 *gamma [[buffer(NN_RMSW_BUF_GAMMA)]],
-    device float4 *out [[buffer(NN_RMSW_BUF_OUT)]],
-    constant nn_rmsw_args &a [[buffer(NN_RMSW_BUF_ARGS)]],
-    uint b [[threadgroup_position_in_grid]],
-    uint ti [[thread_position_in_threadgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]) {
+kernel void rmsnorm_w(device const float4 *x [[buffer(NN_RMSW_BUF_X)]],
+                      device const bfloat4 *gamma [[buffer(NN_RMSW_BUF_GAMMA)]],
+                      device float4 *out [[buffer(NN_RMSW_BUF_OUT)]],
+                      constant nn_rmsw_args &a [[buffer(NN_RMSW_BUF_ARGS)]],
+                      uint b [[threadgroup_position_in_grid]],
+                      uint ti [[thread_position_in_threadgroup]],
+                      uint sg [[simdgroup_index_in_threadgroup]],
+                      uint lane [[thread_index_in_simdgroup]]) {
     const uint n4 = (uint)a.D / 4;
     device const float4 *xb = x + b * n4;
     device const bfloat4 *gb = gamma + b * (uint)a.gamma_stride / 4;

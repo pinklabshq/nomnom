@@ -5,7 +5,7 @@
 #include <stdlib.h>
 
 float nn_ref_e2m1(uint8_t code) {
-    static const float lut[8] = { 0, 0.5f, 1, 1.5f, 2, 3, 4, 6 };
+    static const float lut[8] = {0, 0.5f, 1, 1.5f, 2, 3, 4, 6};
     const float v = lut[code & 7];
     return code & 8 ? -v : v;
 }
@@ -17,9 +17,7 @@ float nn_ref_e4m3(uint8_t b) {
     return b & 0x80 ? -v : v;
 }
 
-float nn_ref_ue8m0(uint8_t s) {
-    return s == 255 ? NAN : ldexpf(1.0f, (int)s - 127);
-}
+float nn_ref_ue8m0(uint8_t s) { return s == 255 ? NAN : ldexpf(1.0f, (int)s - 127); }
 
 double nn_ref_q_weight(const nn_ref_qmat *m, int64_t r, int64_t c) {
     if (m->fmt == NN_QFMT_NVFP4) {
@@ -53,8 +51,16 @@ void nn_ref_gemv_q(const nn_ref_qmat *m, const float *x, int round, float softca
     }
 }
 
-void nn_ref_router(const uint16_t *w, const float *bias, const float *y, int E, int64_t D, int k, float route_scale,
-                   float *z, int32_t *ids, float *weights) {
+void nn_ref_router(const uint16_t *w,
+                   const float *bias,
+                   const float *y,
+                   int E,
+                   int64_t D,
+                   int k,
+                   float route_scale,
+                   float *z,
+                   int32_t *ids,
+                   float *weights) {
     double s[NN_ROUTER_MAX_E], v[NN_ROUTER_MAX_E];
     for (int e = 0; e < E; e++) {
         double acc = 0;

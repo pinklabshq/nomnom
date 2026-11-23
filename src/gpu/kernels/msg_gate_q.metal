@@ -15,17 +15,16 @@ static inline float mq_dot8(uint w, float sc, float4 u0, float4 u1) {
 
 /* msg_gate_down with NVFP4 Down: the norms and the bf16 input chunks are as there; each lane
  * decodes one 4-byte code word per row per 8-element chunk. */
-kernel void msg_gate_down_q(
-    device const float4 *x [[buffer(NN_MSGQ_BUF_X)]],
-    device const float4 *m [[buffer(NN_MSGQ_BUF_M)]],
-    device const uchar *wc [[buffer(NN_MSGQ_BUF_W)]],
-    device const uchar *ws [[buffer(NN_MSGQ_BUF_S)]],
-    device float *z [[buffer(NN_MSGQ_BUF_Z)]],
-    constant nn_msgq_args &a [[buffer(NN_MSGQ_BUF_ARGS)]],
-    uint2 tg [[threadgroup_position_in_grid]],
-    uint2 tid [[thread_position_in_threadgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]) {
+kernel void msg_gate_down_q(device const float4 *x [[buffer(NN_MSGQ_BUF_X)]],
+                            device const float4 *m [[buffer(NN_MSGQ_BUF_M)]],
+                            device const uchar *wc [[buffer(NN_MSGQ_BUF_W)]],
+                            device const uchar *ws [[buffer(NN_MSGQ_BUF_S)]],
+                            device float *z [[buffer(NN_MSGQ_BUF_Z)]],
+                            constant nn_msgq_args &a [[buffer(NN_MSGQ_BUF_ARGS)]],
+                            uint2 tg [[threadgroup_position_in_grid]],
+                            uint2 tid [[thread_position_in_threadgroup]],
+                            uint sg [[simdgroup_index_in_threadgroup]],
+                            uint lane [[thread_index_in_simdgroup]]) {
     const uint g = tg.y, n4 = (uint)a.D / 4, ti = tid.x;
     device const float4 *xg = x + g * (uint)a.x_stride / 4;
     device const float4 *mg = m + g * n4;
@@ -71,19 +70,18 @@ kernel void msg_gate_down_q(
 
 /* msg_gate_out with NVFP4 F and Gn: the R / 8 lanes of a row each decode one code word (8 of the
  * row's R weights) and its block scale. */
-kernel void msg_gate_out_q(
-    device const float *x [[buffer(NN_MSGQ_BUF_X)]],
-    device const float *m [[buffer(NN_MSGQ_BUF_M)]],
-    device const uchar *fc [[buffer(NN_MSGQ_BUF_W)]],
-    device const uchar *fs [[buffer(NN_MSGQ_BUF_S)]],
-    device const uchar *gc [[buffer(NN_MSGQ_BUF_W2)]],
-    device const uchar *gs [[buffer(NN_MSGQ_BUF_S2)]],
-    device const float4 *z [[buffer(NN_MSGQ_BUF_Z)]],
-    device float *out [[buffer(NN_MSGQ_BUF_OUT)]],
-    constant nn_msgq_args &a [[buffer(NN_MSGQ_BUF_ARGS)]],
-    uint2 tg [[threadgroup_position_in_grid]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]) {
+kernel void msg_gate_out_q(device const float *x [[buffer(NN_MSGQ_BUF_X)]],
+                           device const float *m [[buffer(NN_MSGQ_BUF_M)]],
+                           device const uchar *fc [[buffer(NN_MSGQ_BUF_W)]],
+                           device const uchar *fs [[buffer(NN_MSGQ_BUF_S)]],
+                           device const uchar *gc [[buffer(NN_MSGQ_BUF_W2)]],
+                           device const uchar *gs [[buffer(NN_MSGQ_BUF_S2)]],
+                           device const float4 *z [[buffer(NN_MSGQ_BUF_Z)]],
+                           device float *out [[buffer(NN_MSGQ_BUF_OUT)]],
+                           constant nn_msgq_args &a [[buffer(NN_MSGQ_BUF_ARGS)]],
+                           uint2 tg [[threadgroup_position_in_grid]],
+                           uint sg [[simdgroup_index_in_threadgroup]],
+                           uint lane [[thread_index_in_simdgroup]]) {
     const uint g = tg.y, R = (uint)a.R, L = R / 8, part = lane % L;
     const uint rows_per_sg = 32 / L, rows_per_pass = rows_per_sg * (NN_MSG_TG / 32);
     device const float *xg = x + g * (uint)a.x_stride;

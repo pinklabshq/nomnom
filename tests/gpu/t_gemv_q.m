@@ -8,13 +8,16 @@
 static const char *fmt_name(int fmt) { return fmt == NN_QFMT_NVFP4 ? "nvfp4" : "mxfp8"; }
 
 static id<MTLComputePipelineState> gemvq_pipe(int fmt, int round, int softcap) {
-    nn_fc_t fc[3] = { { NN_FC_GEMVQ_ROUND, 1, round }, { NN_FC_GEMVQ_SOFTCAP, 1, softcap },
-                      { NN_FC_Q_MUTATE, 1, gt_mutate } };
+    nn_fc_t fc[3] = {{NN_FC_GEMVQ_ROUND, 1, round}, {NN_FC_GEMVQ_SOFTCAP, 1, softcap}, {NN_FC_Q_MUTATE, 1, gt_mutate}};
     return gt_pipeline(fmt == NN_QFMT_NVFP4 ? "gemv_nvfp4" : "gemv_mxfp8", fc, 3);
 }
 
-static void encode_gemvq(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> w, id<MTLBuffer> s, id<MTLBuffer> x,
-                         id<MTLBuffer> y, nn_gemvq_args args) {
+static void encode_gemvq(id<MTLComputeCommandEncoder> enc,
+                         id<MTLBuffer> w,
+                         id<MTLBuffer> s,
+                         id<MTLBuffer> x,
+                         id<MTLBuffer> y,
+                         nn_gemvq_args args) {
     [enc setBuffer:w offset:0 atIndex:NN_GEMVQ_BUF_W];
     [enc setBuffer:s offset:0 atIndex:NN_GEMVQ_BUF_S];
     [enc setBuffer:x offset:0 atIndex:NN_GEMVQ_BUF_X];
@@ -25,12 +28,21 @@ static void encode_gemvq(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> w, id<M
 }
 
 /* run one gemv over a [rows, K] matrix whose bytes are already in w/s; y gets N + PAD floats */
-static float *run_gemvq(int fmt, id<MTLBuffer> w, id<MTLBuffer> s, const float *x, int64_t K, int64_t row0, int64_t N,
-                        int round, float softcap, float factor, id<MTLBuffer> *ybuf) {
+static float *run_gemvq(int fmt,
+                        id<MTLBuffer> w,
+                        id<MTLBuffer> s,
+                        const float *x,
+                        int64_t K,
+                        int64_t row0,
+                        int64_t N,
+                        int round,
+                        float softcap,
+                        float factor,
+                        id<MTLBuffer> *ybuf) {
     id<MTLBuffer> xb = gt_buf(x, (size_t)K * 4), yb = gt_buf(NULL, (size_t)(N + PAD) * 4);
     float *y = yb.contents;
     for (int64_t i = 0; i < N + PAD; i++) y[i] = SENTINEL;
-    nn_gemvq_args args = { (int32_t)N, (int32_t)K, (int32_t)row0, softcap, factor };
+    nn_gemvq_args args = {(int32_t)N, (int32_t)K, (int32_t)row0, softcap, factor};
     gt_dispatch_t d = gt_begin(gemvq_pipe(fmt, round, softcap > 0));
     encode_gemvq(d.enc, w, s, xb, yb, args);
     gt_run_encoded(d);
@@ -39,8 +51,8 @@ static float *run_gemvq(int fmt, id<MTLBuffer> w, id<MTLBuffer> s, const float *
 }
 
 /* rows [row0, row0 + N) of a random [rows, K] matrix */
-static void case_gemvq(int fmt, const char *what, int64_t rows, int64_t K, int64_t row0, int64_t N, int round,
-                       float softcap) {
+static void
+case_gemvq(int fmt, const char *what, int64_t rows, int64_t K, int64_t row0, int64_t N, int round, float softcap) {
     const float factor = fmt == NN_QFMT_NVFP4 ? 3.1e-4f : 1.0f; /* amax / 2688 scale, as data */
     id<MTLBuffer> wb = gt_buf(NULL, (size_t)gq_code_bytes(fmt, rows, K));
     id<MTLBuffer> sb = gt_buf(NULL, (size_t)gq_scale_bytes(fmt, rows, K));
@@ -50,8 +62,12 @@ static void case_gemvq(int fmt, const char *what, int64_t rows, int64_t K, int64
     id<MTLBuffer> yb;
     const float *y = run_gemvq(fmt, wb, sb, x, K, row0, N, round, softcap, factor, &yb);
 
-    nn_ref_qmat m = { fmt, N, K, (const uint8_t *)wb.contents + gq_code_bytes(fmt, row0, K),
-                      (const uint8_t *)sb.contents + gq_scale_bytes(fmt, row0, K), factor };
+    nn_ref_qmat m = {fmt,
+                     N,
+                     K,
+                     (const uint8_t *)wb.contents + gq_code_bytes(fmt, row0, K),
+                     (const uint8_t *)sb.contents + gq_scale_bytes(fmt, row0, K),
+                     factor};
     float *v = malloc((size_t)N * 4), *va = malloc((size_t)N * 4);
     nn_ref_gemv_q(&m, x, 0, 0, v, va);
     char nm[160];
@@ -62,7 +78,9 @@ static void case_gemvq(int fmt, const char *what, int64_t rows, int64_t K, int64
     for (int64_t i = N; i < N + PAD; i++) clean &= y[i] == SENTINEL;
     snprintf(nm, sizeof nm, "gemv_%s %s writes only y[0..N)", fmt_name(fmt), what);
     gt_expect(nm, clean);
-    free(x); free(v); free(va);
+    free(x);
+    free(v);
+    free(va);
 }
 
 static int same(float a, float b) { return a == b || (a != a && b != b); }
@@ -168,7 +186,10 @@ static void bench_gemvq(int fmt, int64_t N, int64_t K, int softcap) {
     const size_t cb = (size_t)gq_code_bytes(fmt, N, K), sb = (size_t)gq_scale_bytes(fmt, N, K);
     const int copies = (int)((BENCH_FOOTPRINT + cb + sb - 1) / (cb + sb)) + 1;
     id<MTLBuffer> w[128], s[128];
-    if (copies > 128) { fprintf(stderr, "bench: %lld x %lld too small\n", (long long)N, (long long)K); exit(1); }
+    if (copies > 128) {
+        fprintf(stderr, "bench: %lld x %lld too small\n", (long long)N, (long long)K);
+        exit(1);
+    }
     for (int c = 0; c < copies; c++) {
         w[c] = gt_buf(NULL, cb);
         s[c] = gt_buf(NULL, sb);
@@ -183,7 +204,7 @@ static void bench_gemvq(int fmt, int64_t N, int64_t K, int softcap) {
     float *x = gt_fill_act(K, 1.0f);
     id<MTLBuffer> xb = gt_buf(x, (size_t)K * 4), yb = gt_buf(NULL, (size_t)N * 4);
     id<MTLComputePipelineState> p = gemvq_pipe(fmt, 1, softcap);
-    nn_gemvq_args args = { (int32_t)N, (int32_t)K, 0, 30.0f, 1e-3f };
+    nn_gemvq_args args = {(int32_t)N, (int32_t)K, 0, 30.0f, 1e-3f};
     for (double busy = 0; busy < BENCH_WARM_S;) {
         gt_dispatch_t d = gt_begin(p);
         for (int i = 0; i < 64; i++) encode_gemvq(d.enc, w[i % copies], s[i % copies], xb, yb, args);
@@ -201,7 +222,10 @@ static void bench_gemvq(int fmt, int64_t N, int64_t K, int softcap) {
     double t[BENCH_RUNS];
     for (int i = 0; i < BENCH_RUNS; i++) {
         [cbs[i] waitUntilCompleted];
-        if (cbs[i].status != MTLCommandBufferStatusCompleted) { fprintf(stderr, "bench: GPU error\n"); exit(1); }
+        if (cbs[i].status != MTLCommandBufferStatusCompleted) {
+            fprintf(stderr, "bench: GPU error\n");
+            exit(1);
+        }
         t[i] = cbs[i].GPUEndTime - cbs[i].GPUStartTime;
     }
     qsort(t, BENCH_RUNS, sizeof t[0], cmp_double);

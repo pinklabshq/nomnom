@@ -27,7 +27,7 @@ struct nn_gpu {
 extern const char nn_kernels_msl[];
 extern const size_t nn_kernels_msl_len;
 
-int  nn_gpu_init(nn_gpu_t **out, char *err, size_t errsz);
+int nn_gpu_init(nn_gpu_t **out, char *err, size_t errsz);
 void nn_gpu_free(nn_gpu_t *g);
 
 /* cached per (fn, constants); NULL when the kernel is missing or fails to build */

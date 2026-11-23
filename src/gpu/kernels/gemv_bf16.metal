@@ -11,14 +11,13 @@ constant constexpr int gemv_rps = NN_GEMV_ROWS_PER_SG;
 constant constexpr uint gemv_ks = NN_GEMV_KSPLIT;
 
 /* Each run of NN_GEMV_KSPLIT simdgroups owns gemv_rps rows and meets in threadgroup memory. */
-kernel void gemv_bf16(
-    device const bfloat *w [[buffer(NN_GEMV_BUF_W)]],
-    device const float4 *x [[buffer(NN_GEMV_BUF_X)]],
-    device float *y [[buffer(NN_GEMV_BUF_Y)]],
-    constant nn_gemv_args &a [[buffer(NN_GEMV_BUF_ARGS)]],
-    uint tg [[threadgroup_position_in_grid]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]) {
+kernel void gemv_bf16(device const bfloat *w [[buffer(NN_GEMV_BUF_W)]],
+                      device const float4 *x [[buffer(NN_GEMV_BUF_X)]],
+                      device float *y [[buffer(NN_GEMV_BUF_Y)]],
+                      constant nn_gemv_args &a [[buffer(NN_GEMV_BUF_ARGS)]],
+                      uint tg [[threadgroup_position_in_grid]],
+                      uint sg [[simdgroup_index_in_threadgroup]],
+                      uint lane [[thread_index_in_simdgroup]]) {
     const int tile_row = ((int)tg * (NN_GEMV_TG / 32 / gemv_ks) + (int)(sg / gemv_ks)) * gemv_rps;
     const uint ks = sg % gemv_ks;
     const uint kv = (uint)a.K / 8;

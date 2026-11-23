@@ -217,8 +217,8 @@ static double amax_of(const double *w, int64_t n) {
 }
 
 /* NVFP4 [N, K] against w: f is amax / 2688 and |err| <= 17/64 bmax + 6 2^-10 f per 1x16 block. */
-static int nvfp4_close(const uint8_t *codes, const uint8_t *scales, float f, const double *w, int64_t N, int64_t K,
-                       qstat_t *q) {
+static int
+nvfp4_close(const uint8_t *codes, const uint8_t *scales, float f, const double *w, int64_t N, int64_t K, qstat_t *q) {
     if (f != (float)(amax_of(w, N * K) / 2688)) return 0;
     for (int64_t b = 0; b < N * K / 16; b++) {
         const double bound = 17.0 / 64.0 * amax_of(w + 16 * b, 16) + 6 * 0x1p-10 * f;

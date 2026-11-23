@@ -67,8 +67,15 @@ static uint32_t lookup(const nn_tok_t *t, const uint8_t *p, size_t n) {
     }
 }
 
-int nn_tok_blob_write(const uint8_t *arena, const uint32_t *offsets, uint32_t n_tokens, const uint32_t *special,
-                      uint32_t n_special, const uint32_t *eos, uint32_t n_eos, uint8_t **out, size_t *out_len) {
+int nn_tok_blob_write(const uint8_t *arena,
+                      const uint32_t *offsets,
+                      uint32_t n_tokens,
+                      const uint32_t *special,
+                      uint32_t n_special,
+                      const uint32_t *eos,
+                      uint32_t n_eos,
+                      uint8_t **out,
+                      size_t *out_len) {
     const uint32_t arena_len = offsets[n_tokens];
     const size_t n = NN_TOK_HEADER + 4 * ((size_t)n_tokens + 1 + n_special + n_eos) + arena_len;
     uint8_t *b = malloc(n), *p = b;
@@ -440,8 +447,8 @@ int nn_tok_encode(const nn_tok_t *t, const char *text, size_t len, int32_t **ids
 
 /* ---- decode ---- */
 
-int nn_tok_decode(const nn_tok_t *t, const int32_t *ids, size_t n, char **out, size_t *out_len, char *err,
-                  size_t errsz) {
+int nn_tok_decode(
+    const nn_tok_t *t, const int32_t *ids, size_t n, char **out, size_t *out_len, char *err, size_t errsz) {
     size_t total = 0, len;
     for (size_t i = 0; i < n; i++) {
         if (!nn_tok_piece(t, ids[i], &len)) {

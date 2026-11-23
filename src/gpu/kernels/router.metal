@@ -2,17 +2,16 @@
 
 /* One simdgroup per expert row computes z (f32, §6). The threadgroup that finishes last, found
  * with a device-scope counter, sees every z and selects; one launch per visit. */
-kernel void router(
-    device const uint4 *w [[buffer(NN_ROUTER_BUF_W)]],
-    device const float *bias [[buffer(NN_ROUTER_BUF_BIAS)]],
-    device const float4 *y [[buffer(NN_ROUTER_BUF_Y)]],
-    coherent(device) device nn_route *rt [[buffer(NN_ROUTER_BUF_ROUTE)]],
-    constant nn_router_args &a [[buffer(NN_ROUTER_BUF_ARGS)]],
-    uint tg [[threadgroup_position_in_grid]],
-    uint ntg [[threadgroups_per_grid]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]],
-    uint tid [[thread_index_in_threadgroup]]) {
+kernel void router(device const uint4 *w [[buffer(NN_ROUTER_BUF_W)]],
+                   device const float *bias [[buffer(NN_ROUTER_BUF_BIAS)]],
+                   device const float4 *y [[buffer(NN_ROUTER_BUF_Y)]],
+                   coherent(device) device nn_route *rt [[buffer(NN_ROUTER_BUF_ROUTE)]],
+                   constant nn_router_args &a [[buffer(NN_ROUTER_BUF_ARGS)]],
+                   uint tg [[threadgroup_position_in_grid]],
+                   uint ntg [[threadgroups_per_grid]],
+                   uint sg [[simdgroup_index_in_threadgroup]],
+                   uint lane [[thread_index_in_simdgroup]],
+                   uint tid [[thread_index_in_threadgroup]]) {
     const int e = (int)tg * NN_ROUTER_ROWS_PER_TG + (int)sg;
     if (e < a.E) {
         const uint kv = (uint)a.D / 8;
@@ -63,13 +62,22 @@ kernel void router(
     for (int r = 0; r < a.k; r++) {
         const float m = simd_max(cur);
         const uint idx = simd_min(cur == m ? tid : 0xffffu);
-        if (lane == 0) { pm[sg] = m; pi[sg] = idx; }
+        if (lane == 0) {
+            pm[sg] = m;
+            pi[sg] = idx;
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         float bm = pm[0];
         uint bi = pi[0];
         for (uint g = 1; g < NN_ROUTER_TG / 32; g++)
-            if (pm[g] > bm) { bm = pm[g]; bi = pi[g]; }
-        if (tid == bi) { sel = true; cur = -FLT_MAX; }
+            if (pm[g] > bm) {
+                bm = pm[g];
+                bi = pi[g];
+            }
+        if (tid == bi) {
+            sel = true;
+            cur = -FLT_MAX;
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 

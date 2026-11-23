@@ -3,8 +3,8 @@
 
 /* f32 outputs (r = base + a'): a' is bf16, so a rounding flip of the conv sum moves r by one bf16
  * step of a' = want - base; at most max_frac of the elements may differ */
-static void check_r(const char *name, const float *got, const float *want, const float *base, int64_t n,
-                    double max_frac) {
+static void
+check_r(const char *name, const float *got, const float *want, const float *base, int64_t n, double max_frac) {
     int64_t diff = 0, bad = 0;
     double worst = 0;
     for (int64_t i = 0; i < n; i++) {
@@ -16,8 +16,8 @@ static void check_r(const char *name, const float *got, const float *want, const
         if (e > worst || e != e) worst = e != e ? INFINITY : e;
     }
     const int ok = bad == 0 && (double)diff <= max_frac * (double)n;
-    printf("%-44s %s  max_abs_err=%.3e differ=%lld/%lld bad=%lld\n", name, ok ? "ok  " : "FAIL", worst,
-           (long long)diff, (long long)n, (long long)bad);
+    printf("%-44s %s  max_abs_err=%.3e differ=%lld/%lld bad=%lld\n", name, ok ? "ok  " : "FAIL", worst, (long long)diff,
+           (long long)n, (long long)bad);
     if (!ok) gt_fails++;
 }
 
@@ -29,9 +29,9 @@ static void case_sconv(const char *what, int64_t C, int has_base, int round, int
     id<MTLBuffer> wb = gt_buf(w, (size_t)C * 8), sb = gt_buf(NULL, (size_t)C * 12);
     id<MTLBuffer> xb = gt_buf(NULL, (size_t)C * 4), bb = gt_buf(NULL, (size_t)C * 4), ob = gt_buf(NULL, (size_t)C * 4);
     float *state = calloc((size_t)C * 3, 4), *want = malloc((size_t)C * 4);
-    nn_fc_t fc[1] = { { NN_FC_SCONV_MUTATE, 1, gt_mutate } };
+    nn_fc_t fc[1] = {{NN_FC_SCONV_MUTATE, 1, gt_mutate}};
     id<MTLComputePipelineState> p = gt_pipeline("sconv_res", fc, 1);
-    nn_sconv_args args = { (int32_t)C, has_base, round };
+    nn_sconv_args args = {(int32_t)C, has_base, round};
     for (int st = 0; st < steps; st++) {
         float *x = xb.contents, *b = bb.contents;
         for (int64_t c = 0; c < C; c++) {
@@ -56,7 +56,9 @@ static void case_sconv(const char *what, int64_t C, int has_base, int round, int
     char nm[128];
     snprintf(nm, sizeof nm, "sconv_res %s conv state", what);
     gt_expect(nm, memcmp(sb.contents, state, (size_t)C * 12) == 0);
-    free(w); free(state); free(want);
+    free(w);
+    free(state);
+    free(want);
 }
 
 int main(int argc, char **argv) {

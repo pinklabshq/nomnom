@@ -23,8 +23,13 @@ static id<MTLComputePipelineState> gemm_pipe(int fmt, int round, int softcap, in
     return gt_pipeline(fn[fmt], fc, 3);
 }
 
-static void encode_gemm(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> w, id<MTLBuffer> s, id<MTLBuffer> x,
-                        id<MTLBuffer> y, nn_gemm_args a, int batch) {
+static void encode_gemm(id<MTLComputeCommandEncoder> enc,
+                        id<MTLBuffer> w,
+                        id<MTLBuffer> s,
+                        id<MTLBuffer> x,
+                        id<MTLBuffer> y,
+                        nn_gemm_args a,
+                        int batch) {
     [enc setBuffer:w offset:0 atIndex:NN_GEMM_BUF_W];
     [enc setBuffer:s offset:0 atIndex:NN_GEMM_BUF_S];
     [enc setBuffer:x offset:0 atIndex:NN_GEMM_BUF_X];
@@ -45,8 +50,16 @@ static void fill_w(int fmt, id<MTLBuffer> w, id<MTLBuffer> s, int64_t rows, int6
 }
 
 /* exact pre-epilogue dots and sum |w x| of rows [row0, row0 + N) of one problem for one token */
-static void ref_rows(int fmt, const uint8_t *w, const uint8_t *s, int64_t K, int64_t row0, int64_t N, float factor,
-                     const float *x, float *v, float *va) {
+static void ref_rows(int fmt,
+                     const uint8_t *w,
+                     const uint8_t *s,
+                     int64_t K,
+                     int64_t row0,
+                     int64_t N,
+                     float factor,
+                     const float *x,
+                     float *v,
+                     float *va) {
     if (fmt == FMT_BF16) {
         const uint16_t *wb = (const uint16_t *)w + row0 * K;
         for (int64_t i = 0; i < N; i++) {
@@ -73,8 +86,17 @@ static int checked_token(int64_t t, int64_t T, int64_t work) {
 
 /* batch problems over rows [row0, row0 + N) of random [rows, K] matrices; Y at ld N + 3 with a
  * sentinel border. The decode GEMV of the same format runs on the same data for gemv_agree. */
-static void case_gemm(int fmt, const char *what, int64_t rows, int64_t K, int64_t row0, int64_t N, int64_t T, int round,
-                      float softcap, int batch, int mut) {
+static void case_gemm(int fmt,
+                      const char *what,
+                      int64_t rows,
+                      int64_t K,
+                      int64_t row0,
+                      int64_t N,
+                      int64_t T,
+                      int round,
+                      float softcap,
+                      int batch,
+                      int mut) {
     const int64_t ldx = K + 16, ldy = N + 3, cb = code_bytes(fmt, rows, K), sb = scale_bytes(fmt, rows, K);
     id<MTLBuffer> w = gt_buf(NULL, (size_t)(cb * batch)), s = gt_buf(NULL, (size_t)(sb * batch));
     float factor[NN_GEMM_MAX_BATCH] = {0};

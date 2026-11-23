@@ -23,8 +23,8 @@ typedef struct {
 /* ctx positions per context, n_slots contexts; max_chunk bounds each weight buffer (0 = the device
  * limit). Fails with NN_E_UNSUPPORTED when weights plus n_slots contexts exceed the device's
  * recommended working set. NN_OK, or NN_E_* with err set. */
-int nn_exec_model_open(nn_exec_model_t **out, const char *path, int64_t ctx, int n_slots, size_t max_chunk, char *err,
-                       size_t errlen);
+int nn_exec_model_open(
+    nn_exec_model_t **out, const char *path, int64_t ctx, int n_slots, size_t max_chunk, char *err, size_t errlen);
 void nn_exec_model_close(nn_exec_model_t *m);
 const nn_exec_info_t *nn_exec_model_info(const nn_exec_model_t *m);
 /* the file's tokenizer region (src/tok/tokenizer.h), mapped as long as the model is open; NULL when it has none */
@@ -52,8 +52,7 @@ const float *nn_exec_logits(const nn_exec_ctx_t *c); /* f32 [vocab] of the last 
  * chunk while the weights, the contexts and the scratch would exceed the device's recommended
  * working set (down to token by token). With rows, every token's logits are copied out, which
  * waits for the GPU every 64 rows. Errors as nn_exec_run. */
-int nn_exec_prefill(nn_exec_ctx_t *c, const int32_t *ids, size_t n, int chunk, float *rows, char *err,
-                    size_t errlen);
+int nn_exec_prefill(nn_exec_ctx_t *c, const int32_t *ids, size_t n, int chunk, float *rows, char *err, size_t errlen);
 
 /* Greedy decoding with the next token picked on the GPU, so a decode loop can keep the next step in
  * flight while it handles the previous token. nn_exec_greedy_submit runs tok at the next position

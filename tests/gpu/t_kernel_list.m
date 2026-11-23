@@ -9,12 +9,15 @@
 
 int main(void) {
     id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
-    if (!dev) { fprintf(stderr, "no Metal device\n"); return 1; }
+    if (!dev) {
+        fprintf(stderr, "no Metal device\n");
+        return 1;
+    }
     NSError *e = nil;
     NSString *src = [[NSString alloc] initWithBytesNoCopy:(void *)nn_kernels_msl
-                                                  length:nn_kernels_msl_len
-                                                encoding:NSUTF8StringEncoding
-                                            freeWhenDone:NO];
+                                                   length:nn_kernels_msl_len
+                                                 encoding:NSUTF8StringEncoding
+                                             freeWhenDone:NO];
     id<MTLLibrary> lib = [dev newLibraryWithSource:src options:nil error:&e];
     if (!lib) {
         fprintf(stderr, "kernels failed to compile:\n%s\n",

@@ -167,8 +167,15 @@ static void check_z(const char *name, const float *got, const float *want, int64
 }
 
 /* one GEMM launch over ng gates (grid z) */
-static void encode_gemm(id<MTLComputeCommandEncoder> enc, int q4, id<MTLBuffer> w, id<MTLBuffer> s, id<MTLBuffer> x,
-                        id<MTLBuffer> y, nn_gemm_args a, int ng, int round) {
+static void encode_gemm(id<MTLComputeCommandEncoder> enc,
+                        int q4,
+                        id<MTLBuffer> w,
+                        id<MTLBuffer> s,
+                        id<MTLBuffer> x,
+                        id<MTLBuffer> y,
+                        nn_gemm_args a,
+                        int ng,
+                        int round) {
     nn_fc_t fc[2] = {{NN_FC_GEMM_ROUND, 1, round}, {NN_FC_GEMM_SOFTCAP, 1, 0}};
     [enc setComputePipelineState:gt_pipeline(q4 ? "gemm_nvfp4" : "gemm_bf16", fc, 2)];
     [enc setBuffer:w offset:0 atIndex:NN_GEMM_BUF_W];

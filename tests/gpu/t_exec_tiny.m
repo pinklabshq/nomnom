@@ -240,8 +240,13 @@ typedef struct {
 } dist_t;
 
 /* h of visit v at h + v * h_stride, its expert ids at ids + v * ids_stride */
-static dist_t distance(const fixture_t *fx, int t, const float *h, size_t h_stride, const int32_t *ids,
-                       size_t ids_stride, const float *logits) {
+static dist_t distance(const fixture_t *fx,
+                       int t,
+                       const float *h,
+                       size_t h_stride,
+                       const int32_t *ids,
+                       size_t ids_stride,
+                       const float *logits) {
     const size_t D = (size_t)fx->D, k = (size_t)fx->k, Vu = (size_t)fx->Vu;
     dist_t d = {.first = 48};
     for (int v = 0; v < 48; v++) {

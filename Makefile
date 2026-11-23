@@ -6,7 +6,7 @@
 #   make asan      ASan + UBSan build in build/asan, then its test suite
 #   make mutate    each binary listed in tests/mutate.txt must fail when run with --mutate
 #   make check     test + mutate + asan
-#   make fmt       clang-format -i over src apps tests include
+#   make fmt       clang-format -i over src apps tests include and the Metal kernels
 #   make probes    build and run the hardware probes in bench/probes
 #   make clean     remove $(BUILD)
 #
@@ -134,6 +134,7 @@ check:
 fmt:
 	@command -v clang-format >/dev/null 2>&1 || { echo "fmt: clang-format not found (brew install clang-format)" >&2; exit 1; }
 	clang-format -i $$(find src apps tests include -name '*.[chm]' ! -name unicode_tables.h)
+	clang-format -i --assume-filename=kernel.cpp $$(find src/gpu/kernels -name '*.metal')
 
 probes: $(BUILD)/membw $(BUILD)/gpuprobe
 	$(BUILD)/membw

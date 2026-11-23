@@ -161,8 +161,8 @@ static int parse_json(const char *dir, const char *file, jw_member_fn fn, cfg_t 
 }
 
 /* "<base64> <rank>" per line; ranks must be exactly 0..n-1 in any order. */
-static int parse_tiktoken(const char *path, const uint8_t *m, size_t size, uint8_t **arena, uint32_t **offsets,
-                          uint32_t *n_tokens) {
+static int parse_tiktoken(
+    const char *path, const uint8_t *m, size_t size, uint8_t **arena, uint32_t **offsets, uint32_t *n_tokens) {
     uint32_t lines = 0;
     for (size_t i = 0; i < size; i++) lines += m[i] == '\n';
     if (size && m[size - 1] != '\n') lines++;

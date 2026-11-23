@@ -7,7 +7,6 @@
 #include "gpu/kv_layout.h"
 #include "nomnom/nomnom.h"
 
-
 int nn_pipes_init(nn_pipes_t *p, nn_gpu_t *g, char *err, size_t errlen) {
     static const char *const gemv_fn[3] = {"gemv_bf16", "gemv_nvfp4", "gemv_mxfp8"};
     static const char *const seg_fn[2] = {"gemv_seg_bf16", "gemv_seg_nvfp4"};
@@ -160,8 +159,8 @@ static void segs(gx_t *x, const seg_in_t *in, int n, int epi) {
             if (!first) first = t;
             tiles += (int)cdiv(t->rows, rpt);
             a.K = (int32_t)t->cols;
-            a.s[a.nseg] = (nn_seg){tiles, (int32_t)t->rows, (int32_t)(in[i].xo / 4), (int32_t)(in[i].yo / 4),
-                                   f ? t->factor : 1.0f, {0}};
+            a.s[a.nseg] = (nn_seg){
+                tiles, (int32_t)t->rows, (int32_t)(in[i].xo / 4), (int32_t)(in[i].yo / 4), f ? t->factor : 1.0f, {0}};
             arg_w(x, t, NN_SEG_BUF_W + (NSUInteger)a.nseg);
             if (f) sbuf(x, t->sbuf, t->soff, NN_SEG_BUF_S + (NSUInteger)a.nseg);
             a.nseg++;
@@ -196,8 +195,8 @@ static void rmsw(gx_t *x, size_t xo, const nn_wt_t *gamma, size_t out, int n) {
 }
 
 /* P6 over the n sources at S[first..first+n); with gamma, output j is also rmsw'd by gamma[j] */
-static void attn_res(gx_t *x, int first, int n, id<MTLBuffer> qb, uint64_t qo, int nq, size_t out,
-                     const nn_wt_t *gamma) {
+static void
+attn_res(gx_t *x, int first, int n, id<MTLBuffer> qb, uint64_t qo, int nq, size_t out, const nn_wt_t *gamma) {
     /* ambiguity 25: the class-default eps, not rms_norm_eps */
     const nn_attn_res_args a = {(int32_t)x->m->D, n, 1e-6f};
     arg_a(x, S(x, first), NN_ATTN_RES_BUF_SRC);
@@ -215,8 +214,8 @@ static void attn_res(gx_t *x, int first, int n, id<MTLBuffer> qb, uint64_t qo, i
 /* P9 for controllers c0..c0+ng-1 of L: gate g reads x + g * x_stride (elements) and the message at
  * mo + g * D, writes out + g * D. The controllers of a layer sit at the fixed strides weights.m
  * checks and are all bf16 or all NVFP4 (q4). */
-static void msg_gate(gx_t *x, size_t xo, int32_t x_stride, size_t mo, const nn_layer_wt_t *L, int c0, int ng,
-                     size_t out) {
+static void
+msg_gate(gx_t *x, size_t xo, int32_t x_stride, size_t mo, const nn_layer_wt_t *L, int c0, int ng, size_t out) {
     const nn_wt_t *dn = &L->ctl_down[c0], *fg = &L->ctl_forget[c0], *gn = &L->ctl_gain[c0];
     const int64_t D = x->m->D;
     const uint32_t dd = L->ctl_stride[0], ds = L->ctl_sstride[0], fd = L->ctl_stride[1], fs = L->ctl_sstride[1];
@@ -275,21 +274,11 @@ static void attention_core(gx_t *x, const nn_layer_wt_t *L, int v) {
     const float scale = (float)(1.0 / sqrt((double)m->d));
 
     if (n <= NN_AF_MAX_KEYS) {
-        const nn_af_args a = {(int32_t)m->H,
-                              (int32_t)m->G,
-                              (int32_t)m->d,
-                              (int32_t)m->R,
-                              (int32_t)m->X,
-                              x->t,
-                              window,
-                              (int32_t)rows,
-                              (int32_t)nn_kv_row(x->t, window),
-                              L->global,
-                              m->th_qk,
-                              m->th_rel,
-                              m->alpha,
-                              (float)m->n0,
-                              m->eps,
+        const nn_af_args a = {(int32_t)m->H, (int32_t)m->G, (int32_t)m->d,
+                              (int32_t)m->R, (int32_t)m->X, x->t,
+                              window,        (int32_t)rows, (int32_t)nn_kv_row(x->t, window),
+                              L->global,     m->th_qk,      m->th_rel,
+                              m->alpha,      (float)m->n0,  m->eps,
                               scale};
         arg_a(x, ar->qg, NN_AF_BUF_QIN);
         arg_w(x, &L->q_scale, NN_AF_BUF_QSCALE);
@@ -464,8 +453,8 @@ static void trace(gx_t *x, int v) {
     x->e = [x->cb computeCommandEncoder];
 }
 
-void nn_graph_encode(id<MTLCommandBuffer> cb, const nn_pipes_t *p, const nn_weights_t *w, nn_ctx_bufs_t *c, int32_t id,
-                     int flags) {
+void nn_graph_encode(
+    id<MTLCommandBuffer> cb, const nn_pipes_t *p, const nn_weights_t *w, nn_ctx_bufs_t *c, int32_t id, int flags) {
     gx_t x = {.cb = cb, .p = p, .w = w, .c = c, .m = &w->dm, .ar = &c->ar, .A = c->arena, .t = (int32_t)c->pos};
     const nn_arena_t *ar = &c->ar;
     const size_t slot = (size_t)(c->pos % 2), prev = 1 - slot;
@@ -478,8 +467,8 @@ void nn_graph_encode(id<MTLCommandBuffer> cb, const nn_pipes_t *p, const nn_weig
     arg_a(&x, ar->emb, NN_EMBED_BUF_OUT);
     sbytes(&x, &ea, sizeof ea, NN_EMBED_BUF_ARGS);
     if (id < 0) arg_a(&x, ar->ids + prev * 4, NN_EMBED_BUF_ID);
-    run(&x, p->embed[w->embed.fmt == NNQ_NVFP4 ? NN_EMBED_NVFP4 : NN_EMBED_BF16][id < 0], cdiv(w->dm.D, NN_EMBED_TG),
-        1, NN_EMBED_TG);
+    run(&x, p->embed[w->embed.fmt == NNQ_NVFP4 ? NN_EMBED_NVFP4 : NN_EMBED_BF16][id < 0], cdiv(w->dm.D, NN_EMBED_TG), 1,
+        NN_EMBED_TG);
     rmsw(&x, ar->emb, &w->embed_norm, S(&x, 0), 1);
 
     for (int v = 0; v < NN_VISITS; v++) {

@@ -20,8 +20,7 @@ float nn_ref_bf16_to_f32(uint16_t b) {
 
 float nn_ref_bf16_round(float x) { return nn_ref_bf16_to_f32(nn_ref_f32_to_bf16(x)); }
 
-void nn_ref_gemv_bf16(const uint16_t *w, const float *x, int64_t N, int64_t K, int round, float softcap,
-                      float *y) {
+void nn_ref_gemv_bf16(const uint16_t *w, const float *x, int64_t N, int64_t K, int round, float softcap, float *y) {
     for (int64_t i = 0; i < N; i++) {
         const uint16_t *r = w + i * K;
         double acc = 0;
@@ -69,8 +68,8 @@ void nn_ref_attn_res(const float *src, int n, const float *q, int nq, int64_t D,
     free(s);
 }
 
-void nn_ref_msg_gate_down(const float *x, const float *m, const uint16_t *down, int64_t D, int64_t R, float eps,
-                          float *z) {
+void nn_ref_msg_gate_down(
+    const float *x, const float *m, const uint16_t *down, int64_t D, int64_t R, float eps, float *z) {
     float *u = malloc((size_t)(2 * D) * sizeof *u);
     const double ix = inv_rms(x, D, eps), im = inv_rms(m, D, eps);
     for (int64_t k = 0; k < D; k++) {
@@ -85,8 +84,14 @@ void nn_ref_msg_gate_down(const float *x, const float *m, const uint16_t *down, 
     free(u);
 }
 
-void nn_ref_msg_gate_out(const float *x, const float *m, const uint16_t *f, const uint16_t *gn, const float *z,
-                         int64_t D, int64_t R, float *out) {
+void nn_ref_msg_gate_out(const float *x,
+                         const float *m,
+                         const uint16_t *f,
+                         const uint16_t *gn,
+                         const float *z,
+                         int64_t D,
+                         int64_t R,
+                         float *out) {
     for (int64_t i = 0; i < D; i++) {
         double fz = 0, gz = 0;
         for (int64_t r = 0; r < R; r++) {

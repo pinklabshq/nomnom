@@ -11,7 +11,9 @@ static inline uint64_t gq_bits(void) {
 }
 
 static inline int64_t gq_code_bytes(int fmt, int64_t N, int64_t K) { return fmt == NN_QFMT_NVFP4 ? N * K / 2 : N * K; }
-static inline int64_t gq_scale_bytes(int fmt, int64_t N, int64_t K) { return fmt == NN_QFMT_NVFP4 ? N * K / 16 : N * K / 32; }
+static inline int64_t gq_scale_bytes(int fmt, int64_t N, int64_t K) {
+    return fmt == NN_QFMT_NVFP4 ? N * K / 16 : N * K / 32;
+}
 
 /* NVFP4: every code. MXFP8: every e4m3 value except the NaN codes. */
 static inline void gq_fill_codes(int fmt, uint8_t *p, int64_t n) {

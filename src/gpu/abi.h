@@ -2,8 +2,8 @@
  * function-constant indices. Included by both C (host, tests) and MSL.
  * Activations live in device memory as f32; where docs/inkling2.md §6 rounds to bf16, kernels
  * store bf16_round(v) (round-to-nearest-even) in that f32. Weights are row-major [N, K] in bf16 or
- * in the NVFP4 / MXFP8 layouts below, as the .nnq file stores them. Reductions accumulate in f32. Buffer offsets bound by the host
- * must be 16-byte aligned (kernels load 16-byte vectors). Function-constant indices are global:
+ * in the NVFP4 / MXFP8 layouts below, as the .nnq file stores them. Reductions accumulate in f32. Buffer offsets bound
+ * by the host must be 16-byte aligned (kernels load 16-byte vectors). Function-constant indices are global:
  * tools/gen_kernels_src.py concatenates every kernel into one source, which is compiled as one
  * unit. MUTATE constants plant a known bug for tests. */
 #ifndef NN_ABI_H
@@ -120,12 +120,12 @@ NN_ABI_SIZE(nn_argmax_args, 12);
  * Conv state, one per conv (k, v, attn, mlp) per visit: f32 [3][C], row 0 = x_{t-3}, row 2 = x_{t-1},
  * zeroed at sequence start. It holds raw conv inputs, which are bf16-valued (§4.1). */
 enum nn_fc_attn {
-    NN_FC_QR_MUTATE = 32,     /* bool */
-    NN_FC_KV_MUTATE = 33,     /* bool */
-    NN_FC_ATTN_QK_MUTATE = 34, /* bool */
-    NN_FC_ATTN_PV_MUTATE = 35, /* bool */
+    NN_FC_QR_MUTATE = 32,       /* bool */
+    NN_FC_KV_MUTATE = 33,       /* bool */
+    NN_FC_ATTN_QK_MUTATE = 34,  /* bool */
+    NN_FC_ATTN_PV_MUTATE = 35,  /* bool */
     NN_FC_ATTN_OUT_MUTATE = 36, /* bool */
-    NN_FC_SCONV_MUTATE = 37,  /* bool */
+    NN_FC_SCONV_MUTATE = 37,    /* bool */
 };
 
 /* ---- qr_post (A1, A5) ----------------------------------------------------
@@ -245,7 +245,8 @@ NN_ABI_SIZE(nn_sconv_args, 12);
  * K % 32 == 0. Code/value rows are read in 16-byte vectors, so the code base must be 16-byte
  * aligned; NVFP4 scales are read in pairs (2-byte aligned base). Reserved encodings: e4m3 0x7F/0xFF
  * (values or scales) and ue8m0 255 produce NaN; ue8m0 >= 247 decodes to inf (the scale is >= 2^120
- * there, and zero codes give 0 * inf = NaN; the loader should reject it). Function-constant indices 64.. belong here. */
+ * there, and zero codes give 0 * inf = NaN; the loader should reject it). Function-constant indices 64.. belong here.
+ */
 enum nn_fc_quant {
     NN_FC_QFMT = 64,          /* int, required: NN_QFMT_*, the expert format of moe_w13_act / moe_w2_acc */
     NN_FC_Q_MUTATE = 65,      /* bool, read by every kernel in this block */
@@ -275,7 +276,13 @@ NN_ABI_SIZE(nn_route, 592);
  * w_e = route_scale * s_e / (sum_ids s + 1e-20). k <= E <= NN_ROUTER_MAX_E, k <= NN_MOE_MAX_K,
  * D % 8 == 0. Grid: ceil(E / NN_ROUTER_ROWS_PER_TG) threadgroups of NN_ROUTER_TG threads; the
  * last threadgroup to finish selects. */
-enum { NN_ROUTER_BUF_W = 0, NN_ROUTER_BUF_BIAS = 1, NN_ROUTER_BUF_Y = 2, NN_ROUTER_BUF_ROUTE = 3, NN_ROUTER_BUF_ARGS = 4 };
+enum {
+    NN_ROUTER_BUF_W = 0,
+    NN_ROUTER_BUF_BIAS = 1,
+    NN_ROUTER_BUF_Y = 2,
+    NN_ROUTER_BUF_ROUTE = 3,
+    NN_ROUTER_BUF_ARGS = 4
+};
 typedef struct {
     int32_t E, D, k;
     float route_scale;
@@ -378,12 +385,12 @@ NN_ABI_SIZE(nn_msgq_args, 56);
 /* ==== fused decode (docs/inkling2.md §3.2-§3.4): fewer dependent launches per visit ===============
  * Function-constant indices 160.. belong here. */
 enum nn_fc_fused {
-    NN_FC_SEG_MUTATE = 160,      /* bool */
-    NN_FC_SEG_SCONV = 161,       /* bool: gemv_seg_* epilogue sconv_res (attention side) */
-    NN_FC_ATTN_RES_NORM = 162,   /* bool: attn_res also applies rmsnorm_w to each output */
-    NN_FC_MOE_SCONV = 163,       /* bool: moe_w2_acc epilogue sconv_res (MLP side) */
-    NN_FC_AF_MUTATE = 164,       /* bool */
-    NN_FC_EMBED_ID = 165,        /* bool: embed_gather reads the row from NN_EMBED_BUF_ID */
+    NN_FC_SEG_MUTATE = 160,    /* bool */
+    NN_FC_SEG_SCONV = 161,     /* bool: gemv_seg_* epilogue sconv_res (attention side) */
+    NN_FC_ATTN_RES_NORM = 162, /* bool: attn_res also applies rmsnorm_w to each output */
+    NN_FC_MOE_SCONV = 163,     /* bool: moe_w2_acc epilogue sconv_res (MLP side) */
+    NN_FC_AF_MUTATE = 164,     /* bool */
+    NN_FC_EMBED_ID = 165,      /* bool: embed_gather reads the row from NN_EMBED_BUF_ID */
 };
 
 /* ---- embed_gather with NN_FC_EMBED_ID: row = int32 at NN_EMBED_BUF_ID (args.row unread), the token a
@@ -449,7 +456,7 @@ enum { NN_MOE_BUF_CW = 6, NN_MOE_BUF_CSTATE = 7, NN_MOE_BUF_CBASE = 8 };
 #define NN_AF_MAX_KEYS 1024
 #define NN_AF_TG 512
 enum {
-    NN_AF_BUF_QIN = 0,   /* f32 [q (H d) | gate (H d) | r (H R) | sink (H)] */
+    NN_AF_BUF_QIN = 0, /* f32 [q (H d) | gate (H d) | r (H R) | sink (H)] */
     NN_AF_BUF_QSCALE = 1,
     NN_AF_BUF_RSCALE = 2,
     NN_AF_BUF_PROJ = 3,
@@ -529,7 +536,13 @@ NN_ABI_SIZE(nn_gemm_args, 64);
  * z f32 [T, E] at ld ldz is the router logits (gemm_bf16 of y against mlp.gate.weight, unrounded).
  * Token t gets ids[t, :] ascending and weights w[t, :], as the router's nn_route: ids int32 [T, k],
  * w f32 [T, k]. Limits as the router. Grid: T threadgroups of NN_ROUTER_TG threads. */
-enum { NN_ROUTET_BUF_Z = 0, NN_ROUTET_BUF_BIAS = 1, NN_ROUTET_BUF_IDS = 2, NN_ROUTET_BUF_W = 3, NN_ROUTET_BUF_ARGS = 4 };
+enum {
+    NN_ROUTET_BUF_Z = 0,
+    NN_ROUTET_BUF_BIAS = 1,
+    NN_ROUTET_BUF_IDS = 2,
+    NN_ROUTET_BUF_W = 3,
+    NN_ROUTET_BUF_ARGS = 4
+};
 typedef struct {
     int32_t T, E, k, ldz;
     float route_scale;

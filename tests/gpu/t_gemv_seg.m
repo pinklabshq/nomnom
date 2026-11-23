@@ -20,7 +20,7 @@ typedef struct {
 static int rows_per_tg(int fmt) { return fmt == F_NVFP4 ? NN_SEG_NVFP4_ROWS_PER_TG : NN_SEG_BF16_ROWS_PER_TG; }
 
 static id<MTLComputePipelineState> seg_pipe(int fmt, int sconv) {
-    nn_fc_t fc[2] = { { NN_FC_SEG_MUTATE, 1, gt_mutate }, { NN_FC_SEG_SCONV, 1, sconv } };
+    nn_fc_t fc[2] = {{NN_FC_SEG_MUTATE, 1, gt_mutate}, {NN_FC_SEG_SCONV, 1, sconv}};
     return gt_pipeline(fmt == F_NVFP4 ? "gemv_seg_nvfp4" : "gemv_seg_bf16", fc, 2);
 }
 
@@ -42,7 +42,7 @@ static void seg_fill(int fmt, seg_t *s, int64_t K) {
 /* exact pre-rounding values and sum |w x| of segment s */
 static void seg_ref(int fmt, const seg_t *s, const float *x, int64_t K, float *v, float *va) {
     if (fmt == F_NVFP4) {
-        nn_ref_qmat m = { NN_QFMT_NVFP4, s->N, K, s->w.contents, s->s.contents, s->factor };
+        nn_ref_qmat m = {NN_QFMT_NVFP4, s->N, K, s->w.contents, s->s.contents, s->factor};
         nn_ref_gemv_q(&m, x, 0, 0, v, va);
         return;
     }
@@ -60,8 +60,16 @@ static void seg_ref(int fmt, const seg_t *s, const float *x, int64_t K, float *v
 }
 
 /* binds the segments and the epilogue buffers (unused ones get the X buffer) and dispatches */
-static void seg_encode(id<MTLComputeCommandEncoder> enc, int fmt, const seg_t *sg, int n, id<MTLBuffer> X,
-                       id<MTLBuffer> Y, nn_seg_args *a, id<MTLBuffer> cw, id<MTLBuffer> st, id<MTLBuffer> base) {
+static void seg_encode(id<MTLComputeCommandEncoder> enc,
+                       int fmt,
+                       const seg_t *sg,
+                       int n,
+                       id<MTLBuffer> X,
+                       id<MTLBuffer> Y,
+                       nn_seg_args *a,
+                       id<MTLBuffer> cw,
+                       id<MTLBuffer> st,
+                       id<MTLBuffer> base) {
     int tiles = 0;
     for (int i = 0; i < NN_SEG_MAX; i++) {
         const seg_t *s = &sg[i < n ? i : 0];
@@ -84,12 +92,12 @@ static void seg_encode(id<MTLComputeCommandEncoder> enc, int fmt, const seg_t *s
 /* n segments of K columns reading nx distinct inputs; outputs packed with PAD sentinels between */
 static void case_seg(int fmt, const char *what, int64_t K, const int64_t *N, const int *xi, int n) {
     seg_t sg[NN_SEG_MAX];
-    nn_seg_args a = { (int32_t)K, n, 0, 0, { { 0 } } };
+    nn_seg_args a = {(int32_t)K, n, 0, 0, {{0}}};
     int64_t yo = 0, nx = 0;
     for (int i = 0; i < n; i++) {
-        sg[i] = (seg_t){ .N = N[i], .xi = xi[i] };
+        sg[i] = (seg_t){.N = N[i], .xi = xi[i]};
         seg_fill(fmt, &sg[i], K);
-        a.s[i] = (nn_seg){ 0, (int32_t)N[i], (int32_t)(xi[i] * K), (int32_t)(yo + PAD), sg[i].factor, { 0 } };
+        a.s[i] = (nn_seg){0, (int32_t)N[i], (int32_t)(xi[i] * K), (int32_t)(yo + PAD), sg[i].factor, {0}};
         yo += PAD + N[i];
         if (xi[i] + 1 > nx) nx = xi[i] + 1;
     }
@@ -110,7 +118,8 @@ static void case_seg(int fmt, const char *what, int64_t K, const int64_t *N, con
                  (long long)N[i], (long long)K);
         gt_check_dot(nm, y + a.s[i].y, v, va, N[i], 1, 0, SEG_TOL);
         for (int64_t k = a.s[i].y - PAD; k < a.s[i].y; k++) clean &= y[k] == SENTINEL;
-        free(v); free(va);
+        free(v);
+        free(va);
     }
     for (int64_t k = yo; k < yo + PAD; k++) clean &= y[k] == SENTINEL;
     char nm[160];
@@ -121,7 +130,7 @@ static void case_seg(int fmt, const char *what, int64_t K, const int64_t *N, con
 
 /* `steps` tokens through the wo projection and the attention-side conv (L4-L6) */
 static void case_sconv(int fmt, const char *what, int64_t N, int64_t K, int has_base, int steps) {
-    seg_t s = { .N = N, .xi = 0 };
+    seg_t s = {.N = N, .xi = 0};
     seg_fill(fmt, &s, K);
     uint16_t *cw = malloc((size_t)N * 8);
     gt_fill_bf16(cw, N * 4, 0.7f);
@@ -129,7 +138,7 @@ static void case_sconv(int fmt, const char *what, int64_t N, int64_t K, int has_
     id<MTLBuffer> X = gt_buf(NULL, (size_t)K * 4), Y = gt_buf(NULL, (size_t)N * 4), A = gt_buf(NULL, (size_t)N * 4);
     id<MTLBuffer> B = gt_buf(NULL, (size_t)N * 4);
     float *state = calloc((size_t)N * 3, 4), *want = malloc((size_t)N * 4);
-    nn_seg_args a = { (int32_t)K, 1, has_base, 0, { { 0, (int32_t)N, 0, 0, s.factor, { 0 } } } };
+    nn_seg_args a = {(int32_t)K, 1, has_base, 0, {{0, (int32_t)N, 0, 0, s.factor, {0}}}};
     for (int st = 0; st < steps; st++) {
         float *x = X.contents, *b = B.contents;
         for (int64_t k = 0; k < K; k++) x[k] = nn_ref_bf16_round(gt_frand());
@@ -158,15 +167,17 @@ static void case_sconv(int fmt, const char *what, int64_t N, int64_t K, int has_
     char nm[160];
     snprintf(nm, sizeof nm, "gemv_seg_%s sconv %s conv state", fmt == F_NVFP4 ? "nvfp4" : "bf16", what);
     gt_expect(nm, memcmp(stb.contents, state, (size_t)N * 12) == 0);
-    free(cw); free(state); free(want);
+    free(cw);
+    free(state);
+    free(want);
 }
 
 int main(int argc, char **argv) {
     gt_init(argc, argv);
     /* Inkling-2-Mini: uq_fused, wk, wv over u_q, u_k, u_v, the global k_dyn, v_dyn rows; wo + conv.
      * tiny: D 256, Dq 192 */
-    const int64_t real_n[5] = { 6552, 1024, 1024, 32, 32 }, tiny_n[5] = { 486, 64, 64, 8, 8 };
-    const int local_x[5] = { 0, 0, 0, 0, 0 }, global_x[5] = { 0, 1, 2, 1, 2 };
+    const int64_t real_n[5] = {6552, 1024, 1024, 32, 32}, tiny_n[5] = {486, 64, 64, 8, 8};
+    const int local_x[5] = {0, 0, 0, 0, 0}, global_x[5] = {0, 1, 2, 1, 2};
     for (int fmt = F_BF16; fmt <= F_NVFP4; fmt++) {
         case_seg(fmt, "real local", 2304, real_n, local_x, 3);
         case_seg(fmt, "real global", 2304, real_n, global_x, 5);

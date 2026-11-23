@@ -139,8 +139,8 @@ static void rmsw(px_t *x, id<MTLBuffer> xb, size_t xo, const nn_wt_t *gamma, id<
 
 /* P6 for n tokens over the sources at so (source stride ss bytes, token stride D); query j's
  * outputs at out + j * T D */
-static void attn_res(px_t *x, size_t so, int nsrc, size_t ss, id<MTLBuffer> qb, uint64_t qo, int nq, size_t out,
-                     int n) {
+static void
+attn_res(px_t *x, size_t so, int nsrc, size_t ss, id<MTLBuffer> qb, uint64_t qo, int nq, size_t out, int n) {
     /* ambiguity 25: the class-default eps, not rms_norm_eps */
     const nn_attn_res_t_args a = {(int32_t)x->m->D, nsrc, (int32_t)(ss / 4), (int32_t)(slot(x) / 4), 1e-6f};
     sx(x, so, NN_ATTN_RES_BUF_SRC);
@@ -433,8 +433,14 @@ static void gemv_cap(px_t *x, const nn_wt_t *t, id<MTLBuffer> b, size_t xo, size
     run(x, x->p->gemv[fmt_index(t->fmt)][1], cdiv(t->rows, NN_GEMVQ_ROWS_PER_TG), 1, 1, NN_GEMVQ_TG);
 }
 
-void nn_pf_encode(id<MTLCommandBuffer> cb, const nn_pipes_t *p, const nn_weights_t *w, nn_ctx_bufs_t *c,
-                  id<MTLBuffer> scratch, const int32_t *ids, int T, int flags) {
+void nn_pf_encode(id<MTLCommandBuffer> cb,
+                  const nn_pipes_t *p,
+                  const nn_weights_t *w,
+                  nn_ctx_bufs_t *c,
+                  id<MTLBuffer> scratch,
+                  const int32_t *ids,
+                  int T,
+                  int flags) {
     px_t x = {.cb = cb,
               .p = p,
               .pp = &p->pf,
@@ -494,8 +500,14 @@ void nn_pf_encode(id<MTLCommandBuffer> cb, const nn_pipes_t *p, const nn_weights
     c->pos += T;
 }
 
-void nn_pf_encode_rows(id<MTLCommandBuffer> cb, const nn_pipes_t *p, const nn_weights_t *w, id<MTLBuffer> scratch,
-                       int T, int r0, int n, id<MTLBuffer> out) {
+void nn_pf_encode_rows(id<MTLCommandBuffer> cb,
+                       const nn_pipes_t *p,
+                       const nn_weights_t *w,
+                       id<MTLBuffer> scratch,
+                       int T,
+                       int r0,
+                       int n,
+                       id<MTLBuffer> out) {
     px_t x = {.cb = cb, .p = p, .pp = &p->pf, .w = w, .m = &w->dm, .L = nn_pf_layout(&w->dm, T), .X = scratch, .T = T};
     x.e = [cb computeCommandEncoder];
     const gemm_in_t g = {.t = &w->unembed,

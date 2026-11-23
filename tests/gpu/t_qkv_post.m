@@ -27,8 +27,8 @@ static void case_qr(const char *what, int H, int d, int R, int X, int32_t t, int
     id<MTLBuffer> qsb = gt_buf(qs, (size_t)H * d * 2), rsb = gt_buf(rs, (size_t)H * R * 2);
     id<MTLBuffer> pb = gt_buf(proj, (size_t)R * X * 2);
     id<MTLBuffer> qb = gt_buf(NULL, (size_t)H * d * 4), lb = gt_buf(NULL, (size_t)H * X * 4);
-    nn_qr_args args = { d, R, X, t, log_scale, THETA_QK, THETA_REL, ALPHA, n_floor };
-    nn_fc_t fc[1] = { { NN_FC_QR_MUTATE, 1, mut == MUT_QR } };
+    nn_qr_args args = {d, R, X, t, log_scale, THETA_QK, THETA_REL, ALPHA, n_floor};
+    nn_fc_t fc[1] = {{NN_FC_QR_MUTATE, 1, mut == MUT_QR}};
     gt_dispatch_t dp = gt_begin(gt_pipeline("qr_post", fc, 1));
     [dp.enc setBuffer:qib offset:0 atIndex:NN_QR_BUF_QIN];
     [dp.enc setBuffer:rib offset:0 atIndex:NN_QR_BUF_RIN];
@@ -47,13 +47,18 @@ static void case_qr(const char *what, int H, int d, int R, int X, int32_t t, int
     gt_check_bf16(nm, qb.contents, qin, (int64_t)H * d, 0.01);
     snprintf(nm, sizeof nm, "qr_post lrel %s t=%d", what, t);
     gt_check_bf16(nm, lb.contents, lrel, (int64_t)H * X, 0.01);
-    free(qin); free(rin); free(qs); free(rs); free(proj); free(lrel);
+    free(qin);
+    free(rin);
+    free(qs);
+    free(rs);
+    free(proj);
+    free(lrel);
 }
 
 /* `steps` consecutive tokens from position t0 through one visit; every step's K and V rows are
  * checked, then the conv states (exact copies) and the untouched rows */
-static void case_kv(const char *what, int G, int d, int32_t window, int64_t max_ctx, int32_t t0, int steps,
-                    int dynamic, int mut) {
+static void
+case_kv(const char *what, int G, int d, int32_t window, int64_t max_ctx, int32_t t0, int steps, int dynamic, int mut) {
     const int C = G * d;
     const int64_t rows = nn_kv_rows(window, max_ctx);
     const size_t half = nn_kv_half_bytes(G, d, rows);
@@ -62,16 +67,16 @@ static void case_kv(const char *what, int G, int d, int32_t window, int64_t max_
         w[y] = malloc((size_t)C * 4 * 2);
         gt_fill_bf16(w[y], (int64_t)C * 4, 0.7f);
     }
-    id<MTLBuffer> wb[2] = { gt_buf(w[0], (size_t)C * 8), gt_buf(w[1], (size_t)C * 8) };
-    id<MTLBuffer> sb[2] = { gt_buf(NULL, (size_t)C * 12), gt_buf(NULL, (size_t)C * 12) };
-    id<MTLBuffer> xb[2] = { gt_buf(NULL, (size_t)C * 4), gt_buf(NULL, (size_t)C * 4) };
-    id<MTLBuffer> db[2] = { gt_buf(NULL, (size_t)G * 16), gt_buf(NULL, (size_t)G * 16) };
+    id<MTLBuffer> wb[2] = {gt_buf(w[0], (size_t)C * 8), gt_buf(w[1], (size_t)C * 8)};
+    id<MTLBuffer> sb[2] = {gt_buf(NULL, (size_t)C * 12), gt_buf(NULL, (size_t)C * 12)};
+    id<MTLBuffer> xb[2] = {gt_buf(NULL, (size_t)C * 4), gt_buf(NULL, (size_t)C * 4)};
+    id<MTLBuffer> db[2] = {gt_buf(NULL, (size_t)G * 16), gt_buf(NULL, (size_t)G * 16)};
     id<MTLBuffer> cache = gt_buf(NULL, 2 * half);
     uint16_t *cp = cache.contents;
     for (size_t i = 0; i < half; i++) cp[i] = 0x7fc0; /* NaN: rows nobody wrote */
-    float *state[2] = { calloc((size_t)C * 3, 4), calloc((size_t)C * 3, 4) };
+    float *state[2] = {calloc((size_t)C * 3, 4), calloc((size_t)C * 3, 4)};
     float *want = malloc((size_t)C * 4), *got = malloc((size_t)C * 4);
-    nn_fc_t fc[1] = { { NN_FC_KV_MUTATE, 1, mut == MUT_KV } };
+    nn_fc_t fc[1] = {{NN_FC_KV_MUTATE, 1, mut == MUT_KV}};
     id<MTLComputePipelineState> p = gt_pipeline("kv_post", fc, 1);
 
     for (int st = 0; st < steps; st++) {
@@ -81,7 +86,7 @@ static void case_kv(const char *what, int G, int d, int32_t window, int64_t max_
             for (int c = 0; c < C; c++) x[c] = nn_ref_bf16_round(gt_frand() * 4.0f * head_mult(c / d));
             for (int i = 0; i < G * 4; i++) dl[i] = nn_ref_bf16_round(gt_frand() * 0.5f);
         }
-        nn_kv_args args = { G, d, (int32_t)rows, (int32_t)nn_kv_row(t, window), dynamic, THETA_QK, EPS };
+        nn_kv_args args = {G, d, (int32_t)rows, (int32_t)nn_kv_row(t, window), dynamic, THETA_QK, EPS};
         gt_dispatch_t dp = gt_begin(p);
         [dp.enc setBuffer:xb[0] offset:0 atIndex:NN_KV_BUF_XK];
         [dp.enc setBuffer:xb[1] offset:0 atIndex:NN_KV_BUF_XV];
@@ -123,8 +128,12 @@ static void case_kv(const char *what, int G, int d, int32_t window, int64_t max_
     gt_expect(nm, states);
     snprintf(nm, sizeof nm, "kv_post %s writes only rows of t", what);
     gt_expect(nm, untouched);
-    for (int y = 0; y < 2; y++) { free(w[y]); free(state[y]); }
-    free(want); free(got);
+    for (int y = 0; y < 2; y++) {
+        free(w[y]);
+        free(state[y]);
+    }
+    free(want);
+    free(got);
 }
 
 static int suite(int mut) {

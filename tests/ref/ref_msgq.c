@@ -28,8 +28,8 @@ void nn_ref_msg_gate_down_q(const float *x, const float *m, const nn_ref_qmat *d
     free(u);
 }
 
-void nn_ref_msg_gate_out_q(const float *x, const float *m, const nn_ref_qmat *f, const nn_ref_qmat *gn, const float *z,
-                           float *out) {
+void nn_ref_msg_gate_out_q(
+    const float *x, const float *m, const nn_ref_qmat *f, const nn_ref_qmat *gn, const float *z, float *out) {
     for (int64_t i = 0; i < f->N; i++)
         out[i] = (float)((1.0 - tanh(row_dot(f, i, z))) * (double)x[i] + tanh(row_dot(gn, i, z)) * (double)m[i]);
 }

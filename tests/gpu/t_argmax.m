@@ -10,7 +10,7 @@ static void case_argmax(int64_t V, void (*tweak)(float *, int64_t), const char *
     for (int i = 0; i < RING_SLOTS; i++) ring[i] = -7;
     uint32_t seq0 = 41;
     id<MTLBuffer> lb = gt_buf(l, (size_t)V * 4), rb = gt_buf(ring, sizeof ring), sb = gt_buf(&seq0, 4);
-    nn_argmax_args args = { (int32_t)V, 5, 42 };
+    nn_argmax_args args = {(int32_t)V, 5, 42};
     gt_dispatch_t d = gt_begin(gt_pipeline("argmax", NULL, 0));
     [d.enc setBuffer:lb offset:0 atIndex:NN_ARGMAX_BUF_LOGITS];
     [d.enc setBuffer:rb offset:0 atIndex:NN_ARGMAX_BUF_RING];
@@ -23,17 +23,31 @@ static void case_argmax(int64_t V, void (*tweak)(float *, int64_t), const char *
     printf("%-40s %s  got=%d want=%lld\n", nm, r[5] == want ? "ok  " : "FAIL", r[5], (long long)want);
     if (r[5] != want) gt_fails++;
     int others = 1;
-    for (int i = 0; i < RING_SLOTS; i++) if (i != 5 && r[i] != -7) others = 0;
+    for (int i = 0; i < RING_SLOTS; i++)
+        if (i != 5 && r[i] != -7) others = 0;
     gt_expect("argmax other ring slots untouched", others);
     gt_expect("argmax seq written", *(uint32_t *)sb.contents == 42);
     free(l);
 }
 
-static void ties(float *l, int64_t V) { (void)V; l[151000] = 5.0f; l[17] = 5.0f; }
-static void ties_small(float *l, int64_t V) { l[V - 1] = 9.0f; l[0] = 9.0f; }
-static void ties_cross(float *l, int64_t V) { (void)V; l[3072] = 7.0f; l[1040] = 7.0f; }
+static void ties(float *l, int64_t V) {
+    (void)V;
+    l[151000] = 5.0f;
+    l[17] = 5.0f;
+}
+static void ties_small(float *l, int64_t V) {
+    l[V - 1] = 9.0f;
+    l[0] = 9.0f;
+}
+static void ties_cross(float *l, int64_t V) {
+    (void)V;
+    l[3072] = 7.0f;
+    l[1040] = 7.0f;
+}
 static void last_wins(float *l, int64_t V) { l[V - 1] = 100.0f; }
-static void neg(float *l, int64_t V) { for (int64_t i = 0; i < V; i++) l[i] = -1000.0f - (float)i; }
+static void neg(float *l, int64_t V) {
+    for (int64_t i = 0; i < V; i++) l[i] = -1000.0f - (float)i;
+}
 
 int main(int argc, char **argv) {
     gt_init(argc, argv);

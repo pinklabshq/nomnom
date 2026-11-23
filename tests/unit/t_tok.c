@@ -132,8 +132,8 @@ static void test_pretok(void) {
 
 enum { T_BC = 256, T_AB, T_S, T_SX, T_LT, T_N };
 
-static uint8_t *make_blob(const char *const *extra, int n_extra, const uint32_t *special, uint32_t n_special,
-                          size_t *len) {
+static uint8_t *
+make_blob(const char *const *extra, int n_extra, const uint32_t *special, uint32_t n_special, size_t *len) {
     uint8_t arena[1024];
     uint32_t offsets[T_N + 8], pos = 0, n = 0;
     for (; n < 256; n++) {

@@ -6,15 +6,14 @@ constant int pf_embed_fmt = is_function_constant_defined(fc_pf_embed_fmt) ? fc_p
 
 /* sconv_res for a run of NN_SCONVT_TOK tokens of one channel per thread. Only the first run reads the
  * conv state, and the same thread rewrites it, so no other threadgroup races with the update. */
-kernel void sconv_res_T(
-    device const float *x [[buffer(NN_SCONV_BUF_X)]],
-    device const bfloat4 *w [[buffer(NN_SCONV_BUF_W)]],
-    device float *st [[buffer(NN_SCONV_BUF_STATE)]],
-    device const float *base [[buffer(NN_SCONV_BUF_BASE)]],
-    device float *out [[buffer(NN_SCONV_BUF_OUT)]],
-    constant nn_sconvt_args &a [[buffer(NN_SCONV_BUF_ARGS)]],
-    uint2 tg [[threadgroup_position_in_grid]],
-    uint2 tid [[thread_position_in_threadgroup]]) {
+kernel void sconv_res_T(device const float *x [[buffer(NN_SCONV_BUF_X)]],
+                        device const bfloat4 *w [[buffer(NN_SCONV_BUF_W)]],
+                        device float *st [[buffer(NN_SCONV_BUF_STATE)]],
+                        device const float *base [[buffer(NN_SCONV_BUF_BASE)]],
+                        device float *out [[buffer(NN_SCONV_BUF_OUT)]],
+                        constant nn_sconvt_args &a [[buffer(NN_SCONV_BUF_ARGS)]],
+                        uint2 tg [[threadgroup_position_in_grid]],
+                        uint2 tid [[thread_position_in_threadgroup]]) {
     const uint C = (uint)a.C, c = tg.x * NN_SCONV_TG + tid.x;
     if (c >= C) return;
     const int T = a.T, t_first = (int)tg.y * NN_SCONVT_TOK, t_end = min(t_first + NN_SCONVT_TOK, T);
@@ -45,15 +44,14 @@ kernel void sconv_res_T(
 constant constexpr int pf_ns = NN_ATTN_RES_MAX_SRC;
 
 /* attn_res (attn_res.metal) for query j of token t */
-kernel void attn_res_T(
-    device const float4 *src [[buffer(NN_ATTN_RES_BUF_SRC)]],
-    device const float4 *q [[buffer(NN_ATTN_RES_BUF_Q)]],
-    device float4 *out [[buffer(NN_ATTN_RES_BUF_OUT)]],
-    constant nn_attn_res_t_args &a [[buffer(NN_ATTN_RES_BUF_ARGS)]],
-    uint2 tg [[threadgroup_position_in_grid]],
-    uint2 tid [[thread_position_in_threadgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]) {
+kernel void attn_res_T(device const float4 *src [[buffer(NN_ATTN_RES_BUF_SRC)]],
+                       device const float4 *q [[buffer(NN_ATTN_RES_BUF_Q)]],
+                       device float4 *out [[buffer(NN_ATTN_RES_BUF_OUT)]],
+                       constant nn_attn_res_t_args &a [[buffer(NN_ATTN_RES_BUF_ARGS)]],
+                       uint2 tg [[threadgroup_position_in_grid]],
+                       uint2 tid [[thread_position_in_threadgroup]],
+                       uint sg [[simdgroup_index_in_threadgroup]],
+                       uint lane [[thread_index_in_simdgroup]]) {
     const uint n4 = (uint)a.D / 4, j = tg.x, t = tg.y, ti = tid.x, ss4 = (uint)a.src_stride / 4;
     const int n = a.n;
     device const float4 *st = src + t * n4;
@@ -112,18 +110,17 @@ kernel void attn_res_T(
     }
 }
 
-constant float pf_e2m1[16] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+constant float pf_e2m1[16] = {0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
                               -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f};
 
 /* embed_gather (embed.metal) for token t: the same single rounding of e2m1 * scale * factor */
-kernel void embed_gather_T(
-    device const uchar *w [[buffer(NN_EMBEDT_BUF_W)]],
-    device const uchar *s [[buffer(NN_EMBEDT_BUF_S)]],
-    device float *out [[buffer(NN_EMBEDT_BUF_OUT)]],
-    device const int *ids [[buffer(NN_EMBEDT_BUF_IDS)]],
-    constant nn_embed_t_args &a [[buffer(NN_EMBEDT_BUF_ARGS)]],
-    uint2 tg [[threadgroup_position_in_grid]],
-    uint2 tid [[thread_position_in_threadgroup]]) {
+kernel void embed_gather_T(device const uchar *w [[buffer(NN_EMBEDT_BUF_W)]],
+                           device const uchar *s [[buffer(NN_EMBEDT_BUF_S)]],
+                           device float *out [[buffer(NN_EMBEDT_BUF_OUT)]],
+                           device const int *ids [[buffer(NN_EMBEDT_BUF_IDS)]],
+                           constant nn_embed_t_args &a [[buffer(NN_EMBEDT_BUF_ARGS)]],
+                           uint2 tg [[threadgroup_position_in_grid]],
+                           uint2 tid [[thread_position_in_threadgroup]]) {
     const uint D = (uint)a.D, c = tg.x * NN_EMBED_TG + tid.x;
     if (c >= D) return;
     const ulong row = (ulong)(uint)ids[tg.y];
@@ -140,15 +137,14 @@ kernel void embed_gather_T(
 }
 
 /* msg_gate_down's norms and bf16 input for gate g of token t (same reduction order: NN_MSG_TG threads) */
-kernel void msg_norm_T(
-    device const float4 *x [[buffer(NN_MSGT_BUF_X)]],
-    device const float4 *m [[buffer(NN_MSGT_BUF_M)]],
-    device float4 *u [[buffer(NN_MSGT_BUF_U)]],
-    constant nn_msgt_args &a [[buffer(NN_MSGT_BUF_ARGS)]],
-    uint2 tg [[threadgroup_position_in_grid]],
-    uint2 tid [[thread_position_in_threadgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]) {
+kernel void msg_norm_T(device const float4 *x [[buffer(NN_MSGT_BUF_X)]],
+                       device const float4 *m [[buffer(NN_MSGT_BUF_M)]],
+                       device float4 *u [[buffer(NN_MSGT_BUF_U)]],
+                       constant nn_msgt_args &a [[buffer(NN_MSGT_BUF_ARGS)]],
+                       uint2 tg [[threadgroup_position_in_grid]],
+                       uint2 tid [[thread_position_in_threadgroup]],
+                       uint sg [[simdgroup_index_in_threadgroup]],
+                       uint lane [[thread_index_in_simdgroup]]) {
     const uint t = tg.x, g = tg.y, n4 = (uint)a.D / 4, ti = tid.x;
     device const float4 *xg = x + (g * (uint)a.x_gs + t * (uint)a.x_ts) / 4;
     device const float4 *mg = m + (g * (uint)a.m_gs + t * (uint)a.m_ts) / 4;
@@ -178,15 +174,14 @@ kernel void msg_norm_T(
     }
 }
 
-kernel void msg_mix_T(
-    device const float4 *x [[buffer(NN_MSGT_BUF_X)]],
-    device const float4 *m [[buffer(NN_MSGT_BUF_M)]],
-    device const float4 *fz [[buffer(NN_MSGT_BUF_FZ)]],
-    device const float4 *gz [[buffer(NN_MSGT_BUF_GZ)]],
-    device float4 *out [[buffer(NN_MSGT_BUF_OUT)]],
-    constant nn_msgt_args &a [[buffer(NN_MSGT_BUF_ARGS)]],
-    uint3 tg [[threadgroup_position_in_grid]],
-    uint3 tid [[thread_position_in_threadgroup]]) {
+kernel void msg_mix_T(device const float4 *x [[buffer(NN_MSGT_BUF_X)]],
+                      device const float4 *m [[buffer(NN_MSGT_BUF_M)]],
+                      device const float4 *fz [[buffer(NN_MSGT_BUF_FZ)]],
+                      device const float4 *gz [[buffer(NN_MSGT_BUF_GZ)]],
+                      device float4 *out [[buffer(NN_MSGT_BUF_OUT)]],
+                      constant nn_msgt_args &a [[buffer(NN_MSGT_BUF_ARGS)]],
+                      uint3 tg [[threadgroup_position_in_grid]],
+                      uint3 tid [[thread_position_in_threadgroup]]) {
     const uint n4 = (uint)a.D / 4, c = tg.x * NN_MSG_TG + tid.x, t = tg.y, g = tg.z;
     if (c >= n4) return;
     const uint zi = (g * (uint)a.T + t) * n4 + c;

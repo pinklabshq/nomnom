@@ -51,9 +51,7 @@ static inline float4 q_e4m3x4(uint w) {
 }
 
 /* nonzero iff a byte of w is 0x7F or 0xFF */
-static inline uint q_e4m3_nan(uint w) {
-    return ((w & 0x7f7f7f7fu) + 0x01010101u) & 0x80808080u;
-}
+static inline uint q_e4m3_nan(uint w) { return ((w & 0x7f7f7f7fu) + 0x01010101u) & 0x80808080u; }
 
 /* One lane's share of R row dots. Lanes form groups of LPR consecutive lanes; a group owns R rows
  * (pointers in codes/scales, already at the row start) and lane `sub` of the group takes chunks
@@ -61,8 +59,13 @@ static inline uint q_e4m3_nan(uint w) {
  * row, shared x loads across the R rows. acc[r] ends as the full dot of row r for every lane of
  * the group. mutate plants a nibble-order (NVFP4) or element-order (MXFP8) bug. */
 template <int FMT, int LPR, int R>
-static inline void q_rows_dot(device const uchar *const thread *codes, device const uchar *const thread *scales,
-                              device const float4 *x, uint nchunk, uint sub, bool mutate, thread float *acc) {
+static inline void q_rows_dot(device const uchar *const thread *codes,
+                              device const uchar *const thread *scales,
+                              device const float4 *x,
+                              uint nchunk,
+                              uint sub,
+                              bool mutate,
+                              thread float *acc) {
     for (int r = 0; r < R; r++) acc[r] = 0;
     for (uint c = sub; c < nchunk; c += LPR) {
         float4 xv[8];

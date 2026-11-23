@@ -12,19 +12,19 @@ constant constexpr int attn_res_ns = NN_ATTN_RES_MAX_SRC;
  * docs/inkling2.md §6: all of it in f32, normalized sources are not rounded. The norm mode runs
  * rmsnorm_w on the output with rmsnorm_w's threadgroup size and summation order, so the result is
  * bit-identical to the two launches. */
-kernel void attn_res(
-    device const float4 *src [[buffer(NN_ATTN_RES_BUF_SRC)]],
-    device const float4 *q [[buffer(NN_ATTN_RES_BUF_Q)]],
-    device float4 *out [[buffer(NN_ATTN_RES_BUF_OUT)]],
-    constant nn_attn_res_args &a [[buffer(NN_ATTN_RES_BUF_ARGS)]],
-    constant nn_attn_res_norm_args &na [[buffer(NN_ATTN_RES_BUF_NORM), function_constant(attn_res_norm)]],
-    device const bfloat4 *g0 [[buffer(NN_ATTN_RES_BUF_GAMMA), function_constant(attn_res_norm)]],
-    device const bfloat4 *g1 [[buffer(NN_ATTN_RES_BUF_GAMMA + 1), function_constant(attn_res_norm)]],
-    device const bfloat4 *g2 [[buffer(NN_ATTN_RES_BUF_GAMMA + 2), function_constant(attn_res_norm)]],
-    uint j [[threadgroup_position_in_grid]],
-    uint ti [[thread_position_in_threadgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]) {
+kernel void attn_res(device const float4 *src [[buffer(NN_ATTN_RES_BUF_SRC)]],
+                     device const float4 *q [[buffer(NN_ATTN_RES_BUF_Q)]],
+                     device float4 *out [[buffer(NN_ATTN_RES_BUF_OUT)]],
+                     constant nn_attn_res_args &a [[buffer(NN_ATTN_RES_BUF_ARGS)]],
+                     constant nn_attn_res_norm_args &na
+                     [[buffer(NN_ATTN_RES_BUF_NORM), function_constant(attn_res_norm)]],
+                     device const bfloat4 *g0 [[buffer(NN_ATTN_RES_BUF_GAMMA), function_constant(attn_res_norm)]],
+                     device const bfloat4 *g1 [[buffer(NN_ATTN_RES_BUF_GAMMA + 1), function_constant(attn_res_norm)]],
+                     device const bfloat4 *g2 [[buffer(NN_ATTN_RES_BUF_GAMMA + 2), function_constant(attn_res_norm)]],
+                     uint j [[threadgroup_position_in_grid]],
+                     uint ti [[thread_position_in_threadgroup]],
+                     uint sg [[simdgroup_index_in_threadgroup]],
+                     uint lane [[thread_index_in_simdgroup]]) {
     const uint n4 = (uint)a.D / 4;
     const int n = a.n;
     device const float4 *qj = q + j * n4;
@@ -45,7 +45,10 @@ kernel void attn_res(
     threadgroup float part[NN_ATTN_RES_TG / 32][2 * attn_res_ns];
     for (int s = 0; s < attn_res_ns; s++) {
         const float a0 = simd_sum(ss[s]), a1 = simd_sum(dt[s]);
-        if (lane == 0) { part[sg][s] = a0; part[sg][attn_res_ns + s] = a1; }
+        if (lane == 0) {
+            part[sg][s] = a0;
+            part[sg][attn_res_ns + s] = a1;
+        }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -53,7 +56,10 @@ kernel void attn_res(
     float inv[attn_res_ns], wt[attn_res_ns];
     for (int s = 0; s < attn_res_ns; s++) {
         float sss = 0, dts = 0;
-        for (uint g = 0; g < NN_ATTN_RES_TG / 32; g++) { sss += part[g][s]; dts += part[g][attn_res_ns + s]; }
+        for (uint g = 0; g < NN_ATTN_RES_TG / 32; g++) {
+            sss += part[g][s];
+            dts += part[g][attn_res_ns + s];
+        }
         inv[s] = rsqrt(sss / (float)a.D + a.eps);
         wt[s] = dts * inv[s] * scale;
     }

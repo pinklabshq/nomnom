@@ -19,10 +19,19 @@
 #include <time.h>
 
 static int g_fail = 0;
-#define CHECK(cond, ...) do { \
-    if (cond) { printf("ok   - "); printf(__VA_ARGS__); printf("\n"); } \
-    else { printf("FAIL - "); printf(__VA_ARGS__); printf("\n"); g_fail++; } \
-} while (0)
+#define CHECK(cond, ...)                                                                                               \
+    do {                                                                                                               \
+        if (cond) {                                                                                                    \
+            printf("ok   - ");                                                                                         \
+            printf(__VA_ARGS__);                                                                                       \
+            printf("\n");                                                                                              \
+        } else {                                                                                                       \
+            printf("FAIL - ");                                                                                         \
+            printf(__VA_ARGS__);                                                                                       \
+            printf("\n");                                                                                              \
+            g_fail++;                                                                                                  \
+        }                                                                                                              \
+    } while (0)
 
 #define FIXDIR "build/fixtures/sample"
 #define VOCAB_BIG 151936
@@ -42,7 +51,11 @@ static void *slurp(const char *path, size_t *len) {
     *len = (size_t)ftell(fp);
     fseek(fp, 0, SEEK_SET);
     void *p = malloc(*len ? *len : 1);
-    if (fread(p, 1, *len, fp) != *len) { fclose(fp); free(p); return NULL; }
+    if (fread(p, 1, *len, fp) != *len) {
+        fclose(fp);
+        free(p);
+        return NULL;
+    }
     fclose(fp);
     return p;
 }
@@ -52,7 +65,10 @@ static float *load_logits(const char *name, long vocab) {
     size_t len;
     snprintf(path, sizeof path, FIXDIR "/%s.f32", name);
     float *l = slurp(path, &len);
-    if (!l || len != (size_t)vocab * 4) { free(l); return NULL; }
+    if (!l || len != (size_t)vocab * 4) {
+        free(l);
+        return NULL;
+    }
     return l;
 }
 
@@ -70,13 +86,16 @@ static int read_index(fixture_t **out) {
     fixture_t *f = calloc((size_t)cap, sizeof *f);
     for (;;) {
         fixture_t *x = &f[n];
-        int r = fscanf(idx, "%63s %63s %ld %llu %f %d %f %f %f %f %f %d %d %d", x->name, x->logits,
-                       &x->vocab, &x->seed, &x->p.temp, &x->p.top_k, &x->p.top_p, &x->p.min_p,
-                       &x->p.rep_penalty, &x->p.freq_penalty, &x->p.presence_penalty,
-                       &x->p.penalty_last_n, &x->n_recent, &x->n_draws);
+        int r = fscanf(idx, "%63s %63s %ld %llu %f %d %f %f %f %f %f %d %d %d", x->name, x->logits, &x->vocab, &x->seed,
+                       &x->p.temp, &x->p.top_k, &x->p.top_p, &x->p.min_p, &x->p.rep_penalty, &x->p.freq_penalty,
+                       &x->p.presence_penalty, &x->p.penalty_last_n, &x->n_recent, &x->n_draws);
         if (r != 14) break;
         x->p.seed = x->seed;
-        if (++n == cap) { cap *= 2; f = realloc(f, (size_t)cap * sizeof *f); memset(f + n, 0, (size_t)(cap - n) * sizeof *f); }
+        if (++n == cap) {
+            cap *= 2;
+            f = realloc(f, (size_t)cap * sizeof *f);
+            memset(f + n, 0, (size_t)(cap - n) * sizeof *f);
+        }
     }
     fclose(idx);
     *out = f;
@@ -112,7 +131,8 @@ static void test_greedy(void) {
     CHECK(bad == 0, "greedy: nn_sample(temp 0) and nn_argmax equal nn_ref_argmax on 100 random vectors (%d bad)", bad);
 
     for (int64_t i = 0; i < VOCAB_BIG; i++) x[i] = lcg_float();
-    x[17] = 100.0f; x[151000] = 100.0f;
+    x[17] = 100.0f;
+    x[151000] = 100.0f;
     memcpy(y, x, VOCAB_BIG * sizeof *x);
     int32_t a = nn_sample(s, y, VOCAB_BIG, NULL, 0);
     CHECK(a == 17 && nn_argmax(x, VOCAB_BIG) == 17 && nn_ref_argmax(x, VOCAB_BIG) == 17,
@@ -124,12 +144,13 @@ static void test_greedy(void) {
     }
     CHECK(bad == 0, "greedy: small vocab sizes 1..39 with ties match the reference");
     nn_sampler_free(s);
-    free(x); free(y);
+    free(x);
+    free(y);
 }
 
 /* ---- 3. fixtures: fast path vs Python, fast(libm expf) vs nn_ref_sample ---- */
-static int run_fixture(const fixture_t *f, const float *l, const int32_t *expect, int32_t *recent0,
-                       int *py_match, int *ref_match) {
+static int run_fixture(
+    const fixture_t *f, const float *l, const int32_t *expect, int32_t *recent0, int *py_match, int *ref_match) {
     long vocab = f->vocab;
     float *buf = malloc((size_t)vocab * sizeof *buf);
     size_t rcap = (size_t)f->n_recent + (size_t)f->n_draws;
@@ -149,18 +170,24 @@ static int run_fixture(const fixture_t *f, const float *l, const int32_t *expect
     for (int d = 0; d < f->n_draws; d++) {
         memcpy(buf, l, (size_t)vocab * sizeof *buf);
         int32_t a = nn_sample(fast, buf, vocab, rec_a, na);
-        if (a == expect[d]) pm++; else if (first_py < 0) first_py = d;
+        if (a == expect[d]) pm++;
+        else if (first_py < 0) first_py = d;
         if (f->p.penalty_last_n > 0) rec_a[na++] = a;
 
         memcpy(buf, l, (size_t)vocab * sizeof *buf);
         int32_t b = nn_sample(exact, buf, vocab, rec_b, nb);
         int32_t r = nn_ref_sample(l, vocab, &pe, ref_rng, rec_b, nb);
-        if (b == r) rm++; else if (first_ref < 0) first_ref = d;
+        if (b == r) rm++;
+        else if (first_ref < 0) first_ref = d;
         if (f->p.penalty_last_n > 0) rec_b[nb++] = b;
     }
-    *py_match = pm; *ref_match = rm;
-    nn_sampler_free(fast); nn_sampler_free(exact);
-    free(buf); free(rec_a); free(rec_b);
+    *py_match = pm;
+    *ref_match = rm;
+    nn_sampler_free(fast);
+    nn_sampler_free(exact);
+    free(buf);
+    free(rec_a);
+    free(rec_b);
     return first_py >= 0 ? first_py : first_ref;
 }
 
@@ -171,12 +198,21 @@ static void test_fixtures(const fixture_t *fx, int nfx, const float **logits, in
         size_t len;
         snprintf(path, sizeof path, FIXDIR "/%s.ids.i32", f->name);
         int32_t *expect = slurp(path, &len);
-        if (!expect || len != (size_t)f->n_draws * 4) { CHECK(0, "%s: expected ids missing", f->name); free(expect); continue; }
+        if (!expect || len != (size_t)f->n_draws * 4) {
+            CHECK(0, "%s: expected ids missing", f->name);
+            free(expect);
+            continue;
+        }
         int32_t *recent0 = NULL;
         if (f->n_recent > 0) {
             snprintf(path, sizeof path, FIXDIR "/%s.recent.i32", f->name);
             recent0 = slurp(path, &len);
-            if (!recent0 || len != (size_t)f->n_recent * 4) { CHECK(0, "%s: recent window missing", f->name); free(expect); free(recent0); continue; }
+            if (!recent0 || len != (size_t)f->n_recent * 4) {
+                CHECK(0, "%s: recent window missing", f->name);
+                free(expect);
+                free(recent0);
+                continue;
+            }
         }
         if (strcmp(f->name, "real_spec") == 0) *spec_first = expect[0];
         int pm, rm;
@@ -186,9 +222,10 @@ static void test_fixtures(const fixture_t *fx, int nfx, const float **logits, in
         char note[64] = "";
         if (first_bad >= 0) snprintf(note, sizeof note, ", first mismatch at draw %d", first_bad);
         CHECK(pm == f->n_draws && rm == f->n_draws,
-              "%-12s vocab %6ld: fast vs python %d/%d, fast(libm) vs ref %d/%d%s  (%.1fs)",
-              f->name, f->vocab, pm, f->n_draws, rm, f->n_draws, note, dt);
-        free(expect); free(recent0);
+              "%-12s vocab %6ld: fast vs python %d/%d, fast(libm) vs ref %d/%d%s  (%.1fs)", f->name, f->vocab, pm,
+              f->n_draws, rm, f->n_draws, note, dt);
+        free(expect);
+        free(recent0);
     }
 }
 
@@ -207,13 +244,14 @@ static void test_determinism(const float *real, int32_t spec_first) {
     memcpy(buf, real, VOCAB_BIG * sizeof *buf);
     int32_t ic = nn_sample(a, buf, VOCAB_BIG, NULL, 0);
     CHECK(ic == ia, "determinism: nn_sampler_reset replays the stream");
-    nn_sampler_free(a); nn_sampler_free(b);
+    nn_sampler_free(a);
+    nn_sampler_free(b);
     free(buf);
 }
 
 /* ---- 4. penalties ---- */
-static int32_t greedy_pen(const float *l, int64_t n, float rep, float freq, float pres,
-                          const int32_t *recent, size_t nr, int32_t *ref_out) {
+static int32_t greedy_pen(
+    const float *l, int64_t n, float rep, float freq, float pres, const int32_t *recent, size_t nr, int32_t *ref_out) {
     nn_sampler_params_t p = {.rep_penalty = rep, .freq_penalty = freq, .presence_penalty = pres, .penalty_last_n = 64};
     nn_sampler_t *s = nn_sampler_new(&p, n);
     float *buf = malloc((size_t)n * sizeof *buf);
@@ -231,17 +269,29 @@ static void test_penalties(void) {
     int32_t r;
     int32_t rec3[3] = {0, 0, 0}, rec1[1] = {0}, rec4[1] = {4};
     CHECK(greedy_pen(l, 8, 1.0f, 0.0f, 0.0f, rec3, 3, &r) == 0 && r == 0, "penalties: all off keeps argmax 0");
-    CHECK(greedy_pen(l, 8, 1.5f, 0.0f, 0.0f, rec1, 1, &r) == 1 && r == 1, "penalties: repetition 1.5 on id 0 (5/1.5 < 4.9) → 1");
-    CHECK(greedy_pen(l, 8, 1.0f, 0.1f, 0.0f, rec3, 3, &r) == 1 && r == 1, "penalties: frequency 0.1 x 3 (5 - 0.3 < 4.9) → 1");
-    CHECK(greedy_pen(l, 8, 1.0f, 0.0f, 0.2f, rec3, 3, &r) == 1 && r == 1, "penalties: presence 0.2 (5 - 0.2 < 4.9) → 1");
-    CHECK(greedy_pen(l, 8, 1.0f, 0.02f, 0.0f, rec3, 3, &r) == 0 && r == 0, "penalties: frequency 0.02 x 3 (5 - 0.06 > 4.9) keeps 0");
+    CHECK(greedy_pen(l, 8, 1.5f, 0.0f, 0.0f, rec1, 1, &r) == 1 && r == 1,
+          "penalties: repetition 1.5 on id 0 (5/1.5 < 4.9) → 1");
+    CHECK(greedy_pen(l, 8, 1.0f, 0.1f, 0.0f, rec3, 3, &r) == 1 && r == 1,
+          "penalties: frequency 0.1 x 3 (5 - 0.3 < 4.9) → 1");
+    CHECK(greedy_pen(l, 8, 1.0f, 0.0f, 0.2f, rec3, 3, &r) == 1 && r == 1,
+          "penalties: presence 0.2 (5 - 0.2 < 4.9) → 1");
+    CHECK(greedy_pen(l, 8, 1.0f, 0.02f, 0.0f, rec3, 3, &r) == 0 && r == 0,
+          "penalties: frequency 0.02 x 3 (5 - 0.06 > 4.9) keeps 0");
     float neg[3] = {-1.0f, -1.2f, -5.0f};
-    CHECK(greedy_pen(neg, 3, 1.5f, 0.0f, 0.0f, rec1, 1, &r) == 1 && r == 1, "penalties: negative logit multiplied (-1 x 1.5 < -1.2) → 1");
+    CHECK(greedy_pen(neg, 3, 1.5f, 0.0f, 0.0f, rec1, 1, &r) == 1 && r == 1,
+          "penalties: negative logit multiplied (-1 x 1.5 < -1.2) → 1");
     int32_t far[70];
     for (int i = 0; i < 70; i++) far[i] = 0;
-    far[0] = 1; far[1] = 1; far[2] = 1; far[3] = 1; far[4] = 1; far[5] = 1;
-    CHECK(greedy_pen(l, 8, 1.0f, 0.0f, 10.0f, far, 70, &r) == 1 && r == 1, "penalties: ids outside the last-64 window are not penalized");
-    CHECK(greedy_pen(l, 8, 1.0f, 0.0f, 10.0f, rec4, 1, &r) == 0 && r == 0, "penalties: id 4 penalized, argmax unaffected");
+    far[0] = 1;
+    far[1] = 1;
+    far[2] = 1;
+    far[3] = 1;
+    far[4] = 1;
+    far[5] = 1;
+    CHECK(greedy_pen(l, 8, 1.0f, 0.0f, 10.0f, far, 70, &r) == 1 && r == 1,
+          "penalties: ids outside the last-64 window are not penalized");
+    CHECK(greedy_pen(l, 8, 1.0f, 0.0f, 10.0f, rec4, 1, &r) == 0 && r == 0,
+          "penalties: id 4 penalized, argmax unaffected");
 }
 
 /* ---- 5. edge cases ---- */
@@ -264,7 +314,9 @@ static void test_edges(void) {
     CHECK(bad == 0, "edge: top_k > vocab with top_p 1 (both off) matches the reference over 300 draws (%d bad)", bad);
     nn_sampler_free(s);
 
-    p.top_k = 0; p.top_p = 1.0f; p.min_p = 0.99f;
+    p.top_k = 0;
+    p.top_p = 1.0f;
+    p.min_p = 0.99f;
     s = nn_sampler_new(&p, n);
     bad = 0;
     for (int d = 0; d < 300; d++) {
@@ -274,7 +326,8 @@ static void test_edges(void) {
     CHECK(bad == 0, "edge: min_p 0.99 leaves only the max (%d draws off 123)", bad);
     nn_sampler_free(s);
 
-    p.min_p = 0.0f; p.top_p = 0.0f;
+    p.min_p = 0.0f;
+    p.top_p = 0.0f;
     s = nn_sampler_new(&p, n);
     memcpy(buf, l, (size_t)n * sizeof *buf);
     CHECK(nn_sample(s, buf, n, NULL, 0) == 123, "edge: top_p 0 keeps only the max");
@@ -288,14 +341,20 @@ static void test_edges(void) {
     for (int d = 0; d < 10000; d++) {
         memcpy(buf, l, (size_t)m * sizeof *buf);
         int32_t a = nn_sample(s, buf, m, NULL, 0);
-        if (a < 0 || a >= m) oob++; else freq[a]++;
+        if (a < 0 || a >= m) oob++;
+        else freq[a]++;
     }
     int fmin = 1 << 30, fmax = 0;
-    for (int i = 0; i < m; i++) { if (freq[i] < fmin) fmin = freq[i]; if (freq[i] > fmax) fmax = freq[i]; }
-    CHECK(oob == 0 && fmin > 0 && fmax <= 3 * fmin, "edge: all-equal logits draw roughly uniformly (min %d, max %d of 10000 over 100 ids)", fmin, fmax);
+    for (int i = 0; i < m; i++) {
+        if (freq[i] < fmin) fmin = freq[i];
+        if (freq[i] > fmax) fmax = freq[i];
+    }
+    CHECK(oob == 0 && fmin > 0 && fmax <= 3 * fmin,
+          "edge: all-equal logits draw roughly uniformly (min %d, max %d of 10000 over 100 ids)", fmin, fmax);
     nn_sampler_free(s);
 
-    q.top_k = 3; q.top_p = 0.99f;
+    q.top_k = 3;
+    q.top_p = 0.99f;
     s = nn_sampler_new(&q, m);
     bad = 0;
     for (int d = 0; d < 300; d++) {
@@ -312,7 +371,8 @@ static void test_edges(void) {
     CHECK(nn_sample(s, buf, 20, NULL, 0) == -1, "edge: vocab beyond capacity is refused");
     CHECK(nn_sample(s, buf, 1, NULL, 0) == 0, "edge: vocab 1 returns 0");
     nn_sampler_free(s);
-    free(l); free(buf);
+    free(l);
+    free(buf);
 }
 
 /* ---- 6. bench ---- */
@@ -337,10 +397,11 @@ static int bench_one(const char *label, const nn_sampler_params_t *p, const floa
     qsort(t, (size_t)n, sizeof *t, cmp_double);
     double med = t[n / 2];
     int ok = med <= budget;
-    printf("%s - bench %-38s median %7.1f us  p90 %7.1f us  budget %5.0f us  (last id %d)\n",
-           ok ? "ok  " : "FAIL", label, med, t[n * 9 / 10], budget, last);
+    printf("%s - bench %-38s median %7.1f us  p90 %7.1f us  budget %5.0f us  (last id %d)\n", ok ? "ok  " : "FAIL",
+           label, med, t[n * 9 / 10], budget, last);
     nn_sampler_free(s);
-    free(buf); free(t);
+    free(buf);
+    free(t);
     return ok ? 0 : 1;
 }
 
@@ -357,20 +418,35 @@ static int bench(const float *real) {
 }
 
 int main(int argc, char **argv) {
-    if (ensure_fixtures() != 0) { printf("FAIL - could not generate sampler fixtures\n"); return 1; }
+    if (ensure_fixtures() != 0) {
+        printf("FAIL - could not generate sampler fixtures\n");
+        return 1;
+    }
     fixture_t *fx;
     int nfx = read_index(&fx);
-    if (nfx <= 0) { printf("FAIL - no fixture index\n"); return 1; }
+    if (nfx <= 0) {
+        printf("FAIL - no fixture index\n");
+        return 1;
+    }
     const float **logits = calloc((size_t)nfx, sizeof *logits);
     const float *real = NULL;
     for (int i = 0; i < nfx; i++) {
         for (int j = 0; j < i; j++)
-            if (strcmp(fx[j].logits, fx[i].logits) == 0) { logits[i] = logits[j]; break; }
+            if (strcmp(fx[j].logits, fx[i].logits) == 0) {
+                logits[i] = logits[j];
+                break;
+            }
         if (!logits[i]) logits[i] = load_logits(fx[i].logits, fx[i].vocab);
-        if (!logits[i]) { printf("FAIL - logits %s\n", fx[i].logits); return 1; }
+        if (!logits[i]) {
+            printf("FAIL - logits %s\n", fx[i].logits);
+            return 1;
+        }
         if (strcmp(fx[i].logits, "real") == 0) real = logits[i];
     }
-    if (!real) { printf("FAIL - no 'real' logits set\n"); return 1; }
+    if (!real) {
+        printf("FAIL - no 'real' logits set\n");
+        return 1;
+    }
 
     if (argc > 1 && strcmp(argv[1], "--bench") == 0) return bench(real);
 

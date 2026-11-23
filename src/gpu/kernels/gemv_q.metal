@@ -11,8 +11,14 @@ constant constexpr int gemvq_lpr = 8, gemvq_rows = 4;
 static_assert(NN_GEMVQ_ROWS_PER_TG == NN_GEMVQ_TG / 32 * (32 / gemvq_lpr) * gemvq_rows, "gemvq tile");
 
 template <int FMT>
-static inline void gemv_q(device const uchar *w, device const uchar *s, device const float4 *x, device float *y,
-                          constant nn_gemvq_args &a, uint tg, uint sg, uint lane) {
+static inline void gemv_q(device const uchar *w,
+                          device const uchar *s,
+                          device const float4 *x,
+                          device float *y,
+                          constant nn_gemvq_args &a,
+                          uint tg,
+                          uint sg,
+                          uint lane) {
     const uint sub = lane % gemvq_lpr;
     const int first = (int)tg * NN_GEMVQ_ROWS_PER_TG + (int)(sg * 32 + lane - sub) / gemvq_lpr * gemvq_rows;
     const ulong cstride = FMT == NN_QFMT_NVFP4 ? (ulong)a.K / 2 : (ulong)a.K;
@@ -35,26 +41,24 @@ static inline void gemv_q(device const uchar *w, device const uchar *s, device c
     y[first + sub] = v;
 }
 
-kernel void gemv_nvfp4(
-    device const uchar *w [[buffer(NN_GEMVQ_BUF_W)]],
-    device const uchar *s [[buffer(NN_GEMVQ_BUF_S)]],
-    device const float4 *x [[buffer(NN_GEMVQ_BUF_X)]],
-    device float *y [[buffer(NN_GEMVQ_BUF_Y)]],
-    constant nn_gemvq_args &a [[buffer(NN_GEMVQ_BUF_ARGS)]],
-    uint tg [[threadgroup_position_in_grid]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]) {
+kernel void gemv_nvfp4(device const uchar *w [[buffer(NN_GEMVQ_BUF_W)]],
+                       device const uchar *s [[buffer(NN_GEMVQ_BUF_S)]],
+                       device const float4 *x [[buffer(NN_GEMVQ_BUF_X)]],
+                       device float *y [[buffer(NN_GEMVQ_BUF_Y)]],
+                       constant nn_gemvq_args &a [[buffer(NN_GEMVQ_BUF_ARGS)]],
+                       uint tg [[threadgroup_position_in_grid]],
+                       uint sg [[simdgroup_index_in_threadgroup]],
+                       uint lane [[thread_index_in_simdgroup]]) {
     gemv_q<NN_QFMT_NVFP4>(w, s, x, y, a, tg, sg, lane);
 }
 
-kernel void gemv_mxfp8(
-    device const uchar *w [[buffer(NN_GEMVQ_BUF_W)]],
-    device const uchar *s [[buffer(NN_GEMVQ_BUF_S)]],
-    device const float4 *x [[buffer(NN_GEMVQ_BUF_X)]],
-    device float *y [[buffer(NN_GEMVQ_BUF_Y)]],
-    constant nn_gemvq_args &a [[buffer(NN_GEMVQ_BUF_ARGS)]],
-    uint tg [[threadgroup_position_in_grid]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]) {
+kernel void gemv_mxfp8(device const uchar *w [[buffer(NN_GEMVQ_BUF_W)]],
+                       device const uchar *s [[buffer(NN_GEMVQ_BUF_S)]],
+                       device const float4 *x [[buffer(NN_GEMVQ_BUF_X)]],
+                       device float *y [[buffer(NN_GEMVQ_BUF_Y)]],
+                       constant nn_gemvq_args &a [[buffer(NN_GEMVQ_BUF_ARGS)]],
+                       uint tg [[threadgroup_position_in_grid]],
+                       uint sg [[simdgroup_index_in_threadgroup]],
+                       uint lane [[thread_index_in_simdgroup]]) {
     gemv_q<NN_QFMT_MXFP8>(w, s, x, y, a, tg, sg, lane);
 }

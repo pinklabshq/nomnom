@@ -7,34 +7,36 @@
 #include <stddef.h>
 #include <stdint.h>
 
-typedef struct { const char *p, *end; } jl_cursor;
+typedef struct {
+    const char *p, *end;
+} jl_cursor;
 
 /* Advance past whitespace. Returns 1 if more input remains, 0 at end. */
-int  jl_skip_ws(jl_cursor *c);
+int jl_skip_ws(jl_cursor *c);
 
 /* Next character after whitespace, or -1 at end of input. */
-int  jl_peek(jl_cursor *c);
+int jl_peek(jl_cursor *c);
 
 /* Consume expected char after whitespace. 0 ok, -1 mismatch/end. */
-int  jl_expect(jl_cursor *c, char ch);
+int jl_expect(jl_cursor *c, char ch);
 
 /* Parse a JSON string into buf (NUL-terminated). Handles escapes including
  * \uXXXX (surrogate pairs combined, emitted as UTF-8).
  * Returns 0 ok, -1 malformed, -2 buffer too small (*out_len always set to
  * the required length when computable). */
-int  jl_parse_string(jl_cursor *c, char *buf, size_t bufsz, size_t *out_len);
+int jl_parse_string(jl_cursor *c, char *buf, size_t bufsz, size_t *out_len);
 
 /* Skip a JSON string (cursor past the closing quote). 0 ok, -1 malformed. */
-int  jl_skip_string(jl_cursor *c);
+int jl_skip_string(jl_cursor *c);
 
 /* Skip one JSON value (object, array, string, number, true/false/null).
  * Returns 0 ok, -1 malformed. */
-int  jl_skip_value(jl_cursor *c);
+int jl_skip_value(jl_cursor *c);
 
 /* Parse an int64. Returns 0 ok, -1 malformed/out of range. */
-int  jl_parse_i64(jl_cursor *c, int64_t *out);
+int jl_parse_i64(jl_cursor *c, int64_t *out);
 
 /* Parse a number: sets *i or *d (with *is_int saying which). 0 ok, -1 malformed. */
-int  jl_parse_num(jl_cursor *c, int64_t *i, double *d, int *is_int);
+int jl_parse_num(jl_cursor *c, int64_t *i, double *d, int *is_int);
 
 #endif /* NN_JSON_H */

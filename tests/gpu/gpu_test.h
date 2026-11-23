@@ -28,15 +28,22 @@ static inline void gt_init(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--mutate")) gt_mutate = 1;
         else if (!strcmp(argv[i], "--bench")) gt_bench = 1;
-        else { fprintf(stderr, "usage: %s [--mutate] [--bench]\n", argv[0]); exit(2); }
+        else {
+            fprintf(stderr, "usage: %s [--mutate] [--bench]\n", argv[0]);
+            exit(2);
+        }
     }
     char err[512];
-    if (nn_gpu_init(&gt_gpu, err, sizeof err) != 0) { fprintf(stderr, "gpu init: %s\n", err); exit(1); }
+    if (nn_gpu_init(&gt_gpu, err, sizeof err) != 0) {
+        fprintf(stderr, "gpu init: %s\n", err);
+        exit(1);
+    }
 }
 
 static inline id<MTLBuffer> gt_buf(const void *src, size_t n) {
     id<MTLBuffer> b = [gt_gpu->dev newBufferWithLength:(n ? n : 16) options:MTLResourceStorageModeShared];
-    if (src) memcpy(b.contents, src, n); else memset(b.contents, 0, n);
+    if (src) memcpy(b.contents, src, n);
+    else memset(b.contents, 0, n);
     return b;
 }
 
@@ -73,7 +80,10 @@ static inline gt_dispatch_t gt_begin(id<MTLComputePipelineState> p) {
 
 static inline id<MTLComputePipelineState> gt_pipeline(const char *fn, const nn_fc_t *fcs, int n) {
     id<MTLComputePipelineState> p = nn_gpu_pipeline_fc(gt_gpu, fn, fcs, n);
-    if (!p) { fprintf(stderr, "missing kernel %s\n", fn); exit(1); }
+    if (!p) {
+        fprintf(stderr, "missing kernel %s\n", fn);
+        exit(1);
+    }
     return p;
 }
 
@@ -96,16 +106,20 @@ static inline void gt_run(gt_dispatch_t d, NSUInteger tgx, NSUInteger tgy, NSUIn
 static inline int gt_check(const char *name, const float *got, const float *want, int64_t n, double tol) {
     double worst = 0, scale = 1e-6;
     int64_t wi = 0;
-    for (int64_t i = 0; i < n; i++) if (fabs((double)want[i]) > scale) scale = fabs((double)want[i]);
+    for (int64_t i = 0; i < n; i++)
+        if (fabs((double)want[i]) > scale) scale = fabs((double)want[i]);
     for (int64_t i = 0; i < n; i++) {
         double d = fabs((double)got[i] - (double)want[i]);
         if (d != d) d = INFINITY;
-        if (d > worst) { worst = d; wi = i; }
+        if (d > worst) {
+            worst = d;
+            wi = i;
+        }
     }
     double rel = worst / scale;
     int ok = rel <= tol;
-    printf("%-44s %s  max_abs_err=%.3e (rel %.3e) at %lld  got=%g want=%g\n", name,
-           ok ? "ok  " : "FAIL", worst, rel, (long long)wi, (double)got[wi], (double)want[wi]);
+    printf("%-44s %s  max_abs_err=%.3e (rel %.3e) at %lld  got=%g want=%g\n", name, ok ? "ok  " : "FAIL", worst, rel,
+           (long long)wi, (double)got[wi], (double)want[wi]);
     if (!ok) gt_fails++;
     return ok;
 }
@@ -118,7 +132,8 @@ static inline void gt_expect(const char *name, int cond) {
 /* bf16 steps between two bf16-valued floats, through zero */
 static inline int64_t gt_bf16_ulps(float a, float b) {
     uint32_t ua, ub;
-    memcpy(&ua, &a, 4); memcpy(&ub, &b, 4);
+    memcpy(&ua, &a, 4);
+    memcpy(&ub, &b, 4);
     int64_t oa = ua >> 31 ? -(int64_t)((ua >> 16) & 0x7fff) : (int64_t)(ua >> 16);
     int64_t ob = ub >> 31 ? -(int64_t)((ub >> 16) & 0x7fff) : (int64_t)(ub >> 16);
     return oa > ob ? oa - ob : ob - oa;
@@ -154,8 +169,14 @@ static inline int gt_check_bf16(const char *name, const float *got, const float 
  * a bf16 value in [bf16(v - delta), bf16(v + delta)] (one value unless v is within delta of a
  * rounding tie); softcap then allows tanh error. err is reported in units of the allowance without
  * round, in bf16 steps of v beyond the interval with round. Returns the number of failures. */
-static inline int64_t gt_check_dot(const char *name, const float *got, const float *v, const float *vabs, int64_t n,
-                                   int round, float softcap, double tol) {
+static inline int64_t gt_check_dot(const char *name,
+                                   const float *got,
+                                   const float *v,
+                                   const float *vabs,
+                                   int64_t n,
+                                   int round,
+                                   float softcap,
+                                   double tol) {
     int64_t bad = 0, differ = 0, wi = 0;
     double worst = 0;
     for (int64_t i = 0; i < n; i++) {
@@ -182,7 +203,10 @@ static inline int64_t gt_check_dot(const char *name, const float *got, const flo
             if (!(err <= 1)) bad++;
         }
         if (err != err) err = INFINITY;
-        if (err > worst || i == 0) { worst = err; wi = i; }
+        if (err > worst || i == 0) {
+            worst = err;
+            wi = i;
+        }
     }
     printf("%-52s %s  worst err %.3f at %lld (got %g want %g) bad=%lld rounding_flips=%lld/%lld\n", name,
            bad ? "FAIL" : "ok  ", worst, (long long)wi, (double)got[wi], (double)v[wi], (long long)bad,

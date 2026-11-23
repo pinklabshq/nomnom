@@ -52,14 +52,37 @@ void nn_ref_moe_group(const int32_t *ids, int T, int k, int E, int32_t *off, int
     off[E] = n;
 }
 
-static const uint16_t *key_row(const uint16_t *c, int64_t rows, const uint16_t *ch, int64_t crows, int g, int32_t s,
-                               int32_t t0, int32_t window, int d) {
+static const uint16_t *key_row(const uint16_t *c,
+                               int64_t rows,
+                               const uint16_t *ch,
+                               int64_t crows,
+                               int g,
+                               int32_t s,
+                               int32_t t0,
+                               int32_t window,
+                               int d) {
     return s < t0 ? c + ((int64_t)g * rows + nn_kv_row(s, window)) * d : ch + ((int64_t)g * crows + (s - t0)) * d;
 }
 
-void nn_ref_attn_query(const float *q, const float *lrel, const float *sink, const float *gate, const uint16_t *kc,
-                       const uint16_t *vc, int64_t rows, const uint16_t *kch, const uint16_t *vch, int64_t crows, int H,
-                       int G, int d, int X, int32_t t, int32_t t0, int32_t window, float scale, float *out) {
+void nn_ref_attn_query(const float *q,
+                       const float *lrel,
+                       const float *sink,
+                       const float *gate,
+                       const uint16_t *kc,
+                       const uint16_t *vc,
+                       int64_t rows,
+                       const uint16_t *kch,
+                       const uint16_t *vch,
+                       int64_t crows,
+                       int H,
+                       int G,
+                       int d,
+                       int X,
+                       int32_t t,
+                       int32_t t0,
+                       int32_t window,
+                       float scale,
+                       float *out) {
     const int32_t s0 = nn_attn_first_key(t, window), n = t - s0 + 1;
     float *lg = malloc((size_t)n * sizeof *lg);
     double *o = malloc((size_t)d * sizeof *o);

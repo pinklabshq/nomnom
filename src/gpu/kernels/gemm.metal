@@ -11,9 +11,17 @@ static_assert(NN_GEMM_TG == 32 * (NN_GEMM_BM / 32) * gemm_sgn, "one simdgroup pe
 /* Grid x runs over token tiles, so the threadgroups in flight share weight tiles: W is read from
  * memory about once while the smaller X stays in cache. */
 template <int FMT>
-static inline void gemm_tiles(device const uchar *w, device const uchar *s, device const float *x, device float *y,
-                              constant nn_gemm_args &a, threadgroup bfloat *xs, threadgroup bfloat *ws, uint3 tg,
-                              uint tid, uint sg, uint lane) {
+static inline void gemm_tiles(device const uchar *w,
+                              device const uchar *s,
+                              device const float *x,
+                              device float *y,
+                              constant nn_gemm_args &a,
+                              threadgroup bfloat *xs,
+                              threadgroup bfloat *ws,
+                              uint3 tg,
+                              uint tid,
+                              uint sg,
+                              uint lane) {
     const int b = (int)tg.z, m0 = (int)tg.x * NN_GEMM_BM, n0 = (int)tg.y * NN_GEMM_BN, K = a.K;
     x += (long)b * a.x_bs;
     y += (long)b * a.y_bs;
@@ -32,14 +40,14 @@ static inline void gemm_tiles(device const uchar *w, device const uchar *s, devi
 
     const int fr = gm_frag_row(lane), fc = gm_frag_col(lane);
     const float f = FMT == NN_QFMT_NVFP4 ? a.factor[b] : 1.0f;
-    #pragma clang loop unroll(full)
+#pragma clang loop unroll(full)
     for (int i = 0; i < 4; i++) {
         const int t = m0 + r0 + 8 * i + fr;
         if (t >= a.T) continue;
-        #pragma clang loop unroll(full)
+#pragma clang loop unroll(full)
         for (int j = 0; j < 4; j++) {
             const auto v = acc[4 * i + j].thread_elements();
-            #pragma clang loop unroll(full)
+#pragma clang loop unroll(full)
             for (int e = 0; e < 2; e++) {
                 const int n = n0 + c0 + 8 * j + fc + e;
                 if (n >= a.N) continue;
@@ -53,44 +61,41 @@ static inline void gemm_tiles(device const uchar *w, device const uchar *s, devi
     }
 }
 
-kernel void gemm_bf16(
-    device const uchar *w [[buffer(NN_GEMM_BUF_W)]],
-    device const uchar *s [[buffer(NN_GEMM_BUF_S)]],
-    device const float *x [[buffer(NN_GEMM_BUF_X)]],
-    device float *y [[buffer(NN_GEMM_BUF_Y)]],
-    constant nn_gemm_args &a [[buffer(NN_GEMM_BUF_ARGS)]],
-    uint3 tg [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]) {
+kernel void gemm_bf16(device const uchar *w [[buffer(NN_GEMM_BUF_W)]],
+                      device const uchar *s [[buffer(NN_GEMM_BUF_S)]],
+                      device const float *x [[buffer(NN_GEMM_BUF_X)]],
+                      device float *y [[buffer(NN_GEMM_BUF_Y)]],
+                      constant nn_gemm_args &a [[buffer(NN_GEMM_BUF_ARGS)]],
+                      uint3 tg [[threadgroup_position_in_grid]],
+                      uint tid [[thread_index_in_threadgroup]],
+                      uint sg [[simdgroup_index_in_threadgroup]],
+                      uint lane [[thread_index_in_simdgroup]]) {
     threadgroup bfloat xs[NN_GEMM_BM * gm_ld], ws[NN_GEMM_BN * gm_ld];
     gemm_tiles<gm_bf16>(w, s, x, y, a, xs, ws, tg, tid, sg, lane);
 }
 
-kernel void gemm_nvfp4(
-    device const uchar *w [[buffer(NN_GEMM_BUF_W)]],
-    device const uchar *s [[buffer(NN_GEMM_BUF_S)]],
-    device const float *x [[buffer(NN_GEMM_BUF_X)]],
-    device float *y [[buffer(NN_GEMM_BUF_Y)]],
-    constant nn_gemm_args &a [[buffer(NN_GEMM_BUF_ARGS)]],
-    uint3 tg [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]) {
+kernel void gemm_nvfp4(device const uchar *w [[buffer(NN_GEMM_BUF_W)]],
+                       device const uchar *s [[buffer(NN_GEMM_BUF_S)]],
+                       device const float *x [[buffer(NN_GEMM_BUF_X)]],
+                       device float *y [[buffer(NN_GEMM_BUF_Y)]],
+                       constant nn_gemm_args &a [[buffer(NN_GEMM_BUF_ARGS)]],
+                       uint3 tg [[threadgroup_position_in_grid]],
+                       uint tid [[thread_index_in_threadgroup]],
+                       uint sg [[simdgroup_index_in_threadgroup]],
+                       uint lane [[thread_index_in_simdgroup]]) {
     threadgroup bfloat xs[NN_GEMM_BM * gm_ld], ws[NN_GEMM_BN * gm_ld];
     gemm_tiles<NN_QFMT_NVFP4>(w, s, x, y, a, xs, ws, tg, tid, sg, lane);
 }
 
-kernel void gemm_mxfp8(
-    device const uchar *w [[buffer(NN_GEMM_BUF_W)]],
-    device const uchar *s [[buffer(NN_GEMM_BUF_S)]],
-    device const float *x [[buffer(NN_GEMM_BUF_X)]],
-    device float *y [[buffer(NN_GEMM_BUF_Y)]],
-    constant nn_gemm_args &a [[buffer(NN_GEMM_BUF_ARGS)]],
-    uint3 tg [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]) {
+kernel void gemm_mxfp8(device const uchar *w [[buffer(NN_GEMM_BUF_W)]],
+                       device const uchar *s [[buffer(NN_GEMM_BUF_S)]],
+                       device const float *x [[buffer(NN_GEMM_BUF_X)]],
+                       device float *y [[buffer(NN_GEMM_BUF_Y)]],
+                       constant nn_gemm_args &a [[buffer(NN_GEMM_BUF_ARGS)]],
+                       uint3 tg [[threadgroup_position_in_grid]],
+                       uint tid [[thread_index_in_threadgroup]],
+                       uint sg [[simdgroup_index_in_threadgroup]],
+                       uint lane [[thread_index_in_simdgroup]]) {
     threadgroup bfloat xs[NN_GEMM_BM * gm_ld], ws[NN_GEMM_BN * gm_ld];
     gemm_tiles<NN_QFMT_MXFP8>(w, s, x, y, a, xs, ws, tg, tid, sg, lane);
 }

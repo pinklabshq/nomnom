@@ -3,16 +3,15 @@
 constant int fc_pf_qfmt [[function_constant(NN_FC_PF_QFMT)]];
 
 /* router's selection (router.metal) for one token per threadgroup, from logits computed by a GEMM */
-kernel void route_T(
-    device const float *z [[buffer(NN_ROUTET_BUF_Z)]],
-    device const float *bias [[buffer(NN_ROUTET_BUF_BIAS)]],
-    device int *ids [[buffer(NN_ROUTET_BUF_IDS)]],
-    device float *wout [[buffer(NN_ROUTET_BUF_W)]],
-    constant nn_route_t_args &a [[buffer(NN_ROUTET_BUF_ARGS)]],
-    uint t [[threadgroup_position_in_grid]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]],
-    uint tid [[thread_index_in_threadgroup]]) {
+kernel void route_T(device const float *z [[buffer(NN_ROUTET_BUF_Z)]],
+                    device const float *bias [[buffer(NN_ROUTET_BUF_BIAS)]],
+                    device int *ids [[buffer(NN_ROUTET_BUF_IDS)]],
+                    device float *wout [[buffer(NN_ROUTET_BUF_W)]],
+                    constant nn_route_t_args &a [[buffer(NN_ROUTET_BUF_ARGS)]],
+                    uint t [[threadgroup_position_in_grid]],
+                    uint sg [[simdgroup_index_in_threadgroup]],
+                    uint lane [[thread_index_in_simdgroup]],
+                    uint tid [[thread_index_in_threadgroup]]) {
     threadgroup float pm[NN_ROUTER_TG / 32], ssel[NN_MOE_MAX_K];
     threadgroup uint pi[NN_ROUTER_TG / 32], pc[NN_ROUTER_TG / 32];
     static_assert(NN_ROUTER_TG >= NN_ROUTER_MAX_E, "one thread per expert");
@@ -70,14 +69,13 @@ kernel void route_T(
  * without a sort. */
 constant constexpr int mg_parts = NN_MGRP_TG / NN_ROUTER_MAX_E;
 
-kernel void moe_group(
-    device const int *ids [[buffer(NN_MGRP_BUF_IDS)]],
-    device nn_moe_group_hdr &hdr [[buffer(NN_MGRP_BUF_HDR)]],
-    device int *off [[buffer(NN_MGRP_BUF_OFF)]],
-    device int *list [[buffer(NN_MGRP_BUF_LIST)]],
-    device int4 *tiles [[buffer(NN_MGRP_BUF_TILES)]],
-    constant nn_moe_group_args &a [[buffer(NN_MGRP_BUF_ARGS)]],
-    uint tid [[thread_index_in_threadgroup]]) {
+kernel void moe_group(device const int *ids [[buffer(NN_MGRP_BUF_IDS)]],
+                      device nn_moe_group_hdr &hdr [[buffer(NN_MGRP_BUF_HDR)]],
+                      device int *off [[buffer(NN_MGRP_BUF_OFF)]],
+                      device int *list [[buffer(NN_MGRP_BUF_LIST)]],
+                      device int4 *tiles [[buffer(NN_MGRP_BUF_TILES)]],
+                      constant nn_moe_group_args &a [[buffer(NN_MGRP_BUF_ARGS)]],
+                      uint tid [[thread_index_in_threadgroup]]) {
     threadgroup int cnt[NN_ROUTER_MAX_E][mg_parts], toff[NN_ROUTER_MAX_E + 1], tbase[NN_ROUTER_MAX_E];
     const int e = (int)tid / mg_parts, part = (int)tid % mg_parts, k = a.k;
     const int t0 = a.T * part / mg_parts, t1 = a.T * (part + 1) / mg_parts;
@@ -130,8 +128,17 @@ static inline ushort mt_bits(float v) { return (ushort)(as_type<uint>(v) >> 16);
 static_assert(NN_MOET_TG == NN_MOET_BN && NN_MOET_BM == 16, "simdgroups side by side; MI 1 or 2");
 
 template <int FMT, int MI, typename XT, typename XROW>
-static inline void mt_tile(device const uchar *base, uint wo, uint so, int K, int nrows, XROW xrow_of,
-                           threadgroup bfloat *xs, threadgroup bfloat *ws, uint col_tile, uint tid, uint sg,
+static inline void mt_tile(device const uchar *base,
+                           uint wo,
+                           uint so,
+                           int K,
+                           int nrows,
+                           XROW xrow_of,
+                           threadgroup bfloat *xs,
+                           threadgroup bfloat *ws,
+                           uint col_tile,
+                           uint tid,
+                           uint sg,
                            thread simdgroup_float8x8 *acc) {
     const gm_wmat W = gm_wmat_at<FMT>(base + wo, base + so, K);
     constexpr int BM = 8 * MI, XU = (BM * gm_upr + NN_MOET_TG - 1) / NN_MOET_TG, WU = NN_MOET_BN * gm_upr / NN_MOET_TG;
@@ -143,9 +150,19 @@ static inline void mt_tile(device const uchar *base, uint wo, uint so, int K, in
 }
 
 template <int FMT, int MI>
-static inline void mt_w13(device const uchar *w, device const float *factor, device const int *list,
-                          device const int4 *tiles, constant nn_moe_t_args &a, device const float *y, device ushort *act,
-                          threadgroup bfloat *xs, threadgroup bfloat *ws, uint2 tg, uint tid, uint sg, uint lane) {
+static inline void mt_w13(device const uchar *w,
+                          device const float *factor,
+                          device const int *list,
+                          device const int4 *tiles,
+                          constant nn_moe_t_args &a,
+                          device const float *y,
+                          device ushort *act,
+                          threadgroup bfloat *xs,
+                          threadgroup bfloat *ws,
+                          uint2 tg,
+                          uint tid,
+                          uint sg,
+                          uint lane) {
     const int4 tl = tiles[tg.x];
     const int e = tl.x, p0 = tl.y, n = tl.z, I = a.I;
     device const uchar *base = w + (ulong)e * a.expert_stride;
@@ -156,10 +173,10 @@ static inline void mt_w13(device const uchar *w, device const float *factor, dev
     /* lane holds columns c, c + 1 with c even: rows 2i (gate) and 2i + 1 (up) of one entry (ambiguity 6) */
     const int fr = gm_frag_row(lane), fc = gm_frag_col(lane);
     const float f = FMT == NN_QFMT_NVFP4 ? factor[e] : 1.0f;
-    #pragma clang loop unroll(full)
+#pragma clang loop unroll(full)
     for (int i = 0; i < MI; i++) {
         const int r = 8 * i + fr;
-        #pragma clang loop unroll(full)
+#pragma clang loop unroll(full)
         for (int j = 0; j < 4; j++) {
             const int col = (int)tg.y * NN_MOET_BN + (int)sg * 32 + 8 * j + fc;
             if (r >= n || col >= 2 * I) continue;
@@ -173,16 +190,26 @@ static inline void mt_w13(device const uchar *w, device const float *factor, dev
             }
             const float gc = 4.0f * precise::tanh(precise::divide(g, 4.0f));
             const float uc = 25.0f * precise::tanh(precise::divide(u, 25.0f));
-            act[(long)(p0 + r) * I + col / 2] = mt_bits(bf16_round(gc * precise::divide(1.0f, 1.0f + precise::exp(-g)) * uc));
+            act[(long)(p0 + r) * I + col / 2] =
+                mt_bits(bf16_round(gc * precise::divide(1.0f, 1.0f + precise::exp(-g)) * uc));
         }
     }
 }
 
 template <int FMT, int MI>
-static inline void mt_w2(device const uchar *w, device const float *factor, device const int *list,
-                         device const int4 *tiles, constant nn_moe_t_args &a, device const ushort *act,
-                         device ushort *dout, threadgroup bfloat *xs, threadgroup bfloat *ws, uint2 tg, uint tid,
-                         uint sg, uint lane) {
+static inline void mt_w2(device const uchar *w,
+                         device const float *factor,
+                         device const int *list,
+                         device const int4 *tiles,
+                         constant nn_moe_t_args &a,
+                         device const ushort *act,
+                         device ushort *dout,
+                         threadgroup bfloat *xs,
+                         threadgroup bfloat *ws,
+                         uint2 tg,
+                         uint tid,
+                         uint sg,
+                         uint lane) {
     const int4 tl = tiles[tg.x];
     const int e = tl.x, p0 = tl.y, n = tl.z, D = a.D;
     device const uchar *base = w + (ulong)e * a.expert_stride;
@@ -192,37 +219,36 @@ static inline void mt_w2(device const uchar *w, device const float *factor, devi
 
     const int fr = gm_frag_row(lane), fc = gm_frag_col(lane);
     const float f = FMT == NN_QFMT_NVFP4 ? factor[e] : 1.0f;
-    #pragma clang loop unroll(full)
+#pragma clang loop unroll(full)
     for (int i = 0; i < MI; i++) {
         const int r = 8 * i + fr;
         device ushort *orow = dout + (long)list[p0 + min(r, n - 1)] * D;
-        #pragma clang loop unroll(full)
+#pragma clang loop unroll(full)
         for (int j = 0; j < 4; j++) {
             const int col = (int)tg.y * NN_MOET_BN + (int)sg * 32 + 8 * j + fc;
             if (r >= n || col >= D) continue;
             const auto v = acc[4 * i + j].thread_elements();
-            /* §6: each expert's down projection is a bf16 GEMM output before the f32 weighting; the
-             * mutation truncates instead */
-            #pragma clang loop unroll(full)
+/* §6: each expert's down projection is a bf16 GEMM output before the f32 weighting; the
+ * mutation truncates instead */
+#pragma clang loop unroll(full)
             for (int k = 0; k < 2; k++)
                 orow[col + k] = mt_bits(pf_mutate == NN_PFM_W2 ? f * v[k] : bf16_round(f * v[k]));
         }
     }
 }
 
-kernel void moe_w13_T(
-    device const uchar *w [[buffer(NN_MOET_BUF_W)]],
-    device const float *factor [[buffer(NN_MOET_BUF_FACTOR)]],
-    device const int *list [[buffer(NN_MOET_BUF_LIST)]],
-    device const int4 *tiles [[buffer(NN_MOET_BUF_TILES)]],
-    device const nn_moe_group_hdr &hdr [[buffer(NN_MOET_BUF_HDR)]],
-    device const float *y [[buffer(NN_MOET_BUF_X)]],
-    device ushort *act [[buffer(NN_MOET_BUF_OUT)]],
-    constant nn_moe_t_args &a [[buffer(NN_MOET_BUF_ARGS)]],
-    uint2 tg [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]) {
+kernel void moe_w13_T(device const uchar *w [[buffer(NN_MOET_BUF_W)]],
+                      device const float *factor [[buffer(NN_MOET_BUF_FACTOR)]],
+                      device const int *list [[buffer(NN_MOET_BUF_LIST)]],
+                      device const int4 *tiles [[buffer(NN_MOET_BUF_TILES)]],
+                      device const nn_moe_group_hdr &hdr [[buffer(NN_MOET_BUF_HDR)]],
+                      device const float *y [[buffer(NN_MOET_BUF_X)]],
+                      device ushort *act [[buffer(NN_MOET_BUF_OUT)]],
+                      constant nn_moe_t_args &a [[buffer(NN_MOET_BUF_ARGS)]],
+                      uint2 tg [[threadgroup_position_in_grid]],
+                      uint tid [[thread_index_in_threadgroup]],
+                      uint sg [[simdgroup_index_in_threadgroup]],
+                      uint lane [[thread_index_in_simdgroup]]) {
     if (tg.x >= hdr.ntiles) return;
     threadgroup bfloat xs[NN_MOET_BM * gm_ld], ws[NN_MOET_BN * gm_ld];
     const bool two = tiles[tg.x].z > 8;
@@ -235,19 +261,18 @@ kernel void moe_w13_T(
     }
 }
 
-kernel void moe_w2_T(
-    device const uchar *w [[buffer(NN_MOET_BUF_W)]],
-    device const float *factor [[buffer(NN_MOET_BUF_FACTOR)]],
-    device const int *list [[buffer(NN_MOET_BUF_LIST)]],
-    device const int4 *tiles [[buffer(NN_MOET_BUF_TILES)]],
-    device const nn_moe_group_hdr &hdr [[buffer(NN_MOET_BUF_HDR)]],
-    device const ushort *act [[buffer(NN_MOET_BUF_X)]],
-    device ushort *dout [[buffer(NN_MOET_BUF_OUT)]],
-    constant nn_moe_t_args &a [[buffer(NN_MOET_BUF_ARGS)]],
-    uint2 tg [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]) {
+kernel void moe_w2_T(device const uchar *w [[buffer(NN_MOET_BUF_W)]],
+                     device const float *factor [[buffer(NN_MOET_BUF_FACTOR)]],
+                     device const int *list [[buffer(NN_MOET_BUF_LIST)]],
+                     device const int4 *tiles [[buffer(NN_MOET_BUF_TILES)]],
+                     device const nn_moe_group_hdr &hdr [[buffer(NN_MOET_BUF_HDR)]],
+                     device const ushort *act [[buffer(NN_MOET_BUF_X)]],
+                     device ushort *dout [[buffer(NN_MOET_BUF_OUT)]],
+                     constant nn_moe_t_args &a [[buffer(NN_MOET_BUF_ARGS)]],
+                     uint2 tg [[threadgroup_position_in_grid]],
+                     uint tid [[thread_index_in_threadgroup]],
+                     uint sg [[simdgroup_index_in_threadgroup]],
+                     uint lane [[thread_index_in_simdgroup]]) {
     if (tg.x >= hdr.ntiles) return;
     threadgroup bfloat xs[NN_MOET_BM * gm_ld], ws[NN_MOET_BN * gm_ld];
     const bool two = tiles[tg.x].z > 8;
@@ -260,13 +285,12 @@ kernel void moe_w2_T(
     }
 }
 
-kernel void moe_sum_T(
-    device const ushort4 *dout [[buffer(NN_MOET_BUF_X)]],
-    device const float *rw [[buffer(NN_MOET_BUF_RW)]],
-    device float *out [[buffer(NN_MOET_BUF_OUT)]],
-    constant nn_moe_t_args &a [[buffer(NN_MOET_BUF_ARGS)]],
-    uint2 tg [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]]) {
+kernel void moe_sum_T(device const ushort4 *dout [[buffer(NN_MOET_BUF_X)]],
+                      device const float *rw [[buffer(NN_MOET_BUF_RW)]],
+                      device float *out [[buffer(NN_MOET_BUF_OUT)]],
+                      constant nn_moe_t_args &a [[buffer(NN_MOET_BUF_ARGS)]],
+                      uint2 tg [[threadgroup_position_in_grid]],
+                      uint tid [[thread_index_in_threadgroup]]) {
     const uint c4 = tg.x * NN_MOE_SUM_TG + tid, t = tg.y, D4 = (uint)a.D / 4, k = (uint)a.k;
     if (c4 >= D4) return;
     float4 o = 0;

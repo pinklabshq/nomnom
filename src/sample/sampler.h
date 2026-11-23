@@ -15,7 +15,7 @@ typedef struct {
     float presence_penalty; /* logit -= presence_penalty if id in recent */
     int32_t penalty_last_n; /* window over `recent` (0 → off) */
     uint64_t seed;
-    int32_t exact_exp;      /* nonzero → libm expf instead of the NEON exp (reference comparisons) */
+    int32_t exact_exp; /* nonzero → libm expf instead of the NEON exp (reference comparisons) */
 } nn_sampler_params_t;
 
 typedef struct nn_sampler nn_sampler_t;
@@ -24,8 +24,7 @@ typedef struct nn_sampler nn_sampler_t;
 nn_sampler_t *nn_sampler_new(const nn_sampler_params_t *p, int64_t vocab);
 void nn_sampler_reset(nn_sampler_t *s, uint64_t seed);
 /* may modify logits in place; returns -1 when vocab exceeds the sampler's capacity */
-int32_t nn_sample(nn_sampler_t *s, float *logits, int64_t vocab,
-                  const int32_t *recent, size_t n_recent);
+int32_t nn_sample(nn_sampler_t *s, float *logits, int64_t vocab, const int32_t *recent, size_t n_recent);
 /* total order: strict >, ties → smallest index */
 int32_t nn_argmax(const float *logits, int64_t vocab);
 void nn_sampler_free(nn_sampler_t *s);

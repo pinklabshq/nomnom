@@ -22,9 +22,22 @@ static void clip_head(float *x, const uint16_t *scale, int n, float theta) {
     for (int i = 0; i < n; i++) x[i] = nn_ref_bf16_round(x[i] * f);
 }
 
-void nn_ref_qr_post(float *q, float *r, const uint16_t *qscale, const uint16_t *rscale, const uint16_t *proj,
-                    int H, int d, int R, int X, int32_t t, int log_scale, float theta_qk, float theta_rel,
-                    float alpha, float n_floor, float *lrel) {
+void nn_ref_qr_post(float *q,
+                    float *r,
+                    const uint16_t *qscale,
+                    const uint16_t *rscale,
+                    const uint16_t *proj,
+                    int H,
+                    int d,
+                    int R,
+                    int X,
+                    int32_t t,
+                    int log_scale,
+                    float theta_qk,
+                    float theta_rel,
+                    float alpha,
+                    float n_floor,
+                    float *lrel) {
     const float tau = nn_ref_tau(t, alpha, n_floor);
     for (int h = 0; h < H; h++) {
         clip_head(q + h * d, qscale + h * d, d, theta_qk);
@@ -41,20 +54,29 @@ void nn_ref_qr_post(float *q, float *r, const uint16_t *qscale, const uint16_t *
     }
 }
 
-void nn_ref_kv_post(const float *x, const uint16_t *w, const float *delta, float *state, int G, int d, int dynamic,
-                    int is_value, float theta, float eps, float *out) {
+void nn_ref_kv_post(const float *x,
+                    const uint16_t *w,
+                    const float *delta,
+                    float *state,
+                    int G,
+                    int d,
+                    int dynamic,
+                    int is_value,
+                    float theta,
+                    float eps,
+                    float *out) {
     const int C = G * d;
     for (int c = 0; c < C; c++) {
         const float xt = x[c], xm3 = state[c], xm2 = state[C + c], xm1 = state[2 * C + c];
         double y;
         if (dynamic) {
             const float *dl = delta + (c / d) * 4;
-            const float lag[4] = { xt, xm1, xm2, xm3 };
+            const float lag[4] = {xt, xm1, xm2, xm3};
             y = xt;
             for (int l = 0; l < 4; l++) y += (double)(BF(w[l * C + c]) + dl[l]) * lag[l];
             out[c] = nn_ref_bf16_round((float)y / 3.0f);
         } else {
-            const float win[4] = { xm3, xm2, xm1, xt };
+            const float win[4] = {xm3, xm2, xm1, xt};
             y = xt;
             for (int j = 0; j < 4; j++) y += (double)BF(w[c * 4 + j]) * win[j];
             out[c] = nn_ref_bf16_round((float)y / sqrtf(5.0f));
@@ -80,8 +102,19 @@ static const uint16_t *kv_row(const uint16_t *c, int g, int32_t s, int32_t windo
     return c + ((int64_t)g * rows + nn_kv_row(s, window)) * d;
 }
 
-void nn_ref_attn_logits(const float *q, const uint16_t *kc, const float *lrel, int H, int G, int d, int X,
-                        int32_t t, int32_t window, int64_t rows, float scale, float *logits, float *pre) {
+void nn_ref_attn_logits(const float *q,
+                        const uint16_t *kc,
+                        const float *lrel,
+                        int H,
+                        int G,
+                        int d,
+                        int X,
+                        int32_t t,
+                        int32_t window,
+                        int64_t rows,
+                        float scale,
+                        float *logits,
+                        float *pre) {
     const int32_t s0 = nn_attn_first_key(t, window), n = t - s0 + 1;
     for (int h = 0; h < H; h++) {
         const int g = h / (H / G);
@@ -98,8 +131,17 @@ void nn_ref_attn_logits(const float *q, const uint16_t *kc, const float *lrel, i
     }
 }
 
-void nn_ref_attn_out(const float *logits, const uint16_t *vc, const float *sink, const float *gate, int H, int G,
-                     int d, int32_t t, int32_t window, int64_t rows, float *out) {
+void nn_ref_attn_out(const float *logits,
+                     const uint16_t *vc,
+                     const float *sink,
+                     const float *gate,
+                     int H,
+                     int G,
+                     int d,
+                     int32_t t,
+                     int32_t window,
+                     int64_t rows,
+                     float *out) {
     const int32_t s0 = nn_attn_first_key(t, window), n = t - s0 + 1;
     double *o = malloc((size_t)d * sizeof *o);
     for (int h = 0; h < H; h++) {
@@ -123,10 +165,10 @@ void nn_ref_attn_out(const float *logits, const uint16_t *vc, const float *sink,
     free(o);
 }
 
-void nn_ref_sconv_res(const float *x, const uint16_t *w, float *state, const float *base, int64_t C, int round,
-                      float *out) {
+void nn_ref_sconv_res(
+    const float *x, const uint16_t *w, float *state, const float *base, int64_t C, int round, float *out) {
     for (int64_t c = 0; c < C; c++) {
-        const float xt = x[c], win[4] = { state[c], state[C + c], state[2 * C + c], xt };
+        const float xt = x[c], win[4] = {state[c], state[C + c], state[2 * C + c], xt};
         double y = xt;
         for (int j = 0; j < 4; j++) y += (double)BF(w[c * 4 + j]) * win[j];
         const float a = nn_ref_bf16_round((float)y / sqrtf(5.0f));

@@ -23,8 +23,7 @@ struct gm_wmat {
     ulong cstride, sstride; /* bytes per row */
 };
 
-template <int FMT>
-static inline gm_wmat gm_wmat_at(device const uchar *codes, device const uchar *scales, int K) {
+template <int FMT> static inline gm_wmat gm_wmat_at(device const uchar *codes, device const uchar *scales, int K) {
     gm_wmat m;
     m.codes = codes;
     m.scales = scales;
@@ -43,8 +42,7 @@ struct gm_raw {
 };
 
 /* Loads weights (row, k..k+15); past K (K % 16 == 0) the codes are zero, which decode to zero. */
-template <int FMT>
-static inline gm_raw gm_fetch_w16(gm_wmat m, int row, int k, int K) {
+template <int FMT> static inline gm_raw gm_fetch_w16(gm_wmat m, int row, int k, int K) {
     gm_raw r;
     r.a = r.b = uint4(0);
     r.s = 0;
@@ -65,8 +63,7 @@ static inline gm_raw gm_fetch_w16(gm_wmat m, int row, int k, int K) {
 }
 
 /* Decodes a gm_fetch_w16 result to bfloat at dst. mutate swaps element pairs (an order bug). */
-template <int FMT>
-static inline void gm_put_w16(gm_raw r, threadgroup bfloat *dst, bool mutate) {
+template <int FMT> static inline void gm_put_w16(gm_raw r, threadgroup bfloat *dst, bool mutate) {
     threadgroup bfloat4 *d4 = (threadgroup bfloat4 *)dst;
     if (FMT == gm_bf16) {
         if (mutate) {
@@ -92,7 +89,7 @@ static inline void gm_put_w16(gm_raw r, threadgroup bfloat *dst, bool mutate) {
         uint4 u = r.a;
         if (mutate) u = (u >> 8) | (u << 24);
         const float sc = q_ue8m0_x256(r.s);
-        #pragma clang loop unroll(full)
+#pragma clang loop unroll(full)
         for (int i = 0; i < 4; i++) {
             float4 v = q_e4m3x4(u[i]) * sc;
             const uint nan = q_e4m3_nan(u[i]);
@@ -113,7 +110,7 @@ struct gm_xraw {
 
 static inline gm_xraw gm_fetch_x16(device const float *src, int k, int K) {
     gm_xraw r;
-    #pragma clang loop unroll(full)
+#pragma clang loop unroll(full)
     for (int i = 0; i < 4; i++) r.v[i] = k < K ? ((device const float4 *)(src + k))[i] : float4(0.0f);
     return r;
 }
@@ -131,24 +128,24 @@ static inline gm_xraw gm_fetch_x16(device const ushort *src, int k, int K) {
 }
 
 static inline void gm_put_x16(gm_xraw r, threadgroup bfloat *dst) {
-    #pragma clang loop unroll(full)
+#pragma clang loop unroll(full)
     for (int i = 0; i < 4; i++) ((threadgroup bfloat4 *)dst)[i] = bfloat4(r.v[i]);
 }
 
 /* One gm_bk step of the simdgroup's 8 MI x 32 block at (row r0 of xs, row c0 of ws). */
 template <int MI>
-static inline void gm_mma_step(threadgroup const bfloat *xs, threadgroup const bfloat *ws, int r0, int c0,
-                               thread simdgroup_float8x8 *acc) {
-    #pragma clang loop unroll(full)
+static inline void gm_mma_step(
+    threadgroup const bfloat *xs, threadgroup const bfloat *ws, int r0, int c0, thread simdgroup_float8x8 *acc) {
+#pragma clang loop unroll(full)
     for (int kk = 0; kk < gm_bk; kk += 8) {
         simdgroup_bfloat8x8 a[4], b[4];
-        #pragma clang loop unroll(full)
+#pragma clang loop unroll(full)
         for (int i = 0; i < 4; i++) simdgroup_load(a[i], xs + (r0 + 8 * i) * gm_ld + kk, gm_ld);
-        #pragma clang loop unroll(full)
+#pragma clang loop unroll(full)
         for (int j = 0; j < 4; j++) simdgroup_load(b[j], ws + (c0 + 8 * j) * gm_ld + kk, gm_ld, ulong2(0, 0), true);
-        #pragma clang loop unroll(full)
+#pragma clang loop unroll(full)
         for (int i = 0; i < 4; i++)
-            #pragma clang loop unroll(full)
+#pragma clang loop unroll(full)
             for (int j = 0; j < 4; j++) simdgroup_multiply_accumulate(acc[4 * i + j], a[i], b[j], acc[4 * i + j]);
     }
 }
@@ -165,8 +162,16 @@ static inline int gm_unit_row(uint tid, int i, int NT) { return (int)tid / gm_up
  * units from weight rows wrow[i]. The next step's loads are issued before this step's MMAs, so
  * memory latency overlaps the math. */
 template <int FMT, int BM, int BN, int NT, int MI, typename XT>
-static inline void gm_block(device const XT *const thread *xrow, const thread int *wrow, gm_wmat W, int K,
-                            bool mutate, threadgroup bfloat *xs, threadgroup bfloat *ws, uint tid, int r0, int c0,
+static inline void gm_block(device const XT *const thread *xrow,
+                            const thread int *wrow,
+                            gm_wmat W,
+                            int K,
+                            bool mutate,
+                            threadgroup bfloat *xs,
+                            threadgroup bfloat *ws,
+                            uint tid,
+                            int r0,
+                            int c0,
                             thread simdgroup_float8x8 *acc) {
     constexpr int XU = (BM * gm_upr + NT - 1) / NT, WU = BN * gm_upr / NT;
     static_assert((BN * gm_upr) % NT == 0 && NT % gm_upr == 0, "staging units per thread");

@@ -4,7 +4,11 @@
 
 #include "sample/sampler.h"
 
-int32_t nn_ref_sample(const float *logits, int64_t vocab, const nn_sampler_params_t *p,
-                      uint64_t rng_state[4], const int32_t *recent, size_t n_recent);
+int32_t nn_ref_sample(const float *logits,
+                      int64_t vocab,
+                      const nn_sampler_params_t *p,
+                      uint64_t rng_state[4],
+                      const int32_t *recent,
+                      size_t n_recent);
 
 #endif /* NN_REF_SAMPLE_H */

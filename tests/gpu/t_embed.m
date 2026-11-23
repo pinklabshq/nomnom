@@ -6,8 +6,8 @@
 /* one gather of row from table w (and scales s); the output must match the reference bit for bit
  * (a bf16 widening, or one rounding of an exact NVFP4 product) and stay in [0, D). With from_buf the
  * row comes from a buffer (NN_FC_EMBED_ID) and args.row is a decoy. */
-static void gather(int nvfp4, id<MTLBuffer> wb, id<MTLBuffer> sb, float factor, int64_t V, int64_t D, int64_t row,
-                   int from_buf) {
+static void
+gather(int nvfp4, id<MTLBuffer> wb, id<MTLBuffer> sb, float factor, int64_t V, int64_t D, int64_t row, int from_buf) {
     id<MTLBuffer> ob = gt_buf(NULL, (size_t)(D + 64) * 4);
     float *out = ob.contents;
     for (int64_t i = 0; i < D + 64; i++) out[i] = SENTINEL;

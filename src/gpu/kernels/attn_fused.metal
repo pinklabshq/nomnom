@@ -18,14 +18,20 @@ static inline float af_clip(float x, float ss, float theta) {
 /* 8 dims (16 bytes) of row i, position s0 + i, of kv head g in a cache half */
 static inline uint4 af_row(device const bfloat *c, constant nn_af_args &a, uint g, int s0, int i, uint part) {
     const int s = s0 + i;
-    return ((device const uint4 *)(c + ((ulong)g * (uint)a.rows + (uint)(a.window ? s % a.window : s)) *
-                                           (uint)a.d))[part];
+    return (
+        (device const uint4 *)(c + ((ulong)g * (uint)a.rows + (uint)(a.window ? s % a.window : s)) * (uint)a.d))[part];
 }
 
 /* 8 dims (16 bytes) of key or value i: the row of position s0 + i in the cache, or for the newest key
  * (i == n - 1) the copy this threadgroup keeps, so the cache write needs no device-memory barrier */
-static inline uint4 af_load(device const bfloat *c, threadgroup const uint4 *fresh, constant nn_af_args &a, uint g,
-                            int s0, int i, int n, uint part) {
+static inline uint4 af_load(device const bfloat *c,
+                            threadgroup const uint4 *fresh,
+                            constant nn_af_args &a,
+                            uint g,
+                            int s0,
+                            int i,
+                            int n,
+                            uint part) {
     return i == n - 1 ? fresh[part] : af_row(c, a, g, s0, i, part);
 }
 
@@ -49,27 +55,26 @@ static inline void af_reduce3(thread float *v, bool is_max, threadgroup float (*
  * NN_ATTN_GROUP query heads. The two-pass softmax keeps the reference's bf16 rounding of the
  * normalized probabilities (M:134-135) because all logits fit in threadgroup memory. Phases are
  * separated by as few barriers as the dependencies allow: they, not the arithmetic, set the latency. */
-kernel void attn_fused(
-    device const float *qin [[buffer(NN_AF_BUF_QIN)]],
-    device const bfloat *qscale [[buffer(NN_AF_BUF_QSCALE)]],
-    device const bfloat *rscale [[buffer(NN_AF_BUF_RSCALE)]],
-    device const bfloat *proj [[buffer(NN_AF_BUF_PROJ)]],
-    device const float *xk [[buffer(NN_AF_BUF_XK)]],
-    device const float *xv [[buffer(NN_AF_BUF_XV)]],
-    device const bfloat *wk [[buffer(NN_AF_BUF_WK)]],
-    device const bfloat *wv [[buffer(NN_AF_BUF_WV)]],
-    device const float *dk [[buffer(NN_AF_BUF_DK)]],
-    device const float *dv [[buffer(NN_AF_BUF_DV)]],
-    device float *sk [[buffer(NN_AF_BUF_SK)]],
-    device float *sv [[buffer(NN_AF_BUF_SV)]],
-    device bfloat *kc [[buffer(NN_AF_BUF_K)]],
-    device bfloat *vc [[buffer(NN_AF_BUF_V)]],
-    device float *out [[buffer(NN_AF_BUF_OUT)]],
-    constant nn_af_args &a [[buffer(NN_AF_BUF_ARGS)]],
-    uint g [[threadgroup_position_in_grid]],
-    uint ti [[thread_position_in_threadgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]) {
+kernel void attn_fused(device const float *qin [[buffer(NN_AF_BUF_QIN)]],
+                       device const bfloat *qscale [[buffer(NN_AF_BUF_QSCALE)]],
+                       device const bfloat *rscale [[buffer(NN_AF_BUF_RSCALE)]],
+                       device const bfloat *proj [[buffer(NN_AF_BUF_PROJ)]],
+                       device const float *xk [[buffer(NN_AF_BUF_XK)]],
+                       device const float *xv [[buffer(NN_AF_BUF_XV)]],
+                       device const bfloat *wk [[buffer(NN_AF_BUF_WK)]],
+                       device const bfloat *wv [[buffer(NN_AF_BUF_WV)]],
+                       device const float *dk [[buffer(NN_AF_BUF_DK)]],
+                       device const float *dv [[buffer(NN_AF_BUF_DV)]],
+                       device float *sk [[buffer(NN_AF_BUF_SK)]],
+                       device float *sv [[buffer(NN_AF_BUF_SV)]],
+                       device bfloat *kc [[buffer(NN_AF_BUF_K)]],
+                       device bfloat *vc [[buffer(NN_AF_BUF_V)]],
+                       device float *out [[buffer(NN_AF_BUF_OUT)]],
+                       constant nn_af_args &a [[buffer(NN_AF_BUF_ARGS)]],
+                       uint g [[threadgroup_position_in_grid]],
+                       uint ti [[thread_position_in_threadgroup]],
+                       uint sg [[simdgroup_index_in_threadgroup]],
+                       uint lane [[thread_index_in_simdgroup]]) {
     const uint d = (uint)a.d, R = (uint)a.R, H = (uint)a.H, C = (uint)a.G * d;
     const int s0 = a.window && a.t >= a.window ? a.t - a.window + 1 : 0, n = a.t - s0 + 1;
 
@@ -141,7 +146,8 @@ kernel void attn_fused(
     for (uint e = ti; e < 2 * d; e += NN_AF_TG) {
         const bool is_v = e >= d;
         const float y = kvy[is_v][e % d], ss = nrm[2 * AF_G + is_v];
-        const bfloat o = bfloat(bf16_round(is_v ? y * precise::rsqrt(ss / (float)d + a.eps) : af_clip(y, ss, a.theta_qk)));
+        const bfloat o =
+            bfloat(bf16_round(is_v ? y * precise::rsqrt(ss / (float)d + a.eps) : af_clip(y, ss, a.theta_qk)));
         (is_v ? vc : kc)[((ulong)g * (uint)a.rows + (uint)a.row) * d + e % d] = o;
         ((threadgroup bfloat *)fresh[is_v])[e % d] = o;
     }

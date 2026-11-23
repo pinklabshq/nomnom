@@ -13,19 +13,18 @@ static inline float qkv_clip(float x, float ss, float theta) {
 
 /* One threadgroup per head. The relative-bias table is built here rather than per key in the
  * attention kernels: X * R MACs once instead of once per (key, head). */
-kernel void qr_post(
-    device const float *qin [[buffer(NN_QR_BUF_QIN)]],
-    device const float *rin [[buffer(NN_QR_BUF_RIN)]],
-    device const bfloat *qscale [[buffer(NN_QR_BUF_QSCALE)]],
-    device const bfloat *rscale [[buffer(NN_QR_BUF_RSCALE)]],
-    device const bfloat *proj [[buffer(NN_QR_BUF_PROJ)]],
-    device float *q [[buffer(NN_QR_BUF_Q)]],
-    device float *lrel [[buffer(NN_QR_BUF_LREL)]],
-    constant nn_qr_args &a [[buffer(NN_QR_BUF_ARGS)]],
-    uint h [[threadgroup_position_in_grid]],
-    uint ti [[thread_position_in_threadgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]) {
+kernel void qr_post(device const float *qin [[buffer(NN_QR_BUF_QIN)]],
+                    device const float *rin [[buffer(NN_QR_BUF_RIN)]],
+                    device const bfloat *qscale [[buffer(NN_QR_BUF_QSCALE)]],
+                    device const bfloat *rscale [[buffer(NN_QR_BUF_RSCALE)]],
+                    device const bfloat *proj [[buffer(NN_QR_BUF_PROJ)]],
+                    device float *q [[buffer(NN_QR_BUF_Q)]],
+                    device float *lrel [[buffer(NN_QR_BUF_LREL)]],
+                    constant nn_qr_args &a [[buffer(NN_QR_BUF_ARGS)]],
+                    uint h [[threadgroup_position_in_grid]],
+                    uint ti [[thread_position_in_threadgroup]],
+                    uint sg [[simdgroup_index_in_threadgroup]],
+                    uint lane [[thread_index_in_simdgroup]]) {
     const uint d = (uint)a.d, R = (uint)a.R;
     /* M:215-220: f32 math on the query position */
     const float tau = 1.0f + a.alpha * precise::log(max(precise::divide((float)(a.t + 1), a.n_floor), 1.0f));
@@ -60,22 +59,21 @@ kernel void qr_post(
 }
 
 /* One threadgroup per (kv head, k|v): the head's clip or RMS needs its d channels together. */
-kernel void kv_post(
-    device const float *xk [[buffer(NN_KV_BUF_XK)]],
-    device const float *xv [[buffer(NN_KV_BUF_XV)]],
-    device const bfloat *wk [[buffer(NN_KV_BUF_WK)]],
-    device const bfloat *wv [[buffer(NN_KV_BUF_WV)]],
-    device const float *dk [[buffer(NN_KV_BUF_DK)]],
-    device const float *dv [[buffer(NN_KV_BUF_DV)]],
-    device float *sk [[buffer(NN_KV_BUF_SK)]],
-    device float *sv [[buffer(NN_KV_BUF_SV)]],
-    device ushort *kc [[buffer(NN_KV_BUF_K)]],
-    device ushort *vc [[buffer(NN_KV_BUF_V)]],
-    constant nn_kv_args &a [[buffer(NN_KV_BUF_ARGS)]],
-    uint2 tg [[threadgroup_position_in_grid]],
-    uint2 tid [[thread_position_in_threadgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]) {
+kernel void kv_post(device const float *xk [[buffer(NN_KV_BUF_XK)]],
+                    device const float *xv [[buffer(NN_KV_BUF_XV)]],
+                    device const bfloat *wk [[buffer(NN_KV_BUF_WK)]],
+                    device const bfloat *wv [[buffer(NN_KV_BUF_WV)]],
+                    device const float *dk [[buffer(NN_KV_BUF_DK)]],
+                    device const float *dv [[buffer(NN_KV_BUF_DV)]],
+                    device float *sk [[buffer(NN_KV_BUF_SK)]],
+                    device float *sv [[buffer(NN_KV_BUF_SV)]],
+                    device ushort *kc [[buffer(NN_KV_BUF_K)]],
+                    device ushort *vc [[buffer(NN_KV_BUF_V)]],
+                    constant nn_kv_args &a [[buffer(NN_KV_BUF_ARGS)]],
+                    uint2 tg [[threadgroup_position_in_grid]],
+                    uint2 tid [[thread_position_in_threadgroup]],
+                    uint sg [[simdgroup_index_in_threadgroup]],
+                    uint lane [[thread_index_in_simdgroup]]) {
     const bool is_v = tg.y == 1;
     const uint g = tg.x, ti = tid.x, d = (uint)a.d, C = (uint)a.G * d, c = g * d + ti;
     device const float *x = is_v ? xv : xk;

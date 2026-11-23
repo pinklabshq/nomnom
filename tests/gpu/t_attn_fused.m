@@ -15,8 +15,8 @@ static float head_mult(int h) { return 0.4f + 0.7f * (float)(h % 4); }
 /* As t_attn_dec's check_out: bf16-valued, within 1 bf16 step or abs_frac of the largest |want|, and
  * at most max_frac differ. The reference here also recomputes q, the bias and the logits, so a
  * rounding flip in any of them can reach the output; the bounds are t_attn_dec's. */
-static void check_out(const char *name, const float *got, const float *want, int64_t n, double max_frac,
-                      double abs_frac) {
+static void
+check_out(const char *name, const float *got, const float *want, int64_t n, double max_frac, double abs_frac) {
     double scale = 1e-30, worst = 0;
     int64_t diff = 0, bad = 0, unrounded = 0;
     for (int64_t i = 0; i < n; i++)
@@ -38,8 +38,17 @@ static void check_out(const char *name, const float *got, const float *want, int
 
 /* positions t0 .. t0 + steps - 1 of one visit; rows of positions before t0 are random, rows the
  * window has not reached are NaN */
-static void case_af(const char *what, int H, int G, int d, int R, int X, int32_t window, int64_t max_ctx, int32_t t0,
-                    int steps, float n_floor) {
+static void case_af(const char *what,
+                    int H,
+                    int G,
+                    int d,
+                    int R,
+                    int X,
+                    int32_t window,
+                    int64_t max_ctx,
+                    int32_t t0,
+                    int steps,
+                    float n_floor) {
     const int global = window == 0, C = G * d, nq = 2 * H * d + H * R + H;
     const int64_t rows = nn_kv_rows(window, max_ctx);
     const size_t half = nn_kv_half_bytes(G, d, rows);
@@ -54,12 +63,12 @@ static void case_af(const char *what, int H, int G, int d, int R, int X, int32_t
     }
     id<MTLBuffer> qsb = gt_buf(qs, (size_t)H * d * 2), rsb = gt_buf(rs, (size_t)H * R * 2);
     id<MTLBuffer> pb = gt_buf(proj, (size_t)R * X * 2), qib = gt_buf(NULL, (size_t)nq * 4);
-    id<MTLBuffer> wb[2] = { gt_buf(w[0], (size_t)C * 8), gt_buf(w[1], (size_t)C * 8) };
-    id<MTLBuffer> xb[2] = { gt_buf(NULL, (size_t)C * 4), gt_buf(NULL, (size_t)C * 4) };
-    id<MTLBuffer> db[2] = { gt_buf(NULL, (size_t)G * 16), gt_buf(NULL, (size_t)G * 16) };
-    id<MTLBuffer> sb[2] = { gt_buf(NULL, (size_t)C * 12), gt_buf(NULL, (size_t)C * 12) };
+    id<MTLBuffer> wb[2] = {gt_buf(w[0], (size_t)C * 8), gt_buf(w[1], (size_t)C * 8)};
+    id<MTLBuffer> xb[2] = {gt_buf(NULL, (size_t)C * 4), gt_buf(NULL, (size_t)C * 4)};
+    id<MTLBuffer> db[2] = {gt_buf(NULL, (size_t)G * 16), gt_buf(NULL, (size_t)G * 16)};
+    id<MTLBuffer> sb[2] = {gt_buf(NULL, (size_t)C * 12), gt_buf(NULL, (size_t)C * 12)};
     id<MTLBuffer> cache = gt_buf(NULL, 2 * half), ob = gt_buf(NULL, (size_t)H * d * 4);
-    float *state[2] = { malloc((size_t)C * 12), malloc((size_t)C * 12) };
+    float *state[2] = {malloc((size_t)C * 12), malloc((size_t)C * 12)};
     for (int y = 0; y < 2; y++) {
         float *s = sb[y].contents;
         for (int i = 0; i < 3 * C; i++) s[i] = t0 ? nn_ref_bf16_round(gt_frand() * 3.0f) : 0.0f;
@@ -74,7 +83,7 @@ static void case_af(const char *what, int H, int G, int d, int R, int X, int32_t
                 for (int i = 0; i < d; i++) row[i] = live ? nn_ref_f32_to_bf16(gt_frand() * (y ? 1.7f : 4.0f)) : 0x7fc0;
             }
 
-    nn_fc_t fc[1] = { { NN_FC_AF_MUTATE, 1, gt_mutate } };
+    nn_fc_t fc[1] = {{NN_FC_AF_MUTATE, 1, gt_mutate}};
     id<MTLComputePipelineState> p = gt_pipeline("attn_fused", fc, 1);
     float *q = malloc((size_t)H * d * 4), *r = malloc((size_t)H * R * 4), *lrel = malloc((size_t)H * X * 4);
     float *kv = malloc((size_t)C * 4), *got = malloc((size_t)C * 4), *want = malloc((size_t)H * d * 4);
@@ -85,7 +94,8 @@ static void case_af(const char *what, int H, int G, int d, int R, int X, int32_t
         for (int h = 0; h < H; h++) {
             for (int i = 0; i < d; i++) qi[h * d + i] = nn_ref_bf16_round(gt_frand() * 3.0f * head_mult(h));
             for (int i = 0; i < d; i++) qi[H * d + h * d + i] = nn_ref_bf16_round(gt_frand() * 4.0f);
-            for (int j = 0; j < R; j++) qi[2 * H * d + h * R + j] = nn_ref_bf16_round(gt_frand() * 4.0f * head_mult(h + 1));
+            for (int j = 0; j < R; j++)
+                qi[2 * H * d + h * R + j] = nn_ref_bf16_round(gt_frand() * 4.0f * head_mult(h + 1));
             qi[2 * H * d + H * R + h] = nn_ref_bf16_round(2.0f + 4.0f * gt_frand());
         }
         for (int y = 0; y < 2; y++) {
@@ -93,9 +103,22 @@ static void case_af(const char *what, int H, int G, int d, int R, int X, int32_t
             for (int c = 0; c < C; c++) x[c] = nn_ref_bf16_round(gt_frand() * 4.0f * head_mult(c / d));
             for (int i = 0; i < G * 4; i++) dl[i] = nn_ref_bf16_round(gt_frand() * 0.5f);
         }
-        const nn_af_args a = { H,       G,         d,         R,     X,       t,   window,
-                               (int32_t)rows, (int32_t)nn_kv_row(t, window), global, THETA_QK, THETA_REL,
-                               ALPHA,   n_floor,   EPS,       (float)(1.0 / sqrt((double)d)) };
+        const nn_af_args a = {H,
+                              G,
+                              d,
+                              R,
+                              X,
+                              t,
+                              window,
+                              (int32_t)rows,
+                              (int32_t)nn_kv_row(t, window),
+                              global,
+                              THETA_QK,
+                              THETA_REL,
+                              ALPHA,
+                              n_floor,
+                              EPS,
+                              (float)(1.0 / sqrt((double)d))};
         gt_dispatch_t dp = gt_begin(p);
         [dp.enc setBuffer:qib offset:0 atIndex:NN_AF_BUF_QIN];
         [dp.enc setBuffer:qsb offset:0 atIndex:NN_AF_BUF_QSCALE];
@@ -140,8 +163,19 @@ static void case_af(const char *what, int H, int G, int d, int R, int X, int32_t
     char nm[128];
     snprintf(nm, sizeof nm, "attn_fused %s conv states", what);
     gt_expect(nm, states);
-    for (int y = 0; y < 2; y++) { free(w[y]); free(state[y]); }
-    free(qs); free(rs); free(proj); free(q); free(r); free(lrel); free(kv); free(got); free(want);
+    for (int y = 0; y < 2; y++) {
+        free(w[y]);
+        free(state[y]);
+    }
+    free(qs);
+    free(rs);
+    free(proj);
+    free(q);
+    free(r);
+    free(lrel);
+    free(kv);
+    free(got);
+    free(want);
 }
 
 /* one launch at position t, repeated in one command buffer; the KV region is small enough to stay
@@ -153,9 +187,24 @@ static void bench_af(const char *what, int32_t window, int32_t t) {
     id<MTLBuffer> qib = gt_buf(NULL, (size_t)nq * 4), qsb = gt_buf(NULL, (size_t)H * d * 2);
     id<MTLBuffer> rsb = gt_buf(NULL, (size_t)H * R * 2), pb = gt_buf(NULL, (size_t)R * X * 2);
     id<MTLBuffer> xb = gt_buf(NULL, (size_t)C * 4), wb = gt_buf(NULL, (size_t)C * 8), db = gt_buf(NULL, (size_t)G * 16);
-    id<MTLBuffer> sb = gt_buf(NULL, (size_t)C * 12), cache = gt_buf(NULL, 2 * half), ob = gt_buf(NULL, (size_t)H * d * 4);
-    const nn_af_args a = { H,  G,     d,         R,         X,     t,       window, (int32_t)rows, (int32_t)nn_kv_row(t, window),
-                           !window, THETA_QK, THETA_REL, ALPHA, 8192.0f, EPS, (float)(1.0 / sqrt((double)d)) };
+    id<MTLBuffer> sb = gt_buf(NULL, (size_t)C * 12), cache = gt_buf(NULL, 2 * half),
+                  ob = gt_buf(NULL, (size_t)H * d * 4);
+    const nn_af_args a = {H,
+                          G,
+                          d,
+                          R,
+                          X,
+                          t,
+                          window,
+                          (int32_t)rows,
+                          (int32_t)nn_kv_row(t, window),
+                          !window,
+                          THETA_QK,
+                          THETA_REL,
+                          ALPHA,
+                          8192.0f,
+                          EPS,
+                          (float)(1.0 / sqrt((double)d))};
     id<MTLComputePipelineState> p = gt_pipeline("attn_fused", NULL, 0);
     double best = INFINITY;
     for (int it = 0; it < 5; it++) {
@@ -177,12 +226,14 @@ static void bench_af(const char *what, int32_t window, int32_t t) {
             [dp.enc setBuffer:cache offset:half atIndex:NN_AF_BUF_V];
             [dp.enc setBuffer:ob offset:0 atIndex:NN_AF_BUF_OUT];
             [dp.enc setBytes:&a length:sizeof a atIndex:NN_AF_BUF_ARGS];
-            [dp.enc dispatchThreadgroups:MTLSizeMake((NSUInteger)G, 1, 1) threadsPerThreadgroup:MTLSizeMake(NN_AF_TG, 1, 1)];
+            [dp.enc dispatchThreadgroups:MTLSizeMake((NSUInteger)G, 1, 1)
+                   threadsPerThreadgroup:MTLSizeMake(NN_AF_TG, 1, 1)];
         }
         gt_run_encoded(dp);
         best = fmin(best, (dp.cb.GPUEndTime - dp.cb.GPUStartTime) / 48);
     }
-    printf("bench attn_fused %-6s t=%5d keys=%5d  %7.2f us\n", what, t, t - nn_attn_first_key(t, window) + 1, best * 1e6);
+    printf("bench attn_fused %-6s t=%5d keys=%5d  %7.2f us\n", what, t, t - nn_attn_first_key(t, window) + 1,
+           best * 1e6);
 }
 
 int main(int argc, char **argv) {

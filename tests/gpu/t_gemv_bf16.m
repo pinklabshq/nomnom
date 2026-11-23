@@ -4,13 +4,12 @@
 #define SENTINEL 12345.0f
 
 static id<MTLComputePipelineState> gemv_pipe(int round, int softcap) {
-    nn_fc_t fc[3] = { { NN_FC_GEMV_ROUND, 1, round }, { NN_FC_GEMV_SOFTCAP, 1, softcap },
-                      { NN_FC_GEMV_MUTATE, 1, gt_mutate } };
+    nn_fc_t fc[3] = {{NN_FC_GEMV_ROUND, 1, round}, {NN_FC_GEMV_SOFTCAP, 1, softcap}, {NN_FC_GEMV_MUTATE, 1, gt_mutate}};
     return gt_pipeline("gemv_bf16", fc, 3);
 }
 
-static void encode_gemv(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> w, id<MTLBuffer> x, id<MTLBuffer> y,
-                        nn_gemv_args args) {
+static void
+encode_gemv(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> w, id<MTLBuffer> x, id<MTLBuffer> y, nn_gemv_args args) {
     [enc setBuffer:w offset:0 atIndex:NN_GEMV_BUF_W];
     [enc setBuffer:x offset:0 atIndex:NN_GEMV_BUF_X];
     [enc setBuffer:y offset:0 atIndex:NN_GEMV_BUF_Y];
@@ -32,7 +31,10 @@ static void run_gemv(id<MTLBuffer> w, id<MTLBuffer> x, id<MTLBuffer> y, nn_gemv_
 /* rows [row0, row0 + N) of a random [rows, K] weight. softcap > 0 also runs the softcap epilogue,
  * which must equal c tanh(p / c) of the GPU's own pre-activation p (§3.5: softcap(bf16(U y))). */
 static void case_gemv(const char *what, int64_t rows, int64_t K, int64_t row0, int64_t N, int round, float softcap) {
-    if (K % 32 || row0 + N > rows) { fprintf(stderr, "bad case %s\n", what); exit(1); }
+    if (K % 32 || row0 + N > rows) {
+        fprintf(stderr, "bad case %s\n", what);
+        exit(1);
+    }
     id<MTLBuffer> wb = gt_buf(NULL, (size_t)(rows * K) * 2);
     gt_fill_bf16(wb.contents, rows * K, 1.0f);
     float *x = gt_fill_act(K, 1.0f);
@@ -40,7 +42,7 @@ static void case_gemv(const char *what, int64_t rows, int64_t K, int64_t row0, i
     float *y = yb.contents;
     for (int64_t i = 0; i < N + PAD; i++) y[i] = SENTINEL;
 
-    nn_gemv_args args = { (int32_t)N, (int32_t)K, (int32_t)row0, softcap };
+    nn_gemv_args args = {(int32_t)N, (int32_t)K, (int32_t)row0, softcap};
     id<MTLBuffer> pb = softcap > 0 ? gt_buf(NULL, (size_t)N * 4) : yb;
     run_gemv(wb, xb, pb, args, round, 0);
     if (softcap > 0) run_gemv(wb, xb, yb, args, round, 1);
@@ -55,8 +57,8 @@ static void case_gemv(const char *what, int64_t rows, int64_t K, int64_t row0, i
         va[i] = (float)a;
     }
     char nm[128];
-    snprintf(nm, sizeof nm, "gemv %s N=%lld K=%lld row0=%lld r=%d", what, (long long)N, (long long)K,
-             (long long)row0, round);
+    snprintf(nm, sizeof nm, "gemv %s N=%lld K=%lld row0=%lld r=%d", what, (long long)N, (long long)K, (long long)row0,
+             round);
     gt_check_dot(nm, p, v, va, N, round, 0, GEMV_TOL);
     if (softcap > 0) {
         double worst = 0;
@@ -66,7 +68,10 @@ static void case_gemv(const char *what, int64_t rows, int64_t K, int64_t row0, i
             const double ulp = s == 0 ? 0x1p-149 : ldexp(1.0, ilogb(s) - 23);
             const double e = fabs((double)y[i] - s) / ulp;
             if (!(e <= SOFTCAP_ULPS)) bad++;
-            if (!(e <= worst)) { worst = e; wi = i; }
+            if (!(e <= worst)) {
+                worst = e;
+                wi = i;
+            }
         }
         snprintf(nm, sizeof nm, "gemv %s softcap %g of the GPU's p", what, softcap);
         printf("%-44s %s  worst %.2f f32 ulps at %lld (p=%g y=%g) bad=%lld/%lld\n", nm, bad ? "FAIL" : "ok  ", worst,
@@ -96,7 +101,10 @@ static void bench_gemv(int64_t N, int64_t K) {
     const size_t wbytes = (size_t)(N * K) * 2;
     const int copies = (int)((BENCH_FOOTPRINT + wbytes - 1) / wbytes);
     id<MTLBuffer> w[128];
-    if (copies > 128) { fprintf(stderr, "bench: %lld x %lld too small\n", (long long)N, (long long)K); exit(1); }
+    if (copies > 128) {
+        fprintf(stderr, "bench: %lld x %lld too small\n", (long long)N, (long long)K);
+        exit(1);
+    }
     for (int c = 0; c < copies; c++) {
         w[c] = gt_buf(NULL, wbytes);
         if (c) memcpy(w[c].contents, w[0].contents, wbytes);
@@ -105,7 +113,7 @@ static void bench_gemv(int64_t N, int64_t K) {
     float *x = gt_fill_act(K, 1.0f);
     id<MTLBuffer> xb = gt_buf(x, (size_t)K * 4), yb = gt_buf(NULL, (size_t)N * 4);
     id<MTLComputePipelineState> p = gemv_pipe(1, 0);
-    nn_gemv_args args = { (int32_t)N, (int32_t)K, 0, 0 };
+    nn_gemv_args args = {(int32_t)N, (int32_t)K, 0, 0};
     /* The timed command buffers are committed back to back so the GPU never idles between runs;
      * after an idle gap it drops its clocks, which a decode step (one long command buffer) never sees.
      * Warmup is >= BENCH_WARM_S of the same work. */
@@ -126,7 +134,10 @@ static void bench_gemv(int64_t N, int64_t K) {
     double t[BENCH_RUNS];
     for (int i = 0; i < BENCH_RUNS; i++) {
         [cbs[i] waitUntilCompleted];
-        if (cbs[i].status != MTLCommandBufferStatusCompleted) { fprintf(stderr, "bench: GPU error\n"); exit(1); }
+        if (cbs[i].status != MTLCommandBufferStatusCompleted) {
+            fprintf(stderr, "bench: GPU error\n");
+            exit(1);
+        }
         t[i] = cbs[i].GPUEndTime - cbs[i].GPUStartTime;
     }
     qsort(t, BENCH_RUNS, sizeof t[0], cmp_double);
@@ -140,8 +151,7 @@ static void bench_gemv(int64_t N, int64_t K) {
 
     const double bytes = (double)wbytes + (double)K * 4 + (double)N * 4;
     printf("bench gemv_bf16 %6lld x %4lld  %7.1f MB  median %8.1f us %6.1f GB/s   batched %8.1f us %6.1f GB/s\n",
-           (long long)N, (long long)K, bytes / 1e6, med * 1e6, bytes / med / 1e9, batched * 1e6,
-           bytes / batched / 1e9);
+           (long long)N, (long long)K, bytes / 1e6, med * 1e6, bytes / med / 1e9, batched * 1e6, bytes / batched / 1e9);
     free(x);
 }
 

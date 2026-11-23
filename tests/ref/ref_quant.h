@@ -27,8 +27,16 @@ double nn_ref_q_weight(const nn_ref_qmat *m, int64_t r, int64_t c);
 void nn_ref_gemv_q(const nn_ref_qmat *m, const float *x, int round, float softcap, float *y, float *yabs);
 
 /* M1-M3: w bf16 [E, D]. z (may be NULL) gets the logits; ids ascend, ties go to the lower id. */
-void nn_ref_router(const uint16_t *w, const float *bias, const float *y, int E, int64_t D, int k, float route_scale,
-                   float *z, int32_t *ids, float *weights);
+void nn_ref_router(const uint16_t *w,
+                   const float *bias,
+                   const float *y,
+                   int E,
+                   int64_t D,
+                   int k,
+                   float route_scale,
+                   float *z,
+                   int32_t *ids,
+                   float *weights);
 
 /* bf16(softcap(g, 4) sigmoid(g) softcap(u, 25)), in f32 like the reference (M:768-771) */
 float nn_ref_swiglu_capped(float g, float u);

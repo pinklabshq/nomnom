@@ -28,16 +28,15 @@ static inline device const uint4 *attn_row(device const bfloat *c, constant nn_a
  * reproduce that rounding. Threadgroup (chunk, g) reads each key row of kv head g once for its
  * NN_ATTN_GROUP query heads. d / 8 lanes share a row (8 dims each), so one simdgroup load covers
  * 32 / (d / 8) consecutive rows. */
-kernel void attn_dec_qk(
-    device const float4 *q [[buffer(NN_ATTN_BUF_Q)]],
-    device const bfloat *kc [[buffer(NN_ATTN_BUF_K)]],
-    device const float *lrel [[buffer(NN_ATTN_BUF_LREL)]],
-    device ushort *logits [[buffer(NN_ATTN_BUF_LOGITS)]],
-    device float2 *stats [[buffer(NN_ATTN_BUF_STATS)]],
-    constant nn_attn_args &a [[buffer(NN_ATTN_BUF_ARGS)]],
-    uint2 tg [[threadgroup_position_in_grid]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]) {
+kernel void attn_dec_qk(device const float4 *q [[buffer(NN_ATTN_BUF_Q)]],
+                        device const bfloat *kc [[buffer(NN_ATTN_BUF_K)]],
+                        device const float *lrel [[buffer(NN_ATTN_BUF_LREL)]],
+                        device ushort *logits [[buffer(NN_ATTN_BUF_LOGITS)]],
+                        device float2 *stats [[buffer(NN_ATTN_BUF_STATS)]],
+                        constant nn_attn_args &a [[buffer(NN_ATTN_BUF_ARGS)]],
+                        uint2 tg [[threadgroup_position_in_grid]],
+                        uint sg [[simdgroup_index_in_threadgroup]],
+                        uint lane [[thread_index_in_simdgroup]]) {
     const uint g = tg.y, d = (uint)a.d, L = d / 8, part = lane % L, kps = 32 / L;
     const int s0 = attn_first_key(a), n = a.t - s0 + 1;
     const int i0 = (int)tg.x * a.chunk, i1 = min(i0 + a.chunk, n);
@@ -105,17 +104,16 @@ kernel void attn_dec_qk(
  * denominator Z, so p = bf16(exp(l - M) / Z) is final here and the partial sums need no rescaling
  * when attn_dec_out adds them. Each lane turns one logit per head into p for 32 keys at a time;
  * the d / 8 lanes of a value row take it by shuffle, so exp and divide run once per (key, head). */
-kernel void attn_dec_pv(
-    device const bfloat *vc [[buffer(NN_ATTN_BUF_V)]],
-    device const float *sink [[buffer(NN_ATTN_BUF_SINK)]],
-    device const ushort *logits [[buffer(NN_ATTN_BUF_LOGITS)]],
-    device const float2 *stats [[buffer(NN_ATTN_BUF_STATS)]],
-    device float4 *partial [[buffer(NN_ATTN_BUF_PART)]],
-    constant nn_attn_args &a [[buffer(NN_ATTN_BUF_ARGS)]],
-    uint2 tg [[threadgroup_position_in_grid]],
-    uint2 tid [[thread_position_in_threadgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]) {
+kernel void attn_dec_pv(device const bfloat *vc [[buffer(NN_ATTN_BUF_V)]],
+                        device const float *sink [[buffer(NN_ATTN_BUF_SINK)]],
+                        device const ushort *logits [[buffer(NN_ATTN_BUF_LOGITS)]],
+                        device const float2 *stats [[buffer(NN_ATTN_BUF_STATS)]],
+                        device float4 *partial [[buffer(NN_ATTN_BUF_PART)]],
+                        constant nn_attn_args &a [[buffer(NN_ATTN_BUF_ARGS)]],
+                        uint2 tg [[threadgroup_position_in_grid]],
+                        uint2 tid [[thread_position_in_threadgroup]],
+                        uint sg [[simdgroup_index_in_threadgroup]],
+                        uint lane [[thread_index_in_simdgroup]]) {
     const uint g = tg.y, ti = tid.x, d = (uint)a.d, H = (uint)a.H, L = d / 8, part = lane % L, kps = 32 / L;
     const int s0 = attn_first_key(a), n = a.t - s0 + 1;
     const int i0 = (int)tg.x * a.chunk, i1 = min(i0 + a.chunk, n);
@@ -202,13 +200,12 @@ kernel void attn_dec_pv(
     }
 }
 
-kernel void attn_dec_out(
-    device const float *partial [[buffer(NN_ATTN_BUF_PART)]],
-    device const float *gate [[buffer(NN_ATTN_BUF_GATE)]],
-    device float *out [[buffer(NN_ATTN_BUF_OUT)]],
-    constant nn_attn_args &a [[buffer(NN_ATTN_BUF_ARGS)]],
-    uint h [[threadgroup_position_in_grid]],
-    uint ti [[thread_position_in_threadgroup]]) {
+kernel void attn_dec_out(device const float *partial [[buffer(NN_ATTN_BUF_PART)]],
+                         device const float *gate [[buffer(NN_ATTN_BUF_GATE)]],
+                         device float *out [[buffer(NN_ATTN_BUF_OUT)]],
+                         constant nn_attn_args &a [[buffer(NN_ATTN_BUF_ARGS)]],
+                         uint h [[threadgroup_position_in_grid]],
+                         uint ti [[thread_position_in_threadgroup]]) {
     const uint d = (uint)a.d, e = h * d + ti, stride = (uint)a.H * d, ns = (uint)a.nsplit;
     float4 o4 = 0;
     uint j = 0;

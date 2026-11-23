@@ -13,8 +13,8 @@ extern const size_t nn_metallib_len;
 static int load_library(nn_gpu_t *g, char *err, size_t errsz) {
     NSError *nserr = nil;
 #ifdef NN_HAVE_METALLIB
-    dispatch_data_t data = dispatch_data_create(nn_metallib_data, nn_metallib_len, NULL,
-                                                DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+    dispatch_data_t data =
+        dispatch_data_create(nn_metallib_data, nn_metallib_len, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
     g->lib = [g->dev newLibraryWithData:data error:&nserr];
     if (g->lib) return 0;
 #endif
@@ -22,9 +22,9 @@ static int load_library(nn_gpu_t *g, char *err, size_t errsz) {
     opts.mathMode = MTLMathModeFast;
     opts.languageVersion = MTLLanguageVersion3_2; /* bfloat needs 3.1; matches the offline -std=metal3.2 */
     NSString *msl = [[NSString alloc] initWithBytesNoCopy:(void *)nn_kernels_msl
-                                                  length:nn_kernels_msl_len
-                                                encoding:NSUTF8StringEncoding
-                                            freeWhenDone:NO];
+                                                   length:nn_kernels_msl_len
+                                                 encoding:NSUTF8StringEncoding
+                                             freeWhenDone:NO];
     nserr = nil;
     g->lib = [g->dev newLibraryWithSource:msl options:opts error:&nserr];
     if (!g->lib) {
@@ -39,11 +39,22 @@ int nn_gpu_init(nn_gpu_t **out, char *err, size_t errsz) {
     *out = NULL;
     nn_gpu_t *g = calloc(1, sizeof *g);
     g->dev = MTLCreateSystemDefaultDevice();
-    if (!g->dev) { snprintf(err, errsz, "no Metal device"); free(g); return -1; }
+    if (!g->dev) {
+        snprintf(err, errsz, "no Metal device");
+        free(g);
+        return -1;
+    }
     g->queue = [g->dev newCommandQueue];
-    if (!g->queue) { snprintf(err, errsz, "command queue creation failed"); free(g); return -1; }
+    if (!g->queue) {
+        snprintf(err, errsz, "command queue creation failed");
+        free(g);
+        return -1;
+    }
 
-    if (load_library(g, err, errsz) != 0) { free(g); return -1; }
+    if (load_library(g, err, errsz) != 0) {
+        free(g);
+        return -1;
+    }
     g->pipes = [NSMutableDictionary new];
     *out = g;
     return 0;
@@ -116,8 +127,8 @@ id<MTLBuffer> nn_gpu_wrap(nn_gpu_t *g, const void *p, size_t len) {
 id<MTLBuffer> nn_gpu_alloc(nn_gpu_t *g, size_t len, int priv) {
     if (len == 0) len = 16;
     if (len > g->dev.maxBufferLength) return nil;
-    id<MTLBuffer> b =
-        [g->dev newBufferWithLength:len options:priv ? MTLResourceStorageModePrivate : MTLResourceStorageModeShared];
+    id<MTLBuffer> b = [g->dev newBufferWithLength:len
+                                          options:priv ? MTLResourceStorageModePrivate : MTLResourceStorageModeShared];
     if (b && !priv) memset(b.contents, 0, len);
     return b;
 }

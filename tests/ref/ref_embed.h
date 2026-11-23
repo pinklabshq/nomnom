@@ -5,7 +5,7 @@
 #include <stdint.h>
 
 /* nvfp4 = 0: w is bf16 [*, D]; nvfp4 = 1: w codes and scales as NVFP4 [*, D] with factor */
-void nn_ref_embed_gather(int nvfp4, const void *w, const uint8_t *scales, float factor, int64_t D, int64_t row,
-                         float *out);
+void nn_ref_embed_gather(
+    int nvfp4, const void *w, const uint8_t *scales, float factor, int64_t D, int64_t row, float *out);
 
 #endif /* NN_REF_EMBED_H */

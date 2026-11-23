@@ -25,15 +25,25 @@ static inline int seg_find(constant nn_seg_args &a, uint tg, thread int &tile0) 
     return si;
 }
 
-static inline device const uchar *seg_pick(int si, device const uchar *p0, device const uchar *p1,
-                                           device const uchar *p2, device const uchar *p3, device const uchar *p4) {
+static inline device const uchar *seg_pick(int si,
+                                           device const uchar *p0,
+                                           device const uchar *p1,
+                                           device const uchar *p2,
+                                           device const uchar *p3,
+                                           device const uchar *p4) {
     return si == 0 ? p0 : si == 1 ? p1 : si == 2 ? p2 : si == 3 ? p3 : p4;
 }
 
 /* row i of segment si gets bf16(f v), or with the epilogue r = [base +] SConv(that) (L5-L6: the
  * conv input is the bf16 projection, r stays f32, as sconv_res with round 0) */
-static inline void seg_store(float v, int i, int si, constant nn_seg_args &a, device float *Y,
-                             device const bfloat4 *cw, device float *st, device const float *base) {
+static inline void seg_store(float v,
+                             int i,
+                             int si,
+                             constant nn_seg_args &a,
+                             device float *Y,
+                             device const bfloat4 *cw,
+                             device float *st,
+                             device const float *base) {
     const float y = bf16_round(v * a.s[si].factor);
     if (!seg_sconv) {
         Y[a.s[si].y + i] = y;
@@ -48,26 +58,25 @@ static inline void seg_store(float v, int i, int si, constant nn_seg_args &a, de
     Y[a.s[0].y + i] = a.has_base ? base[c] + x1 : x1;
 }
 
-kernel void gemv_seg_nvfp4(
-    device const uchar *w0 [[buffer(NN_SEG_BUF_W)]],
-    device const uchar *w1 [[buffer(NN_SEG_BUF_W + 1)]],
-    device const uchar *w2 [[buffer(NN_SEG_BUF_W + 2)]],
-    device const uchar *w3 [[buffer(NN_SEG_BUF_W + 3)]],
-    device const uchar *w4 [[buffer(NN_SEG_BUF_W + 4)]],
-    device const uchar *s0 [[buffer(NN_SEG_BUF_S)]],
-    device const uchar *s1 [[buffer(NN_SEG_BUF_S + 1)]],
-    device const uchar *s2 [[buffer(NN_SEG_BUF_S + 2)]],
-    device const uchar *s3 [[buffer(NN_SEG_BUF_S + 3)]],
-    device const uchar *s4 [[buffer(NN_SEG_BUF_S + 4)]],
-    device const float *X [[buffer(NN_SEG_BUF_X)]],
-    device float *Y [[buffer(NN_SEG_BUF_Y)]],
-    constant nn_seg_args &a [[buffer(NN_SEG_BUF_ARGS)]],
-    device const bfloat4 *cw [[buffer(NN_SEG_BUF_CW)]],
-    device float *st [[buffer(NN_SEG_BUF_CSTATE)]],
-    device const float *base [[buffer(NN_SEG_BUF_CBASE)]],
-    uint tg [[threadgroup_position_in_grid]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]) {
+kernel void gemv_seg_nvfp4(device const uchar *w0 [[buffer(NN_SEG_BUF_W)]],
+                           device const uchar *w1 [[buffer(NN_SEG_BUF_W + 1)]],
+                           device const uchar *w2 [[buffer(NN_SEG_BUF_W + 2)]],
+                           device const uchar *w3 [[buffer(NN_SEG_BUF_W + 3)]],
+                           device const uchar *w4 [[buffer(NN_SEG_BUF_W + 4)]],
+                           device const uchar *s0 [[buffer(NN_SEG_BUF_S)]],
+                           device const uchar *s1 [[buffer(NN_SEG_BUF_S + 1)]],
+                           device const uchar *s2 [[buffer(NN_SEG_BUF_S + 2)]],
+                           device const uchar *s3 [[buffer(NN_SEG_BUF_S + 3)]],
+                           device const uchar *s4 [[buffer(NN_SEG_BUF_S + 4)]],
+                           device const float *X [[buffer(NN_SEG_BUF_X)]],
+                           device float *Y [[buffer(NN_SEG_BUF_Y)]],
+                           constant nn_seg_args &a [[buffer(NN_SEG_BUF_ARGS)]],
+                           device const bfloat4 *cw [[buffer(NN_SEG_BUF_CW)]],
+                           device float *st [[buffer(NN_SEG_BUF_CSTATE)]],
+                           device const float *base [[buffer(NN_SEG_BUF_CBASE)]],
+                           uint tg [[threadgroup_position_in_grid]],
+                           uint sg [[simdgroup_index_in_threadgroup]],
+                           uint lane [[thread_index_in_simdgroup]]) {
     int tile0;
     const int si = seg_find(a, tg, tile0);
     device const uchar *w = seg_pick(si, w0, w1, w2, w3, w4), *s = seg_pick(si, s0, s1, s2, s3, s4);
@@ -88,21 +97,20 @@ kernel void gemv_seg_nvfp4(
     seg_store(sub ? acc[1] : acc[0], first + (int)sub, si, a, Y, cw, st, base);
 }
 
-kernel void gemv_seg_bf16(
-    device const uchar *w0 [[buffer(NN_SEG_BUF_W)]],
-    device const uchar *w1 [[buffer(NN_SEG_BUF_W + 1)]],
-    device const uchar *w2 [[buffer(NN_SEG_BUF_W + 2)]],
-    device const uchar *w3 [[buffer(NN_SEG_BUF_W + 3)]],
-    device const uchar *w4 [[buffer(NN_SEG_BUF_W + 4)]],
-    device const float *X [[buffer(NN_SEG_BUF_X)]],
-    device float *Y [[buffer(NN_SEG_BUF_Y)]],
-    constant nn_seg_args &a [[buffer(NN_SEG_BUF_ARGS)]],
-    device const bfloat4 *cw [[buffer(NN_SEG_BUF_CW)]],
-    device float *st [[buffer(NN_SEG_BUF_CSTATE)]],
-    device const float *base [[buffer(NN_SEG_BUF_CBASE)]],
-    uint tg [[threadgroup_position_in_grid]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]) {
+kernel void gemv_seg_bf16(device const uchar *w0 [[buffer(NN_SEG_BUF_W)]],
+                          device const uchar *w1 [[buffer(NN_SEG_BUF_W + 1)]],
+                          device const uchar *w2 [[buffer(NN_SEG_BUF_W + 2)]],
+                          device const uchar *w3 [[buffer(NN_SEG_BUF_W + 3)]],
+                          device const uchar *w4 [[buffer(NN_SEG_BUF_W + 4)]],
+                          device const float *X [[buffer(NN_SEG_BUF_X)]],
+                          device float *Y [[buffer(NN_SEG_BUF_Y)]],
+                          constant nn_seg_args &a [[buffer(NN_SEG_BUF_ARGS)]],
+                          device const bfloat4 *cw [[buffer(NN_SEG_BUF_CW)]],
+                          device float *st [[buffer(NN_SEG_BUF_CSTATE)]],
+                          device const float *base [[buffer(NN_SEG_BUF_CBASE)]],
+                          uint tg [[threadgroup_position_in_grid]],
+                          uint sg [[simdgroup_index_in_threadgroup]],
+                          uint lane [[thread_index_in_simdgroup]]) {
     constexpr int rows = NN_GEMV_ROWS_PER_SG;
     int tile0;
     const int si = seg_find(a, tg, tile0);

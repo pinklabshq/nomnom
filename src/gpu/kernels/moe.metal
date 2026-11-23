@@ -38,8 +38,13 @@ static inline float2 moe_scales(uint sb) {
  * of x at a time. Decode is ALU-bound once the GPU clocks down; the registers saved keep more
  * simdgroups' loads in flight. */
 template <int LPR, int R>
-static inline void moe_rows_nv(device const uchar *codes, device const uchar *scales, uint K, int first,
-                               device const float4 *x, uint sub, thread float *acc) {
+static inline void moe_rows_nv(device const uchar *codes,
+                               device const uchar *scales,
+                               uint K,
+                               int first,
+                               device const float4 *x,
+                               uint sub,
+                               thread float *acc) {
     const uint nchunk = K / 32;
     device const uint4 *cp = (device const uint4 *)codes + (ulong)first * nchunk + sub;
     device const ushort *sp = (device const ushort *)scales + (ulong)first * nchunk + sub;
@@ -75,8 +80,13 @@ static inline void moe_rows_nv(device const uchar *codes, device const uchar *sc
 }
 
 template <int LPR, int R>
-static inline void moe_dot(device const uchar *codes, device const uchar *scales, int K, int first,
-                           device const float4 *x, uint sub, thread float *acc) {
+static inline void moe_dot(device const uchar *codes,
+                           device const uchar *scales,
+                           int K,
+                           int first,
+                           device const float4 *x,
+                           uint sub,
+                           thread float *acc) {
     if (fc_qfmt == NN_QFMT_NVFP4) {
         moe_rows_nv<LPR, R>(codes, scales, (uint)K, first, x, sub, acc);
         return;
@@ -90,16 +100,15 @@ static inline void moe_dot(device const uchar *codes, device const uchar *scales
     q_rows_dot<NN_QFMT_MXFP8, LPR, R>(cp, sp, x, (uint)K / 32, sub, false, acc);
 }
 
-kernel void moe_w13_act(
-    device const uchar *w [[buffer(NN_MOE_BUF_W)]],
-    device const float *factor [[buffer(NN_MOE_BUF_FACTOR)]],
-    device const nn_route &route [[buffer(NN_MOE_BUF_ROUTE)]],
-    device const float4 *y [[buffer(NN_MOE_BUF_X)]],
-    device float *act [[buffer(NN_MOE_BUF_OUT)]],
-    constant nn_moe_args &a [[buffer(NN_MOE_BUF_ARGS)]],
-    uint2 tg [[threadgroup_position_in_grid]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]) {
+kernel void moe_w13_act(device const uchar *w [[buffer(NN_MOE_BUF_W)]],
+                        device const float *factor [[buffer(NN_MOE_BUF_FACTOR)]],
+                        device const nn_route &route [[buffer(NN_MOE_BUF_ROUTE)]],
+                        device const float4 *y [[buffer(NN_MOE_BUF_X)]],
+                        device float *act [[buffer(NN_MOE_BUF_OUT)]],
+                        constant nn_moe_args &a [[buffer(NN_MOE_BUF_ARGS)]],
+                        uint2 tg [[threadgroup_position_in_grid]],
+                        uint sg [[simdgroup_index_in_threadgroup]],
+                        uint lane [[thread_index_in_simdgroup]]) {
     const int j = (int)tg.y, e = route.ids[j];
     device const uchar *base = w + (ulong)e * a.expert_stride;
     const uint sub = lane % w13_lpr;
@@ -118,7 +127,11 @@ kernel void moe_w13_act(
     const float f = fc_qfmt == NN_QFMT_NVFP4 ? factor[e] : 1.0f;
     /* §6: the expert GEMM output is bf16; the activation runs in f32 on it and rounds (M:768-771) */
     float g = bf16_round(f * gv), u = bf16_round(f * uv);
-    if (q_mutate) { const float t = g; g = u; u = t; }
+    if (q_mutate) {
+        const float t = g;
+        g = u;
+        u = t;
+    }
     const float gc = 4.0f * precise::tanh(precise::divide(g, 4.0f));
     const float uc = 25.0f * precise::tanh(precise::divide(u, 25.0f));
     act[j * a.I + i] = bf16_round(gc * precise::divide(1.0f, 1.0f + precise::exp(-g)) * uc);
@@ -126,20 +139,19 @@ kernel void moe_w13_act(
 
 /* Simdgroup s computes the tile's rows for slots s, s + 4, ...; the slots meet in threadgroup memory
  * and are summed in slot order, which is ascending expert id (nn_route). */
-kernel void moe_w2_acc(
-    device const uchar *w [[buffer(NN_MOE_BUF_W)]],
-    device const float *factor [[buffer(NN_MOE_BUF_FACTOR)]],
-    device const nn_route &route [[buffer(NN_MOE_BUF_ROUTE)]],
-    device const float4 *act [[buffer(NN_MOE_BUF_X)]],
-    device float *out [[buffer(NN_MOE_BUF_OUT)]],
-    constant nn_moe_args &a [[buffer(NN_MOE_BUF_ARGS)]],
-    device const bfloat4 *cw [[buffer(NN_MOE_BUF_CW), function_constant(moe_sconv)]],
-    device float *st [[buffer(NN_MOE_BUF_CSTATE), function_constant(moe_sconv)]],
-    device const float *base [[buffer(NN_MOE_BUF_CBASE), function_constant(moe_sconv)]],
-    uint tg [[threadgroup_position_in_grid]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]],
-    uint tid [[thread_index_in_threadgroup]]) {
+kernel void moe_w2_acc(device const uchar *w [[buffer(NN_MOE_BUF_W)]],
+                       device const float *factor [[buffer(NN_MOE_BUF_FACTOR)]],
+                       device const nn_route &route [[buffer(NN_MOE_BUF_ROUTE)]],
+                       device const float4 *act [[buffer(NN_MOE_BUF_X)]],
+                       device float *out [[buffer(NN_MOE_BUF_OUT)]],
+                       constant nn_moe_args &a [[buffer(NN_MOE_BUF_ARGS)]],
+                       device const bfloat4 *cw [[buffer(NN_MOE_BUF_CW), function_constant(moe_sconv)]],
+                       device float *st [[buffer(NN_MOE_BUF_CSTATE), function_constant(moe_sconv)]],
+                       device const float *base [[buffer(NN_MOE_BUF_CBASE), function_constant(moe_sconv)]],
+                       uint tg [[threadgroup_position_in_grid]],
+                       uint sg [[simdgroup_index_in_threadgroup]],
+                       uint lane [[thread_index_in_simdgroup]],
+                       uint tid [[thread_index_in_threadgroup]]) {
     threadgroup float part[NN_MOE_MAX_K][NN_MOE_W2_ROWS_PER_TG];
     const uint sub = lane % w2_lpr;
     const int local = (int)(lane - sub) / w2_lpr * w2_rows;

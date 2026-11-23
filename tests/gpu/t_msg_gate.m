@@ -8,7 +8,8 @@ static void case_msg_gate(const char *what, int64_t D, int64_t R, int ng, int sh
     const int nx = shared_x ? 1 : ng;
     const int64_t nd = R * 2 * D, nf = D * R;
     float *x = gt_fill_act(nx * D, 2.0f), *m = gt_fill_act(ng * D, 0.3f);
-    uint16_t *down = malloc((size_t)(ng * nd) * 2), *f = malloc((size_t)(ng * nf) * 2), *gn = malloc((size_t)(ng * nf) * 2);
+    uint16_t *down = malloc((size_t)(ng * nd) * 2), *f = malloc((size_t)(ng * nf) * 2),
+             *gn = malloc((size_t)(ng * nf) * 2);
     /* scaled so z and the gate pre-activations land around 1 and tanh is not saturated */
     gt_fill_bf16(down, ng * nd, 1.7f / sqrtf((float)(2 * D)));
     gt_fill_bf16(f, ng * nf, 1.7f / sqrtf((float)R));
@@ -17,9 +18,9 @@ static void case_msg_gate(const char *what, int64_t D, int64_t R, int ng, int sh
     id<MTLBuffer> db = gt_buf(down, (size_t)(ng * nd) * 2), fb = gt_buf(f, (size_t)(ng * nf) * 2);
     id<MTLBuffer> gb = gt_buf(gn, (size_t)(ng * nf) * 2), zb = gt_buf(NULL, (size_t)(ng * R) * 4);
     id<MTLBuffer> ob = gt_buf(NULL, (size_t)(ng * D) * 4);
-    nn_msg_args args = { (int32_t)D, (int32_t)R, shared_x ? 0 : (int32_t)D, (int32_t)nd, (int32_t)nf, eps };
+    nn_msg_args args = {(int32_t)D, (int32_t)R, shared_x ? 0 : (int32_t)D, (int32_t)nd, (int32_t)nf, eps};
 
-    nn_fc_t fd[1] = { { NN_FC_MSG_DOWN_MUTATE, 1, mut == MUT_DOWN } };
+    nn_fc_t fd[1] = {{NN_FC_MSG_DOWN_MUTATE, 1, mut == MUT_DOWN}};
     gt_dispatch_t d = gt_begin(gt_pipeline("msg_gate_down", fd, 1));
     [d.enc setBuffer:xb offset:0 atIndex:NN_MSG_BUF_X];
     [d.enc setBuffer:mb offset:0 atIndex:NN_MSG_BUF_M];
@@ -28,7 +29,7 @@ static void case_msg_gate(const char *what, int64_t D, int64_t R, int ng, int sh
     [d.enc setBytes:&args length:sizeof args atIndex:NN_MSG_BUF_ARGS];
     [d.enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(R / NN_MSG_DOWN_ROWS_PER_TG), (NSUInteger)ng, 1)
           threadsPerThreadgroup:MTLSizeMake(NN_MSG_TG, 1, 1)];
-    nn_fc_t fo[1] = { { NN_FC_MSG_OUT_MUTATE, 1, mut == MUT_OUT } };
+    nn_fc_t fo[1] = {{NN_FC_MSG_OUT_MUTATE, 1, mut == MUT_OUT}};
     [d.enc setComputePipelineState:gt_pipeline("msg_gate_out", fo, 1)];
     [d.enc setBuffer:fb offset:0 atIndex:NN_MSG_BUF_F];
     [d.enc setBuffer:gb offset:0 atIndex:NN_MSG_BUF_GN];
@@ -51,7 +52,13 @@ static void case_msg_gate(const char *what, int64_t D, int64_t R, int ng, int sh
     gt_check_bf16(nm, zb.contents, wz, ng * R, 0.02);
     snprintf(nm, sizeof nm, "msg_gate_out %s D=%lld R=%lld ng=%d", what, (long long)D, (long long)R, ng);
     gt_check(nm, ob.contents, wo, ng * D, 5e-6);
-    free(x); free(m); free(down); free(f); free(gn); free(wz); free(wo);
+    free(x);
+    free(m);
+    free(down);
+    free(f);
+    free(gn);
+    free(wz);
+    free(wo);
 }
 
 static int suite(int mut) {

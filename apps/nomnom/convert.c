@@ -269,8 +269,8 @@ typedef struct {
     int n, cap, oom;
 } wants_t;
 
-static void __attribute__((format(printf, 8, 9))) want(wants_t *w, kind_t kind, int layer, st_dtype_t dt, int ndim,
-                                                       int64_t d0, int64_t d1, const char *fmt, ...) {
+static void __attribute__((format(printf, 8, 9)))
+want(wants_t *w, kind_t kind, int layer, st_dtype_t dt, int ndim, int64_t d0, int64_t d1, const char *fmt, ...) {
     if (w->n == w->cap) {
         const int cap = w->cap ? w->cap * 2 : 1024;
         want_t *nv = realloc(w->v, (size_t)cap * sizeof *nv);
@@ -296,8 +296,8 @@ static void __attribute__((format(printf, 8, 9))) want(wants_t *w, kind_t kind, 
     va_end(ap);
 }
 
-static void want3(wants_t *w, kind_t kind, int layer, st_dtype_t dt, int64_t d0, int64_t d1, int64_t d2,
-                  const char *name) {
+static void
+want3(wants_t *w, kind_t kind, int layer, st_dtype_t dt, int64_t d0, int64_t d1, int64_t d2, const char *name) {
     want(w, kind, layer, dt, 3, d0, d1, "layers.%d.%s", layer, name);
     if (!w->oom) w->v[w->n - 1].shape[2] = d2;
 }
@@ -567,8 +567,8 @@ static int q4_nvfp4(const want_t *x) {
     return 0;
 }
 
-static qtask_t *add_qtask(plan_t *pl, const char *name, int format, int64_t N, int64_t K, uint8_t *codes,
-                          uint8_t *scales, float *factor) {
+static qtask_t *add_qtask(
+    plan_t *pl, const char *name, int format, int64_t N, int64_t K, uint8_t *codes, uint8_t *scales, float *factor) {
     qtask_t *t = &pl->qt[pl->n_qt++];
     memset(t, 0, sizeof *t);
     snprintf(t->name, sizeof t->name, "%s", name);

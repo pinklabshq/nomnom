@@ -44,8 +44,15 @@ typedef struct nn_tok nn_tok_t;
 
 /* Serialize a blob in the format above. offsets has n_tokens+1 entries into
  * arena. *out is malloc'd. Returns 0, or -1 when out of memory. */
-int nn_tok_blob_write(const uint8_t *arena, const uint32_t *offsets, uint32_t n_tokens, const uint32_t *special,
-                      uint32_t n_special, const uint32_t *eos, uint32_t n_eos, uint8_t **out, size_t *out_len);
+int nn_tok_blob_write(const uint8_t *arena,
+                      const uint32_t *offsets,
+                      uint32_t n_tokens,
+                      const uint32_t *special,
+                      uint32_t n_special,
+                      const uint32_t *eos,
+                      uint32_t n_eos,
+                      uint8_t **out,
+                      size_t *out_len);
 
 /* Validates the whole blob (untrusted input). The tokenizer points into blob,
  * which must outlive it. NULL with err set on failure. */
@@ -57,8 +64,8 @@ int nn_tok_encode(const nn_tok_t *t, const char *text, size_t len, int32_t **ids
 
 /* Concatenated token bytes (special tokens as their text); *out is malloc'd
  * and NUL-terminated. Out-of-range ids are an error. */
-int nn_tok_decode(const nn_tok_t *t, const int32_t *ids, size_t n, char **out, size_t *out_len, char *err,
-                  size_t errsz);
+int nn_tok_decode(
+    const nn_tok_t *t, const int32_t *ids, size_t n, char **out, size_t *out_len, char *err, size_t errsz);
 
 int32_t nn_tok_n_vocab(const nn_tok_t *t);
 int nn_tok_is_special(const nn_tok_t *t, int32_t id);

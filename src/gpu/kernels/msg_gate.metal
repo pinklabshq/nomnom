@@ -10,16 +10,15 @@ constant constexpr int msg_down_rps = NN_MSG_DOWN_ROWS_PER_TG / (NN_MSG_TG / 32)
 /* Every threadgroup recomputes both norms (2 * D reads, cached) so the R rows of Down can
  * spread over R / NN_MSG_DOWN_ROWS_PER_TG threadgroups. docs/inkling2.md §6: down_proj takes
  * bf16 input, accumulates in f32 and returns bf16, which the gate then upcasts. */
-kernel void msg_gate_down(
-    device const float4 *x [[buffer(NN_MSG_BUF_X)]],
-    device const float4 *m [[buffer(NN_MSG_BUF_M)]],
-    device const bfloat *down [[buffer(NN_MSG_BUF_DOWN)]],
-    device float *z [[buffer(NN_MSG_BUF_Z)]],
-    constant nn_msg_args &a [[buffer(NN_MSG_BUF_ARGS)]],
-    uint2 tg [[threadgroup_position_in_grid]],
-    uint2 tid [[thread_position_in_threadgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]) {
+kernel void msg_gate_down(device const float4 *x [[buffer(NN_MSG_BUF_X)]],
+                          device const float4 *m [[buffer(NN_MSG_BUF_M)]],
+                          device const bfloat *down [[buffer(NN_MSG_BUF_DOWN)]],
+                          device float *z [[buffer(NN_MSG_BUF_Z)]],
+                          constant nn_msg_args &a [[buffer(NN_MSG_BUF_ARGS)]],
+                          uint2 tg [[threadgroup_position_in_grid]],
+                          uint2 tid [[thread_position_in_threadgroup]],
+                          uint sg [[simdgroup_index_in_threadgroup]],
+                          uint lane [[thread_index_in_simdgroup]]) {
     const uint g = tg.y, n4 = (uint)a.D / 4, ti = tid.x;
     device const float4 *xg = x + g * (uint)a.x_stride / 4;
     device const float4 *mg = m + g * n4;
@@ -67,17 +66,16 @@ kernel void msg_gate_down(
 
 /* L = R / 8 lanes share one output row: each holds 8 of the R z values and the matching 16-byte
  * slices of the F and Gn rows, so a simdgroup reads 32 / L whole rows per step, coalesced. */
-kernel void msg_gate_out(
-    device const float *x [[buffer(NN_MSG_BUF_X)]],
-    device const float *m [[buffer(NN_MSG_BUF_M)]],
-    device const bfloat *f [[buffer(NN_MSG_BUF_F)]],
-    device const bfloat *gn [[buffer(NN_MSG_BUF_GN)]],
-    device const float4 *z [[buffer(NN_MSG_BUF_Z)]],
-    device float *out [[buffer(NN_MSG_BUF_OUT)]],
-    constant nn_msg_args &a [[buffer(NN_MSG_BUF_ARGS)]],
-    uint2 tg [[threadgroup_position_in_grid]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]) {
+kernel void msg_gate_out(device const float *x [[buffer(NN_MSG_BUF_X)]],
+                         device const float *m [[buffer(NN_MSG_BUF_M)]],
+                         device const bfloat *f [[buffer(NN_MSG_BUF_F)]],
+                         device const bfloat *gn [[buffer(NN_MSG_BUF_GN)]],
+                         device const float4 *z [[buffer(NN_MSG_BUF_Z)]],
+                         device float *out [[buffer(NN_MSG_BUF_OUT)]],
+                         constant nn_msg_args &a [[buffer(NN_MSG_BUF_ARGS)]],
+                         uint2 tg [[threadgroup_position_in_grid]],
+                         uint sg [[simdgroup_index_in_threadgroup]],
+                         uint lane [[thread_index_in_simdgroup]]) {
     const uint g = tg.y, L = (uint)a.R / 8, part = lane % L;
     const uint rows_per_sg = 32 / L, rows_per_pass = rows_per_sg * (NN_MSG_TG / 32);
     device const float *xg = x + g * (uint)a.x_stride;

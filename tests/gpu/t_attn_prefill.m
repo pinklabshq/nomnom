@@ -228,8 +228,8 @@ static void encode_chunk(id<MTLComputeCommandEncoder> enc, const chunk_t *c, con
 /* as t_attn_dec's check_out: bf16-valued, within one bf16 step or abs_frac of max |want|, at most
  * max_frac differing. A p that rounds to the neighbouring bf16 value (f32 vs f64 denominator) moves o
  * by one step of p_s v_s, several steps of an o that cancels toward zero. */
-static void check_out(const char *name, const float *got, const float *want, int64_t n, double max_frac,
-                      double abs_frac) {
+static void
+check_out(const char *name, const float *got, const float *want, int64_t n, double max_frac, double abs_frac) {
     double scale = 1e-30, worst = 0;
     int64_t diff = 0, bad = 0, unrounded = 0, ulps = 0;
     for (int64_t i = 0; i < n; i++)

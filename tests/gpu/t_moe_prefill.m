@@ -65,8 +65,8 @@ typedef struct {
 
 /* The whole MoE of T tokens in one command buffer: router logits (gemm_bf16), route_T, moe_group,
  * moe_w13_T and moe_w2_T on the indirect grids (or the bounding grids), moe_sum_T. */
-static void encode_moe(id<MTLComputeCommandEncoder> enc, const layer_t *L, run_t *R, int indirect, int mut, int first,
-                       int last) {
+static void
+encode_moe(id<MTLComputeCommandEncoder> enc, const layer_t *L, run_t *R, int indirect, int mut, int first, int last) {
     const int64_t T = R->T, D = L->D, I = L->I;
     const int E = L->E, k = L->k;
     nn_fc_t gf[1] = {{NN_FC_PF_MUTATE, 0, mut}};
@@ -371,8 +371,8 @@ static void case_moe(int fmt, const char *what, int64_t D, int64_t I, int E, int
 }
 
 /* each case in its own pool: the autoreleased command buffers otherwise keep its ~1 GB layer alive */
-static void case_pooled(int fmt, const char *what, int64_t D, int64_t I, int E, int k, int64_t T, int indirect,
-                        int mut) {
+static void
+case_pooled(int fmt, const char *what, int64_t D, int64_t I, int E, int k, int64_t T, int indirect, int mut) {
     @autoreleasepool {
         case_moe(fmt, what, D, I, E, k, T, indirect, mut);
     }

@@ -16,8 +16,13 @@ static inline float gemv_dot8(uint4 u, float4 x0, float4 x1, bool mutate) {
  * ks, ks + KS, ...; acc[r] is the lane's partial sum. Splitting K shortens each simdgroup's chain
  * of dependent loads, which bounds small-N latency. */
 template <int R, int KS>
-static inline void bf16_rows_dot(device const uint4 *const thread *wr, device const float4 *x, uint kv, uint ks,
-                                 uint lane, bool mutate, thread float *acc) {
+static inline void bf16_rows_dot(device const uint4 *const thread *wr,
+                                 device const float4 *x,
+                                 uint kv,
+                                 uint ks,
+                                 uint lane,
+                                 bool mutate,
+                                 thread float *acc) {
     constexpr int unroll = 3;
     constexpr uint step = 32 * KS;
     for (int r = 0; r < R; r++) acc[r] = 0;

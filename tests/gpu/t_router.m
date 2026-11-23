@@ -10,19 +10,24 @@ typedef struct {
 } router_t;
 
 static router_t router_rand(int E, int64_t D, int k) {
-    router_t r = { E, k, D, malloc((size_t)(E * D) * 2), malloc((size_t)E * 4) };
+    router_t r = {E, k, D, malloc((size_t)(E * D) * 2), malloc((size_t)E * 4)};
     gt_fill_bf16(r.w, E * D, 0.05f); /* z ~ N(0, 0.8): sigmoid spans most of (0, 1) */
     for (int e = 0; e < E; e++) r.bias[e] = 0.1f * gt_frand();
     return r;
 }
 
 static id<MTLComputePipelineState> router_pipe(void) {
-    nn_fc_t fc[1] = { { NN_FC_Q_MUTATE, 1, gt_mutate } };
+    nn_fc_t fc[1] = {{NN_FC_Q_MUTATE, 1, gt_mutate}};
     return gt_pipeline("router", fc, 1);
 }
 
-static void encode_router(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> w, id<MTLBuffer> bias, id<MTLBuffer> y,
-                          NSUInteger yoff, id<MTLBuffer> route, nn_router_args a) {
+static void encode_router(id<MTLComputeCommandEncoder> enc,
+                          id<MTLBuffer> w,
+                          id<MTLBuffer> bias,
+                          id<MTLBuffer> y,
+                          NSUInteger yoff,
+                          id<MTLBuffer> route,
+                          nn_router_args a) {
     [enc setBuffer:w offset:0 atIndex:NN_ROUTER_BUF_W];
     [enc setBuffer:bias offset:0 atIndex:NN_ROUTER_BUF_BIAS];
     [enc setBuffer:y offset:yoff atIndex:NN_ROUTER_BUF_Y];
@@ -51,7 +56,7 @@ static double selection_gap(const router_t *r, const float *z) {
  * all on one, zeroed once as the executor allocates it. The cross-threadgroup counter must hand over
  * cleanly between back-to-back launches; with a shared buffer only the last launch's route is left. */
 static void case_router(const char *what, router_t r, int n, int shared) {
-    const nn_router_args a = { r.E, (int32_t)r.D, r.k, 8.0f };
+    const nn_router_args a = {r.E, (int32_t)r.D, r.k, 8.0f};
     float *y = gt_fill_act(r.D * n, 1.0f);
     id<MTLBuffer> wb = gt_buf(r.w, (size_t)(r.E * r.D) * 2), bb = gt_buf(r.bias, (size_t)r.E * 4);
     id<MTLBuffer> yb = gt_buf(y, (size_t)(r.D * n) * 4);
@@ -93,7 +98,11 @@ static void case_router(const char *what, router_t r, int n, int shared) {
     gt_check(nm, wg, wr, m * r.k, 1e-6);
     snprintf(nm, sizeof nm, "router %s: counter left at zero", what);
     gt_expect(nm, done_ok);
-    free(y); free(zg); free(zr); free(wg); free(wr);
+    free(y);
+    free(zg);
+    free(zr);
+    free(wg);
+    free(wr);
 }
 
 /* rows lo < hi are identical with equal bias, tied for the k-th place behind k-1 clear winners:
@@ -105,7 +114,7 @@ static void case_tie(int E, int64_t D, int k, int lo, int hi) {
         if (e != lo && e != hi) r.bias[e] = 2.0f, n++;
     memcpy(r.w + hi * D, r.w + lo * D, (size_t)D * 2);
     r.bias[lo] = r.bias[hi] = 0.0f;
-    const nn_router_args a = { r.E, (int32_t)r.D, r.k, 8.0f };
+    const nn_router_args a = {r.E, (int32_t)r.D, r.k, 8.0f};
     float *y = gt_fill_act(D, 1.0f);
     id<MTLBuffer> rb = gt_buf(NULL, sizeof(nn_route));
     gt_dispatch_t d = gt_begin(router_pipe());
@@ -125,7 +134,9 @@ static void case_tie(int E, int64_t D, int k, int lo, int hi) {
     char nm[128];
     snprintf(nm, sizeof nm, "router tie E=%d k=%d: experts %d = %d, lower id selected", E, k, lo, hi);
     gt_expect(nm, ok && has_lo && !has_hi);
-    free(r.w); free(r.bias); free(y);
+    free(r.w);
+    free(r.bias);
+    free(y);
 }
 
 #define BENCH_RUNS 48
@@ -136,11 +147,17 @@ static void case_tie(int E, int64_t D, int k, int lo, int hi) {
  * router alone, or (filler) a 2304 x 3072 bf16 gemv before it: between large kernels the GPU keeps
  * its clocks up as in a decode step, which back-to-back tiny launches do not. Router weights rotate
  * over copies so launches miss the system-level cache. */
-static double bench_visits(id<MTLComputePipelineState> p, NSArray<id<MTLBuffer>> *w, id<MTLBuffer> bb, id<MTLBuffer> yb,
-                           id<MTLBuffer> rb, nn_router_args a, int router, int filler) {
+static double bench_visits(id<MTLComputePipelineState> p,
+                           NSArray<id<MTLBuffer>> *w,
+                           id<MTLBuffer> bb,
+                           id<MTLBuffer> yb,
+                           id<MTLBuffer> rb,
+                           nn_router_args a,
+                           int router,
+                           int filler) {
     id<MTLComputePipelineState> gp = gt_pipeline("gemv_bf16", NULL, 0);
     id<MTLBuffer> gw = gt_buf(NULL, 2304ull * 3072 * 2), gx = gt_buf(NULL, 3072 * 4), gy = gt_buf(NULL, 2304 * 4);
-    const nn_gemv_args ga = { 2304, 3072, 0, 0 };
+    const nn_gemv_args ga = {2304, 3072, 0, 0};
     double best = INFINITY;
     for (int it = -1, c = 0; it < 15; it++) {
         gt_dispatch_t d = gt_begin(p);
@@ -171,13 +188,15 @@ static void bench_router(void) {
     float *y = gt_fill_act(r.D, 1.0f);
     id<MTLBuffer> yb = gt_buf(y, (size_t)r.D * 4), bb = gt_buf(r.bias, (size_t)r.E * 4);
     id<MTLBuffer> rb = gt_buf(NULL, sizeof(nn_route));
-    const nn_router_args a = { r.E, (int32_t)r.D, r.k, 8.0f };
+    const nn_router_args a = {r.E, (int32_t)r.D, r.k, 8.0f};
     id<MTLComputePipelineState> p = router_pipe();
     const double alone = bench_visits(p, w, bb, yb, rb, a, 1, 0);
     const double filler = bench_visits(p, w, bb, yb, rb, a, 0, 1), both = bench_visits(p, w, bb, yb, rb, a, 1, 1);
     printf("bench router 128 x 2304  %5.2f MB  alone %6.2f us   between gemvs %6.2f us (%.1f GB/s)\n", wbytes / 1e6,
            alone * 1e6, (both - filler) * 1e6, (double)wbytes / (both - filler) / 1e9);
-    free(y); free(r.w); free(r.bias);
+    free(y);
+    free(r.w);
+    free(r.bias);
 }
 
 int main(int argc, char **argv) {

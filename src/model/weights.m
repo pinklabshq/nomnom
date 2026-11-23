@@ -92,10 +92,28 @@ static void fmt_shape(char *s, size_t n, int ndim, const int64_t *shape) {
 
 /* Resolves the tensor named by fmt..., which must have one of the formats in fmts and the shape
  * [d0] / [d0, d1] / [d0, d1, d2] (ndim 1..3). */
-static int resolve(nn_weights_t *w, nn_wt_t *o, int fmts, int ndim, int64_t d0, int64_t d1, int64_t d2, char *err,
-                   size_t errlen, const char *fmt, ...) __attribute__((format(printf, 10, 11)));
-static int resolve(nn_weights_t *w, nn_wt_t *o, int fmts, int ndim, int64_t d0, int64_t d1, int64_t d2, char *err,
-                   size_t errlen, const char *fmt, ...) {
+static int resolve(nn_weights_t *w,
+                   nn_wt_t *o,
+                   int fmts,
+                   int ndim,
+                   int64_t d0,
+                   int64_t d1,
+                   int64_t d2,
+                   char *err,
+                   size_t errlen,
+                   const char *fmt,
+                   ...) __attribute__((format(printf, 10, 11)));
+static int resolve(nn_weights_t *w,
+                   nn_wt_t *o,
+                   int fmts,
+                   int ndim,
+                   int64_t d0,
+                   int64_t d1,
+                   int64_t d2,
+                   char *err,
+                   size_t errlen,
+                   const char *fmt,
+                   ...) {
     char name[160];
     va_list ap;
     va_start(ap, fmt);

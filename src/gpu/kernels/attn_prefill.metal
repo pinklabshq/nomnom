@@ -7,22 +7,20 @@ static inline float ap_clip(float x, float ss, float theta) {
 }
 
 /* qr_post for token t of the chunk: one threadgroup per (head, token) */
-kernel void qr_post_T(
-    device const float *qin [[buffer(NN_QR_BUF_QIN)]],
-    device const float *rin [[buffer(NN_QR_BUF_RIN)]],
-    device const bfloat *qscale [[buffer(NN_QR_BUF_QSCALE)]],
-    device const bfloat *rscale [[buffer(NN_QR_BUF_RSCALE)]],
-    device float *q [[buffer(NN_QRT_BUF_Q)]],
-    device float *r [[buffer(NN_QRT_BUF_R)]],
-    constant nn_qrt_args &a [[buffer(NN_QRT_BUF_ARGS)]],
-    uint2 tg [[threadgroup_position_in_grid]],
-    uint2 tid [[thread_position_in_threadgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]) {
+kernel void qr_post_T(device const float *qin [[buffer(NN_QR_BUF_QIN)]],
+                      device const float *rin [[buffer(NN_QR_BUF_RIN)]],
+                      device const bfloat *qscale [[buffer(NN_QR_BUF_QSCALE)]],
+                      device const bfloat *rscale [[buffer(NN_QR_BUF_RSCALE)]],
+                      device float *q [[buffer(NN_QRT_BUF_Q)]],
+                      device float *r [[buffer(NN_QRT_BUF_R)]],
+                      constant nn_qrt_args &a [[buffer(NN_QRT_BUF_ARGS)]],
+                      uint2 tg [[threadgroup_position_in_grid]],
+                      uint2 tid [[thread_position_in_threadgroup]],
+                      uint sg [[simdgroup_index_in_threadgroup]],
+                      uint lane [[thread_index_in_simdgroup]]) {
     const uint h = tg.x, t = tg.y, d = (uint)a.d, R = (uint)a.R, ti = tid.x;
     /* M:215-220: f32 math on the query position */
-    const float tau =
-        1.0f + a.alpha * precise::log(max(precise::divide((float)(a.t0 + (int)t + 1), a.n_floor), 1.0f));
+    const float tau = 1.0f + a.alpha * precise::log(max(precise::divide((float)(a.t0 + (int)t + 1), a.n_floor), 1.0f));
     const float qv = qin[(long)t * a.ldqin + h * d + ti] * float(qscale[(pf_mutate == NN_PFM_QR ? 0 : h) * d + ti]);
     threadgroup float part[32];
     const float s = simd_sum(qv * qv);
@@ -44,22 +42,21 @@ kernel void qr_post_T(
 /* kv_post for a run of NN_KVT_TOK tokens: a thread owns one channel and slides the conv window along
  * the run; per token the head's d channels meet for the clip or RMS. Only the first run reads the
  * conv state, and the same threads then rewrite it, so no other threadgroup races with the update. */
-kernel void kv_post_T(
-    device const float *xk [[buffer(NN_KV_BUF_XK)]],
-    device const float *xv [[buffer(NN_KV_BUF_XV)]],
-    device const bfloat *wk [[buffer(NN_KV_BUF_WK)]],
-    device const bfloat *wv [[buffer(NN_KV_BUF_WV)]],
-    device const float *dk [[buffer(NN_KV_BUF_DK)]],
-    device const float *dv [[buffer(NN_KV_BUF_DV)]],
-    device float *sk [[buffer(NN_KV_BUF_SK)]],
-    device float *sv [[buffer(NN_KV_BUF_SV)]],
-    device ushort *kc [[buffer(NN_KV_BUF_K)]],
-    device ushort *vc [[buffer(NN_KV_BUF_V)]],
-    constant nn_kvt_args &a [[buffer(NN_KV_BUF_ARGS)]],
-    uint3 tg [[threadgroup_position_in_grid]],
-    uint3 tid [[thread_position_in_threadgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]) {
+kernel void kv_post_T(device const float *xk [[buffer(NN_KV_BUF_XK)]],
+                      device const float *xv [[buffer(NN_KV_BUF_XV)]],
+                      device const bfloat *wk [[buffer(NN_KV_BUF_WK)]],
+                      device const bfloat *wv [[buffer(NN_KV_BUF_WV)]],
+                      device const float *dk [[buffer(NN_KV_BUF_DK)]],
+                      device const float *dv [[buffer(NN_KV_BUF_DV)]],
+                      device float *sk [[buffer(NN_KV_BUF_SK)]],
+                      device float *sv [[buffer(NN_KV_BUF_SV)]],
+                      device ushort *kc [[buffer(NN_KV_BUF_K)]],
+                      device ushort *vc [[buffer(NN_KV_BUF_V)]],
+                      constant nn_kvt_args &a [[buffer(NN_KV_BUF_ARGS)]],
+                      uint3 tg [[threadgroup_position_in_grid]],
+                      uint3 tid [[thread_position_in_threadgroup]],
+                      uint sg [[simdgroup_index_in_threadgroup]],
+                      uint lane [[thread_index_in_simdgroup]]) {
     const bool is_v = tg.y == 1;
     const uint g = tg.x, ti = tid.x, d = (uint)a.d, C = (uint)a.G * d, c = g * d + ti;
     const int T = a.T, t_first = (int)tg.z * NN_KVT_TOK, t_end = min(t_first + NN_KVT_TOK, T);
@@ -117,14 +114,13 @@ kernel void kv_post_T(
 }
 
 /* Copies one 16-byte piece of a chunk row into the cache. */
-kernel void kv_commit_T(
-    device const uint4 *kc [[buffer(NN_KVC_BUF_KC)]],
-    device const uint4 *vc [[buffer(NN_KVC_BUF_VC)]],
-    device uint4 *k [[buffer(NN_KVC_BUF_K)]],
-    device uint4 *v [[buffer(NN_KVC_BUF_V)]],
-    constant nn_kvc_args &a [[buffer(NN_KVC_BUF_ARGS)]],
-    uint3 tg [[threadgroup_position_in_grid]],
-    uint3 tid [[thread_position_in_threadgroup]]) {
+kernel void kv_commit_T(device const uint4 *kc [[buffer(NN_KVC_BUF_KC)]],
+                        device const uint4 *vc [[buffer(NN_KVC_BUF_VC)]],
+                        device uint4 *k [[buffer(NN_KVC_BUF_K)]],
+                        device uint4 *v [[buffer(NN_KVC_BUF_V)]],
+                        constant nn_kvc_args &a [[buffer(NN_KVC_BUF_ARGS)]],
+                        uint3 tg [[threadgroup_position_in_grid]],
+                        uint3 tid [[thread_position_in_threadgroup]]) {
     const int pr = a.d / 8, n = min(a.T, a.rows), i = (int)(tg.x * NN_KVC_TG + tid.x);
     if (i >= n * pr) return;
     const int s = a.t0 + a.T - n + i / pr, part = i % pr, g = (int)tg.y;
@@ -142,23 +138,30 @@ kernel void kv_commit_T(
  * As in attn_dec, the probabilities are rounded to bf16 after normalization (M:134-135), which needs
  * each row's final max and denominator first: pass 1 runs the keys for them (online, on the rounded
  * logits), pass 2 recomputes the same logits and accumulates bf16(exp(l - M) / Z) V. */
-constant constexpr int ap_kb = 32; /* keys per block */
+constant constexpr int ap_kb = 32;                /* keys per block */
 constant constexpr int ap_nd = ap_kb + NN_APF_QB; /* distances one key block spans for the block */
-constant constexpr float ap_low = -1.0e30f; /* fast math: no infinities; logits are bounded (§3.3) */
+constant constexpr float ap_low = -1.0e30f;       /* fast math: no infinities; logits are bounded (§3.3) */
 static_assert(NN_APF_TG == 32 * 2 * NN_ATTN_GROUP && NN_APF_QB == 16, "two halves of 8 queries per head");
 
 static inline int ap_first_key(int t, int window) { return window && t >= window ? t - window + 1 : 0; }
 
 /* stage keys kb .. kb + ap_kb - 1 of head g (zeros past hi) from the cache or the chunk */
-static inline void ap_stage(device const uint4 *cache, device const uint4 *chunk, threadgroup bfloat *dst,
-                            constant nn_apf_args &a, int g, int kb, int hi, int ld, uint tid) {
+static inline void ap_stage(device const uint4 *cache,
+                            device const uint4 *chunk,
+                            threadgroup bfloat *dst,
+                            constant nn_apf_args &a,
+                            int g,
+                            int kb,
+                            int hi,
+                            int ld,
+                            uint tid) {
     const int pr = a.d / 8;
     for (int u = (int)tid; u < ap_kb * pr; u += NN_APF_TG) {
         const int i = u / pr, part = u % pr, s = kb + i;
         uint4 v = 0;
         if (s <= hi) {
-            const long row = s < a.t0 ? ((long)g * a.rows + (a.window ? s % a.window : s))
-                                      : ((long)g * a.crows + (s - a.t0));
+            const long row =
+                s < a.t0 ? ((long)g * a.rows + (a.window ? s % a.window : s)) : ((long)g * a.crows + (s - a.t0));
             v = (s < a.t0 ? cache : chunk)[row * pr + part];
         }
         *(threadgroup uint4 *)(dst + i * ld + 8 * part) = v;
@@ -166,11 +169,24 @@ static inline void ap_stage(device const uint4 *cache, device const uint4 *chunk
 }
 
 template <int DF>
-static inline void ap_body(device const float *q, device const float *r, device const bfloat *proj,
-                           device const float *sink, device const float *gate, device const uint4 *kcache,
-                           device const uint4 *vcache, device const uint4 *kchunk, device const uint4 *vchunk,
-                           device float *out, constant nn_apf_args &a, threadgroup bfloat *ks, threadgroup bfloat *vs,
-                           threadgroup float *pj, uint2 tg, uint tid, uint sg, uint lane) {
+static inline void ap_body(device const float *q,
+                           device const float *r,
+                           device const bfloat *proj,
+                           device const float *sink,
+                           device const float *gate,
+                           device const uint4 *kcache,
+                           device const uint4 *vcache,
+                           device const uint4 *kchunk,
+                           device const uint4 *vchunk,
+                           device float *out,
+                           constant nn_apf_args &a,
+                           threadgroup bfloat *ks,
+                           threadgroup bfloat *vs,
+                           threadgroup float *pj,
+                           uint2 tg,
+                           uint tid,
+                           uint sg,
+                           uint lane) {
     constexpr int d = 8 * DF, ld = d + 8;
     const int g = (int)tg.y, h = g * NN_ATTN_GROUP + (int)sg % NN_ATTN_GROUP, R = a.R;
     const int fr = gm_frag_row(lane), fc = gm_frag_col(lane);
@@ -277,7 +293,8 @@ static inline void ap_body(device const float *q, device const float *r, device 
 #pragma clang loop unroll(full)
             for (int e = 0; e < 2; e++)
                 p[e] = ok[2 * c + e] ? bf16_round(precise::divide(precise::exp(lg[2 * c + e] - Mf), Z)) : 0.0f;
-            reinterpret_cast<thread vec<bfloat, 2> &>(pf[c].thread_elements()) = vec<bfloat, 2>(bfloat(p.x), bfloat(p.y));
+            reinterpret_cast<thread vec<bfloat, 2> &>(pf[c].thread_elements()) =
+                vec<bfloat, 2>(bfloat(p.x), bfloat(p.y));
         }
 #pragma clang loop unroll(full)
         for (int f = 0; f < DF; f++)
@@ -297,34 +314,31 @@ static inline void ap_body(device const float *q, device const float *r, device 
         const long o = (long)ri * a.ldo + h * d + 8 * f + fc;
         const float2 gt = *(device const float2 *)(gate + (long)ri * a.ldgate + h * d + 8 * f + fc);
 #pragma clang loop unroll(full)
-        for (int e = 0; e < 2; e++)
-            /* M:541-542: bf16 attention output times an f32 sigmoid gate, rounded to bf16 */
+        for (int e = 0; e < 2; e++) /* M:541-542: bf16 attention output times an f32 sigmoid gate, rounded to bf16 */
             out[o + e] = bf16_round(bf16_round(v[e]) * precise::divide(1.0f, 1.0f + precise::exp(-gt[e])));
     }
 }
 
-kernel void attn_prefill(
-    device const float *q [[buffer(NN_APF_BUF_Q)]],
-    device const float *r [[buffer(NN_APF_BUF_R)]],
-    device const bfloat *proj [[buffer(NN_APF_BUF_PROJ)]],
-    device const float *sink [[buffer(NN_APF_BUF_SINK)]],
-    device const float *gate [[buffer(NN_APF_BUF_GATE)]],
-    device const uint4 *kcache [[buffer(NN_APF_BUF_K)]],
-    device const uint4 *vcache [[buffer(NN_APF_BUF_V)]],
-    device const uint4 *kchunk [[buffer(NN_APF_BUF_KC)]],
-    device const uint4 *vchunk [[buffer(NN_APF_BUF_VC)]],
-    device float *out [[buffer(NN_APF_BUF_OUT)]],
-    constant nn_apf_args &a [[buffer(NN_APF_BUF_ARGS)]],
-    uint2 tg [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]) {
+kernel void attn_prefill(device const float *q [[buffer(NN_APF_BUF_Q)]],
+                         device const float *r [[buffer(NN_APF_BUF_R)]],
+                         device const bfloat *proj [[buffer(NN_APF_BUF_PROJ)]],
+                         device const float *sink [[buffer(NN_APF_BUF_SINK)]],
+                         device const float *gate [[buffer(NN_APF_BUF_GATE)]],
+                         device const uint4 *kcache [[buffer(NN_APF_BUF_K)]],
+                         device const uint4 *vcache [[buffer(NN_APF_BUF_V)]],
+                         device const uint4 *kchunk [[buffer(NN_APF_BUF_KC)]],
+                         device const uint4 *vchunk [[buffer(NN_APF_BUF_VC)]],
+                         device float *out [[buffer(NN_APF_BUF_OUT)]],
+                         constant nn_apf_args &a [[buffer(NN_APF_BUF_ARGS)]],
+                         uint2 tg [[threadgroup_position_in_grid]],
+                         uint tid [[thread_index_in_threadgroup]],
+                         uint sg [[simdgroup_index_in_threadgroup]],
+                         uint lane [[thread_index_in_simdgroup]]) {
     threadgroup bfloat ks[ap_kb * (128 + 8)], vs[ap_kb * (128 + 8)];
     threadgroup float pj[ap_nd * 16];
     if (a.d == 128)
         ap_body<16>(q, r, proj, sink, gate, kcache, vcache, kchunk, vchunk, out, a, ks, vs, pj, tg, tid, sg, lane);
     else if (a.d == 64)
         ap_body<8>(q, r, proj, sink, gate, kcache, vcache, kchunk, vchunk, out, a, ks, vs, pj, tg, tid, sg, lane);
-    else
-        ap_body<4>(q, r, proj, sink, gate, kcache, vcache, kchunk, vchunk, out, a, ks, vs, pj, tg, tid, sg, lane);
+    else ap_body<4>(q, r, proj, sink, gate, kcache, vcache, kchunk, vchunk, out, a, ks, vs, pj, tg, tid, sg, lane);
 }

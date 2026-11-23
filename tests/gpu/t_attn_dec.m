@@ -13,10 +13,10 @@ typedef struct {
 } attn_t;
 
 static attn_t attn_new(int H, int G, int d, int X, int32_t window, int64_t max_ctx, int mut) {
-    attn_t A = { .H = H, .G = G, .d = d, .X = X, .window = window, .rows = nn_kv_rows(window, max_ctx) };
-    nn_fc_t f0[1] = { { NN_FC_ATTN_QK_MUTATE, 1, mut == MUT_QK } };
-    nn_fc_t f1[1] = { { NN_FC_ATTN_PV_MUTATE, 1, mut == MUT_PV } };
-    nn_fc_t f2[1] = { { NN_FC_ATTN_OUT_MUTATE, 1, mut == MUT_OUT } };
+    attn_t A = {.H = H, .G = G, .d = d, .X = X, .window = window, .rows = nn_kv_rows(window, max_ctx)};
+    nn_fc_t f0[1] = {{NN_FC_ATTN_QK_MUTATE, 1, mut == MUT_QK}};
+    nn_fc_t f1[1] = {{NN_FC_ATTN_PV_MUTATE, 1, mut == MUT_PV}};
+    nn_fc_t f2[1] = {{NN_FC_ATTN_OUT_MUTATE, 1, mut == MUT_OUT}};
     A.qk = gt_pipeline("attn_dec_qk", f0, 1);
     A.pv = gt_pipeline("attn_dec_pv", f1, 1);
     A.out = gt_pipeline("attn_dec_out", f2, 1);
@@ -33,15 +33,15 @@ static attn_t attn_new(int H, int G, int d, int X, int32_t window, int64_t max_c
 
 static nn_attn_args attn_args(const attn_t *A, int32_t t) {
     const int32_t n = t - nn_attn_first_key(t, A->window) + 1;
-    nn_attn_args a = { A->H, A->d, A->X, t, A->window, (int32_t)A->rows, 0, 0, (float)(1.0 / sqrt(A->d)) };
+    nn_attn_args a = {A->H, A->d, A->X, t, A->window, (int32_t)A->rows, 0, 0, (float)(1.0 / sqrt(A->d))};
     nn_attn_split(n, &a.chunk, &a.nsplit);
     return a;
 }
 
 enum { ST_QK = 1, ST_PV = 2, ST_OUT = 4, ST_ALL = 7 };
 
-static void encode_attn(id<MTLComputeCommandEncoder> enc, const attn_t *A, id<MTLBuffer> kv, nn_attn_args a,
-                        int stages) {
+static void
+encode_attn(id<MTLComputeCommandEncoder> enc, const attn_t *A, id<MTLBuffer> kv, nn_attn_args a, int stages) {
     const size_t half = nn_kv_half_bytes(A->G, A->d, A->rows);
     [enc setBuffer:A->q offset:0 atIndex:NN_ATTN_BUF_Q];
     [enc setBuffer:kv offset:0 atIndex:NN_ATTN_BUF_K];
@@ -88,8 +88,7 @@ static id<MTLBuffer> attn_fill(attn_t *A, int32_t t) {
             for (int64_t r = 0; r < A->rows; r++) {
                 const int live = r <= t || (A->window && t >= A->window);
                 uint16_t *row = c + y * half / 2 + nn_kv_row_offset(g, r, d, A->rows) / 2;
-                for (int i = 0; i < d; i++)
-                    row[i] = live ? nn_ref_f32_to_bf16(gt_frand() * (y ? 1.7f : ks)) : 0x7fc0;
+                for (int i = 0; i < d; i++) row[i] = live ? nn_ref_f32_to_bf16(gt_frand() * (y ? 1.7f : ks)) : 0x7fc0;
             }
     return kv;
 }
@@ -103,8 +102,8 @@ static double bf16_step(double v) { return v == 0 ? 0 : ldexp(1.0, ilogb(v) - 7)
  * Each logit must be within 2 steps of pre + 1 step of itself + LOGIT_ABS, and at most max_frac
  * may differ. */
 #define LOGIT_ABS 1e-5
-static void check_logits(const char *name, const float *got, const float *want, const float *pre, int64_t n,
-                         double max_frac) {
+static void
+check_logits(const char *name, const float *got, const float *want, const float *pre, int64_t n, double max_frac) {
     int64_t diff = 0, bad = 0, unrounded = 0, ulps = 0;
     double worst = 0;
     for (int64_t i = 0; i < n; i++) {
@@ -129,8 +128,8 @@ static void check_logits(const char *name, const float *got, const float *want, 
  * sum here and f64 in the reference, so a p can round to the neighbouring bf16 value: that moves
  * o by one bf16 step of p_s * v_s, which is several steps of an o that cancels toward zero and,
  * at short contexts, shifts all d dims of the head at once. */
-static void check_out(const char *name, const float *got, const float *want, int64_t n, double max_frac,
-                      double abs_frac) {
+static void
+check_out(const char *name, const float *got, const float *want, int64_t n, double max_frac, double abs_frac) {
     double scale = 1e-30, worst = 0;
     int64_t diff = 0, bad = 0, unrounded = 0, ulps = 0;
     for (int64_t i = 0; i < n; i++)
@@ -147,13 +146,13 @@ static void check_out(const char *name, const float *got, const float *want, int
         if (s > ulps) ulps = s;
     }
     const int ok = bad == 0 && unrounded == 0 && (double)diff <= max_frac * (double)n;
-    printf("%-44s %s  max_abs_err=%.3e (rel %.3e) max_ulps=%lld differ=%lld/%lld bad=%lld\n", name, ok ? "ok  " : "FAIL",
-           worst, worst / scale, (long long)ulps, (long long)diff, (long long)n, (long long)bad);
+    printf("%-44s %s  max_abs_err=%.3e (rel %.3e) max_ulps=%lld differ=%lld/%lld bad=%lld\n", name,
+           ok ? "ok  " : "FAIL", worst, worst / scale, (long long)ulps, (long long)diff, (long long)n, (long long)bad);
     if (!ok) gt_fails++;
 }
 
-static void case_attn(const char *what, int H, int G, int d, int X, int32_t window, int64_t max_ctx, int32_t t,
-                      int mut) {
+static void
+case_attn(const char *what, int H, int G, int d, int X, int32_t window, int64_t max_ctx, int32_t t, int mut) {
     attn_t A = attn_new(H, G, d, X, window, max_ctx, mut);
     id<MTLBuffer> kv = attn_fill(&A, t);
     nn_attn_args a = attn_args(&A, t);
@@ -176,15 +175,19 @@ static void case_attn(const char *what, int H, int G, int d, int X, int32_t wind
     check_logits(nm, got_l, want_l, pre, (int64_t)H * n, 0.001);
     snprintf(nm, sizeof nm, "attn_dec_pv+out %s t=%d", what, t);
     check_out(nm, A.o.contents, want, (int64_t)H * d, 0.05, 1.0 / 256);
-    free(want_l); free(got_l); free(want); free(pre);
+    free(want_l);
+    free(got_l);
+    free(want);
+    free(pre);
 }
 
 static int suite(int mut) {
     gt_fails = 0;
     /* Inkling-2-Mini: H 24, G 8, d 128, W = X = 1024 */
-    const int32_t lt[] = { 0, 1, 500, 1022, 1023, 1024, 2000, 5000 };
-    for (size_t i = 0; i < sizeof lt / sizeof lt[0]; i++) case_attn("real local", 24, 8, 128, 1024, 1024, 0, lt[i], mut);
-    const int32_t gtt[] = { 0, 1, 1023, 1024, 1500, 5000, 9000 };
+    const int32_t lt[] = {0, 1, 500, 1022, 1023, 1024, 2000, 5000};
+    for (size_t i = 0; i < sizeof lt / sizeof lt[0]; i++)
+        case_attn("real local", 24, 8, 128, 1024, 1024, 0, lt[i], mut);
+    const int32_t gtt[] = {0, 1, 1023, 1024, 1500, 5000, 9000};
     for (size_t i = 0; i < sizeof gtt / sizeof gtt[0]; i++)
         case_attn("real global", 24, 8, 128, 1024, 0, 9001, gtt[i], mut);
     /* tiny: H 6, G 2, d 32, W = X = 8 */
@@ -230,14 +233,17 @@ static void bench_attn(const char *what, int32_t window, int32_t t) {
     double tm[BENCH_RUNS];
     for (int i = 0; i < BENCH_RUNS; i++) {
         [cbs[i] waitUntilCompleted];
-        if (cbs[i].status != MTLCommandBufferStatusCompleted) { fprintf(stderr, "bench: GPU error\n"); exit(1); }
+        if (cbs[i].status != MTLCommandBufferStatusCompleted) {
+            fprintf(stderr, "bench: GPU error\n");
+            exit(1);
+        }
         tm[i] = cbs[i].GPUEndTime - cbs[i].GPUStartTime;
     }
     qsort(tm, BENCH_RUNS, sizeof tm[0], cmp_double);
     const double med = (tm[BENCH_RUNS / 2 - 1] + tm[BENCH_RUNS / 2]) / 2;
     /* the same work, BENCH_RUNS calls in one command buffer; then each stage alone */
     double batched[4];
-    const int stage[4] = { ST_ALL, ST_QK, ST_PV, ST_OUT };
+    const int stage[4] = {ST_ALL, ST_QK, ST_PV, ST_OUT};
     for (int s = 0; s < 4; s++) {
         gt_dispatch_t dp = gt_begin(A.qk);
         for (int i = 0; i < BENCH_RUNS; i++) encode_attn(dp.enc, &A, kv[i % copies], a, stage[s]);
