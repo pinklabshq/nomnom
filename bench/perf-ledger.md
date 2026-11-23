@@ -216,3 +216,97 @@ Measured with a paired harness (alternate tokens of one decode run encoded two w
 ## 2026-11-23: both decode changes together
 
 `perf` at `fb22610` (the GEMV tiles and the small-launch changes merged), AC power. `nomnom bench --reps 3`: pp512 548.4 tok/s, tg128 61.72 tok/s, TTFT 933.7 ms, against 57.8 tok/s for `c932f33` in `bench/results`. `build/profile --bw 260`: sum of decode groups 16.63 ms/token at positions 72-135 and 18.80 ms at 2008-2071. `nomnom ppl --chunk 1` on the French text: mean NLL 1.89956, the same as with the small-launch changes alone.
+
+
+## 2026-11-23: decode attention, and overlap
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, macOS 27.2 |
+| Power | AC Power, no thermal or performance warning (`pmset -g therm`) |
+| Commits | before `04b71d1` (`perf`); after `a008b6d` |
+| Method | `build/profile <model> --pos 64,512,1000,2000 --reps 1 --chunk 64 --bw 260` and `nomnom bench --reps 3`, the two builds alternating twice in one session; the tables are means of the two runs |
+
+### What changed
+
+The head dim `d` and the relative-state rank `R` of the decode attention kernels (`attn_fused`, `qr_post`, `kv_post`, `attn_dec_*`) are function constants (`NN_FC_HEAD_D`, `NN_FC_REL_R`) instead of arguments. With `R` known, `attn_fused`'s per-key bias `r_h . proj[:, t - s]` unrolls and its 16 `proj` loads issue together instead of as a chain; with `d` known, the shuffle reductions over a cache row's lanes and the lane and row arithmetic unroll. Summation orders do not change, so every output is bit-identical.
+
+Standalone (`attn_fused` on one local visit, KV rotated over 64 copies so it comes from DRAM): 64-128 keys 22.2 -> 16.2 us, 512 keys 36.7 -> 27.7 us, 1024 keys 59.7 -> 43.9 us. `d` alone gave 59.7 -> 52.3 us at 1024 keys; `R` the rest. On `attn_dec_qk/pv/out` alone the constant `d` is worth 3-5%; most of the split-K group's gain is `qr_post`'s bias table.
+
+### Decode, GPU time per kernel group
+
+Positions 72-135:
+
+| Group | Before ms | After ms | Change |
+|---|---:|---:|---:|
+| attention (attn_fused) | 1.344 | 0.893 | -0.451 |
+| wo + conv | 1.142 | 1.093 | -0.049 |
+| other groups | 14.067 | 14.111 | +0.044 |
+| **Sum of groups** | **16.553** | **16.097** | **-0.456** |
+| **GPU time as shipped** | **16.154** | **15.779** | **-0.374** |
+
+Positions 520-583:
+
+| Group | Before ms | After ms | Change |
+|---|---:|---:|---:|
+| attention (attn_fused) | 2.470 | 1.655 | -0.815 |
+| other groups | 15.268 | 15.319 | +0.051 |
+| **Sum of groups** | **17.738** | **16.974** | **-0.764** |
+| **GPU time as shipped** | **17.442** | **16.680** | **-0.762** |
+
+Positions 1008-1071 (global visits cross 1024 keys here):
+
+| Group | Before ms | After ms | Change |
+|---|---:|---:|---:|
+| attention (attn_fused) | 2.732 | 2.006 | -0.726 |
+| attention (split-K) | 0.603 | 0.429 | -0.174 |
+| other groups | 15.316 | 15.312 | -0.004 |
+| **Sum of groups** | **18.651** | **17.747** | **-0.904** |
+| **GPU time as shipped** | **18.349** | **17.460** | **-0.889** |
+
+Positions 2008-2071:
+
+| Group | Before ms | After ms | Change |
+|---|---:|---:|---:|
+| attention (attn_fused, the 40 local visits) | 2.736 | 2.007 | -0.728 |
+| attention (split-K, the 8 global visits) | 0.758 | 0.573 | -0.186 |
+| other groups | 15.341 | 15.315 | -0.026 |
+| **Sum of groups** | **18.835** | **17.895** | **-0.941** |
+| **GPU time as shipped** | **18.532** | **17.618** | **-0.914** |
+
+The other groups move by run-to-run noise. Local attention at position 2000 now reads its 170 MB of KV at 84 GB/s (was 62).
+
+End to end, `nomnom bench --reps 3`: tg128 61.25, 61.42 -> 63.00, 63.18 tok/s (+2.8%); pp512 547.6, 547.8 -> 547.6, 547.5 tok/s and TTFT 935 ms unchanged (prefill uses `attn_prefill`).
+
+### Quality
+
+`nomnom ppl <model> bench/data/tour-du-monde-fr.txt --chunk 1` (the decode path, 5,175 predictions): mean NLL 1.89956, perplexity 6.6829, top-1 56.58%, identical to the previous entry. `t_exec_real` passes.
+
+### What did not help
+
+**Split-K for the local visits.** Two kernels, `attn_split_qk` (q and r prepared per threadgroup, the threadgroup holding the newest key appending it) and `attn_split_pv` (stats merged per threadgroup, the last threadgroup of a head adding the parts through a device counter), 16 threadgroups of 128 threads per kv head at 1024 keys. Tested against the references and the mutants, then dropped. Standalone at 1024 keys, cold KV, medians of 20 command buffers:
+
+| Variant | qk us | pv us | Both us | `attn_fused` us |
+|---|---:|---:|---:|---:|
+| q, r and the bias table in threadgroup memory, 3 barriers | 28.6 | 29.5 | 56.7 | 59.7 (runtime d, R) |
+| everything per simdgroup, bias summed by the owner lane per key | 40.0 | 38.4 | 76.4 | 43.9 |
+| per simdgroup q and r, a bias table per simdgroup, d and R constant | 31.3 | 25.9 | 54.7 | 44.2 |
+
+With `d` constant, the old `attn_dec_qk + pv + out`, which get q and the bias table from `qr_post`, take 35.8 us for the same keys, but `qr_post` and `kv_post` add two dependent launches. What sets the time of a short threadgroup on this GPU is its chain of dependent phases, not its bytes: each phase with a device load or a barrier costs a few microseconds, so preparing q, r and the bias in each of 128 threadgroups costs more than it saves, and more threadgroups per head made it slower (qk alone 29 us at 8 chunks per head, 34 at 16, 41 at 32, 54 at 64). The kernels reach about 110 GB/s at 8000 keys, where the old split-K kernels reach 200. Also no change in these kernels: 256 threads per threadgroup, 4 rows per lane in flight instead of 8, logits staged in threadgroup memory and written coalesced, dynamic threadgroup memory padding to spread threadgroups over cores. Crossover against the specialized `attn_fused`: none up to 1024 keys (split 33.8 us at 128 keys against 15.5).
+
+**`attn_fused` shape.** 1024 threads per threadgroup: attention 0.89 -> 1.41 ms at 72-135, 2.01 -> 2.09 at 2008. 256 threads: 1.12 and 2.87. 8 cache rows per lane in flight instead of 4: 1.03 and 2.08. 512 threads and 4 rows stay.
+
+**Prefetch into the system-level cache.** Upper bound, measured by touching the weights in a serial kernel right before their GEMV (positions 72-135): projections 2.475 -> 2.252 ms (-9%), `wo` 1.083 -> 0.935 ms (-14%), at most 0.37 ms per token if the prefetch were free. It was not:
+
+- A concurrent compute encoder (`MTLDispatchTypeConcurrent`) with `memoryBarrierWithScope:MTLBarrierScopeBuffers` before every dependent dispatch, nothing else changed: shipped GPU time 15.85, 15.93 -> 16.19, 16.21 ms at 72-135 and 17.56, 17.61 -> 17.89 ms at 2008. About 0.6 us per barrier, over 500 dispatches. A barrier waits for every earlier dispatch, so a prefetch can only overlap the dispatches up to the next barrier, which is one latency-bound kernel.
+- In that encoder, a touch of `wo` (4 MB) dispatched with no barrier next to attention: 16.42, 16.44 ms. 4 MB of the next projections next to `attn_res`: 17.05 ms. The latency-bound kernels last 15-25 us, the projections take 45 us to stream, and the touch slows the kernel it runs beside.
+- Serial encoder, the touch as 12 extra threadgroups of `attn_fused` (no barrier needed): attention +0.23-0.30 ms, `wo` -0.12-0.20 ms, shipped time unchanged within noise (15.24, 16.00 against 15.98, 15.92 ms at 72-135; 17.57, 17.63 against 17.60, 17.65 at 2008).
+
+**`D` as a function constant for `attn_res`:** attn_res group 1.07, 1.18 -> 1.04, 1.07 ms, within the noise of the split encoders. Its loops were already short; its time is the dependency chain.
+
+### Reading the result
+
+- Decode is 15.8 ms of GPU time at short context and 17.6 ms at position 2000, against 11.6 and 12.4 ms of byte floor. Attention is 0.9 ms at short context and 2.6 ms at 2000.
+- Function constants for loop bounds were the lever here, not restructuring: the previous entry's `attn_fused` experiments kept `d` and `R` at run time. Any kernel whose inner loops run over a model dimension passed in its arguments is worth checking the same way; `attn_res` was not one.
+- Local attention at 2000 is 50 us per visit for 4 MB. A split over keys needs its per-threadgroup preparation out of the threadgroup: one launch that computes q, r, the bias table and the new K and V rows for all heads, then lean qk and pv kernels as `attn_dec_*` are. That is three dependent launches against one; at about 5 us of fixed cost each it could reach 35-40 us per visit, a gain of at most 0.4 ms per token at long context.
+- Overlap needs independent work, and the decode graph has none between a latency-bound kernel and the GEMV after it. A barrier-free way to make weights resident ahead of use (another queue paced by events) would pay the event and encoder cost per visit instead.
