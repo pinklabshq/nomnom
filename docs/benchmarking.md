@@ -26,7 +26,7 @@ Details that affect comparisons:
 - **Greedy decoding.** No sampler runs; each token is an argmax on the CPU.
 - **Decode time excludes the CPU between steps.** `decode_ms` sums the wall time of each `nn_decode_step` call (encode, commit, wait for the GPU). The argmax and detokenization between steps are outside it. A 128-token decode run therefore measures the GPU step rate, not end-to-end streaming.
 - **Decode runs at short context.** Positions 1..N. Long-context decode is slower because global attention reads all earlier keys (section 4).
-- **Prefill runs one token per command buffer**, up to 8 in flight (`docs/architecture.md` §4). Prefill numbers will change when batched prefill is wired in.
+- **Prefill runs in chunks** of up to 512 tokens, one command buffer per chunk (`docs/architecture.md` §4). Record the chunk size if it isn't the default.
 - **Load time** (`load_ms`, from `nn_model_open`) is reported once. On a cold page cache it is dominated by reading the file; run once to warm it, or record which case you measured.
 
 Output, text form:

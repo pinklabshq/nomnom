@@ -59,7 +59,7 @@ The parity target is the HF reference in bf16 (`docs/inkling2.md` §6). The engi
 
 ## 2. Catalogue
 
-"Decode graph" marks kernels that `nn_pipes_init` in `src/model/graph.m` builds for the per-token graph. Prefill kernels run a chunk of `T` tokens per launch; they are tested but the graph does not use them yet (`docs/architecture.md` §4). The test for each kernel is listed in `tests/kernels.txt`.
+"Decode graph" marks kernels that `nn_pipes_init` in `src/model/graph.m` builds for the per-token graph. Prefill kernels run a chunk of `T` tokens per launch; `src/model/prefill.m` drives them (`docs/architecture.md` §4). The test for each kernel is listed in `tests/kernels.txt`.
 
 ### 2.1 Dense matmuls
 
