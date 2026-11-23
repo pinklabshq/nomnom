@@ -213,6 +213,10 @@ static void test_body(void) {
     rc = http_parse_gen(deep, strlen(deep), 0, &r, err, sizeof err);
     CHECK(rc == 0 && !strcmp(r.prompt, "x"), "a million nested arrays in an unknown field");
     http_gen_req_free(&r);
+    deep[k] = '{';
+    rc = http_parse_gen(deep, strlen(deep), 0, &r, err, sizeof err);
+    CHECK(rc != 0, "a million nested brackets with the outermost one mismatched");
+    http_gen_req_free(&r);
     free(deep);
     rc = gen("{\"prompt\":\"x\",\"prompt\":\"y\",\"stop\":\"a\",\"stop\":\"b\"}", 0, &r, err);
     CHECK(rc == 0 && !strcmp(r.prompt, "y") && r.n_stop == 1 && !strcmp(r.stop[0], "b"), "duplicate keys: last wins");

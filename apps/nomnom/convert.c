@@ -20,6 +20,7 @@
 #include "format/nnq.h"
 #include "format/safetensors.h"
 #include "format/sha256.h"
+#include "gpu/abi.h"
 
 #define PREFIX "model.llm."
 #define MAX_SHARDS 64
@@ -95,16 +96,16 @@ static int set_field(cfgp_t *p, jl_cursor *c, const char *key, int *handled, cha
         const nnq_config_field_t *fd = &nnq_config_fields[i];
         if (strcmp(fd->key, key) != 0) continue;
         *handled = 1;
-        if (p->seen & (1ull << i)) return jw_fail(err, errlen, "config.json: %s given twice", key);
+        if (p->seen & (1ull << i)) return nn_fmt_fail(err, errlen, "config.json: %s given twice", key);
         p->seen |= 1ull << i;
         char *dst = (char *)p->cfg + fd->off;
         if (fd->is_f64) {
             double v;
-            if (jw_f64(c, &v) != 0) return jw_fail(err, errlen, "config.json: %s is not a number", key);
+            if (jw_f64(c, &v) != 0) return nn_fmt_fail(err, errlen, "config.json: %s is not a number", key);
             memcpy(dst, &v, sizeof v);
         } else {
             int64_t v;
-            if (jl_parse_i64(c, &v) != 0) return jw_fail(err, errlen, "config.json: %s is not an integer", key);
+            if (jl_parse_i64(c, &v) != 0) return nn_fmt_fail(err, errlen, "config.json: %s is not an integer", key);
             memcpy(dst, &v, sizeof v);
         }
         return 0;
@@ -114,7 +115,7 @@ static int set_field(cfgp_t *p, jl_cursor *c, const char *key, int *handled, cha
 
 static int skip_unhandled(jl_cursor *c, int handled, const char *key, char *err, size_t errlen) {
     if (handled || jl_skip_value(c) == 0) return 0;
-    return jw_fail(err, errlen, "config.json: malformed value for %s", key);
+    return nn_fmt_fail(err, errlen, "config.json: malformed value for %s", key);
 }
 
 static int loop_member(jl_cursor *c, const char *key, void *ctx, char *err, size_t errlen) {
@@ -153,7 +154,8 @@ static int load_config(const char *dir, nnq_config_t *cfg) {
     int rc = jw_object(&c, config_top_member, &p, err, sizeof err);
     free(buf);
     for (int i = 0; rc == 0 && i < nnq_n_config_fields; i++)
-        if (!(p.seen & (1ull << i))) rc = jw_fail(err, sizeof err, "config.json lacks %s", nnq_config_fields[i].key);
+        if (!(p.seen & (1ull << i)))
+            rc = nn_fmt_fail(err, sizeof err, "config.json lacks %s", nnq_config_fields[i].key);
     if (rc == 0) rc = nnq_config_check(cfg, err, sizeof err);
     if (rc != 0) fprintf(stderr, "convert: %s: %s\n", path, err);
     return rc;
@@ -187,17 +189,17 @@ static int shard_member(jl_cursor *c, const char *key, void *ctx, char *err, siz
     src_t *s = ctx;
     char file[256];
     if (jw_string(c, file, sizeof file) != 0 || !file[0] || strchr(file, '/') || strcmp(file, "..") == 0)
-        return jw_fail(err, errlen, "weight_map[%s] is not a plain file name", key);
+        return nn_fmt_fail(err, errlen, "weight_map[%s] is not a plain file name", key);
     for (int i = 0; i < s->n; i++)
         if (strcmp(s->names[i], file) == 0) return 0;
-    if (s->n == MAX_SHARDS) return jw_fail(err, errlen, "more than %d shards", MAX_SHARDS);
+    if (s->n == MAX_SHARDS) return nn_fmt_fail(err, errlen, "more than %d shards", MAX_SHARDS);
     memcpy(s->names[s->n++], file, sizeof file);
     return 0;
 }
 
 static int index_member(jl_cursor *c, const char *key, void *ctx, char *err, size_t errlen) {
     if (strcmp(key, "weight_map") == 0) return jw_object(c, shard_member, ctx, err, errlen);
-    return jl_skip_value(c) == 0 ? 0 : jw_fail(err, errlen, "malformed value for %s", key);
+    return jl_skip_value(c) == 0 ? 0 : nn_fmt_fail(err, errlen, "malformed value for %s", key);
 }
 
 static void close_sources(src_t *s) {
@@ -796,6 +798,9 @@ static int quantize_all(plan_t *pl, int n_threads) {
         qtask_t *t = &pl->qt[i];
         if (t->amax < 0) {
             fprintf(stderr, "convert: %s holds a value that is not finite\n", t->name);
+            rc = -1;
+        } else if (t->format == NNQ_MXFP8 && t->amax > ldexp(448, NN_UE8M0_LIMIT - 128)) {
+            fprintf(stderr, "convert: %s holds a value too large for an in-range MXFP8 scale\n", t->name);
             rc = -1;
         } else if (t->factor) {
             *t->factor = nn_nvfp4_factor(t->amax);

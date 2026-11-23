@@ -129,7 +129,7 @@ void print_stats(const nn_stats_t *st) {
 static int32_t special_id(nn_model_t *m, const char *text) {
     int32_t *ids = NULL, id = -2;
     size_t n = 0;
-    if (nn_tokenize(m, text, strlen(text), 0, &ids, &n) == NN_OK && n == 1) id = ids[0];
+    if (nn_tokenize(m, text, strlen(text), &ids, &n) == NN_OK && n == 1) id = ids[0];
     free(ids);
     return id;
 }

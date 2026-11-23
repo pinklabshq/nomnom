@@ -73,6 +73,8 @@ static int check_dims(const nnq_config_t *c, nn_dims_t *dm, char *err, size_t er
     else if (dm->E > NN_ROUTER_MAX_E || dm->k > NN_MOE_MAX_K || dm->k > dm->E || dm->k < 1) why = "expert counts";
     else if (dm->rank % 8 || !pow2(dm->rank / 8) || dm->rank / 8 > 32) why = "loop gate rank";
     else if (dm->Vu > dm->V || dm->Vu < 1) why = "vocabulary";
+    /* moe.h and moe_prefill.metal hardcode the expert activation's softcaps */
+    else if (c->mlp_gate_softcap != 4.0 || c->mlp_up_softcap != 25.0) why = "mlp softcaps other than 4 and 25";
     if (why) return fail(NN_E_UNSUPPORTED, err, errlen, "config not supported by the kernels: %s", why);
     return 0;
 }
@@ -132,6 +134,14 @@ static int resolve(nn_weights_t *w,
         fmt_shape(got, sizeof got, t->ndim, t->shape);
         fmt_shape(exp, sizeof exp, ndim, want);
         return fail(NN_E_FORMAT, err, errlen, "tensor %s: shape %s, expected %s", name, got, exp);
+    }
+    if (t->format == NNQ_MXFP8) {
+        const uint8_t *sc = nnq_scales(w->f, t);
+        uint8_t mx = 0;
+        for (uint64_t i = 0; i < t->scales.nbytes; i++) mx = sc[i] > mx ? sc[i] : mx;
+        if (mx >= NN_UE8M0_LIMIT)
+            return fail(NN_E_FORMAT, err, errlen, "tensor %s: ue8m0 scale %u is out of range (at most %d)", name, mx,
+                        NN_UE8M0_LIMIT - 1);
     }
     const int c = chunk_of(w, t->data.off, t->data.nbytes);
     const int cs = t->scales.nbytes ? chunk_of(w, t->scales.off, t->scales.nbytes) : c;
@@ -213,7 +223,7 @@ static int load_experts(nn_weights_t *w, nn_layer_wt_t *L, int l, char *err, siz
     L->w2_off = (uint32_t)x->w2_codes.off;
     L->w2_soff = (uint32_t)x->w2_scales.off;
     if (L->xfmt != NN_QFMT_NVFP4) return 0;
-    return resolve(w, &L->factors, F_F32, 2, 2, E, 0, err, errlen, "layers.%d.mlp.experts.factor", l);
+    return resolve(w, &L->factors, F_F32, 2, 2, E, 0, err, errlen, "%s", x->factors->name);
 }
 
 /* The message-gate kernels reach controller g's matrices at a fixed byte stride from controller 0's,

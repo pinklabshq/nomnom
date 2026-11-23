@@ -8,8 +8,9 @@
  * concatenation has the lowest id, then the lowest id of its left half, then
  * the leftmost position. That reproduces the order of tokenizer.json's merges
  * list, which is every two-token split of every token sorted by (id of the
- * result, id of the left part, id of the right part); this was verified for
- * all 424,413 merges, so the blob carries no merge table.
+ * result, id of the left part, id of the right part), so the blob carries no
+ * merge table. The ordering was checked once against the full merges list;
+ * t_tok_model keeps checking encodes against HF tokenizers on a corpus.
  *
  * Blob, all integers u32 little-endian:
  *   0   magic "NNTK"
@@ -59,19 +60,20 @@ int nn_tok_blob_write(const uint8_t *arena,
 nn_tok_t *nn_tok_open(const void *blob, size_t len, char *err, size_t errsz);
 void nn_tok_close(nn_tok_t *t);
 
-/* Encode UTF-8 text; *ids is malloc'd (also when *n is 0). Invalid UTF-8 is an error. */
+#define NN_TOK_ENOMEM (-2)
+
+/* Encode UTF-8 text; *ids is malloc'd (also when *n is 0). Returns 0, -1 for
+ * invalid UTF-8 or text of UINT32_MAX bytes or more, or NN_TOK_ENOMEM. */
 int nn_tok_encode(const nn_tok_t *t, const char *text, size_t len, int32_t **ids, size_t *n, char *err, size_t errsz);
 
 /* Concatenated token bytes (special tokens as their text); *out is malloc'd
- * and NUL-terminated. Out-of-range ids are an error. */
+ * and NUL-terminated. Returns 0, -1 for an out-of-range id, or NN_TOK_ENOMEM. */
 int nn_tok_decode(
     const nn_tok_t *t, const int32_t *ids, size_t n, char **out, size_t *out_len, char *err, size_t errsz);
 
 int32_t nn_tok_n_vocab(const nn_tok_t *t);
 int nn_tok_is_special(const nn_tok_t *t, int32_t id);
 int nn_tok_is_eos(const nn_tok_t *t, int32_t id);
-/* Bytes of one id (not NUL-terminated, may be partial UTF-8); NULL if out of range. */
-const char *nn_tok_piece(const nn_tok_t *t, int32_t id, size_t *len);
 
 /* End of the pre-tokenizer piece that starts at pos (pos < len, s valid UTF-8). */
 size_t nn_pretok_next(const uint8_t *s, size_t len, size_t pos);
@@ -81,12 +83,13 @@ typedef struct nn_detok nn_detok_t;
 nn_detok_t *nn_detok_new(const nn_tok_t *t);
 /* Off (default): special ids emit nothing. On: their text is emitted. */
 void nn_detok_set_render_special(nn_detok_t *d, int on);
-/* Returns the newly completed bytes, NUL-terminated and owned by d (valid
- * until the next call), or NULL when nothing is complete yet or the id is out
- * of range. *out_len gets the length when out_len is non-NULL. */
-const char *nn_detok_push(nn_detok_t *d, int32_t id, size_t *out_len);
+/* Sets *text to the newly completed bytes, NUL-terminated and owned by d
+ * (valid until the next call), and *len to their length; *text is NULL and
+ * *len 0 when nothing is complete yet or the id is out of range. Returns 0, or
+ * NN_TOK_ENOMEM with nothing consumed. */
+int nn_detok_push(nn_detok_t *d, int32_t id, const char **text, size_t *len);
 /* End of stream: emits any withheld bytes as they are. Same contract. */
-const char *nn_detok_flush(nn_detok_t *d, size_t *out_len);
+int nn_detok_flush(nn_detok_t *d, const char **text, size_t *len);
 void nn_detok_free(nn_detok_t *d);
 
 #endif /* NN_TOK_H */

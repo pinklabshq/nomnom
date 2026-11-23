@@ -231,12 +231,10 @@ int nn_tok_is_eos(const nn_tok_t *t, int32_t id) {
     return 0;
 }
 
-const char *nn_tok_piece(const nn_tok_t *t, int32_t id, size_t *len) {
+static const char *piece(const nn_tok_t *t, int32_t id, size_t *len) {
     if (id < 0 || (uint32_t)id >= t->n_tokens) return NULL;
     return (const char *)tok_bytes(t, (uint32_t)id, len);
 }
-
-/* ---- encode ---- */
 
 typedef struct {
     uint64_t key; /* id of the merged token << 32 | id of its left part */
@@ -410,6 +408,10 @@ static size_t utf8_valid_prefix(const uint8_t *s, size_t len) {
 
 int nn_tok_encode(const nn_tok_t *t, const char *text, size_t len, int32_t **ids, size_t *n, char *err, size_t errsz) {
     const uint8_t *s = (const uint8_t *)text;
+    if (len >= UINT32_MAX) {
+        fail(err, errsz, "tokenizer: text of %zu bytes exceeds the limit", len);
+        return -1;
+    }
     const size_t bad = utf8_valid_prefix(s, len);
     if (bad != len) {
         fail(err, errsz, "tokenizer: invalid UTF-8 at byte %zu", bad);
@@ -438,20 +440,18 @@ int nn_tok_encode(const nn_tok_t *t, const char *text, size_t len, int32_t **ids
     if (e.oom) {
         free(e.ids);
         fail(err, errsz, "tokenizer: out of memory");
-        return -1;
+        return NN_TOK_ENOMEM;
     }
     *ids = e.ids;
     *n = e.n;
     return 0;
 }
 
-/* ---- decode ---- */
-
 int nn_tok_decode(
     const nn_tok_t *t, const int32_t *ids, size_t n, char **out, size_t *out_len, char *err, size_t errsz) {
     size_t total = 0, len;
     for (size_t i = 0; i < n; i++) {
-        if (!nn_tok_piece(t, ids[i], &len)) {
+        if (!piece(t, ids[i], &len)) {
             fail(err, errsz, "tokenizer: id %d at %zu is out of range", ids[i], i);
             return -1;
         }
@@ -460,11 +460,11 @@ int nn_tok_decode(
     char *b = malloc(total + 1);
     if (!b) {
         fail(err, errsz, "tokenizer: out of memory");
-        return -1;
+        return NN_TOK_ENOMEM;
     }
     total = 0;
     for (size_t i = 0; i < n; i++) {
-        const char *p = nn_tok_piece(t, ids[i], &len);
+        const char *p = piece(t, ids[i], &len);
         memcpy(b + total, p, len);
         total += len;
     }
@@ -506,16 +506,17 @@ static size_t incomplete_tail(const uint8_t *b, size_t n) {
     return 0;
 }
 
-static const char *detok_emit(nn_detok_t *d, size_t keep, size_t *out_len) {
+static void detok_emit(nn_detok_t *d, size_t keep, const char **text, size_t *len) {
     const size_t n = d->n - keep;
-    if (out_len) *out_len = n;
-    if (!n) return NULL;
+    *text = NULL;
+    *len = n;
+    if (!n) return;
     /* buf holds the returned bytes, a NUL, then the withheld tail after it */
     memmove(d->buf + n + 1, d->buf + n, keep);
     d->buf[n] = 0;
     d->emitted = n + 1;
     d->n = n + 1 + keep;
-    return d->buf;
+    *text = d->buf;
 }
 
 static int detok_append(nn_detok_t *d, const char *p, size_t len) {
@@ -537,20 +538,24 @@ static int detok_append(nn_detok_t *d, const char *p, size_t len) {
     return 0;
 }
 
-const char *nn_detok_push(nn_detok_t *d, int32_t id, size_t *out_len) {
-    size_t len;
-    const char *p = nn_tok_piece(d->t, id, &len);
-    if (out_len) *out_len = 0;
+int nn_detok_push(nn_detok_t *d, int32_t id, const char **text, size_t *len) {
+    size_t n;
+    const char *p = piece(d->t, id, &n);
+    *text = NULL;
+    *len = 0;
     if (!p || (nn_tok_is_special(d->t, id) && !d->render_special)) {
         p = "";
-        len = 0;
+        n = 0;
     }
-    if (detok_append(d, p, len) != 0) return NULL;
-    return detok_emit(d, incomplete_tail((const uint8_t *)d->buf, d->n), out_len);
+    if (detok_append(d, p, n) != 0) return NN_TOK_ENOMEM;
+    detok_emit(d, incomplete_tail((const uint8_t *)d->buf, d->n), text, len);
+    return 0;
 }
 
-const char *nn_detok_flush(nn_detok_t *d, size_t *out_len) {
-    if (out_len) *out_len = 0;
-    if (detok_append(d, "", 0) != 0) return NULL;
-    return detok_emit(d, 0, out_len);
+int nn_detok_flush(nn_detok_t *d, const char **text, size_t *len) {
+    *text = NULL;
+    *len = 0;
+    if (detok_append(d, "", 0) != 0) return NN_TOK_ENOMEM;
+    detok_emit(d, 0, text, len);
+    return 0;
 }

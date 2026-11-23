@@ -35,7 +35,6 @@ const st_tensor_t *st_find(const st_file_t *f, const char *name);
 const void *st_data(const st_file_t *f, const st_tensor_t *t);
 
 const char *st_dtype_name(st_dtype_t dt);
-size_t st_dtype_size(st_dtype_t dt);
 /* Element count times dtype size; -1 on overflow. */
 int st_shape_nbytes(st_dtype_t dt, const int64_t *shape, int ndim, uint64_t *out);
 

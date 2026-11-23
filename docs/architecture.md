@@ -26,9 +26,9 @@ nomnom runs one model, Inkling-2-Mini (`docs/inkling2.md`), on the GPU of an App
 
 | Directory | Contents |
 |---|---|
-| `src/api` | `src/api/nomnom.c`: the public API in `include/nomnom/nomnom.h`. Opens the model, owns contexts, runs `nn_generate` (sampling loop, UTF-8 withholding, stop strings), keeps `nn_stats_t`. |
-| `src/format` | `nnq.c` (the `.nnq` reader, `docs/nnq-format.md`), `safetensors.c` (used by the converter), `sha256.c` (multithreaded region hashing), `map.c` (mmap), `json_walk.c`. |
-| `src/model` | `weights.m` (file to Metal buffers), `ctx.m` (per-sequence GPU state), `graph.m` (encodes one token), `prefill.m` (encodes a chunk of prompt tokens with the batched kernels), `exec.m` (runs tokens, owns command buffers). |
+| `src/api` | `src/api/nomnom.c`: the public API in `include/nomnom/nomnom.h`. Opens the model, owns contexts, runs `nn_generate` (sampling loop, UTF-8 withholding, stop strings), keeps `nn_stats_t`. `test_hooks.h` exposes the executor context behind a public one to the tests. |
+| `src/format` | `nnq.c` (the `.nnq` reader, `docs/nnq-format.md`), `safetensors.c` (used by the converter), `sha256.c` (multithreaded region hashing), `map.c` (mmap), `json_walk.c`, `fail.c` (the readers' error helper). |
+| `src/model` | `weights.m` (file to Metal buffers), `ctx.m` (per-sequence GPU state), `graph.m` (encodes one token), `prefill.m` (encodes a chunk of prompt tokens with the batched kernels), `exec.m` (runs tokens, owns command buffers), `enc.h` (encoder helpers shared by the graph, the prefill and the context layout). |
 | `src/gpu` | `device.m` (device, queue, library, pipeline cache, no-copy wrapping, residency sets), `abi.h` (the host/kernel contract, `docs/kernels.md`), `kv_layout.h`, `kernels/` (Metal sources). |
 | `src/tok` | `tokenizer.c` (byte-level BPE over the blob in the `.nnq`), `pretok.c` (the o200k split regex, hand-written over the tables in `unicode_tables.h`), `chat_template.c`. |
 | `src/sample` | `sampler.c`: penalties, temperature, top-k, top-p, min-p, categorical draw; `nn_argmax` for greedy. |
@@ -51,14 +51,14 @@ The converter is in `apps/`, not `src/`, because the runtime never reads safeten
 
 ## 2. Opening a model
 
-`nn_model_open(path, opts, &m)` in `src/api/nomnom.c` checks the options (context 1 to 32768 positions, default 4096; exactly one slot), then calls `nn_exec_model_open` (`src/model/exec.m`):
+`nn_model_open(path, opts, &m)` in `src/api/nomnom.c` checks the options (context 1 to 32768 positions, default 4096; prefill chunk 1 to 512 tokens, default 512), then calls `nn_exec_model_open` (`src/model/exec.m`):
 
 1. **GPU init** (`src/gpu/device.m`). Creates the device and one command queue, and loads the kernel library: the embedded metallib if the build has one, otherwise the generated MSL source compiled at runtime.
 2. **Weights** (`nn_weights_open`, `src/model/weights.m`):
    - `nnq_open` maps the file and validates the header (`docs/nnq-format.md` §7).
-   - `check_dims` rejects any configuration the graph does not implement: 24 layers, blocks of 6, loop core 6..17 with 3 passes, conv width 4, 3 query heads per KV head, and the dimension limits the kernels assume. A file for another model fails here with `NN_E_UNSUPPORTED`.
+   - `check_dims` rejects any configuration the graph does not implement: 24 layers, blocks of 6, loop core 6..17 with 3 passes, conv width 4, 3 query heads per KV head, the MoE activation softcaps 4 and 25 that the expert kernels hardcode, and the dimension limits the kernels assume. A file for another model fails here with `NN_E_UNSUPPORTED`.
    - `wrap_regions` wraps the mapped file in **no-copy `MTLBuffer`s** (`newBufferWithBytesNoCopy`, shared storage, untracked hazards). A buffer always starts and ends on a region boundary, and consecutive regions share a buffer up to the device's `maxBufferLength`. Splitting only at region boundaries means no tensor or expert layer straddles two buffers.
-   - Every tensor the graph reads is resolved once to `(buffer, offset, format, factor)` and checked for format and shape. The graph never looks a tensor up by name.
+   - Every tensor the graph reads is resolved once to `(buffer, offset, format, factor)` and checked for format and shape; a dense MXFP8 tensor also has its ue8m0 scales checked against the range the kernels decode. The graph never looks a tensor up by name.
    - The message queries are reordered once into a small f32 buffer `[12][4][D]` (`load_msgq`, `docs/inkling2.md` §2.1).
    - All weight buffers go into one **residency set** committed on the queue (`nn_gpu_residency_new`, macOS 15 and later), so the whole model stays resident instead of being paged in by the first command buffer that touches it.
 3. **Pipelines** (`nn_pipes_init`, `src/model/graph.m`). Builds every pipeline the graph uses, specialized by function constants (bf16 rounding, softcap, weight format, fused epilogues). `nn_gpu_pipeline_fc` caches them by name and constant values.
@@ -69,7 +69,7 @@ The file stays mapped until `nn_model_close`. Nothing is copied: the GPU reads t
 
 ## 3. Context state
 
-`nn_ctx_new(m, 0)` allocates the state of one sequence (`src/model/ctx.m`). It follows `docs/inkling2.md` §4.1: every one of the 48 visits has its own caches, even though loop passes share weights.
+`nn_ctx_new(m)` allocates the state of one sequence; a model has at most one live context (`src/model/ctx.m`). It follows `docs/inkling2.md` §4.1: every one of the 48 visits has its own caches, even though loop passes share weights.
 
 | Buffer | Storage | Contents |
 |---|---|---|
@@ -81,7 +81,7 @@ The cached K is post-clip and V post-RMS, both bf16, so storing them in bf16 los
 
 A local ring has 1024 rows, not the 1023 that HF's cache keeps, because the engine writes the current token's K and V into the ring before attending, and the window includes the current token.
 
-Contexts cannot drop positions. The short-conv states hold only the latest three inputs, so there is nothing to rewind to. `nn_ctx_trim(c, n)` succeeds only for `n == 0` and `nn_ctx_reset` starts over.
+Contexts cannot drop positions. The short-conv states hold only the latest three inputs, so there is nothing to rewind to; `nn_ctx_reset` starts over.
 
 ## 4. One token on the GPU
 
@@ -164,7 +164,7 @@ Each of these is a deliberate limit of the current code, not a bug:
 | Vision and audio | The converter skips `model.visual.*` (`apps/nomnom/convert.c`); the chat template is text only; the server rejects image and audio parts and tool fields (`apps/nomnom/http.c`). |
 | MTP drafter (speculative decoding) | The drafter ships in a separate `mtp.safetensors` that the converter does not read (`docs/inkling2.md` §2.5), and there is no code for it. |
 | Context above 32k | `NN_CTX_MAX` is 32768 in `src/api/nomnom.c`. |
-| More than one context per model | `n_slots` other than 1 returns `NN_E_UNSUPPORTED`. The server handles one connection at a time and starts each request from an empty context. |
-| Dropping positions | `nn_ctx_trim` accepts only `n == 0` (section 3). |
+| More than one context per model | A second `nn_ctx_new` fails while the first context is live. The server handles one connection at a time and starts each request from an empty context. |
+| Dropping positions | The API has only `nn_ctx_reset` (section 3). |
 | Other models | `nnq_open` requires `"model": "inkling-2-mini"`, and `check_dims` requires Inkling-2's layer layout. |
 | Weights larger than the working set | All weights stay resident; there is no expert streaming from disk. |

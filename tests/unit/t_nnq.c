@@ -241,6 +241,9 @@ int main(void) {
     REJECT(s.tensors_extra = ",{\"name\":\"w.q\",\"format\":\"nvfp4\",\"shape\":[4,32],"
                              "\"parts\":{\"data\":[17152,64],\"scales\":[17400,8]},\"factor\":1}",
            "part 1 is not 256-byte aligned", "misaligned scales part");
+    REJECT(s.tensors_extra = ",{\"name\":\"w.z\",\"format\":\"mxfp8\",\"shape\":[0,32],"
+                             "\"parts\":{\"data\":[17152,0],\"scales\":[17408,0]}}",
+           "zero dimension", "tensor with a zero dimension");
     REJECT(s.tensors_extra = ",{\"name\":\"w.q\",\"format\":\"q4\",\"shape\":[4,32],\"parts\":{\"data\":[17152,64]}}",
            "tensor format", "unknown tensor format");
     REJECT((s.drop_config_key = 1, s.config_extra = ",\"num_hidden_layers\":0"), "num_hidden_layers = 0",

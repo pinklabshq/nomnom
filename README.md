@@ -117,12 +117,12 @@ int main(int argc, char **argv) {
         fprintf(stderr, "open: %s\n", nn_last_error());
         return 1;
     }
-    nn_ctx_t *c = nn_ctx_new(m, 0);
+    nn_ctx_t *c = nn_ctx_new(m);
     const nn_chat_msg_t msgs[] = {{"user", "Explain mixture-of-experts in two sentences."}};
     char *prompt = c ? nn_chat_render(m, msgs, 1, "low") : NULL;
     int32_t *ids = NULL;
     size_t n = 0;
-    int rc = prompt ? nn_tokenize(m, prompt, strlen(prompt), 0, &ids, &n) : NN_E_ARG;
+    int rc = prompt ? nn_tokenize(m, prompt, strlen(prompt), &ids, &n) : NN_E_ARG;
     if (rc == NN_OK) {
         const nn_gen_params_t p = {.max_tokens = 512}; /* zero fields: greedy, no penalties */
         rc = nn_generate(c, ids, n, &p, on_token, NULL);

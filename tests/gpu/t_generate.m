@@ -8,6 +8,7 @@
  * continuation from the logits left behind, stop strings (including one split across tokens and one held
  * back to the end), the context end, sampling determinism, and that no callback text ends inside an
  * incomplete UTF-8 sequence. Exits 77 without the Python reference or the tokenizer files. */
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -107,8 +108,8 @@ static void test_text(nn_model_t *m) {
           "chat render, default effort: %s", s ? s : nn_last_error());
     int32_t *ids = NULL;
     size_t n = 0, len = 0;
-    CHECK(s && nn_tokenize(m, s, strlen(s), 1, &ids, &n) == NN_OK && n > 4 && ids[0] == 200002 && ids[1] == 200004,
-          "special tokens in text encode as themselves; add_special adds nothing");
+    CHECK(s && nn_tokenize(m, s, strlen(s), &ids, &n) == NN_OK && n > 4 && ids[0] == 200002 && ids[1] == 200004,
+          "special tokens in text encode as themselves, nothing is added");
     char *back = s ? detok(m, ids, n, &len) : NULL;
     CHECK(back && len == strlen(s) && !strcmp(back, s), "detokenize round-trips the rendered chat");
     free(back);
@@ -129,7 +130,7 @@ static void test_text(nn_model_t *m) {
           nn_last_error());
     const nn_chat_msg_t bad[] = {{"wizard", "x"}};
     CHECK(!nn_chat_render(m, bad, 1, NULL), "unknown role: %s", nn_last_error());
-    CHECK(nn_tokenize(m, "\xff", 1, 0, &ids, &n) == NN_E_TOK, "invalid UTF-8 is NN_E_TOK");
+    CHECK(nn_tokenize(m, "\xff", 1, &ids, &n) == NN_E_TOK, "invalid UTF-8 is NN_E_TOK");
 }
 
 static void test_generate(nn_model_t *m, nn_ctx_t *c) {
@@ -256,7 +257,7 @@ static void test_ctx_end(const char *nnq) {
         CHECK(0, "open with ctx 16: %s", nn_last_error());
         return;
     }
-    nn_ctx_t *c = nn_ctx_new(m, 0);
+    nn_ctx_t *c = nn_ctx_new(m);
     rec_t r;
     int rc = gen(c, prompt, N_PROMPT, NULL, &r, 0);
     CHECK(rc == NN_E_CTX && r.n_ids == 16 - N_PROMPT + 1 && r.flushes == 1 && nn_ctx_pos(c) == 16,
@@ -265,6 +266,21 @@ static void test_ctx_end(const char *nnq) {
     nn_ctx_reset(c);
     rc = gen(c, long_prompt, 20, NULL, &r, 0);
     CHECK(rc == NN_E_CTX && r.n_calls == 0, "a prompt over the context is NN_E_CTX before any callback");
+    const nn_gen_params_t bad[] = {{.temp = -1},
+                                   {.temp = NAN},
+                                   {.top_k = -1},
+                                   {.top_p = 1.5f},
+                                   {.min_p = -0.1f},
+                                   {.rep_penalty = -1},
+                                   {.rep_penalty = INFINITY},
+                                   {.penalty_last_n = -1},
+                                   {.max_tokens = -1}};
+    int rejected = 1;
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        nn_ctx_reset(c);
+        rejected &= gen(c, prompt, N_PROMPT, &bad[i], &r, 0) == NN_E_ARG && r.n_calls == 0 && nn_ctx_pos(c) == 0;
+    }
+    CHECK(rejected, "parameters outside their ranges are NN_E_ARG before the prompt runs");
     nn_ctx_free(c);
     nn_model_close(m);
 }
@@ -314,10 +330,10 @@ int main(int argc, char **argv) {
         int32_t *ids = NULL;
         size_t n = 0;
         const nn_chat_msg_t msgs[] = {{"user", "x"}};
-        CHECK(nn_tokenize(m, "x", 1, 0, &ids, &n) == NN_E_UNSUPPORTED && strstr(nn_last_error(), "tokenizer"),
+        CHECK(nn_tokenize(m, "x", 1, &ids, &n) == NN_E_UNSUPPORTED && strstr(nn_last_error(), "tokenizer"),
               "no tokenizer region: %s", nn_last_error());
         CHECK(!nn_chat_render(m, msgs, 1, NULL), "no tokenizer region: chat render fails");
-        nn_ctx_t *c = nn_ctx_new(m, 0);
+        nn_ctx_t *c = nn_ctx_new(m);
         const nn_gen_params_t gp = {.max_tokens = 4};
         rec_t r;
         CHECK(c && gen(c, prompt, N_PROMPT, &gp, &r, 0) == NN_OK && r.n_ids == 4 && r.len == 0,
@@ -329,7 +345,7 @@ int main(int argc, char **argv) {
     if (nn_model_open(nnq, NULL, &m) != NN_OK) {
         CHECK(0, "open %s: %s", nnq, nn_last_error());
     } else {
-        nn_ctx_t *c = nn_ctx_new(m, 0);
+        nn_ctx_t *c = nn_ctx_new(m);
         test_text(m);
         test_generate(m, c);
         nn_ctx_free(c);

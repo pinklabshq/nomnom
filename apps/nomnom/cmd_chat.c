@@ -26,9 +26,9 @@ static int push(history_t *h, const char *role, const char *content) {
 
 static void pop(history_t *h) { free((char *)h->msgs[--h->n].content); }
 
-/* One reply per user turn. Contexts cannot drop positions (nn_ctx_trim), so
- * every turn resets the context and prefills the whole conversation again: the
- * prefill cost grows with the history. */
+/* One reply per user turn. Contexts cannot drop positions, so every turn
+ * resets the context and prefills the whole conversation again: the prefill
+ * cost grows with the history. */
 static int turn(nn_model_t *m, nn_ctx_t *c, history_t *h, const cli_t *o) {
     char *text = nn_chat_render(m, h->msgs, h->n, o->effort);
     if (!text) {
@@ -37,7 +37,7 @@ static int turn(nn_model_t *m, nn_ctx_t *c, history_t *h, const cli_t *o) {
     }
     int32_t *ids = NULL;
     size_t n_ids = 0;
-    int rc = nn_tokenize(m, text, strlen(text), 1, &ids, &n_ids);
+    int rc = nn_tokenize(m, text, strlen(text), &ids, &n_ids);
     free(text);
     if (rc != NN_OK) {
         fprintf(stderr, "tokenize: %s\n", nn_last_error());
@@ -86,7 +86,7 @@ int cmd_chat(int argc, char **argv) {
         fprintf(stderr, "model load failed: %s\n", nn_last_error());
         return 1;
     }
-    nn_ctx_t *c = nn_ctx_new(m, 0);
+    nn_ctx_t *c = nn_ctx_new(m);
     if (!c) {
         fprintf(stderr, "context: %s\n", nn_last_error());
         nn_model_close(m);

@@ -84,7 +84,7 @@ static int generate(const char *model, int chunk, const int32_t *ids, int T, int
     const nn_gen_params_t gp = {.max_tokens = N_GEN_LONG, .ignore_eos = 1};
     nn_model_t *m = NULL;
     if (nn_model_open(model, &oo, &m) != NN_OK) return -1;
-    nn_ctx_t *c = nn_ctx_new(m, 0);
+    nn_ctx_t *c = nn_ctx_new(m);
     out[0] = 0;
     const int rc = c ? nn_generate(c, ids, (size_t)T, &gp, collect, out) : -1;
     nn_ctx_free(c);
@@ -129,8 +129,8 @@ int main(void) {
         printf("FAIL: vocabulary %lld, fixture %lld\n", (long long)nn_model_vocab(m), (long long)Vu);
         return 1;
     }
-    nn_ctx_t *c = nn_ctx_new(m, 0);
-    if (!c || nn_prefill(c, ids, (size_t)T, -1) != NN_OK) {
+    nn_ctx_t *c = nn_ctx_new(m);
+    if (!c || nn_prefill(c, ids, (size_t)T, 1) != NN_OK) {
         printf("FAIL: prefill: %s\n", nn_last_error());
         return 1;
     }

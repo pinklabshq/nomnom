@@ -84,18 +84,18 @@ static int added_member(jl_cursor *c, const char *key, void *ctx, char *err, siz
     int v;
     if (strcmp(key, "content") == 0) {
         g->seen |= 1;
-        return jw_string(c, g->text[g->n], TEXT_MAX) ? jw_fail(err, errlen, "content is not a short string") : 0;
+        return jw_string(c, g->text[g->n], TEXT_MAX) ? nn_fmt_fail(err, errlen, "content is not a short string") : 0;
     }
     if (strcmp(key, "special") == 0) {
         g->seen |= 2;
-        return jbool(c, &g->special) ? jw_fail(err, errlen, "special is not a boolean") : 0;
+        return jbool(c, &g->special) ? nn_fmt_fail(err, errlen, "special is not a boolean") : 0;
     }
     if (!strcmp(key, "lstrip") || !strcmp(key, "rstrip") || !strcmp(key, "normalized") || !strcmp(key, "single_word")) {
-        if (jbool(c, &v)) return jw_fail(err, errlen, "%s is not a boolean", key);
+        if (jbool(c, &v)) return nn_fmt_fail(err, errlen, "%s is not a boolean", key);
         g->flags |= v;
         return 0;
     }
-    return jl_skip_value(c) ? jw_fail(err, errlen, "malformed value for %s", key) : 0;
+    return jl_skip_value(c) ? nn_fmt_fail(err, errlen, "malformed value for %s", key) : 0;
 }
 
 static int added_token(jl_cursor *c, const char *key, void *ctx, char *err, size_t errlen) {
@@ -103,40 +103,40 @@ static int added_token(jl_cursor *c, const char *key, void *ctx, char *err, size
     char *end;
     errno = 0;
     const unsigned long id = strtoul(key, &end, 10);
-    if (!*key || *end || errno || id > INT32_MAX) return jw_fail(err, errlen, "added token id \"%s\"", key);
-    if (g->n == MAX_IDS) return jw_fail(err, errlen, "more than %d added tokens", MAX_IDS);
+    if (!*key || *end || errno || id > INT32_MAX) return nn_fmt_fail(err, errlen, "added token id \"%s\"", key);
+    if (g->n == MAX_IDS) return nn_fmt_fail(err, errlen, "more than %d added tokens", MAX_IDS);
     g->seen = 0;
     g->special = 0;
     g->flags = 0;
     if (jw_object(c, added_member, g, err, errlen)) return -1;
-    if (g->seen != 3) return jw_fail(err, errlen, "added token %lu needs content and special", id);
+    if (g->seen != 3) return nn_fmt_fail(err, errlen, "added token %lu needs content and special", id);
     /* the runtime matches added tokens verbatim in raw text and hides them on decode */
     if (!g->special || g->flags)
-        return jw_fail(err, errlen, "added token %lu is not a plain special token (unsupported)", id);
+        return nn_fmt_fail(err, errlen, "added token %lu is not a plain special token (unsupported)", id);
     g->id[g->n++] = (uint32_t)id;
     return 0;
 }
 
 static int config_member(jl_cursor *c, const char *key, void *ctx, char *err, size_t errlen) {
     if (strcmp(key, "added_tokens_decoder") == 0) return jw_object(c, added_token, ctx, err, errlen);
-    return jl_skip_value(c) ? jw_fail(err, errlen, "malformed value for %s", key) : 0;
+    return jl_skip_value(c) ? nn_fmt_fail(err, errlen, "malformed value for %s", key) : 0;
 }
 
 static int gen_member(jl_cursor *c, const char *key, void *ctx, char *err, size_t errlen) {
     cfg_t *g = ctx;
     if (strcmp(key, "eos_token_id") != 0)
-        return jl_skip_value(c) ? jw_fail(err, errlen, "malformed value for %s", key) : 0;
+        return jl_skip_value(c) ? nn_fmt_fail(err, errlen, "malformed value for %s", key) : 0;
     uint64_t v[64];
     int n = 0;
     if (jl_peek(c) == '[') {
-        if (jw_u64_array(c, v, 64, &n)) return jw_fail(err, errlen, "eos_token_id is not an id list");
+        if (jw_u64_array(c, v, 64, &n)) return nn_fmt_fail(err, errlen, "eos_token_id is not an id list");
     } else if (jw_u64(c, v)) {
-        return jw_fail(err, errlen, "eos_token_id is not an id");
+        return nn_fmt_fail(err, errlen, "eos_token_id is not an id");
     } else {
         n = 1;
     }
     for (int i = 0; i < n; i++) {
-        if (v[i] > INT32_MAX) return jw_fail(err, errlen, "eos_token_id out of range");
+        if (v[i] > INT32_MAX) return nn_fmt_fail(err, errlen, "eos_token_id out of range");
         g->eos[i] = (uint32_t)v[i];
     }
     g->n_eos = n;
@@ -154,7 +154,7 @@ static int parse_json(const char *dir, const char *file, jw_member_fn fn, cfg_t 
     }
     jl_cursor c = {(const char *)map, (const char *)map + size};
     int rc = jw_object(&c, fn, g, err, sizeof err);
-    if (rc == 0 && jl_peek(&c) != -1) rc = jw_fail(err, sizeof err, "trailing bytes");
+    if (rc == 0 && jl_peek(&c) != -1) rc = nn_fmt_fail(err, sizeof err, "trailing bytes");
     nn_unmap_file(map, size);
     if (rc) fprintf(stderr, "convert: %s: %s\n", path, err);
     return rc;

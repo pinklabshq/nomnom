@@ -25,7 +25,7 @@ int cmd_run(int argc, char **argv) {
         fprintf(stderr, "model load failed: %s\n", nn_last_error());
         return 1;
     }
-    nn_ctx_t *c = nn_ctx_new(m, 0);
+    nn_ctx_t *c = nn_ctx_new(m);
     char *rendered = NULL;
     int32_t *ids = NULL;
     size_t n_ids = 0;
@@ -45,7 +45,7 @@ int cmd_run(int argc, char **argv) {
             goto done;
         }
     }
-    if (nn_tokenize(m, text, strlen(text), 1, &ids, &n_ids) != NN_OK) {
+    if (nn_tokenize(m, text, strlen(text), &ids, &n_ids) != NN_OK) {
         fprintf(stderr, "tokenize: %s\n", nn_last_error());
         goto done;
     }

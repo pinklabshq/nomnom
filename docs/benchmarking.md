@@ -24,7 +24,7 @@ Details that affect comparisons:
 
 - **Token ids are synthetic.** A fixed linear congruential sequence over ids 1000..50999, the ordinary-text range. They are not a real prompt. Routing depends on the tokens, so a real prompt may route differently; the expert bytes read per token are the same (8 per visit), but cache locality may differ.
 - **Greedy decoding.** No sampler runs. `nn_generate` takes the pipelined greedy path (`docs/architecture.md` §4, §5): the GPU picks each next token, and up to two steps are in flight.
-- **Decode time is end to end.** `decode_ms` runs from the first greedy submit to the end of the generation loop, so it includes encoding, the GPU work, waiting, and the detokenization and callback of every token. It is the rate a streaming client sees after the first token.
+- **Decode time is end to end.** For each `nn_generate`, `decode_ms` runs from its first decode step to its return, so it includes encoding, the GPU work, waiting, and the detokenization and callback of every token. Greedy and sampled generation measure it the same way. It is the rate a streaming client sees after the first token. A direct `nn_decode_step` adds only its own duration.
 - **Decode runs at short context.** Positions 1..N. Long-context decode is slower because global attention reads all earlier keys (section 4).
 - **Prefill runs in chunks** of up to 512 tokens, one command buffer per chunk (`docs/architecture.md` §4).
 - **Load time** (`load_ms`, from `nn_model_open`) is reported once. On a cold page cache it is dominated by reading the file; run once to warm it, or record which case you measured.

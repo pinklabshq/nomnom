@@ -31,7 +31,6 @@ void nn_sampler_free(nn_sampler_t *s);
 
 /* xoshiro256** seeded through splitmix64; u01 = (next() >> 11) * 2^-53 */
 void nn_rng_seed(uint64_t st[4], uint64_t seed);
-uint64_t nn_rng_next(uint64_t st[4]);
 double nn_rng_u01(uint64_t st[4]);
 
 #endif /* NN_SAMPLER_H */

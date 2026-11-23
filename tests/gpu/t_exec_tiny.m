@@ -46,6 +46,7 @@
 
 #include "format/nnq.h"
 #include "gpu/gpu_test.h"
+#include "api/test_hooks.h"
 #include "model/exec.h"
 #include "model/weights.h"
 #include "nomnom/nomnom.h"
@@ -359,7 +360,7 @@ static void run_mutants(const fixture_t *fx, const total_t *nz) {
 /* teacher-forced decode over the fixture ids; every visit and position against the fixture and
  * against the noise run's distance from it. Returns the visits routed unlike the fixture. */
 static int run_parity(nn_model_t *m, const fixture_t *fx, const nnq_file_t *nf, float *got_logits) {
-    nn_ctx_t *c = nn_ctx_new(m, 0);
+    nn_ctx_t *c = nn_ctx_new(m);
     if (!c) {
         expect("nn_ctx_new", 0, "%s", nn_last_error());
         return 0;
@@ -448,7 +449,7 @@ static void report(int chunk, const char *what, const total_t *e, const total_t 
  * noise run's: both are distances of a correct implementation. */
 static void run_prefill(nn_model_t *m, int chunk, const fixture_t *fx, const float *ref, int dec_routes) {
     const int T = fx->T, P = T / 2, Vu = fx->Vu, k = fx->k;
-    nn_ctx_t *c = nn_ctx_new(m, 0);
+    nn_ctx_t *c = nn_ctx_new(m);
     if (!c) {
         expect("nn_ctx_new", 0, "%s", nn_last_error());
         return;
@@ -465,7 +466,7 @@ static void run_prefill(nn_model_t *m, int chunk, const fixture_t *fx, const flo
 
     memset(&eng, 0, sizeof eng);
     int rc = nn_exec_ctx_trace(x, 1);
-    if (rc == NN_OK) rc = nn_prefill(c, fx->ids, (size_t)T, -1);
+    if (rc == NN_OK) rc = nn_prefill(c, fx->ids, (size_t)T, 1);
     for (int t = 0; rc == NN_OK && t < T; t++) add(&eng, t, prefill_distance(fx, x, t, nn_logits_row(c, (size_t)t)));
     if (rc == NN_OK) report(chunk, "prefill", &eng, &nz, T);
     else expect("batched prefill", 0, "chunk %d: %s", chunk, nn_last_error());
@@ -473,7 +474,7 @@ static void run_prefill(nn_model_t *m, int chunk, const fixture_t *fx, const flo
     nn_ctx_reset(c);
     memset(&eng, 0, sizeof eng);
     double serial = 0;
-    rc = nn_prefill(c, fx->ids, (size_t)P, -1);
+    rc = nn_prefill(c, fx->ids, (size_t)P, 1);
     for (int t = 0; rc == NN_OK && t < P; t++) add(&eng, t, prefill_distance(fx, x, t, nn_logits_row(c, (size_t)t)));
     for (int t = P; rc == NN_OK && t < T; t++) {
         if ((rc = nn_decode_step(c, fx->ids[t])) != NN_OK) break;
@@ -510,23 +511,22 @@ static void run_prefill(nn_model_t *m, int chunk, const fixture_t *fx, const flo
 static void run_api(nn_model_t *m, const fixture_t *fx, const float *ref) {
     const int T = fx->T, Vu = fx->Vu;
     const size_t row = (size_t)Vu * 4;
-    nn_ctx_t *c = nn_ctx_new(m, 0);
+    nn_ctx_t *c = nn_ctx_new(m);
     if (!c) {
         expect("nn_ctx_new", 0, "%s", nn_last_error());
         return;
     }
-    expect("second context on a busy slot fails", nn_ctx_new(m, 0) == NULL, "%s", nn_last_error());
+    expect("a second live context fails", nn_ctx_new(m) == NULL, "%s", nn_last_error());
     expect("logits before any token are NULL", nn_logits(c) == NULL, " ");
 
-    int rc = nn_prefill(c, fx->ids, (size_t)T, -1);
+    int rc = nn_prefill(c, fx->ids, (size_t)T, 1);
     int same = rc == NN_OK;
     for (int t = 0; same && t < T; t++)
         same = nn_logits_row(c, (size_t)t) && !memcmp(nn_logits_row(c, (size_t)t), ref + (size_t)t * (size_t)Vu, row);
-    expect("prefill(-1) rows == decode-step logits", same, "rc %d", rc);
+    expect("prefill(all_rows) rows == decode-step logits", same, "rc %d", rc);
     expect("pos after prefill", nn_ctx_pos(c) == T, "%lld", (long long)nn_ctx_pos(c));
-    expect("trim(0)", nn_ctx_trim(c, 0) == NN_OK, " ");
-    rc = nn_ctx_trim(c, 1);
-    expect("trim(1) unsupported", rc == NN_E_UNSUPPORTED, "%s", nn_last_error());
+    rc = nn_prefill(c, fx->ids, 1, 2);
+    expect("all_rows other than 0 or 1 rejected", rc == NN_E_ARG && nn_ctx_pos(c) == T, "%s", nn_last_error());
 
     nn_ctx_reset(c);
     rc = nn_prefill(c, fx->ids, (size_t)T - 1, 0);
@@ -559,7 +559,7 @@ static void run_chunked(const char *nnq, const fixture_t *fx, const float *ref) 
     char err[512];
     nn_exec_model_t *m;
     nn_exec_ctx_t *c;
-    int rc = nn_exec_model_open(&m, nnq, 64, 1, 1, err, sizeof err);
+    int rc = nn_exec_model_open(&m, nnq, 64, 1, err, sizeof err);
     if (rc != NN_OK) {
         expect("chunked open", 0, "%s", err);
         return;
@@ -580,8 +580,8 @@ static int prefill_rows(const char *nnq, int64_t ctx, int chunk, const fixture_t
     nn_open_opts_t o = {.ctx = ctx, .chunk = chunk};
     nn_model_t *m = NULL;
     if (nn_model_open(nnq, &o, &m) != NN_OK) return -1;
-    nn_ctx_t *c = nn_ctx_new(m, 0);
-    int rc = c ? nn_prefill(c, fx->ids, (size_t)n, -1) : NN_E_GPU;
+    nn_ctx_t *c = nn_ctx_new(m);
+    int rc = c ? nn_prefill(c, fx->ids, (size_t)n, 1) : NN_E_GPU;
     for (int t = 0; rc == NN_OK && t < n; t++)
         memcpy(out + (size_t)t * (size_t)fx->Vu, nn_logits_row(c, (size_t)t), (size_t)fx->Vu * 4);
     nn_ctx_free(c);
@@ -608,7 +608,7 @@ static void run_short_ctx(const char *nnq, const fixture_t *fx, const float *ref
 }
 
 static void run_timing(nn_model_t *m, const fixture_t *fx) {
-    nn_ctx_t *c = nn_ctx_new(m, 0);
+    nn_ctx_t *c = nn_ctx_new(m);
     if (!c) {
         expect("timing: nn_ctx_new", 0, "%s", nn_last_error());
         return;

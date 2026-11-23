@@ -19,12 +19,19 @@
 #define NN_LOOP_LAYERS (NN_LOOP_END - NN_LOOP_START)
 #define NN_MAX_CHUNKS 64
 
+/* loop-layer index (0..NN_LOOP_LAYERS-1) of visit v in loop passes 2 and 3 (visits 18-41), -1 for
+ * every other visit */
+static inline int nn_visit_loop_index(int v) {
+    if (v < NN_LOOP_END || v >= NN_VISITS - (NN_LAYERS - NN_LOOP_END)) return -1;
+    return (v - NN_LOOP_END) % NN_LOOP_LAYERS;
+}
+
 /* layer of visit v in execution order (§1.2): 0-17 are layers 0-17 (loop pass 1 from 6), 18-41 loop
  * passes 2 and 3, 42-47 layers 18-23 */
 static inline int nn_visit_layer(int v) {
     if (v < NN_LOOP_END) return v;
-    if (v < NN_VISITS - (NN_LAYERS - NN_LOOP_END)) return NN_LOOP_START + (v - NN_LOOP_END) % NN_LOOP_LAYERS;
-    return v - (NN_VISITS - NN_LAYERS);
+    const int j = nn_visit_loop_index(v);
+    return j >= 0 ? NN_LOOP_START + j : v - (NN_VISITS - NN_LAYERS);
 }
 
 static inline int nn_layer_global(int l) { return (l + 1) % NN_BLOCK == 0; }

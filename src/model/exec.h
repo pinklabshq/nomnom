@@ -20,11 +20,14 @@ typedef struct {
     int64_t weights_bytes; /* file bytes wrapped into GPU buffers */
 } nn_exec_info_t;
 
-/* ctx positions per context, n_slots contexts; max_chunk bounds each weight buffer (0 = the device
- * limit). Fails with NN_E_UNSUPPORTED when weights plus n_slots contexts exceed the device's
+/* largest prefill chunk: embed_gather_T's ids go in through setBytes, which takes at most 4 KB */
+#define NN_CHUNK_MAX 512
+
+/* ctx positions for the model's one context; max_chunk bounds each weight buffer (0 = the device
+ * limit). Fails with NN_E_UNSUPPORTED when the weights plus a context exceed the device's
  * recommended working set. NN_OK, or NN_E_* with err set. */
 int nn_exec_model_open(
-    nn_exec_model_t **out, const char *path, int64_t ctx, int n_slots, size_t max_chunk, char *err, size_t errlen);
+    nn_exec_model_t **out, const char *path, int64_t ctx, size_t max_chunk, char *err, size_t errlen);
 void nn_exec_model_close(nn_exec_model_t *m);
 const nn_exec_info_t *nn_exec_model_info(const nn_exec_model_t *m);
 /* the file's tokenizer region (src/tok/tokenizer.h), mapped as long as the model is open; NULL when it has none */
@@ -45,11 +48,11 @@ int64_t nn_exec_ctx_kv_bytes(const nn_exec_ctx_t *c); /* KV cache plus conv stat
 int nn_exec_run(nn_exec_ctx_t *c, const int32_t *ids, size_t n, float *rows, char *err, size_t errlen);
 const float *nn_exec_logits(const nn_exec_ctx_t *c); /* f32 [vocab] of the last token run */
 
-/* nn_exec_run in chunks of up to `chunk` tokens (1..512), each chunk one pass of the batched
+/* nn_exec_run in chunks of up to `chunk` tokens (1..NN_CHUNK_MAX), each chunk one pass of the batched
  * prefill kernels; chunk 1 or a single token runs token by token through nn_exec_run. The KV
  * caches, conv states and position end as token-by-token runs leave them; logits differ from those
  * by f32 summation order only. The first batched call allocates the prefill scratch, halving the
- * chunk while the weights, the contexts and the scratch would exceed the device's recommended
+ * chunk while the weights, the context and the scratch would exceed the device's recommended
  * working set (down to token by token). With rows, every token's logits are copied out, which
  * waits for the GPU every 64 rows. Errors as nn_exec_run. */
 int nn_exec_prefill(nn_exec_ctx_t *c, const int32_t *ids, size_t n, int chunk, float *rows, char *err, size_t errlen);
@@ -75,8 +78,5 @@ const void *nn_exec_trace_route(const nn_exec_ctx_t *c);
  * and each visit's expert ids int32 [n_visits][capacity][k]. */
 const float *nn_exec_trace_ph(const nn_exec_ctx_t *c);
 const int32_t *nn_exec_trace_pr(const nn_exec_ctx_t *c);
-
-/* the executor context behind a public context (src/api/nomnom.c) */
-nn_exec_ctx_t *nn_ctx_exec(nn_ctx_t *c);
 
 #endif /* NN_EXEC_H */

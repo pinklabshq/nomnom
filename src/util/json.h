@@ -20,17 +20,18 @@ int jl_peek(jl_cursor *c);
 /* Consume expected char after whitespace. 0 ok, -1 mismatch/end. */
 int jl_expect(jl_cursor *c, char ch);
 
-/* Parse a JSON string into buf (NUL-terminated). Handles escapes including
- * \uXXXX (surrogate pairs combined, emitted as UTF-8).
- * Returns 0 ok, -1 malformed, -2 buffer too small (*out_len always set to
- * the required length when computable). */
+/* Parses a JSON string into buf, NUL-terminated, decoding escapes (a \uXXXX
+ * surrogate pair becomes one UTF-8 code point; an unpaired surrogate is
+ * malformed). With buf NULL it only measures. Returns 0, -1 malformed, or -2
+ * when buf is NULL or bufsz is too small (0 included); *out_len, when
+ * out_len is non-NULL, gets the decoded length whenever the string is well
+ * formed. */
 int jl_parse_string(jl_cursor *c, char *buf, size_t bufsz, size_t *out_len);
 
-/* Skip a JSON string (cursor past the closing quote). 0 ok, -1 malformed. */
-int jl_skip_string(jl_cursor *c);
-
-/* Skip one JSON value (object, array, string, number, true/false/null).
- * Returns 0 ok, -1 malformed. */
+/* Skips one JSON value (object, array, string, number, true/false/null).
+ * Objects and arrays get a structural skip: strings inside them are validated
+ * and brackets must nest and match at any depth, but commas, colons and
+ * scalars between them are not checked. 0 ok, -1 malformed or out of memory. */
 int jl_skip_value(jl_cursor *c);
 
 /* Parse an int64. Returns 0 ok, -1 malformed/out of range. */

@@ -80,7 +80,7 @@ Each entry is one dense tensor:
 |---|---|---|
 | `name` | yes | string, unique in the file |
 | `format` | yes | `"bf16"`, `"f32"`, `"nvfp4"` or `"mxfp8"` |
-| `shape` | yes | array of up to `ST_MAX_DIMS` non-negative integers, row-major |
+| `shape` | yes | array of up to `ST_MAX_DIMS` positive integers, row-major |
 | `parts` | yes | `{"data": [off, nbytes]}`, plus `"scales": [off, nbytes]` for `nvfp4` and `mxfp8` |
 | `factor` | `nvfp4` only | positive number, finite as f32 |
 
@@ -154,7 +154,7 @@ The engine computes `factor * sum_blocks(e4m3(scale) * sum_block(e2m1 * x))`: th
 **mxfp8** (`docs/inkling2.md` §5.3). Shape must be 2-D with `K % 32 == 0`.
 
 - `data`: `N * K` bytes, each an e4m3fn value.
-- `scales`: `N * K / 32` bytes. Byte `r * K/32 + c/32` is a ue8m0 exponent: `scale = 2^(s - 127)`. `s = 255` is NaN.
+- `scales`: `N * K / 32` bytes. Byte `r * K/32 + c/32` is a ue8m0 exponent: `scale = 2^(s - 127)`. `s = 255` is NaN. The kernels decode `s >= 247` (scales of `2^120` and up) to infinity: the converter never writes such a byte, and the loader rejects one in a dense tensor.
 
 `w[r, c] = e4m3(value) * 2^(s - 127)`
 

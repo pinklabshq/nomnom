@@ -203,22 +203,26 @@ static void test_synthetic(void) {
 
     nn_detok_t *d = nn_detok_new(t);
     size_t ol = 99;
-    const char *o1 = nn_detok_push(d, 0xC3, &ol);
-    const int withheld = o1 == NULL && ol == 0;
-    const char *o2 = nn_detok_push(d, 0xA9, &ol);
-    CHECK(withheld && o2 && strcmp(o2, "é") == 0 && ol == 2, "the detokenizer withholds a split UTF-8 sequence");
-    const char *o3 = nn_detok_push(d, 0xFF, &ol);
-    CHECK(o3 && ol == 1 && (uint8_t)o3[0] == 0xFF, "a byte that cannot start a sequence is emitted at once");
-    const char *o4 = nn_detok_push(d, T_S, &ol);
+    const char *o1 = "x", *o2, *o3, *o4, *o5, *o6, *o7;
+    int rc = nn_detok_push(d, 0xC3, &o1, &ol);
+    const int withheld = rc == 0 && o1 == NULL && ol == 0;
+    rc |= nn_detok_push(d, 0xA9, &o2, &ol);
+    CHECK(withheld && rc == 0 && o2 && strcmp(o2, "é") == 0 && ol == 2,
+          "the detokenizer withholds a split UTF-8 sequence");
+    rc = nn_detok_push(d, 0xFF, &o3, &ol);
+    CHECK(rc == 0 && o3 && ol == 1 && (uint8_t)o3[0] == 0xFF, "a byte that cannot start a sequence is emitted at once");
+    rc = nn_detok_push(d, T_S, &o4, &ol);
     nn_detok_set_render_special(d, 1);
-    const char *o5 = nn_detok_push(d, T_S, &ol);
-    CHECK(!o4 && o5 && strcmp(o5, "<|s|>") == 0, "special tokens are hidden unless rendering is on");
-    nn_detok_push(d, 0xE2, &ol);
-    nn_detok_push(d, 0x82, &ol);
-    const char *o6 = nn_detok_flush(d, &ol);
-    CHECK(o6 && ol == 2 && memcmp(o6, "\xe2\x82", 2) == 0 && !nn_detok_flush(d, &ol) && ol == 0,
-          "flush emits the withheld bytes once");
-    CHECK(!nn_detok_push(d, T_N, &ol) && ol == 0, "the detokenizer ignores out-of-range ids");
+    rc |= nn_detok_push(d, T_S, &o5, &ol);
+    CHECK(rc == 0 && !o4 && o5 && strcmp(o5, "<|s|>") == 0, "special tokens are hidden unless rendering is on");
+    rc = nn_detok_push(d, 0xE2, &o6, &ol);
+    rc |= nn_detok_push(d, 0x82, &o6, &ol);
+    rc |= nn_detok_flush(d, &o6, &ol);
+    const int flushed = o6 && ol == 2 && memcmp(o6, "\xe2\x82", 2) == 0;
+    rc |= nn_detok_flush(d, &o7, &ol);
+    CHECK(rc == 0 && flushed && !o7 && ol == 0, "flush emits the withheld bytes once");
+    rc = nn_detok_push(d, T_N, &o7, &ol);
+    CHECK(rc == 0 && !o7 && ol == 0, "the detokenizer ignores out-of-range ids");
     nn_detok_free(d);
     nn_tok_close(t);
     free(blob);
@@ -327,10 +331,10 @@ static int msg_member(jl_cursor *c, const char *key, void *ctx, char *err, size_
     static const char *const keys[] = {"role", "content", "reasoning_content", "name"};
     int k = 0;
     while (k < 4 && strcmp(keys[k], key) != 0) k++;
-    if (k == 4) return jw_fail(err, errlen, "unexpected key %s", key);
-    if (jl_peek(c) == 'n') return jl_skip_value(c) ? jw_fail(err, errlen, "bad null") : 0;
+    if (k == 4) return nn_fmt_fail(err, errlen, "unexpected key %s", key);
+    if (jl_peek(c) == 'n') return jl_skip_value(c) ? nn_fmt_fail(err, errlen, "bad null") : 0;
     char *buf = v->text[v->cur_i][k];
-    if (jw_string(c, buf, sizeof v->text[0][0])) return jw_fail(err, errlen, "bad string for %s", key);
+    if (jw_string(c, buf, sizeof v->text[0][0])) return nn_fmt_fail(err, errlen, "bad string for %s", key);
     const char **slot[] = {&v->cur->role, &v->cur->content, &v->cur->reasoning, &v->cur->name};
     *slot[k] = buf;
     return 0;
@@ -338,7 +342,7 @@ static int msg_member(jl_cursor *c, const char *key, void *ctx, char *err, size_
 
 static int msg_item(jl_cursor *c, size_t idx, void *ctx, char *err, size_t errlen) {
     conv_t *v = ctx;
-    if (idx >= 16) return jw_fail(err, errlen, "too many messages");
+    if (idx >= 16) return nn_fmt_fail(err, errlen, "too many messages");
     v->cur_i = (int)idx;
     v->cur = &v->msgs[idx];
     memset(v->cur, 0, sizeof *v->cur);
@@ -349,16 +353,16 @@ static int msg_item(jl_cursor *c, size_t idx, void *ctx, char *err, size_t errle
 static int conv_member(jl_cursor *c, const char *key, void *ctx, char *err, size_t errlen) {
     conv_t *v = ctx;
     if (strcmp(key, "messages") == 0) return jw_array(c, msg_item, v, err, errlen);
-    if (strcmp(key, "reasoning_effort") != 0) return jw_fail(err, errlen, "unexpected key %s", key);
+    if (strcmp(key, "reasoning_effort") != 0) return nn_fmt_fail(err, errlen, "unexpected key %s", key);
     if (jl_peek(c) == '"') {
         char buf[64];
-        if (jw_string(c, buf, sizeof buf)) return jw_fail(err, errlen, "bad effort");
+        if (jw_string(c, buf, sizeof buf)) return nn_fmt_fail(err, errlen, "bad effort");
         v->bad_effort = nn_chat_effort(buf, &v->effort) != 0;
         return 0;
     }
     int64_t i;
     int is_int;
-    return jl_parse_num(c, &i, &v->effort, &is_int) ? jw_fail(err, errlen, "bad effort") : 0;
+    return jl_parse_num(c, &i, &v->effort, &is_int) ? nn_fmt_fail(err, errlen, "bad effort") : 0;
 }
 
 static void test_chat_fixtures(void) {

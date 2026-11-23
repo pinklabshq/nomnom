@@ -12,8 +12,6 @@
 #include "model/graph.h"
 #include "model/weights.h"
 
-/* largest chunk; embed_gather_T's ids go in through setBytes, which takes at most 4 KB */
-#define NN_PF_MAX_T 512
 /* prompt rows whose logits one head pass computes (f32 [rows, Vu] in the head buffer) */
 #define NN_PF_HEAD_ROWS 64
 

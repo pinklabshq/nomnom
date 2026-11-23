@@ -5,13 +5,7 @@
 
 #include "gpu/abi.h"
 #include "gpu/kv_layout.h"
-#include "nomnom/nomnom.h"
-
-static size_t take(size_t *top, size_t n) {
-    const size_t at = *top;
-    *top = (at + n + 255) / 256 * 256;
-    return at;
-}
+#include "model/enc.h"
 
 /* columns of the fused u_q projection: [q (H d) | gate (H d) | r (H R) | sink (H)] */
 static size_t nq_cols(const nn_dims_t *m) { return (size_t)(2 * m->H * m->d + m->H * m->R + m->H); }
@@ -21,35 +15,35 @@ nn_pf_layout_t nn_pf_layout(const nn_dims_t *m, int T) {
     const size_t tk = t * (size_t)m->k;
     nn_pf_layout_t a = {0};
     size_t top = 0;
-    a.S = take(&top, NN_ATTN_RES_MAX_SRC * t * D * 4);
-    a.sprev = take(&top, 2 * t * D * 4);
-    a.msgs = take(&top, 4 * t * D * 4);
-    a.xa = take(&top, 3 * t * D * 4);
-    a.xg = take(&top, 3 * t * D * 4);
-    a.u = take(&top, 3 * t * D * 4);
-    a.qg = take(&top, t * nq_cols(m) * 4);
-    a.k0 = take(&top, t * Dkv * 4);
-    a.v0 = take(&top, t * Dkv * 4);
-    a.dk = take(&top, t * (size_t)m->G * 4 * 4);
-    a.dv = take(&top, t * (size_t)m->G * 4 * 4);
-    a.q = take(&top, t * Dq * 4);
-    a.r = take(&top, t * (size_t)(m->H * m->R) * 4);
-    a.kc = take(&top, t * Dkv * 2);
-    a.vc = take(&top, t * Dkv * 2);
-    a.o = take(&top, t * Dq * 4);
-    a.umsg = take(&top, 3 * t * 2 * D * 4);
-    a.z = take(&top, 3 * t * (size_t)m->rank * 4);
-    a.fz = take(&top, 3 * t * D * 4);
-    a.gz = take(&top, 3 * t * D * 4);
-    a.zr = take(&top, t * (size_t)m->E * 4);
-    a.rids = take(&top, tk * 4);
-    a.rw = take(&top, tk * 4);
-    a.hdr = take(&top, sizeof(nn_moe_group_hdr));
-    a.off = take(&top, (size_t)(m->E + 1) * 4);
-    a.list = take(&top, tk * 4);
-    a.tiles = take(&top, (size_t)nn_moe_max_tiles(T, (int32_t)m->k, (int32_t)m->E) * 16);
-    a.act = take(&top, tk * (size_t)m->I * 2);
-    a.dout = take(&top, tk * D * 2);
+    a.S = nn_take(&top, NN_ATTN_RES_MAX_SRC * t * D * 4);
+    a.sprev = nn_take(&top, 2 * t * D * 4);
+    a.msgs = nn_take(&top, 4 * t * D * 4);
+    a.xa = nn_take(&top, 3 * t * D * 4);
+    a.xg = nn_take(&top, 3 * t * D * 4);
+    a.u = nn_take(&top, 3 * t * D * 4);
+    a.qg = nn_take(&top, t * nq_cols(m) * 4);
+    a.k0 = nn_take(&top, t * Dkv * 4);
+    a.v0 = nn_take(&top, t * Dkv * 4);
+    a.dk = nn_take(&top, t * (size_t)m->G * 4 * 4);
+    a.dv = nn_take(&top, t * (size_t)m->G * 4 * 4);
+    a.q = nn_take(&top, t * Dq * 4);
+    a.r = nn_take(&top, t * (size_t)(m->H * m->R) * 4);
+    a.kc = nn_take(&top, t * Dkv * 2);
+    a.vc = nn_take(&top, t * Dkv * 2);
+    a.o = nn_take(&top, t * Dq * 4);
+    a.umsg = nn_take(&top, 3 * t * 2 * D * 4);
+    a.z = nn_take(&top, 3 * t * (size_t)m->rank * 4);
+    a.fz = nn_take(&top, 3 * t * D * 4);
+    a.gz = nn_take(&top, 3 * t * D * 4);
+    a.zr = nn_take(&top, t * (size_t)m->E * 4);
+    a.rids = nn_take(&top, tk * 4);
+    a.rw = nn_take(&top, tk * 4);
+    a.hdr = nn_take(&top, sizeof(nn_moe_group_hdr));
+    a.off = nn_take(&top, (size_t)(m->E + 1) * 4);
+    a.list = nn_take(&top, tk * 4);
+    a.tiles = nn_take(&top, (size_t)nn_moe_max_tiles(T, (int32_t)m->k, (int32_t)m->E) * 16);
+    a.act = nn_take(&top, tk * (size_t)m->I * 2);
+    a.dout = nn_take(&top, tk * D * 2);
     a.total = top;
     return a;
 }
@@ -69,21 +63,12 @@ typedef struct {
     int32_t t0;
 } px_t;
 
-static NSUInteger cdiv(int64_t a, int64_t b) { return (NSUInteger)((a + b - 1) / b); }
-
 /* bytes of one [T, D] slot */
 static size_t slot(const px_t *x) { return (size_t)x->T * (size_t)x->m->D * 4; }
 static size_t S(const px_t *x, int i) { return x->L.S + (size_t)i * slot(x); }
 
-static void sbuf(px_t *x, id<MTLBuffer> b, NSUInteger off, NSUInteger i) { [x->e setBuffer:b offset:off atIndex:i]; }
-static void sx(px_t *x, size_t off, NSUInteger i) { sbuf(x, x->X, off, i); }
-static void sw(px_t *x, const nn_wt_t *t, NSUInteger i) { sbuf(x, t->buf, t->off, i); }
-static void sbytes(px_t *x, const void *p, NSUInteger n, NSUInteger i) { [x->e setBytes:p length:n atIndex:i]; }
-
-static void run(px_t *x, id<MTLComputePipelineState> ps, NSUInteger gx, NSUInteger gy, NSUInteger gz, NSUInteger tg) {
-    [x->e setComputePipelineState:ps];
-    [x->e dispatchThreadgroups:MTLSizeMake(gx, gy, gz) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
-}
+static void sx(px_t *x, size_t off, NSUInteger i) { nn_set_buf(x->e, x->X, off, i); }
+static void sw(px_t *x, const nn_wt_t *t, NSUInteger i) { nn_set_buf(x->e, t->buf, t->off, i); }
 
 static int fmt_index(int fmt) { return fmt == NNQ_BF16 ? 0 : fmt == NNQ_NVFP4 ? 1 : 2; }
 
@@ -105,12 +90,12 @@ static void gemm_run(px_t *x, const gemm_in_t *g) {
     const int batch = g->batch ? g->batch : 1;
     for (int b = 0; b < NN_GEMM_MAX_BATCH; b++) a.factor[b] = g->batch ? g->factor[b] : t->factor;
     sw(x, t, NN_GEMM_BUF_W);
-    sbuf(x, t->sbuf, t->soff, NN_GEMM_BUF_S);
-    sbuf(x, g->xb, g->xo, NN_GEMM_BUF_X);
-    sbuf(x, g->yb, g->yo, NN_GEMM_BUF_Y);
-    sbytes(x, &a, sizeof a, NN_GEMM_BUF_ARGS);
-    run(x, x->pp->gemm[fmt_index(t->fmt)][g->round][g->cap], cdiv(g->n, NN_GEMM_BM), cdiv(t->rows, NN_GEMM_BN),
-        (NSUInteger)batch, NN_GEMM_TG);
+    nn_set_buf(x->e, t->sbuf, t->soff, NN_GEMM_BUF_S);
+    nn_set_buf(x->e, g->xb, g->xo, NN_GEMM_BUF_X);
+    nn_set_buf(x->e, g->yb, g->yo, NN_GEMM_BUF_Y);
+    nn_set_bytes(x->e, &a, sizeof a, NN_GEMM_BUF_ARGS);
+    nn_dispatch(x->e, x->pp->gemm[fmt_index(t->fmt)][g->round][g->cap], nn_cdiv(g->n, NN_GEMM_BM),
+                nn_cdiv(t->rows, NN_GEMM_BN), (NSUInteger)batch, NN_GEMM_TG);
 }
 
 /* bf16-rounded projection of the chunk: scratch [T, cols] at xo -> scratch [T, rows] at yo */
@@ -130,11 +115,11 @@ static void proj(px_t *x, const nn_wt_t *t, size_t xo, size_t yo) {
 /* n rows of D in the buffer at xo, one shared gamma */
 static void rmsw(px_t *x, id<MTLBuffer> xb, size_t xo, const nn_wt_t *gamma, id<MTLBuffer> ob, size_t oo, int n) {
     const nn_rmsw_args a = {(int32_t)x->m->D, 0, x->m->eps};
-    sbuf(x, xb, xo, NN_RMSW_BUF_X);
+    nn_set_buf(x->e, xb, xo, NN_RMSW_BUF_X);
     sw(x, gamma, NN_RMSW_BUF_GAMMA);
-    sbuf(x, ob, oo, NN_RMSW_BUF_OUT);
-    sbytes(x, &a, sizeof a, NN_RMSW_BUF_ARGS);
-    run(x, x->p->rmsw, (NSUInteger)n, 1, 1, NN_RMSW_TG);
+    nn_set_buf(x->e, ob, oo, NN_RMSW_BUF_OUT);
+    nn_set_bytes(x->e, &a, sizeof a, NN_RMSW_BUF_ARGS);
+    nn_dispatch(x->e, x->p->rmsw, (NSUInteger)n, 1, 1, NN_RMSW_TG);
 }
 
 /* P6 for n tokens over the sources at so (source stride ss bytes, token stride D); query j's
@@ -144,10 +129,10 @@ attn_res(px_t *x, size_t so, int nsrc, size_t ss, id<MTLBuffer> qb, uint64_t qo,
     /* ambiguity 25: the class-default eps, not rms_norm_eps */
     const nn_attn_rest_args a = {(int32_t)x->m->D, nsrc, (int32_t)(ss / 4), (int32_t)(slot(x) / 4), 1e-6f};
     sx(x, so, NN_ATTN_RES_BUF_SRC);
-    sbuf(x, qb, qo, NN_ATTN_RES_BUF_Q);
+    nn_set_buf(x->e, qb, qo, NN_ATTN_RES_BUF_Q);
     sx(x, out, NN_ATTN_RES_BUF_OUT);
-    sbytes(x, &a, sizeof a, NN_ATTN_RES_BUF_ARGS);
-    run(x, x->pp->attn_res, (NSUInteger)nq, (NSUInteger)n, 1, NN_ATTN_RES_TG);
+    nn_set_bytes(x->e, &a, sizeof a, NN_ATTN_RES_BUF_ARGS);
+    nn_dispatch(x->e, x->pp->attn_res, (NSUInteger)nq, (NSUInteger)n, 1, NN_ATTN_RES_TG);
 }
 
 /* attn_res over B ++ [h] of every token of the chunk */
@@ -164,8 +149,8 @@ static void msg_gate(px_t *x, size_t xo, size_t x_gs, size_t mo, const nn_layer_
     sx(x, xo, NN_MSGT_BUF_X);
     sx(x, mo, NN_MSGT_BUF_M);
     sx(x, x->L.umsg, NN_MSGT_BUF_U);
-    sbytes(x, &ma, sizeof ma, NN_MSGT_BUF_ARGS);
-    run(x, x->pp->msg_norm, (NSUInteger)T, (NSUInteger)ng, 1, NN_MSG_TG);
+    nn_set_bytes(x->e, &ma, sizeof ma, NN_MSGT_BUF_ARGS);
+    nn_dispatch(x->e, x->pp->msg_norm, (NSUInteger)T, (NSUInteger)ng, 1, NN_MSG_TG);
 
     gemm_in_t g = {.t = &L->ctl_down[c0],
                    .xb = x->X,
@@ -206,8 +191,8 @@ static void msg_gate(px_t *x, size_t xo, size_t x_gs, size_t mo, const nn_layer_
     sx(x, x->L.fz, NN_MSGT_BUF_FZ);
     sx(x, x->L.gz, NN_MSGT_BUF_GZ);
     sx(x, out, NN_MSGT_BUF_OUT);
-    sbytes(x, &ma, sizeof ma, NN_MSGT_BUF_ARGS);
-    run(x, x->pp->msg_mix, cdiv(D / 4, NN_MSG_TG), (NSUInteger)T, (NSUInteger)ng, NN_MSG_TG);
+    nn_set_bytes(x->e, &ma, sizeof ma, NN_MSGT_BUF_ARGS);
+    nn_dispatch(x->e, x->pp->msg_mix, nn_cdiv(D / 4, NN_MSG_TG), (NSUInteger)T, (NSUInteger)ng, NN_MSG_TG);
 }
 
 /* sconv_res_T: conv input at xo, state of visit v slot s, out = [base +] SConv over S[nb] */
@@ -215,11 +200,11 @@ static void sconv(px_t *x, size_t xo, const nn_wt_t *wt, int v, int s, int has_b
     const nn_sconvt_args a = {(int32_t)x->m->D, has_base, round, x->T, (int32_t)x->m->D};
     sx(x, xo, NN_SCONV_BUF_X);
     sw(x, wt, NN_SCONV_BUF_W);
-    sbuf(x, x->c->conv, x->c->conv_off[v][s], NN_SCONV_BUF_STATE);
+    nn_set_buf(x->e, x->c->conv, x->c->conv_off[v][s], NN_SCONV_BUF_STATE);
     sx(x, S(x, x->nb), NN_SCONV_BUF_BASE);
     sx(x, S(x, x->nb), NN_SCONV_BUF_OUT);
-    sbytes(x, &a, sizeof a, NN_SCONV_BUF_ARGS);
-    run(x, x->pp->sconv, cdiv(x->m->D, NN_SCONV_TG), cdiv(x->T, NN_SCONVT_TOK), 1, NN_SCONV_TG);
+    nn_set_bytes(x->e, &a, sizeof a, NN_SCONV_BUF_ARGS);
+    nn_dispatch(x->e, x->pp->sconv, nn_cdiv(x->m->D, NN_SCONV_TG), nn_cdiv(x->T, NN_SCONVT_TOK), 1, NN_SCONV_TG);
 }
 
 /* §3.3 A1-A8 and L5-L6 for visit v over the chunk; r goes to S[nb] (nb already advanced at a block
@@ -245,8 +230,8 @@ static void attention(px_t *x, const nn_layer_wt_t *L, int v, const size_t u[3],
     sw(x, &L->rel_scale, NN_QR_BUF_RSCALE);
     sx(x, P->q, NN_QRT_BUF_Q);
     sx(x, P->r, NN_QRT_BUF_R);
-    sbytes(x, &qa, sizeof qa, NN_QRT_BUF_ARGS);
-    run(x, x->pp->qr, (NSUInteger)H, (NSUInteger)T, 1, (NSUInteger)d);
+    nn_set_bytes(x->e, &qa, sizeof qa, NN_QRT_BUF_ARGS);
+    nn_dispatch(x->e, x->pp->qr, (NSUInteger)H, (NSUInteger)T, 1, (NSUInteger)d);
 
     const nn_kvt_args ka = {G, d, T, T, L->global, G * d, G * 4, m->th_qk, m->eps};
     sx(x, P->k0, NN_KV_BUF_XK);
@@ -255,12 +240,12 @@ static void attention(px_t *x, const nn_layer_wt_t *L, int v, const size_t u[3],
     sw(x, &L->v_conv, NN_KV_BUF_WV);
     sx(x, P->dk, NN_KV_BUF_DK);
     sx(x, P->dv, NN_KV_BUF_DV);
-    sbuf(x, x->c->conv, x->c->conv_off[v][NN_CONV_K], NN_KV_BUF_SK);
-    sbuf(x, x->c->conv, x->c->conv_off[v][NN_CONV_V], NN_KV_BUF_SV);
+    nn_set_buf(x->e, x->c->conv, x->c->conv_off[v][NN_CONV_K], NN_KV_BUF_SK);
+    nn_set_buf(x->e, x->c->conv, x->c->conv_off[v][NN_CONV_V], NN_KV_BUF_SV);
     sx(x, P->kc, NN_KV_BUF_K);
     sx(x, P->vc, NN_KV_BUF_V);
-    sbytes(x, &ka, sizeof ka, NN_KV_BUF_ARGS);
-    run(x, x->pp->kv, (NSUInteger)G, 2, cdiv(T, NN_KVT_TOK), (NSUInteger)d);
+    nn_set_bytes(x->e, &ka, sizeof ka, NN_KV_BUF_ARGS);
+    nn_dispatch(x->e, x->pp->kv, (NSUInteger)G, 2, nn_cdiv(T, NN_KVT_TOK), (NSUInteger)d);
 
     const int32_t window = L->global ? 0 : (int32_t)m->W, rows = (int32_t)nn_visit_kv_rows(m, v, x->c->ctx);
     const size_t kv = x->c->kv_off[v], half = nn_kv_half_bytes(G, d, rows);
@@ -271,21 +256,22 @@ static void attention(px_t *x, const nn_layer_wt_t *L, int v, const size_t u[3],
     sw(x, &L->rel_proj, NN_APF_BUF_PROJ);
     sx(x, P->qg + (size_t)(2 * Dq + H * R) * 4, NN_APF_BUF_SINK);
     sx(x, P->qg + (size_t)Dq * 4, NN_APF_BUF_GATE);
-    sbuf(x, x->c->kv, kv, NN_APF_BUF_K);
-    sbuf(x, x->c->kv, kv + half, NN_APF_BUF_V);
+    nn_set_buf(x->e, x->c->kv, kv, NN_APF_BUF_K);
+    nn_set_buf(x->e, x->c->kv, kv + half, NN_APF_BUF_V);
     sx(x, P->kc, NN_APF_BUF_KC);
     sx(x, P->vc, NN_APF_BUF_VC);
     sx(x, P->o, NN_APF_BUF_OUT);
-    sbytes(x, &aa, sizeof aa, NN_APF_BUF_ARGS);
-    run(x, x->pp->attn, cdiv(T, NN_APF_QB), (NSUInteger)G, 1, NN_APF_TG);
+    nn_set_bytes(x->e, &aa, sizeof aa, NN_APF_BUF_ARGS);
+    nn_dispatch(x->e, x->pp->attn, nn_cdiv(T, NN_APF_QB), (NSUInteger)G, 1, NN_APF_TG);
 
     const nn_kvc_args ca = {d, T, x->t0, window, rows, T};
     sx(x, P->kc, NN_KVC_BUF_KC);
     sx(x, P->vc, NN_KVC_BUF_VC);
-    sbuf(x, x->c->kv, kv, NN_KVC_BUF_K);
-    sbuf(x, x->c->kv, kv + half, NN_KVC_BUF_V);
-    sbytes(x, &ca, sizeof ca, NN_KVC_BUF_ARGS);
-    run(x, x->pp->commit, cdiv((int64_t)(T < rows ? T : rows) * d / 8, NN_KVC_TG), (NSUInteger)G, 2, NN_KVC_TG);
+    nn_set_buf(x->e, x->c->kv, kv, NN_KVC_BUF_K);
+    nn_set_buf(x->e, x->c->kv, kv + half, NN_KVC_BUF_V);
+    nn_set_bytes(x->e, &ca, sizeof ca, NN_KVC_BUF_ARGS);
+    nn_dispatch(x->e, x->pp->commit, nn_cdiv((int64_t)(T < rows ? T : rows) * d / 8, NN_KVC_TG), (NSUInteger)G, 2,
+                NN_KVC_TG);
 
     /* L5-L6: a = wo o (bf16), r = [h +] SConv(a); a takes xa slot 0, dead since the projections */
     proj(x, &L->wo, P->o, P->xa);
@@ -308,23 +294,23 @@ static void moe(px_t *x, const nn_layer_wt_t *L, int v, size_t yo) {
     sw(x, &L->router_b, NN_ROUTET_BUF_BIAS);
     sx(x, P->rids, NN_ROUTET_BUF_IDS);
     sx(x, P->rw, NN_ROUTET_BUF_W);
-    sbytes(x, &ra, sizeof ra, NN_ROUTET_BUF_ARGS);
-    run(x, x->pp->route, (NSUInteger)T, 1, 1, NN_ROUTER_TG);
+    nn_set_bytes(x->e, &ra, sizeof ra, NN_ROUTET_BUF_ARGS);
+    nn_dispatch(x->e, x->pp->route, (NSUInteger)T, 1, 1, NN_ROUTER_TG);
 
-    const int32_t ncol13 = (int32_t)cdiv(2 * m->I, NN_MOET_BN), ncol2 = (int32_t)cdiv(m->D, NN_MOET_BN);
+    const int32_t ncol13 = (int32_t)nn_cdiv(2 * m->I, NN_MOET_BN), ncol2 = (int32_t)nn_cdiv(m->D, NN_MOET_BN);
     const nn_moe_group_args ga = {T, k, E, ncol13, ncol2};
     sx(x, P->rids, NN_MGRP_BUF_IDS);
     sx(x, P->hdr, NN_MGRP_BUF_HDR);
     sx(x, P->off, NN_MGRP_BUF_OFF);
     sx(x, P->list, NN_MGRP_BUF_LIST);
     sx(x, P->tiles, NN_MGRP_BUF_TILES);
-    sbytes(x, &ga, sizeof ga, NN_MGRP_BUF_ARGS);
-    run(x, x->pp->group, 1, 1, 1, NN_MGRP_TG);
+    nn_set_bytes(x->e, &ga, sizeof ga, NN_MGRP_BUF_ARGS);
+    nn_dispatch(x->e, x->pp->group, 1, 1, 1, NN_MGRP_TG);
 
     const nn_moet_args ma = {(int32_t)m->D, (int32_t)m->I, k,           (int32_t)m->D, (int32_t)m->D,
                              L->stride,     L->w13_off,    L->w13_soff, L->w2_off,     L->w2_soff};
     const int nv = L->xfmt == NN_QFMT_NVFP4;
-    sbuf(x, L->xbuf, L->xoff, NN_MOET_BUF_W);
+    nn_set_buf(x->e, L->xbuf, L->xoff, NN_MOET_BUF_W);
     /* MXFP8 reads no factor; any buffer satisfies the binding */
     if (nv) sw(x, &L->factors, NN_MOET_BUF_FACTOR);
     else sx(x, P->rw, NN_MOET_BUF_FACTOR);
@@ -333,12 +319,12 @@ static void moe(px_t *x, const nn_layer_wt_t *L, int v, size_t yo) {
     sx(x, P->hdr, NN_MOET_BUF_HDR);
     sx(x, yo, NN_MOET_BUF_X);
     sx(x, P->act, NN_MOET_BUF_OUT);
-    sbytes(x, &ma, sizeof ma, NN_MOET_BUF_ARGS);
+    nn_set_bytes(x->e, &ma, sizeof ma, NN_MOET_BUF_ARGS);
     [x->e setComputePipelineState:x->pp->w13[L->xfmt]];
     [x->e dispatchThreadgroupsWithIndirectBuffer:x->X
                             indirectBufferOffset:P->hdr + offsetof(nn_moe_group_hdr, grid13)
                            threadsPerThreadgroup:MTLSizeMake(NN_MOET_TG, 1, 1)];
-    if (nv) sbuf(x, L->factors.buf, L->factors.off + (uint64_t)E * 4, NN_MOET_BUF_FACTOR);
+    if (nv) nn_set_buf(x->e, L->factors.buf, L->factors.off + (uint64_t)E * 4, NN_MOET_BUF_FACTOR);
     sx(x, P->act, NN_MOET_BUF_X);
     sx(x, P->dout, NN_MOET_BUF_OUT);
     [x->e setComputePipelineState:x->pp->w2[L->xfmt]];
@@ -351,7 +337,7 @@ static void moe(px_t *x, const nn_layer_wt_t *L, int v, size_t yo) {
     sx(x, P->dout, NN_MOET_BUF_X);
     sx(x, P->rw, NN_MOET_BUF_RW);
     sx(x, mo, NN_MOET_BUF_OUT);
-    run(x, x->pp->sum, cdiv(m->D / 4, NN_MOE_SUM_TG), (NSUInteger)T, 1, NN_MOE_SUM_TG);
+    nn_dispatch(x->e, x->pp->sum, nn_cdiv(m->D / 4, NN_MOE_SUM_TG), (NSUInteger)T, 1, NN_MOE_SUM_TG);
     sconv(x, mo, &L->mlp_sconv, v, NN_CONV_MLP, 1, 1);
 }
 
@@ -415,23 +401,6 @@ static void trace(px_t *x, int v) {
     blit(x, x->X, x->L.rids, x->c->trace_pr, at * krow, (size_t)x->T * krow);
 }
 
-/* y = bf16(W x) softcapped, the decode unembedding of one token */
-static void gemv_cap(px_t *x, const nn_wt_t *t, id<MTLBuffer> b, size_t xo, size_t yo) {
-    sbuf(x, b, xo, t->fmt == NNQ_BF16 ? NN_GEMV_BUF_X : NN_GEMVQ_BUF_X);
-    sbuf(x, b, yo, t->fmt == NNQ_BF16 ? NN_GEMV_BUF_Y : NN_GEMVQ_BUF_Y);
-    sw(x, t, t->fmt == NNQ_BF16 ? NN_GEMV_BUF_W : NN_GEMVQ_BUF_W);
-    if (t->fmt == NNQ_BF16) {
-        const nn_gemv_args a = {(int32_t)t->rows, (int32_t)t->cols, 0, x->m->softcap};
-        sbytes(x, &a, sizeof a, NN_GEMV_BUF_ARGS);
-        run(x, x->p->gemv[0][1], cdiv(t->rows, NN_GEMV_ROWS_PER_TG), 1, 1, NN_GEMV_TG);
-        return;
-    }
-    const nn_gemvq_args a = {(int32_t)t->rows, (int32_t)t->cols, 0, x->m->softcap, t->factor};
-    sbuf(x, t->sbuf, t->soff, NN_GEMVQ_BUF_S);
-    sbytes(x, &a, sizeof a, NN_GEMVQ_BUF_ARGS);
-    run(x, x->p->gemv[fmt_index(t->fmt)][1], cdiv(t->rows, NN_GEMVQ_ROWS_PER_TG), 1, 1, NN_GEMVQ_TG);
-}
-
 void nn_pf_encode(id<MTLCommandBuffer> cb,
                   const nn_pipes_t *p,
                   const nn_weights_t *w,
@@ -456,28 +425,26 @@ void nn_pf_encode(id<MTLCommandBuffer> cb,
     /* T1 */
     const nn_embedt_args ea = {(int32_t)w->dm.D, w->embed.factor};
     sw(&x, &w->embed, NN_EMBEDT_BUF_W);
-    sbuf(&x, w->embed.sbuf, w->embed.soff, NN_EMBEDT_BUF_S);
+    nn_set_buf(x.e, w->embed.sbuf, w->embed.soff, NN_EMBEDT_BUF_S);
     sx(&x, P->xa, NN_EMBEDT_BUF_OUT);
-    sbytes(&x, ids, (NSUInteger)T * 4, NN_EMBEDT_BUF_IDS);
-    sbytes(&x, &ea, sizeof ea, NN_EMBEDT_BUF_ARGS);
-    run(&x, x.pp->embed[w->embed.fmt == NNQ_NVFP4 ? NN_EMBED_NVFP4 : NN_EMBED_BF16], cdiv(w->dm.D, NN_EMBED_TG),
-        (NSUInteger)T, 1, NN_EMBED_TG);
+    nn_set_bytes(x.e, ids, (NSUInteger)T * 4, NN_EMBEDT_BUF_IDS);
+    nn_set_bytes(x.e, &ea, sizeof ea, NN_EMBEDT_BUF_ARGS);
+    nn_dispatch(x.e, x.pp->embed[w->embed.fmt == NNQ_NVFP4 ? NN_EMBED_NVFP4 : NN_EMBED_BF16],
+                nn_cdiv(w->dm.D, NN_EMBED_TG), (NSUInteger)T, 1, NN_EMBED_TG);
     rmsw(&x, scratch, P->xa, &w->embed_norm, scratch, S(&x, 0), T);
 
     for (int v = 0; v < NN_VISITS; v++) {
-        int j = -1;
-        if (v >= NN_LOOP_END && v < NN_VISITS - (NN_LAYERS - NN_LOOP_END)) {
-            j = (v - NN_LOOP_END) % NN_LOOP_LAYERS;
-            if (j == 0) {
-                /* T5: S_prev = B[2:] ++ [h] = [P2, P3] of the previous pass (ambiguity 13) is kept aside,
-                 * since the pass overwrites S[2..3]; (h, B) restart from (h_pre, B_pre) in S[0..1].
-                 * Each loop layer's 4 messages are computed from it just before that layer, so the
-                 * chunk never holds all 48 messages of a pass. */
-                blit(&x, scratch, S(&x, 2), scratch, P->sprev, (size_t)(x.nb - 1) * slot(&x));
-                x.nb = 1;
-            }
-            attn_res(&x, P->sprev, 2, slot(&x), w->msgq, (uint64_t)(4 * j) * (uint64_t)w->dm.D * 4, 4, P->msgs, T);
+        const int j = nn_visit_loop_index(v);
+        if (j == 0) {
+            /* T5: S_prev = B[2:] ++ [h] = [P2, P3] of the previous pass (ambiguity 13) is kept aside,
+             * since the pass overwrites S[2..3]; (h, B) restart from (h_pre, B_pre) in S[0..1]. Each
+             * loop layer's 4 messages are computed from it just before that layer, so the chunk
+             * never holds all 48 messages of a pass. */
+            blit(&x, scratch, S(&x, 2), scratch, P->sprev, (size_t)(x.nb - 1) * slot(&x));
+            x.nb = 1;
         }
+        if (j >= 0)
+            attn_res(&x, P->sprev, 2, slot(&x), w->msgq, (uint64_t)(4 * j) * (uint64_t)w->dm.D * 4, 4, P->msgs, T);
         layer(&x, nn_visit_layer(v), v, j);
         if (c->trace) trace(&x, v);
     }
@@ -493,7 +460,7 @@ void nn_pf_encode(id<MTLCommandBuffer> cb,
         attn_res(&x, S(&x, 0) + (size_t)(T - 1) * (size_t)w->dm.D * 4, x.nb + 1, slot(&x), w->out_query.buf,
                  w->out_query.off, 1, P->xa, 1);
         rmsw(&x, scratch, P->xa, &w->norm, c->arena, ar->yf, 1);
-        gemv_cap(&x, &w->unembed, c->arena, ar->yf, lg);
+        nn_gemv(x.e, p, &w->unembed, c->arena, ar->yf, lg, w->dm.softcap, 1);
     }
     [x.e endEncoding];
     c->pos += T;

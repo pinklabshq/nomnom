@@ -89,7 +89,7 @@ int cmd_bench(int argc, char **argv) {
         fprintf(stderr, "model load failed: %s\n", nn_last_error());
         return 1;
     }
-    nn_ctx_t *c = nn_ctx_new(m, 0);
+    nn_ctx_t *c = nn_ctx_new(m);
     int32_t *ids = malloc((size_t)pp * sizeof *ids);
     if (!c || !ids) {
         fprintf(stderr, "context: %s\n", c ? "out of memory" : nn_last_error());

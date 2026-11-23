@@ -246,9 +246,10 @@ NN_ABI_SIZE(nn_sconv_args, 12);
  * MXFP8 [N, K]: values e4m3fn [N, K], scales ue8m0 [N, K/32]; w = e4m3(v) * 2^(scale - 127).
  * K % 32 == 0. Code/value rows are read in 16-byte vectors, so the code base must be 16-byte
  * aligned; NVFP4 scales are read in pairs (2-byte aligned base). Reserved encodings: e4m3 0x7F/0xFF
- * (values or scales) and ue8m0 255 produce NaN. ue8m0 >= 247 (scales >= 2^120) is out of range: the
- * kernels decode it to inf, so zero codes give 0 * inf = NaN; the loader does not check for it.
- * Function-constant indices 64.. belong here. */
+ * (values or scales) and ue8m0 255 produce NaN. ue8m0 >= NN_UE8M0_LIMIT (scales >= 2^120) is out of
+ * range: the kernels decode it to inf, so zero codes give 0 * inf = NaN. The converter never writes
+ * such a scale and the loader rejects one in a dense MXFP8 tensor; expert blocks, which native files
+ * copy from the checkpoint, are not scanned. Function-constant indices 64.. belong here. */
 enum nn_fc_quant {
     NN_FC_QFMT = 64,          /* int, required: NN_QFMT_*, the expert format of moe_w13_act / moe_w2_acc */
     NN_FC_Q_MUTATE = 65,      /* bool, read by every kernel in this block */
@@ -256,6 +257,7 @@ enum nn_fc_quant {
     NN_FC_GEMVQ_SOFTCAP = 67, /* bool: as NN_FC_GEMV_SOFTCAP */
 };
 enum { NN_QFMT_NVFP4 = 0, NN_QFMT_MXFP8 = 1 };
+#define NN_UE8M0_LIMIT 247
 
 #define NN_MOE_MAX_K 8
 #define NN_ROUTER_MAX_E 128

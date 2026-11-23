@@ -19,7 +19,12 @@ int nn_map_file(const char *path, const uint8_t **map, size_t *size, char *err, 
         return NN_E_IO;
     }
     struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+    if (fstat(fd, &st) != 0) {
+        snprintf(err, errlen, "%s: fstat: %s", path, strerror(errno));
+        close(fd);
+        return NN_E_IO;
+    }
+    if (!S_ISREG(st.st_mode)) {
         snprintf(err, errlen, "%s: not a regular file", path);
         close(fd);
         return NN_E_IO;

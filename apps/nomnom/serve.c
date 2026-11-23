@@ -155,7 +155,7 @@ static void handle_gen(server_t *s, int fd, const http_req_t *rq, int chat) {
             goto done;
         }
     }
-    const int trc = nn_tokenize(s->m, text, strlen(text), 0, &ids, &n_ids);
+    const int trc = nn_tokenize(s->m, text, strlen(text), &ids, &n_ids);
     if (trc != NN_OK || !n_ids || (int64_t)n_ids >= s->ctx) {
         if (trc != NN_OK) snprintf(err, sizeof err, "%s", nn_last_error());
         else if (!n_ids) snprintf(err, sizeof err, "the prompt is empty");
@@ -297,11 +297,11 @@ int nn_serve(const nn_serve_opts_t *o, char *err, size_t errsz) {
     int32_t *probe = NULL;
     size_t n_probe = 0;
     int ret = -1, lfd = -1;
-    if (nn_tokenize(s.m, "", 0, 0, &probe, &n_probe) != NN_OK) {
+    if (nn_tokenize(s.m, "", 0, &probe, &n_probe) != NN_OK) {
         snprintf(err, errsz, "%s", nn_last_error());
         goto done;
     }
-    if (!(s.c = nn_ctx_new(s.m, 0))) {
+    if (!(s.c = nn_ctx_new(s.m))) {
         snprintf(err, errsz, "%s", nn_last_error());
         goto done;
     }

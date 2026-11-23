@@ -19,7 +19,6 @@ struct nn_exec_model {
     nn_pipes_t pipes;
     nn_exec_info_t info;
     int64_t ctx;
-    int n_slots;
 };
 
 struct nn_exec_ctx {
@@ -36,7 +35,7 @@ struct nn_exec_ctx {
 };
 
 int nn_exec_model_open(
-    nn_exec_model_t **out, const char *path, int64_t ctx, int n_slots, size_t max_chunk, char *err, size_t errlen) {
+    nn_exec_model_t **out, const char *path, int64_t ctx, size_t max_chunk, char *err, size_t errlen) {
     *out = NULL;
     nn_exec_model_t *m = calloc(1, sizeof *m);
     if (!m) {
@@ -44,19 +43,18 @@ int nn_exec_model_open(
         return NN_E_IO;
     }
     m->ctx = ctx;
-    m->n_slots = n_slots;
     int rc = nn_gpu_init(&m->gpu, err, errlen) == 0 ? NN_OK : NN_E_GPU;
     if (rc == NN_OK) rc = nn_weights_open(&m->w, m->gpu, path, max_chunk, err, errlen);
     if (rc == NN_OK) rc = nn_pipes_init(&m->pipes, m->gpu, err, errlen);
     if (rc == NN_OK) {
         const nn_dims_t *dm = &m->w->dm;
-        const uint64_t need = (uint64_t)m->w->bytes + (uint64_t)n_slots * nn_ctx_bytes(dm, ctx);
+        const uint64_t need = (uint64_t)m->w->bytes + nn_ctx_bytes(dm, ctx);
         const uint64_t have = m->gpu->dev.recommendedMaxWorkingSetSize;
         if (need > have) {
-            snprintf(err, errlen,
-                     "model (%.2f GB) plus %d context(s) of %lld positions need %.2f GB, over the GPU's %.2f GB "
-                     "working set",
-                     (double)m->w->bytes / 1e9, n_slots, (long long)ctx, (double)need / 1e9, (double)have / 1e9);
+            snprintf(
+                err, errlen,
+                "model (%.2f GB) plus a context of %lld positions need %.2f GB, over the GPU's %.2f GB working set",
+                (double)m->w->bytes / 1e9, (long long)ctx, (double)need / 1e9, (double)have / 1e9);
             rc = NN_E_UNSUPPORTED;
         }
         m->info =
@@ -195,9 +193,9 @@ int nn_exec_run(nn_exec_ctx_t *c, const int32_t *ids, size_t n, float *rows, cha
     return rc;
 }
 
-/* bytes the model and its contexts hold on the GPU, against which prefill buffers are checked */
+/* bytes the model and its context hold on the GPU, against which prefill buffers are checked */
 static uint64_t resident_bytes(const nn_exec_model_t *m) {
-    return (uint64_t)m->w->bytes + (uint64_t)m->n_slots * nn_ctx_bytes(&m->w->dm, m->ctx);
+    return (uint64_t)m->w->bytes + nn_ctx_bytes(&m->w->dm, m->ctx);
 }
 
 /* The scratch for the largest chunk of at most want tokens that fits the recommended working set
@@ -242,8 +240,8 @@ static int pf_head(nn_exec_ctx_t *c, char *err, size_t errlen) {
 
 int nn_exec_prefill(nn_exec_ctx_t *c, const int32_t *ids, size_t n, int chunk, float *rows, char *err, size_t errlen) {
     const nn_exec_model_t *m = c->m;
-    if (chunk < 1 || chunk > NN_PF_MAX_T) {
-        snprintf(err, errlen, "prefill chunk %d is outside [1, %d]", chunk, NN_PF_MAX_T);
+    if (chunk < 1 || chunk > NN_CHUNK_MAX) {
+        snprintf(err, errlen, "prefill chunk %d is outside [1, %d]", chunk, NN_CHUNK_MAX);
         return NN_E_ARG;
     }
     if (chunk == 1 || n <= 1) return nn_exec_run(c, ids, n, rows, err, errlen);
@@ -305,10 +303,12 @@ int nn_exec_greedy_submit(nn_exec_ctx_t *c, int32_t tok, char *err, size_t errle
                  (long long)c->b.ctx);
         return NN_E_CTX;
     }
-    if (tok >= m->info.n_embed || c->nfly == 2) {
-        snprintf(err, errlen,
-                 c->nfly == 2 ? "two greedy steps are already in flight" : "token id %d is outside [0, %lld)", tok,
-                 (long long)m->info.n_embed);
+    if (c->nfly == 2) {
+        snprintf(err, errlen, "two greedy steps are already in flight");
+        return NN_E_ARG;
+    }
+    if (tok >= m->info.n_embed) {
+        snprintf(err, errlen, "token id %d is outside [0, %lld)", tok, (long long)m->info.n_embed);
         return NN_E_ARG;
     }
     @autoreleasepool {

@@ -103,6 +103,10 @@ int main(void) {
             "duplicate key inside a tensor entry");
     rejects("{\"a\":{\"dtype\":\"U8\",\"dtype\":\"BF16\",\"shape\":[1],\"data_offsets\":[0,2]}}", 0, 8,
             "duplicate dtype inside a tensor entry");
+    rejects("{\"__metadata__\":{\"x\":[1}]}", 0, 8, "__metadata__ with mismatched brackets");
+    rejects("{\"__metadata__\":{\"x\":\"\\ud800\\u0041\"}}", 0, 8, "high surrogate followed by a non-surrogate");
+    rejects("{\"__metadata__\":{\"x\":\"\\ud800\\uzzzz\"}}", 0, 8, "high surrogate followed by a bad escape");
+    rejects("{\"__metadata__\":{\"x\":\"\\udc00\"}}", 0, 8, "lone low surrogate");
     rejects("[1,2,3]", 0, 8, "non-object JSON");
     rejects("{\"a\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]}", 0, 8, "unterminated JSON");
     rejects("{\"a\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]}} x", 0, 8, "trailing garbage");

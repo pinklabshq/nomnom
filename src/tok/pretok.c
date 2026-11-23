@@ -47,7 +47,7 @@ static int uclass(uint32_t cp) {
     return nn_ut_stage2[(uint32_t)nn_ut_stage1[cp / NN_UT_BLOCK] * NN_UT_BLOCK + cp % NN_UT_BLOCK];
 }
 
-/* Class of the code point at i (NN_UC_OTHER past the end), *next past it. */
+/* Class of the code point at i (-1 past the end), *next past it. */
 static int cls_at(const text_t *t, size_t i, size_t *next, uint32_t *cp) {
     if (i >= t->len) {
         *next = i;

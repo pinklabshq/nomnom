@@ -37,10 +37,9 @@ struct nn_sampler {
     double bs[NBUCKET + 1];
 };
 
-/* ---- RNG: xoshiro256** (Blackman/Vigna), splitmix64 seeding ---- */
-
 static inline uint64_t rotl64(uint64_t x, int k) { return (x << k) | (x >> (64 - k)); }
 
+/* xoshiro256** (Blackman/Vigna) seeded through splitmix64 */
 void nn_rng_seed(uint64_t st[4], uint64_t seed) {
     uint64_t z = seed;
     for (int i = 0; i < 4; i++) {
@@ -52,7 +51,7 @@ void nn_rng_seed(uint64_t st[4], uint64_t seed) {
     }
 }
 
-uint64_t nn_rng_next(uint64_t s[4]) {
+static uint64_t rng_next(uint64_t s[4]) {
     uint64_t r = rotl64(s[1] * 5, 7) * 9;
     uint64_t t = s[1] << 17;
     s[2] ^= s[0];
@@ -64,10 +63,9 @@ uint64_t nn_rng_next(uint64_t s[4]) {
     return r;
 }
 
-double nn_rng_u01(uint64_t s[4]) { return (double)(nn_rng_next(s) >> 11) * 0x1.0p-53; }
+double nn_rng_u01(uint64_t s[4]) { return (double)(rng_next(s) >> 11) * 0x1.0p-53; }
 
-/* ---- exp: Cephes expf polynomial on 4 lanes, ~1 ulp, zero below -87.3 ---- */
-
+/* Cephes expf polynomial on 4 lanes, ~1 ulp, zero below -87.3 */
 static inline float32x4_t nexp4(float32x4_t x) {
     const float32x4_t lo = vdupq_n_f32(-87.3f), hi = vdupq_n_f32(88.0f);
     uint32x4_t zero = vcltq_f32(x, lo);
@@ -90,8 +88,6 @@ static inline float32x4_t nexp4(float32x4_t x) {
 static inline float nexp1(float x) { return vgetq_lane_f32(nexp4(vdupq_n_f32(x)), 0); }
 
 static inline float sexp(const nn_sampler_t *s, float x) { return s->p.exact_exp ? expf(x) : nexp1(x); }
-
-/* ---- argmax: strict >, ties → smallest index ---- */
 
 int32_t nn_argmax(const float *x, int64_t n) {
     if (n <= 0) return -1;
@@ -130,8 +126,6 @@ int32_t nn_argmax(const float *x, int64_t n) {
         }
     return (int32_t)bi;
 }
-
-/* ---- pipeline stages ---- */
 
 static void penalties(nn_sampler_t *s, float *l, int64_t vocab, const int32_t *recent, size_t n_recent) {
     const nn_sampler_params_t *p = &s->p;
@@ -390,8 +384,6 @@ static int walk(const nn_sampler_t *s, double target) {
     }
     return 0;
 }
-
-/* ---- public ---- */
 
 nn_sampler_t *nn_sampler_new(const nn_sampler_params_t *p, int64_t vocab) {
     if (!p || vocab <= 0) return NULL;
