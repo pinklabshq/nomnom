@@ -24,7 +24,7 @@ There is **no drafter code in transformers 5.24.0**. A grep of `transformers/mod
 | blog | https://huggingface.co/blog/inkling2mini: "a three-layer DSpark draft"; "The draft reads the inputs to decoder visits 5, 23, and 41, plus the final normalized state at index 48." |
 | cookbook | https://docs.sglang.io/cookbook/autoregressive/ThinkingMachines/Inkling-2-Mini: "The DSpark recipes verify 8 draft tokens per step." |
 
-**Verification status.** SGLang needs CUDA, so its code was read but not run. `tools/ref/mtp_drafter.py` reimplements the drafter in torch, following this spec, and it runs on the real `mtp.safetensors`. It has **not** been validated against SGLang. Section 9 explains why the acceptance measurement could not be completed.
+**Verification status.** SGLang needs CUDA, so its code was read but not run. `tools/ref/mtp_drafter.py` reimplements the drafter in torch, following this spec, and it runs on the real `mtp.safetensors`. It has **not** been validated against SGLang. Section 9 measures its acceptance on engine trajectories and checks it by ablation.
 
 ## 1. What the drafter is
 
@@ -291,9 +291,19 @@ The dense weights are read once per pass. Each visit's experts are the **union**
 | verify bytes, MB | 3,062 | 3,875 | 4,552 | 5,154 | 5,709 | 6,225 | 6,693 | 7,138 | – |
 | `T_verify` at decode efficiency, ms | 17.5 | 22.1 | 26.0 | 29.5 | 32.6 | 35.6 | 38.3 | **40.8** | – |
 
-The range for `w = 8` is 15–44 distinct experts per visit. NVFP4 visits alone average 26.76, MXFP8 visits 29.21. Caveat: these are prompt tokens (system/user text with special tokens). Generated text may share experts more or less. Re-measure on decode traces.
+The range for `w = 8` is 15–44 distinct experts per visit. NVFP4 visits alone average 26.76, MXFP8 visits 29.21. These are prompt tokens (system/user text with special tokens).
 
 So verifying 8 tokens costs about **2.33×** a decode step, and the experts are 81% of that pass.
+
+Re-measured on the 3,419 generated tokens of section 9 (windows of `w` consecutive generated tokens, all 48 visits), generated text shares experts slightly less:
+
+| w | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 |
+|---|---|---|---|---|---|---|---|---|---|
+| distinct experts / visit, generated | 8.00 | 12.46 | 15.98 | 18.95 | 21.54 | 23.83 | 25.90 | **27.78** | 29.50 |
+| verify bytes, MB | 3,062 | 4,021 | 4,778 | 5,416 | 5,973 | 6,465 | 6,910 | 7,315 | – |
+
+The range for `w = 8` is 20.7–35.7. On generated text, verifying 8 tokens costs **2.39×** a decode step.
+
 
 ### 7.4 Speedup
 
@@ -314,6 +324,27 @@ Best `w` per row, from the tables above:
 
 `N(8)` at `α` = 0.6 / 0.7 / 0.8 / 0.9 is 2.46 / 3.14 / 4.16 / 5.70. The one public anchor is SGLang's Inkling-2-**Small** DSPARK e2e test, which asserts an average accept length **> 3.0** tokens per step ("set below the measured accept length", `test/registered/e2e/models/test_inkling2_small_gb300.py:70-72`). With `w = 8` that is `α > 0.68`. **Expected range for nomnom: 1.1–1.6×, so about 65–95 tok/s, with ~1.3× (≈75 tok/s) the central estimate.** The expert union is the limiter. The speedup only clears 1.5× when `α ≳ 0.8`. Reducing verify-pass expert traffic (expert-grouped GEMMs that stream each distinct expert once, which the table already assumes) and making the draft cheap matter more than drafting more tokens.
 
+**Projection from the measured acceptance (section 9).** Assumptions:
+
+- `T_dec` = **15.8 ms**: the q4 model with the MXFP8 `unembed` decodes at 63.45 tok/s (`bench/perf-ledger.md`, 2026-11-23, attention and the NVFP4 option together). Its 3,062 MB per token then stream at an effective 194 GB/s.
+- `T_verify(w)` = `T_dec` × verify bytes / 3,062 MB, from the generated-token row of 7.3: 15.8 / 20.7 / 24.7 / 27.9 / 30.8 / 33.4 / 35.7 / 37.7 ms for `w` = 1..8. This assumes a batched verify pass that streams each distinct expert once at decode bandwidth.
+- `T_draft` from 7.2 at 194 GB/s: 9.1 ms (BF16 fold), 5.4 ms (top-K bias), 3.6 ms (NVFP4 backbone + top-K bias), and 0 as an upper bound. The top-K and NVFP4 variants are assumed to keep the BF16 drafter's acceptance. That was not measured.
+- `N(w)`: the measured trajectory tokens per step, not the i.i.d. formula. Best `w` per cell.
+
+| Trajectory | `N(8)` | BF16 fold | top-K bias | NVFP4 + top-K | free draft |
+|---|---|---|---|---|---|
+| chat | 1.92 | 0.81× (w=3) | 0.91× (w=3) | 0.97× (w=2), 61 tok/s | 1.14× (w=2) |
+| code | 2.64 | 1.04× (w=4) | 1.16× (w=4) | 1.22× (w=4), 77 tok/s | 1.38× (w=4) |
+| reason | 3.54 | 1.22× (w=6) | 1.34× (w=6) | 1.40× (w=6), 89 tok/s | 1.57× (w=4) |
+| explain | 1.96 | 0.81× (w=3) | 0.91× (w=3) | 0.98× (w=2), 62 tok/s | 1.15× (w=2) |
+| chat, effort none | 1.93 | 0.81× (w=3) | 0.91× (w=2) | 0.98× (w=2), 62 tok/s | 1.15× (w=2) |
+| code, effort none | 3.57 | 1.24× (w=7) | 1.35× (w=7) | 1.42× (w=5), 90 tok/s | 1.60× (w=4) |
+| reason, effort none | 3.73 | 1.31× (w=6) | 1.44× (w=6) | 1.51× (w=6), 95 tok/s | 1.67× (w=6) |
+| explain, effort none | 2.29 | 0.90× (w=3) | 1.01× (w=3) | 1.07× (w=3), 68 tok/s | 1.23× (w=3) |
+| **pooled** | **2.52** | **0.96× (w=4)** | **1.06× (w=4)** | **1.13× (w=3), 72 tok/s** | **1.30× (w=3)** |
+
+**Measured outcome: about 1.1× (≈72 tok/s) pooled with the cheapest drafter, at the bottom of the 1.1–1.6× expected above.** Code and step-by-step arithmetic reach 1.2–1.5× (77–95 tok/s). Chat and explanatory prose gain nothing (0.97–1.07× at best) with any drafter variant, because their acceptance (`α` ≈ 0.5–0.6) cannot pay for a verify pass that costs 1.3× a decode step already at `w = 2`. Even a free drafter stays at 1.3× pooled. The verify pass's expert traffic is the limit, as predicted.
+
 ## 8. Risks and open questions
 
 - **R1. Bit-identical verify (the hardest one).** Exactness requires every verify row to reproduce the single-token decode path bit for bit: the same GEMM reduction order and split-K, BF16 roundings (`docs/inkling2.md` §6), router fp32 top-k ties, ascending-id expert summation per token, attention softmax and sink, and conv taps. nomnom's batched prefill kernels (`docs/architecture.md`) are a different code path from the decode GEMVs, and near-tie argmaxes will flip. Two fixes: make the batched kernels row-deterministic and equal to decode, **or** define greedy output as what the batched kernel produces and decode through that same kernel even at `w = 1`. Test: generate N tokens with and without speculation and require identical token streams across many prompts.
@@ -321,20 +352,93 @@ Best `w` per row, from the tables above:
 - **R3. Conv-state rollback** for 48 visits × 4 slots. Pick the history from the window's per-row inputs.
 - **R4. Feature taps.** `F5`, `F23` and `F41` are `h` **entering** visits 5, 23 and 41: the partial block sums, unnormalized, BF16 (`PRM:384-386`). It is easy to take a visit *output* by mistake (off by one) or to normalize. Visits 23 and 41 lie in loop passes 2 and 3, so the tap index must use execution-order visit numbering, not the layer id.
 - **R5. Block-anchored local window.** Local drafter layers see context `[p−1024, p)` for **all** block rows (`FA:1884-1924`), not a per-query window. Getting this wrong only lowers acceptance, but it is silent.
-- **R6. Drafter not validated.** There is no runnable reference (SGLang needs CUDA, transformers has no drafter). Spot check on 6 teacher-forced positions of the system-prompt prefix: the reimplementation's first draft matched the target argmax at 1/6 positions. The contexts are 1–7 tokens, which is not evidence either way. A wrong detail (RoPE style, the anchor-row embedding normalization, tap order, fold) would show up as low acceptance, never as wrong output.
+- **R6. Drafter not validated.** There is no runnable reference (SGLang needs CUDA, transformers has no drafter). Section 9.4 varies each detail (RoPE style, the anchor-row normalization, the row shift, causality, the Markov latent): the specified version accepts the most, but that does not prove it equals SGLang's. A wrong detail (RoPE style, the anchor-row embedding normalization, tap order, fold) would show up as low acceptance, never as wrong output.
 - **Q1.** Do the `rms` outputs inside the drafter round to BF16 before the GEMMs? SGLang does this. It only affects acceptance.
 - **Q2.** Is `F48` the BF16 `y` or the pre-rounding fp32 value? SGLang casts `self.norm(...)` (output dtype BF16) to BF16 (`PRM:362-364`).
 - **Q3.** The anchor row uses the target's **normed** embedding, `embed_norm(embed(a))` (`IW:57-58` → `PRM` `get_input_embeddings`). The blog does not say.
 - **Q4.** `markov_w1` and the fold have 201024 rows (padded vocab). Only ids < 200058 are ever produced, because sampling masks `≥ 200058` (`MTP:135`, `MS:76`).
-- **Q5.** Expert sharing measured on prompt tokens only (section 7.3).
+- **Q5.** Expert sharing on generated tokens: measured, 27.78 distinct experts per visit at `w = 8` against 26.96 on prompt tokens (section 7.3).
 
 ## 9. Measuring acceptance
 
-**Status: not measured on a real generation.** The attempt used `tools/ref/inkling_ref.py` with a capture subclass (`tools/ref/mtp_capture.py`) to greedy-generate from a 36-token chat prompt and record `F` per position. It ran at ~220 s/token, because ~17.7 GB of RAM was wired by another process and the 20 GB checkpoint was paging. That projects to ~8 h for 130 tokens, so it was stopped after 8 tokens, over the ~30-minute budget.
+**Status: measured** on 8 greedy trajectories of the q4 engine, 3,363 anchors. Pooled: **0.67 conditional acceptance per draft, 1.95 accepted drafts per anchor, 2.52 tokens per verify step at `w = 8`**. Acceptance depends strongly on the content: code and step-by-step arithmetic reach `α` ≈ 0.75–0.84, chat and explanatory prose only 0.5–0.6.
 
-The procedure, with an idle machine or the engine itself:
+The first attempt used `tools/ref/inkling_ref.py` with a capture subclass (`tools/ref/mtp_capture.py`). It ran at 20–220 s/token on the CPU, too slow for trajectories of hundreds of tokens, so the features now come from the engine.
 
-1. Greedy-generate `N` ≥ 500 tokens on several prompt types (chat, code, reasoning) with the main model. Record per position the 4 taps `F[s]` and the generated ids. In nomnom, read these four vectors out of the decode graph (2304 BF16 each per token). The reference (`tools/ref/mtp_capture.py`) also works once ~20 GB is free.
-2. Teacher-force offline: for every anchor position `p` in the generated part, build context K/V from `F[0..p−1]`, draft 7 tokens (`mtp_drafter.py: Drafter.draft`), and count the leading matches against `seq[p+1..p+7]`. The trajectory is greedy and self-consistent, and the committed-row features of a real speculative run equal these teacher-forced features (R1 is assumed). So this is exactly the acceptance the engine would see.
-3. Report the histogram of accepted lengths, per-position conditional `α_j`, and the trajectory average of `N(w)` (start at `p = T` and jump by `acc + 1`). `mtp_drafter.py` prints all three. Re-run with the quantized drafter variants from 7.2 to price their acceptance loss.
-4. Re-measure 7.3's distinct-expert counts on the generated tokens' router ids (captured alongside, `rids`).
+### 9.1 Capture
+
+`make mtp-dump` builds `build/mtp_dump` (`bench/mtp/dump.m`), which is not part of the library or the CLI:
+
+```bash
+build/mtp_dump ~/models/inkling-2-mini-q4.nnq out/code --gen 512 --chat "Write a Python function that ..."
+```
+
+It renders the prompt as a user turn, then runs every token, prompt included, through the decode graph with the per-visit trace on (`nn_exec_ctx_trace`) and greedy-generates up to `--gen` tokens or EOS. Per position it records `h` after visits 4, 22 and 40 (`nn_exec_trace_h`, the inputs of visits 5, 23 and 41) and the final normed state `y` of T7 (`nn_exec_trace_y`, the arena row the unembedding reads), plus each visit's expert ids. It writes `out_feats.npy` (f16 `[N, 4, 2304]`), `out_rids.npy` (int32 `[N, 48, 8]`) and `out_meta.json` (`prompt_len`, `seq`), the format `tools/ref/mtp_drafter.py` reads. With the trace on, decode runs at 17.3 ms/token. Without it the graph is unchanged.
+
+The capture was checked two ways (R4):
+
+- **Tap indices, tiny model.** `build/mtp_dump` on the native tiny `.nnq` against `mtp_capture.py`'s reference with `exact_dequant` on the same file, 16 positions (10 teacher-forced, 6 greedy). At every position, each engine tap is closest to reference visit output 4, 22 and 40 respectively: relative L2 error at most 0.10 (the tiny model's usual chaos, `docs/testing.md` §2.5), against at least 0.33 for the neighbouring visits. The reference's argmax of `unembed(y_engine)` equals the engine's greedy token at all 7 generated positions.
+- **Real model.** Engine q4 against the BF16 reference (`mtp_capture.py` on the HF checkpoint), 20 teacher-forced positions of two chat prompts. Cosine similarity is 0.995–0.9999 for F5, F23 and F41 (relative error 0.02–0.20), and 0.97–0.99 for F48 (relative error 0.11–0.24). Across taps the cosine is at most 0.42. The error grows with depth, as quantization error does, and F48 is the most affected.
+
+### 9.2 Trajectories
+
+One user turn each, rendered with the chat template. Default effort (`high`, which thinks first) generated up to 512 tokens. Effort `none` generated up to 384 tokens, mostly the answer after a short thinking part. "chat" and "chat, effort none" stopped at EOS.
+
+| Trajectory | Prompt | Prompt tokens | Generated |
+|---|---|---|---|
+| chat | making friends as an adult after moving to a new city | 46 | 423 |
+| code | Python: total spent per category from a CSV of transactions, type hints, malformed rows, usage example | 71 | 512 |
+| reason | two trains, timetable arithmetic, "solve it step by step" | 101 | 512 |
+| explain | how mRNA vaccines train the immune system, B and T cells, boosters | 51 | 512 |
+| … effort none | the same four | 44 / 69 / 99 / 49 | 308 / 384 / 384 / 384 |
+
+### 9.3 Acceptance
+
+`.venv/bin/python tools/ref/mtp_drafter.py out/chat out/code …` teacher-forces the BF16 drafter (section 5, unquantized, the BF16 `unembed`) at every anchor of the generated part that has 7 checkable successors, and walks each trajectory as the engine would (start at `p = T`, jump by `acc + 1`) for every window `w`. It takes about 20 s per trajectory on the CPU.
+
+| Trajectory | Anchors | Mean accepted | `α_0` | `N(w)` for w = 2 / 4 / 8 |
+|---|---|---|---|---|
+| chat | 416 | 0.93 | 0.51 | 1.50 / 1.83 / 1.92 |
+| code | 505 | 2.01 | 0.73 | 1.72 / 2.44 / 2.64 |
+| reason | 505 | 2.91 | 0.80 | 1.78 / 2.77 / 3.54 |
+| explain | 505 | 1.18 | 0.55 | 1.51 / 1.85 / 1.96 |
+| chat, effort none | 301 | 0.94 | 0.51 | 1.51 / 1.84 / 1.93 |
+| code, effort none | 377 | 2.94 | 0.79 | 1.80 / 2.83 / 3.57 |
+| reason, effort none | 377 | 3.29 | 0.84 | 1.82 / 2.95 / 3.73 |
+| explain, effort none | 377 | 1.26 | 0.60 | 1.58 / 2.09 / 2.29 |
+| **pooled** | **3,363** | **1.95** | **0.67** | **1.65 / 2.25 / 2.52** |
+
+Pooled histogram of accepted drafts per anchor (0..7): 1104, 777, 478, 314, 192, 132, 95, 271, i.e. 32.8%, 23.1%, 14.2%, 9.3%, 5.7%, 3.9%, 2.8%, 8.1%.
+
+Pooled conditional acceptance `α_j` = P(draft `j` accepted | drafts `0..j−1` accepted), j = 0..6: 0.672, 0.656, 0.677, 0.687, 0.722, 0.735, 0.740. It rises slightly with depth: a run of accepted drafts tends to be in predictable text.
+
+Pooled `N(w)`, w = 1..8: 1.000, 1.645, 2.021, 2.249, 2.366, 2.446, 2.494, 2.519. That is below the i.i.d. value at `α` = 0.67 (`N(8)` = 2.92): rejections cluster in hard text, and the trajectory spends more steps there.
+
+Effort `none` accepts as much or more for every prompt. The gap is small for chat, explain and reason (+0.01 to +0.38 accepted drafts) and large for code (2.01 to 2.94): the default-effort code trajectory spends most of its 512 tokens planning in prose, the effort-`none` one writes the code.
+
+### 9.4 Checks on the drafter
+
+**Ablations (R6).** A trained drafter should do best with the right implementation, so each detail of sections 4-5 was varied on "explain, effort none" (200 anchors). The spec's version wins or ties every time:
+
+| Variant | Mean accepted | `α_0` |
+|---|---|---|
+| as specified | **1.23** | **0.60** |
+| causal attention inside the block | 1.18 | 0.60 |
+| F48 tap zeroed | 1.06 | 0.56 |
+| anchor row without `embed_norm` | 0.98 | 0.53 |
+| state-updated latent (`lat = tanh(state')`) | 0.74 | 0.52 |
+| no Markov correction (base logits only) | 0.68 | 0.52 |
+| GPT-J (interleaved) RoPE | 0.51 | 0.34 |
+| no RoPE | 0.18 | 0.16 |
+| no context K/V | 0.11 | 0.10 |
+| base logits from rows 0..6 instead of 1..7 | 0.05 | 0.04 |
+
+The large drops from removing RoPE, the context or the row shift show that the drafter reads the context features as specified. The Markov head nearly doubles the accepted length. This does not prove the reimplementation equals SGLang's, but no single detail tried improves it.
+
+**Feature noise.** Gaussian noise added to every tap at 1× and 2× the q4-vs-BF16 relative error measured in 9.1 (0.05, 0.06, 0.11 and 0.21 for F5..F48) left acceptance unchanged (1.235 and 1.24, against 1.225). So the q4 features probably cost little acceptance. A BF16 trajectory was not measured: the reference ran at 20 s/token, over an hour for one 200-token trajectory.
+
+### 9.5 Not measured
+
+- Acceptance with a BF16 main model, and with the cheaper drafter variants of 7.2 (NVFP4 backbone, top-K Markov bias). The projection in 7.4 assumes they keep the BF16 drafter's acceptance.
+- Acceptance on contexts beyond 600 positions, where the local drafter layers' 1024 window starts to cut.
+- Sampling (temperature > 0). Everything here is greedy.
