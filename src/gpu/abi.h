@@ -192,7 +192,7 @@ NN_ABI_SIZE(nn_kv_args, 28);
  *   partial sum p v to part f32 [nsplit][H][d].  Grids: (nsplit, G) threadgroups of NN_ATTN_TG.
  * attn_dec_out: sums the partials. Grid: H threadgroups of d threads.
  * q f32 [H d]; K, V: the visit's halves; lrel f32 [H, X]; sink f32 [H]; gate f32 [H d];
- * out f32 [H d]. d % 16 == 0, 16 <= d <= 256. */
+ * out f32 [H d]. d / 8 is a power of two, NN_ATTN_GROUP <= d / 8 <= 32. */
 enum {
     NN_ATTN_BUF_Q = 0,
     NN_ATTN_BUF_K = 1,
@@ -326,6 +326,6 @@ typedef struct {
 NN_ABI_SIZE(nn_gemvq_args, 20);
 
 #define NN_GEMVQ_TG 128
-#define NN_GEMVQ_ROWS_PER_TG 256
+#define NN_GEMVQ_ROWS_PER_TG 64
 
 #endif /* NN_ABI_H */

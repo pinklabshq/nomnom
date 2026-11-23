@@ -94,10 +94,41 @@ static id<MTLBuffer> attn_fill(attn_t *A, int32_t t) {
     return kv;
 }
 
+static double bf16_step(double v) { return v == 0 ? 0 : ldexp(1.0, ilogb(v) - 7); }
+
+/* Logits are bf16(bf16(bf16(q . k) * scale) + bias). An f32-vs-f64 dot that lands on the other side
+ * of the first rounding moves the pre-bias term by up to two of its bf16 steps; adding the bias can
+ * shrink the result, so that is several steps of the final logit. A dot that cancels to near zero
+ * carries an absolute f32 error instead, LOGIT_ABS (1e-5 logits, a 1e-5 relative change of p).
+ * Each logit must be within 2 steps of pre + 1 step of itself + LOGIT_ABS, and at most max_frac
+ * may differ. */
+#define LOGIT_ABS 1e-5
+static void check_logits(const char *name, const float *got, const float *want, const float *pre, int64_t n,
+                         double max_frac) {
+    int64_t diff = 0, bad = 0, unrounded = 0, ulps = 0;
+    double worst = 0;
+    for (int64_t i = 0; i < n; i++) {
+        uint32_t u;
+        memcpy(&u, &got[i], 4);
+        if (u & 0xffff) unrounded++;
+        const double e = fabs((double)got[i] - (double)want[i]);
+        if (got[i] != want[i]) diff++;
+        if (!(e <= 2 * bf16_step(pre[i]) + bf16_step(want[i]) + LOGIT_ABS)) bad++;
+        if (e > worst || e != e) worst = e != e ? INFINITY : e;
+        const int64_t s = gt_bf16_ulps(got[i], want[i]);
+        if (s > ulps) ulps = s;
+    }
+    const int ok = bad == 0 && unrounded == 0 && (double)diff <= max_frac * (double)n;
+    printf("%-44s %s  max_abs_err=%.3e max_ulps=%lld differ=%lld/%lld bad=%lld\n", name, ok ? "ok  " : "FAIL", worst,
+           (long long)ulps, (long long)diff, (long long)n, (long long)bad);
+    if (!ok) gt_fails++;
+}
+
 /* As gt_check_bf16 (bf16-valued, <= 1 bf16 step, at most max_frac differ), except that elements
- * within abs_frac * max|want| of want pass at any step count: o = sum p v cancels to near zero in
- * some dims, where one flipped p rounding or the f32 accumulation order is several bf16 steps of
- * the tiny result while far below the output's scale. */
+ * within abs_frac * max|want| of want pass at any step count. The softmax denominator is an f32
+ * sum here and f64 in the reference, so a p can round to the neighbouring bf16 value: that moves
+ * o by one bf16 step of p_s * v_s, which is several steps of an o that cancels toward zero and,
+ * at short contexts, shifts all d dims of the head at once. */
 static void check_out(const char *name, const float *got, const float *want, int64_t n, double max_frac,
                       double abs_frac) {
     double scale = 1e-30, worst = 0;
@@ -134,17 +165,18 @@ static void case_attn(const char *what, int H, int G, int d, int X, int32_t wind
     const size_t half = nn_kv_half_bytes(G, d, A.rows);
     const uint16_t *kc = kv.contents, *vc = kc + half / 2, *glb = A.logits.contents;
     float *want_l = malloc((size_t)H * n * 4), *got_l = malloc((size_t)H * n * 4), *want = malloc((size_t)H * d * 4);
-    nn_ref_attn_logits(A.q.contents, kc, A.lrel.contents, H, G, d, X, t, window, A.rows, a.scale, want_l);
+    float *pre = malloc((size_t)H * n * 4);
+    nn_ref_attn_logits(A.q.contents, kc, A.lrel.contents, H, G, d, X, t, window, A.rows, a.scale, want_l, pre);
     for (int64_t i = 0; i < (int64_t)H * n; i++) got_l[i] = gt_bf16_to_f32(glb[i]);
     /* the output stage takes the GPU's logits, so a logit rounding flip (allowed above) cannot leak
      * into the output check */
     nn_ref_attn_out(got_l, vc, A.sink.contents, A.gate.contents, H, G, d, t, window, A.rows, want);
     char nm[128];
     snprintf(nm, sizeof nm, "attn_dec_qk %s t=%d n=%d splits=%d", what, t, n, a.nsplit);
-    gt_check_bf16(nm, got_l, want_l, (int64_t)H * n, 0.001);
+    check_logits(nm, got_l, want_l, pre, (int64_t)H * n, 0.001);
     snprintf(nm, sizeof nm, "attn_dec_pv+out %s t=%d", what, t);
-    check_out(nm, A.o.contents, want, (int64_t)H * d, 0.01, 1e-4);
-    free(want_l); free(got_l); free(want);
+    check_out(nm, A.o.contents, want, (int64_t)H * d, 0.05, 1.0 / 256);
+    free(want_l); free(got_l); free(want); free(pre);
 }
 
 static int suite(int mut) {
@@ -177,7 +209,6 @@ static void bench_attn(const char *what, int32_t window, int32_t t) {
     const size_t vb = nn_kv_visit_bytes(8, 128, A.rows);
     int copies = (int)((BENCH_FOOTPRINT + vb - 1) / vb);
     if (copies > 64) copies = 64;
-    if (getenv("ONE")) copies = 1;
     id<MTLBuffer> kv[64];
     kv[0] = attn_fill(&A, t);
     for (int c = 1; c < copies; c++) kv[c] = gt_buf(kv[0].contents, vb);

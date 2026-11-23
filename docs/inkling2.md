@@ -428,7 +428,7 @@ dtypes in the HF reference when loaded with `dtype=bfloat16`, the documented usa
 | relative-bias bank `Lrel = r·proj` | **bf16** (bf16 matmul) | `M:260-270` |
 | attention logits `q·kᵀ·scale + bias` | **bf16**, rounded three times: after `q·kᵀ`, after `×1/√d`, after `+bias` | `M:126-130` |
 | softmax incl. sink | fp32, probabilities cast to **bf16** before `·V` | `M:134-135` |
-| attention output and gate product | gate fp32 sigmoid, product rounded to bf16 | `M:541-542` |
+| attention output and gate product | o rounded to bf16 (bf16 matmul), gate fp32 sigmoid, product rounded to bf16 | `M:541-542` |
 | `r = h + a'` and `r + m'` | fp32, then bf16 at layer end | `M:901-905`, `M:910` |
 | router logits, sigmoid, top-k, weights | fp32 (weight upcast from bf16, bias f32) | `M:1163-1172` |
 | expert GEMMs | bf16 in, bf16 out; act fp32 → bf16; routing weight multiply and sum fp32 | `M:791-807`, `M:770-771` |

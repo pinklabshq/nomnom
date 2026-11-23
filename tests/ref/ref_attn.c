@@ -81,7 +81,7 @@ static const uint16_t *kv_row(const uint16_t *c, int g, int32_t s, int32_t windo
 }
 
 void nn_ref_attn_logits(const float *q, const uint16_t *kc, const float *lrel, int H, int G, int d, int X,
-                        int32_t t, int32_t window, int64_t rows, float scale, float *logits) {
+                        int32_t t, int32_t window, int64_t rows, float scale, float *logits, float *pre) {
     const int32_t s0 = nn_attn_first_key(t, window), n = t - s0 + 1;
     for (int h = 0; h < H; h++) {
         const int g = h / (H / G);
@@ -90,6 +90,7 @@ void nn_ref_attn_logits(const float *q, const uint16_t *kc, const float *lrel, i
             double acc = 0;
             for (int j = 0; j < d; j++) acc += (double)q[h * d + j] * BF(k[j]);
             float lg = nn_ref_bf16_round(nn_ref_bf16_round((float)acc) * scale);
+            if (pre) pre[(int64_t)h * n + i] = lg;
             const int32_t dist = t - (s0 + i);
             if (dist < X) lg = nn_ref_bf16_round(lg + lrel[h * X + dist]);
             logits[(int64_t)h * n + i] = lg;

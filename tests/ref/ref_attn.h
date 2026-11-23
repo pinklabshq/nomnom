@@ -20,9 +20,10 @@ void nn_ref_qr_post(float *q, float *r, const uint16_t *qscale, const uint16_t *
 void nn_ref_kv_post(const float *x, const uint16_t *w, const float *delta, float *state, int G, int d, int dynamic,
                     int is_value, float theta, float eps, float *out);
 
-/* A7 logits for keys s0..t: q f32 [H d]; kc bf16 [G][rows][d]; lrel [H, X]; logits [H][n] */
+/* A7 logits for keys s0..t: q f32 [H d]; kc bf16 [G][rows][d]; lrel [H, X]; logits [H][n];
+ * pre [H][n] (may be NULL) gets bf16(bf16(q . k) * scale), the logit before the bias */
 void nn_ref_attn_logits(const float *q, const uint16_t *kc, const float *lrel, int H, int G, int d, int X,
-                        int32_t t, int32_t window, int64_t rows, float scale, float *logits);
+                        int32_t t, int32_t window, int64_t rows, float scale, float *logits, float *pre);
 
 /* A7 softmax with the sink, p . V and the A8 gate, from the logits: out [H d] */
 void nn_ref_attn_out(const float *logits, const uint16_t *vc, const float *sink, const float *gate, int H, int G,
