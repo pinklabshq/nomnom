@@ -363,3 +363,7 @@ The unembedding group drops by 0.86 ms per token and stays at 97% of the byte fl
 ### Verdict
 
 Budget: mean NLL up at most 0.5% on every text, and fixture top-1 agreement at least q4's 17/19. NLL passes on every text (+0.18% to +0.33%), but fixture agreement is 16/19, so **q4u fails the budget**: +5.3% tg128 for +0.2-0.3% NLL and one more fixture position lost. MXFP8 stays the default; `--unembed nvfp4` remains available as an option.
+
+## 2026-11-23: attention and the NVFP4 option together
+
+`perf` with the attention specialization and `--unembed nvfp4` merged, AC power, `nomnom bench --reps 3`. q4 (MXFP8 unembedding, the default): pp512 547.9 tok/s, tg128 63.45 tok/s, TTFT 934.5 ms. q4u (NVFP4 unembedding): pp512 548.6 tok/s, tg128 66.96 tok/s, TTFT 933.4 ms.
