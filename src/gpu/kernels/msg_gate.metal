@@ -5,11 +5,11 @@ constant bool fc_msg_out_mutate [[function_constant(NN_FC_MSG_OUT_MUTATE)]];
 constant bool msg_down_mutate = is_function_constant_defined(fc_msg_down_mutate) && fc_msg_down_mutate;
 constant bool msg_out_mutate = is_function_constant_defined(fc_msg_out_mutate) && fc_msg_out_mutate;
 
-constant constexpr int msg_down_rps = NN_MSG_DOWN_ROWS_PER_TG / (NN_MSG_TG / 32);
-
 /* Every threadgroup recomputes both norms (2 * D reads, cached) so the R rows of Down can
- * spread over R / NN_MSG_DOWN_ROWS_PER_TG threadgroups. docs/inkling2.md §6: down_proj takes
- * bf16 input, accumulates in f32 and returns bf16, which the gate then upcasts. */
+ * spread over R / NN_MSG_DOWN_ROWS_PER_TG threadgroups, and its simdgroups split K: Down is read
+ * once per visit, and the length of each lane's chain of loads, not the bytes, sets the time.
+ * docs/inkling2.md §6: down_proj takes bf16 input, accumulates in f32 and returns bf16, which the
+ * gate then upcasts. */
 kernel void msg_gate_down(device const float4 *x [[buffer(NN_MSG_BUF_X)]],
                           device const float4 *m [[buffer(NN_MSG_BUF_M)]],
                           device const bfloat *down [[buffer(NN_MSG_BUF_DOWN)]],
@@ -23,33 +23,39 @@ kernel void msg_gate_down(device const float4 *x [[buffer(NN_MSG_BUF_X)]],
     device const float4 *xg = x + g * (uint)a.x_stride / 4;
     device const float4 *mg = m + g * n4;
 
-    threadgroup float2 part[NN_MSG_TG / 32];
-    const float2 nrm = msg_inv_rms(xg, mg, n4, a.D, a.eps, part, ti, sg, lane);
+    threadgroup float2 part[NN_MSG_DOWN_TG / 32];
+    const float2 nrm = msg_inv_rms<NN_MSG_DOWN_TG>(xg, mg, n4, a.D, a.eps, part, ti, sg, lane);
     const float ix = nrm.x, im = nrm.y;
 
     /* input chunk c covers elements 8c..8c+7 of [rms(x); rms(m)]; D % 8 == 0 keeps a chunk on one side */
     device const float4 *lo = msg_down_mutate ? mg : xg, *hi = msg_down_mutate ? xg : mg;
     const float il = msg_down_mutate ? im : ix, ih = msg_down_mutate ? ix : im;
     const uint kv = (uint)a.D / 4, hx = (uint)a.D / 8;
-    const uint row0 = tg.x * NN_MSG_DOWN_ROWS_PER_TG + sg * msg_down_rps;
+    const uint row0 = tg.x * NN_MSG_DOWN_ROWS_PER_TG;
     device const uint4 *w = (device const uint4 *)(down + (ulong)g * (uint)a.down_stride) + (ulong)row0 * kv;
-    float acc[msg_down_rps];
-    for (int r = 0; r < msg_down_rps; r++) acc[r] = 0;
-    for (uint c = lane; c < kv; c += 32) {
+    float acc[NN_MSG_DOWN_ROWS_PER_TG] = {0};
+    for (uint c = ti; c < kv; c += NN_MSG_DOWN_TG) {
         const bool first = c < hx;
         device const float4 *src = first ? lo : hi;
         const uint e = 2 * (first ? c : c - hx);
         const float inv = first ? il : ih;
         const float4 u0 = bf16_round(src[e] * inv), u1 = bf16_round(src[e + 1] * inv);
-        for (int r = 0; r < msg_down_rps; r++) {
+        for (int r = 0; r < NN_MSG_DOWN_ROWS_PER_TG; r++) {
             float4 w0, w1;
             bf16x8(w[r * kv + c], w0, w1);
             acc[r] += dot(w0, u0) + dot(w1, u1);
         }
     }
-    for (int r = 0; r < msg_down_rps; r++) {
+    threadgroup float red[NN_MSG_DOWN_ROWS_PER_TG][NN_MSG_DOWN_TG / 32];
+    for (int r = 0; r < NN_MSG_DOWN_ROWS_PER_TG; r++) {
         const float v = simd_sum(acc[r]);
-        if (lane == (uint)r) z[g * (uint)a.R + row0 + r] = bf16_round(v);
+        if (lane == 0) red[r][sg] = v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (ti < NN_MSG_DOWN_ROWS_PER_TG) {
+        float v = 0;
+        for (uint s = 0; s < NN_MSG_DOWN_TG / 32; s++) v += red[ti][s];
+        z[g * (uint)a.R + row0 + ti] = bf16_round(v);
     }
 }
 

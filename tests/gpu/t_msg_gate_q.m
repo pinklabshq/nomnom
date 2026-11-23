@@ -31,7 +31,7 @@ static void case_msg_gate_q(const char *what, int64_t D, int64_t R, int ng, int 
     [d.enc setBuffer:zb offset:0 atIndex:NN_MSGQ_BUF_Z];
     [d.enc setBytes:&args length:sizeof args atIndex:NN_MSGQ_BUF_ARGS];
     [d.enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(R / NN_MSG_DOWN_ROWS_PER_TG), (NSUInteger)ng, 1)
-          threadsPerThreadgroup:MTLSizeMake(NN_MSG_TG, 1, 1)];
+          threadsPerThreadgroup:MTLSizeMake(NN_MSG_DOWN_TG, 1, 1)];
     nn_msgq_args oargs = args;
     oargs.w_stride = (uint32_t)(nf / 2);
     oargs.s_stride = (uint32_t)(nf / 16);

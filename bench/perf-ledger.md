@@ -155,3 +155,60 @@ About one run in six (usually the first after an idle GPU) reports a shipped tim
 
 - The four GEMV groups went from 79% to 85% of the byte floor; decode is 16.8 ms of GPU time against 11.6 ms. What is left in these groups is mostly the ramp of each dispatch (a 4 MB stream loses 16% to it, 11 MB 4%) and the decode ALU time that does not overlap the loads. `wo` cannot reach 90% as one 4 MB dispatch.
 - The next lever on the same groups is to start reading weights before the dispatch that needs them: the latency-bound stages before the projections and `wo` (attn_res, message gates, attention: about 3.5 ms per token) leave DRAM idle, and the projections and `wo` run 10-15% faster from the system-level cache. That needs concurrent dispatch around those stages.
+
+## 2026-11-23: decode, the small launches
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, macOS 27.2 |
+| Power | AC Power, no thermal or performance warning (`pmset -g therm`) |
+| Commits | before `9bbb126`; after `ceae0ea` (message gates) and `1d73d36` (argmax) |
+| Method | `build/profile <model> --bw 260` and `nomnom bench --reps 3`, before and after alternating twice in one session; the tables are the second round, the totals both |
+
+### Decode, GPU time per kernel group
+
+Positions 72-135:
+
+| Group | Before ms/token | After ms/token | Change |
+|---|---:|---:|---:|
+| moe w13 + act | 4.917 | 4.919 | |
+| moe w2 + acc | 3.033 | 3.008 | |
+| q/k/v projections (gemv_seg) | 2.694 | 2.800 | |
+| unembed + softcap | 1.878 | 1.878 | |
+| attention (attn_fused) | 1.358 | 1.341 | |
+| wo + conv | 1.217 | 1.182 | |
+| attn_res (+norm) | 1.203 | 1.117 | |
+| message gates | 0.947 | 0.675 | -0.272 |
+| router | 0.454 | 0.456 | |
+| argmax | 0.056 | 0.011 | -0.045 |
+| embed + norm | 0.006 | 0.010 | |
+| **Sum of groups** | **17.784** | **17.403** | |
+| **GPU time as shipped** | **17.670, 17.646** | **17.206, 17.184** | **-0.46** |
+
+Only the message gates and argmax changed; the other rows move by run-to-run noise of the split encoders.
+
+Positions 2008-2071: message gates 0.953 to 0.696 ms, argmax 0.058 to 0.013 ms; GPU time as shipped 19.868, 19.853 to 19.419, 19.438 ms (-0.43).
+
+End to end, `nomnom bench --reps 3`: tg128 57.09, 57.04 to 58.27, 58.41 tok/s (+2.2%); pp512 548.1, 548.0 to 547.8, 547.7 tok/s and TTFT 934 ms unchanged (prefill runs neither kernel).
+
+### Quality
+
+`nomnom ppl <model> bench/data/origin-of-species.txt`: mean NLL 1.972492, perplexity 7.188569, top-1 53.04%, identical to the baseline. The batched prefill it measures runs neither changed kernel. The decode path, `--chunk 1` on `bench/data/tour-du-monde-fr.txt` (5,175 predictions): mean NLL 1.90040 before, 1.89956 after (-0.04%), top-1 56.60% and 56.58%. `t_exec_real` passes: decode steps miss 0 of 19 top-1 tokens, max |dlogit| 3.638.
+
+### What changed
+
+- **`msg_gate_down(_q)`**: two rows of `Down` per threadgroup of 256 threads, with K split over the eight simdgroups and the partial sums added in threadgroup memory; it was eight rows per threadgroup of 128, one simdgroup per row over all of K. 96 threadgroups instead of 24 per q/k/v launch, and each lane's chain of 18 dependent code loads drops to 2-3. The f32 summation order of `z` changes.
+- **`argmax`**: 256 threadgroups each reduce a contiguous slice of the 200,058 logits and the last to finish reduces the slices, instead of one threadgroup of 1024 threads reading everything.
+
+### What did not help
+
+Measured with a paired harness (alternate tokens of one decode run encoded two ways, median of 200 paired differences, about ±0.02 ms resolution) and, to price a group without changing which experts later visits read, with routing replaced by a fixed pseudo-random choice. That pricing at positions 64-364 gave: attention 1.40 ms, message gates 0.95, attn_res 0.73, router 0.41, rmsnorm_w 0.16, argmax 0.045. An empty dependent dispatch costs about 0.4 us in the decode stream, so fusing launches only saves what the fused kernel does faster, not the launch.
+
+- `attn_fused` with the bias folded into the clip phase, the cache rows, bias columns, sinks and gates loaded before the first barrier, and the max of the softmax taken while writing the logits: same time (bit-identical output).
+- `attn_fused` without the per-key integer modulo of the ring index, with the bias table loaded once per key for all three heads, or with the p.V loop unrolled four ways: no change.
+- Forcing the split-K attention path at short context: +1.1 ms.
+- One query head per threadgroup (24 threadgroups): 13-14 us to 9-13 us per launch in isolation up to 128 keys, no gain from 256 keys up, and it needs the k and v conv-state shift moved out of the kernel; not pursued.
+- `attn_res` + norm with one float4 per thread (576 threads), values kept in registers and gamma loaded first: no change.
+- `msg_gate_down_q` with the loop unrolled six ways (loads first): +0.45 ms; with one 16-byte code load per lane per row: +0.09 ms (32 cache lines per input load); K split with 1, 2 or 4 rows and 128, 256 or 512 threads: 2 rows and 256 threads was best.
+- `msg_gate_out_q` with 16 rows per threadgroup (one pass): no change.
+- Router: all nine loads of a lane in one round (+0.1 ms), two simdgroups per row (no change), the top-8 selection in one simdgroup without threadgroup barriers (no gain in `t_router --bench` between GEMVs, 7.9-8.4 us against 7.2-7.9).

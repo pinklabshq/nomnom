@@ -73,7 +73,7 @@ NN_ABI_SIZE(nn_attn_res_args, 12);
  * z_g = z + g*R, out_g = out + g*D; Down_g = down + g * down_stride (bf16 [R, 2D]); F_g, Gn_g =
  * f/gn + g * fg_stride (bf16 [D, R]). D % 32 == 0; R / 8 is a power of two <= 32.
  * msg_gate_down: z = f32(bf16(Down . bf16([rms(x); rms(m)]))).
- *   Grid: (R / NN_MSG_DOWN_ROWS_PER_TG, ng) threadgroups of NN_MSG_TG threads.
+ *   Grid: (R / NN_MSG_DOWN_ROWS_PER_TG, ng) threadgroups of NN_MSG_DOWN_TG threads.
  * msg_gate_out: out = (1 - tanh(F z)) * x + tanh(Gn z) * m.
  *   Grid: (D / NN_MSG_OUT_ROWS_PER_TG, ng) threadgroups of NN_MSG_TG threads. */
 enum {
@@ -93,19 +93,31 @@ typedef struct {
 NN_ABI_SIZE(nn_msg_args, 24);
 
 #define NN_MSG_TG 128
-#define NN_MSG_DOWN_ROWS_PER_TG 8
+#define NN_MSG_DOWN_TG 256
+#define NN_MSG_DOWN_ROWS_PER_TG 2
 #define NN_MSG_OUT_ROWS_PER_TG 32
 
 /* ---- argmax --------------------------------------------------------------
  * ring[ring_slot] = the first index of the largest of logits f32 [V]; ring int32.
- * One threadgroup of NN_ARGMAX_TG threads. */
-enum { NN_ARGMAX_BUF_LOGITS = 0, NN_ARGMAX_BUF_RING = 1, NN_ARGMAX_BUF_ARGS = 2 };
+ * Grid: NN_ARGMAX_TGS threadgroups of NN_ARGMAX_TG threads. Threadgroup b leaves the best of its
+ * contiguous slice of V in part, and the threadgroup that finishes last (part->done, a device-scope
+ * counter as the router's) reduces the slices: zero done once at allocation, argmax leaves it zero. */
+enum { NN_ARGMAX_BUF_LOGITS = 0, NN_ARGMAX_BUF_RING = 1, NN_ARGMAX_BUF_ARGS = 2, NN_ARGMAX_BUF_PART = 3 };
 typedef struct {
     int32_t V, ring_slot;
 } nn_argmax_args;
 NN_ABI_SIZE(nn_argmax_args, 8);
 
-#define NN_ARGMAX_TG 1024
+#define NN_ARGMAX_TG 256
+#define NN_ARGMAX_TGS 256
+
+typedef struct {
+    float v[NN_ARGMAX_TGS];
+    uint32_t i[NN_ARGMAX_TGS];
+    uint32_t done;
+    uint32_t pad[3];
+} nn_argmax_part;
+NN_ABI_SIZE(nn_argmax_part, 2064);
 
 /* ==== attention block (docs/inkling2.md §3.3, L5-L11) ======================================
  * Decode of one token at position t through one visit, after the gemv_bf16 (rounded) projections

@@ -28,7 +28,7 @@ static void case_msg_gate(const char *what, int64_t D, int64_t R, int ng, int sh
     [d.enc setBuffer:zb offset:0 atIndex:NN_MSG_BUF_Z];
     [d.enc setBytes:&args length:sizeof args atIndex:NN_MSG_BUF_ARGS];
     [d.enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(R / NN_MSG_DOWN_ROWS_PER_TG), (NSUInteger)ng, 1)
-          threadsPerThreadgroup:MTLSizeMake(NN_MSG_TG, 1, 1)];
+          threadsPerThreadgroup:MTLSizeMake(NN_MSG_DOWN_TG, 1, 1)];
     nn_fc_t fo[1] = {{NN_FC_MSG_OUT_MUTATE, 1, mut == MUT_OUT}};
     [d.enc setComputePipelineState:gt_pipeline("msg_gate_out", fo, 1)];
     [d.enc setBuffer:fb offset:0 atIndex:NN_MSG_BUF_F];

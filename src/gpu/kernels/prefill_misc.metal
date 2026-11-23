@@ -86,7 +86,7 @@ kernel void msg_norm(device const float4 *x [[buffer(NN_MSGT_BUF_X)]],
     device const float4 *xg = x + (g * (uint)a.x_gs + t * (uint)a.x_ts) / 4;
     device const float4 *mg = m + (g * (uint)a.m_gs + t * (uint)a.m_ts) / 4;
     threadgroup float2 part[NN_MSG_TG / 32];
-    float2 nrm = msg_inv_rms(xg, mg, n4, a.D, a.eps, part, ti, sg, lane);
+    float2 nrm = msg_inv_rms<NN_MSG_TG>(xg, mg, n4, a.D, a.eps, part, ti, sg, lane);
     if (pf_mutate == NN_PFM_MSG_NORM) nrm = nrm.yx;
     const float ix = nrm.x, im = nrm.y;
     device float4 *ug = u + (g * (uint)a.T + t) * 2 * n4;

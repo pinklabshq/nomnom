@@ -158,7 +158,7 @@ The decode graph does not dispatch `sconv_res`: the attention-side conv runs as 
 | `msg_gate_down_q`, `msg_gate_out_q` | `msg_gate_q.metal` | yes (q4 controllers) | the same with NVFP4 `Down`, `F`, `Gn`, each with its own factor |
 | `msg_norm`, `msg_mix` | `prefill_misc.metal` | no (prefill) | the norm-and-round input and the final mix over T tokens; the projections run as batched GEMMs |
 
-One launch handles up to 4 gates (q, k, v, or mlp) of a layer: gate `g` is threadgroup row `g`, and its matrices sit at a fixed byte stride from gate 0's. `src/model/weights.m` checks at load that the converter laid the controllers out that way. Every threadgroup of `msg_gate_down` recomputes both RMS norms (cached reads of `2 D` values) so the 64 rows of `Down` can spread over several threadgroups.
+One launch handles up to 4 gates (q, k, v, or mlp) of a layer: gate `g` is threadgroup row `g`, and its matrices sit at a fixed byte stride from gate 0's. `src/model/weights.m` checks at load that the converter laid the controllers out that way. Every threadgroup of `msg_gate_down` recomputes both RMS norms (cached reads of `2 D` values) so the 64 rows of `Down` can spread over several threadgroups. A threadgroup takes `NN_MSG_DOWN_ROWS_PER_TG` rows and splits K over its simdgroups, whose partial sums meet in threadgroup memory: `Down` is read once per visit, so what sets the launch's time is the length of each lane's chain of dependent loads, and one simdgroup per row over all of K made that chain long.
 
 ### 2.7 Norms, embedding, argmax
 
@@ -170,6 +170,8 @@ One launch handles up to 4 gates (q, k, v, or mlp) of a layer: gate `g` is threa
 | `argmax` | `argmax.metal` | yes | index of the largest logit, ties to the lower index, written into a ring slot |
 
 `e2m1 * e4m3` is exact in f32, so the NVFP4 embedding rounds once, when the factor is applied; the `fma` keeps fast math from reassociating that into `scale * factor` first.
+
+`argmax` splits the logits into `NN_ARGMAX_TGS` contiguous slices, one threadgroup each; the threadgroup that finishes last, found with a device-scope counter as in the router, reduces the slices' results. A single threadgroup reading the whole vocabulary took longer than that handoff. The result does not depend on the reduction order: (larger value, then lower index) is a total order.
 
 ## 3. Adding or changing a kernel
 
