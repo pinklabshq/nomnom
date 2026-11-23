@@ -3,12 +3,11 @@
  * Builds (and caches under build/fixtures/exec_tiny/<hash of the reference scripts>) the tiny
  * checkpoint, reference fixtures for T seeded token ids, a noise-floor run of the same reference and
  * four mutant runs (tests/ref/gen_exec_noise.py), converts the checkpoint with this build's CLI in
- * native and q4 mode, runs the engine teacher-forced through the public API and compares, per
- * position: the experts each of the 48 visits selects, the hidden state after each visit and the
- * logits. Batched prefill in chunks of 512 and 7 tokens is held to the same bounds, as the whole
- * prompt and as half the prompt continued by decode steps; chunk 1 is the token-by-token path, which
- * must reproduce the decode steps bit for bit. --bench also times prefill and decode steps. Exits 77
- * when the Python reference is unavailable.
+ * native and q4 mode (and q4 with an NVFP4 unembed), runs the engine teacher-forced through the public API and
+ * compares, per position: the experts each of the 48 visits selects, the hidden state after each visit and the logits.
+ * Batched prefill in chunks of 512 and 7 tokens is held to the same bounds, as the whole prompt and as half the prompt
+ * continued by decode steps; chunk 1 is the token-by-token path, which must reproduce the decode steps bit for bit.
+ * --bench also times prefill and decode steps. Exits 77 when the Python reference is unavailable.
  *
  * Tolerances. The engine keeps every bf16 rounding point of the reference (docs/inkling2.md §6)
  * and, as the fixtures are made with --exact-dequant, its dequantization, so whole visits come out
@@ -680,13 +679,36 @@ static void run_file(const char *label, const char *nnq, const char *fxdir, int 
     free_fixture(&fx);
 }
 
+/* a q4 conversion with extra convert arguments; the q4 reference reads the converted file itself, so
+ * its fixtures are keyed by its bytes. Nonzero when the fixtures cannot be made. */
+static int run_q4(const char *label,
+                  const char *cli,
+                  const char *ckpt,
+                  const char *args,
+                  const char *nnq,
+                  const char *base,
+                  int bench) {
+    char cmd[4096], hash[128], fxdir[1200];
+    snprintf(cmd, sizeof cmd, "'%s' convert '%s' -o '%s' --quant q4%s >/dev/null 2>&1 && shasum -a 256 '%s'", cli, ckpt,
+             nnq, args, nnq);
+    if (sh_out(cmd, hash, sizeof hash) != 0 || strlen(hash) < 16) {
+        expect("q4 conversion", 0, "%s", cmd);
+        return 0;
+    }
+    hash[16] = 0;
+    snprintf(fxdir, sizeof fxdir, "%s/q4-%s-t%d-s%d-exact", base, hash, T_TOKENS, SEED);
+    if (prepare_fixture(nnq, fxdir, 1) != 0) return 1;
+    run_file(label, nnq, fxdir, 0, bench);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const int bench = argc > 1 && !strcmp(argv[1], "--bench");
     if (access(PY, X_OK) != 0 || access("tools/ref/inkling_ref.py", R_OK) != 0) {
         printf("t_exec_tiny: no Python reference (%s, tools/ref); skipped\n", PY);
         return 77;
     }
-    char build[1024], cli[1100], nnq[1100], nnq4[1100], base[512], ckpt[600], fxdir[1200], cmd[4096];
+    char build[1024], cli[1100], nnq[1100], nnq4[1100], nnq4u[1100], base[512], ckpt[600], fxdir[1200], cmd[4096];
     snprintf(build, sizeof build, "%s", argv[0]);
     for (int up = 0; up < 2; up++) {
         char *sl = strrchr(build, '/');
@@ -696,6 +718,7 @@ int main(int argc, char **argv) {
     snprintf(cli, sizeof cli, "%s/nomnom", build);
     snprintf(nnq, sizeof nnq, "%s/tests/exec_tiny.nnq", build);
     snprintf(nnq4, sizeof nnq4, "%s/tests/exec_tiny_q4.nnq", build);
+    snprintf(nnq4u, sizeof nnq4u, "%s/tests/exec_tiny_q4u.nnq", build);
     if (access(cli, X_OK) != 0) {
         fprintf(stderr, "t_exec_tiny: CLI %s not built\n", cli);
         return 1;
@@ -708,18 +731,8 @@ int main(int argc, char **argv) {
     if (prepare_fixture(ckpt, fxdir, 0) != 0) return 1;
     run_file("native", nnq, fxdir, 1, bench);
 
-    /* the q4 reference reads the converted file itself, so its fixtures are keyed by its bytes */
-    snprintf(cmd, sizeof cmd, "'%s' convert '%s' -o '%s' --quant q4 >/dev/null 2>&1", cli, ckpt, nnq4);
-    char q4hash[128];
-    snprintf(cmd + strlen(cmd), sizeof cmd - strlen(cmd), " && shasum -a 256 '%s'", nnq4);
-    if (sh_out(cmd, q4hash, sizeof q4hash) != 0 || strlen(q4hash) < 16) {
-        expect("q4 conversion", 0, "%s", cmd);
-    } else {
-        q4hash[16] = 0;
-        snprintf(fxdir, sizeof fxdir, "%s/q4-%s-t%d-s%d-exact", base, q4hash, T_TOKENS, SEED);
-        if (prepare_fixture(nnq4, fxdir, 1) != 0) return 1;
-        run_file("q4", nnq4, fxdir, 0, bench);
-    }
+    if (run_q4("q4", cli, ckpt, "", nnq4, base, bench) != 0) return 1;
+    if (run_q4("q4, nvfp4 unembed", cli, ckpt, " --unembed nvfp4", nnq4u, base, bench) != 0) return 1;
     printf("t_exec_tiny: %s\n", fails ? "FAILED" : "all passed");
     return fails ? 1 : 0;
 }

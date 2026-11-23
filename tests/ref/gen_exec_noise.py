@@ -91,6 +91,12 @@ class InklingRefSplitAcc(InklingRef):
             self.unscaled[name] = w
         return w
 
+    def unembed(self, y, chunk=32768):
+        if not self.fas or not hasattr(self.ck, "f") or self.ck.f.tensors["unembed.weight"]["format"] != "nvfp4":
+            return super().unembed(y, chunk)
+        z = self.R(self.lin(self.raw(P + "unembed.weight"), y))
+        return torch.tanh(z / self.cfg.cf) * self.cfg.cf
+
     def experts(self, l, which, ids):
         if not self.fas:
             return super().experts(l, which, ids)
