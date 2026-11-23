@@ -212,3 +212,7 @@ Measured with a paired harness (alternate tokens of one decode run encoded two w
 - `msg_gate_down_q` with the loop unrolled six ways (loads first): +0.45 ms; with one 16-byte code load per lane per row: +0.09 ms (32 cache lines per input load); K split with 1, 2 or 4 rows and 128, 256 or 512 threads: 2 rows and 256 threads was best.
 - `msg_gate_out_q` with 16 rows per threadgroup (one pass): no change.
 - Router: all nine loads of a lane in one round (+0.1 ms), two simdgroups per row (no change), the top-8 selection in one simdgroup without threadgroup barriers (no gain in `t_router --bench` between GEMVs, 7.9-8.4 us against 7.2-7.9).
+
+## 2026-11-23: both decode changes together
+
+`perf` at `fb22610` (the GEMV tiles and the small-launch changes merged), AC power. `nomnom bench --reps 3`: pp512 548.4 tok/s, tg128 61.72 tok/s, TTFT 933.7 ms, against 57.8 tok/s for `c932f33` in `bench/results`. `build/profile --bw 260`: sum of decode groups 16.63 ms/token at positions 72-135 and 18.80 ms at 2008-2071. `nomnom ppl --chunk 1` on the French text: mean NLL 1.89956, the same as with the small-launch changes alone.
