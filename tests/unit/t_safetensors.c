@@ -8,15 +8,7 @@
 #include "format/safetensors.h"
 #include "nomnom/nomnom.h"
 
-static int g_fail = 0;
-#define CHECK(cond, msg)                                                                                               \
-    do {                                                                                                               \
-        if (cond) printf("ok   - %s\n", msg);                                                                          \
-        else {                                                                                                         \
-            printf("FAIL - %s\n", msg);                                                                                \
-            g_fail++;                                                                                                  \
-        }                                                                                                              \
-    } while (0)
+#include "check.h"
 
 static char g_path[1100];
 
@@ -52,7 +44,7 @@ static int open_rc(void) {
 
 static void rejects(const char *header, uint64_t hlen, size_t data_len, const char *what) {
     write_file(header, hlen, data_len);
-    CHECK(open_rc() == NN_E_FORMAT, what);
+    CHECK(open_rc() == NN_E_FORMAT, "%s", what);
 }
 
 int main(void) {

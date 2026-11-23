@@ -7,14 +7,7 @@
 #include <pthread.h>
 #include <unistd.h>
 
-static int g_fail;
-#define CHECK(cond, ...)                                                                                               \
-    do {                                                                                                               \
-        printf((cond) ? "ok   - " : "FAIL - ");                                                                        \
-        printf(__VA_ARGS__);                                                                                           \
-        printf("\n");                                                                                                  \
-        if (!(cond)) g_fail++;                                                                                         \
-    } while (0)
+#include "check.h"
 
 static int head(const char *s, http_req_t *r) { return http_parse_head(s, strlen(s), r); }
 

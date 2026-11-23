@@ -46,28 +46,32 @@ static void power_source(char *out, size_t n) {
 }
 
 static void usage(void) {
-    fprintf(stderr, "usage: nomnom bench <model.nnq> [--prompt-tokens N (512)] [--decode N (128)] [--reps R (3)] "
-                    "[--json]\n"
-                    "Prefill and TTFT run an N-token prompt in an empty context; decode generates from a one-token "
-                    "prompt. One warm-up rep, then the median of R reps; token ids are synthetic.\n");
+    fprintf(stderr,
+            "usage: nomnom bench <model.nnq> [--prompt-tokens N (512)] [--decode N (128)]\n"
+            "                    [--reps R (3, at most %d)] [--json]\n"
+            "Prefill and TTFT run an N-token prompt in an empty context; decode generates from a one-token "
+            "prompt. One warm-up rep, then the median of R reps; token ids are synthetic.\n",
+            MAX_REPS);
 }
 
 int cmd_bench(int argc, char **argv) {
     const char *path = NULL;
     int pp = 512, tg = 128, reps = 3, json = 0;
-    for (int i = 0; i < argc; i++) {
+    int bad = 0;
+    for (int i = 0; i < argc && !bad; i++) {
         const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
-        if (!strcmp(a, "--prompt-tokens") && v) pp = atoi(argv[++i]);
-        else if (!strcmp(a, "--decode") && v) tg = atoi(argv[++i]);
-        else if (!strcmp(a, "--reps") && v) reps = atoi(argv[++i]);
+        if (!strcmp(a, "--prompt-tokens") && v) bad = cli_i32(a, argv[++i], 1, INT32_MAX - 16, &pp);
+        else if (!strcmp(a, "--decode") && v) bad = cli_i32(a, argv[++i], 1, INT32_MAX - 16, &tg);
+        else if (!strcmp(a, "--reps") && v) bad = cli_i32(a, argv[++i], 1, MAX_REPS, &reps);
         else if (!strcmp(a, "--json")) json = 1;
         else if (a[0] != '-' && !path) path = a;
         else {
-            usage();
-            return 2;
+            cli_bad_arg(a);
+            bad = 1;
         }
     }
-    if (!path || pp < 1 || tg < 1 || reps < 1 || reps > MAX_REPS) {
+    if (!bad && !path) fprintf(stderr, "missing <model.nnq>\n");
+    if (bad || !path) {
         usage();
         return 2;
     }

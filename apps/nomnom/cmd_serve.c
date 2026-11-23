@@ -8,15 +8,19 @@
 int cmd_serve(int argc, char **argv) {
     nn_serve_opts_t so = {.host = "127.0.0.1", .port = 8080, .ctx = 4096};
     int bad = 0;
-    for (int i = 0; i < argc; i++) {
+    for (int i = 0; i < argc && !bad; i++) {
         const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
-        if (!strcmp(a, "--port") && v) so.port = atoi(argv[++i]);
+        if (!strcmp(a, "--port") && v) bad = cli_i32(a, argv[++i], 1, 65535, &so.port);
         else if (!strcmp(a, "--host") && v) so.host = argv[++i];
-        else if (!strcmp(a, "--ctx") && v) so.ctx = atoll(argv[++i]);
+        else if (!strcmp(a, "--ctx") && v) bad = cli_i64(a, argv[++i], 1, INT64_MAX, &so.ctx);
         else if (a[0] != '-' && !so.artifact) so.artifact = a;
-        else bad = 1;
+        else {
+            cli_bad_arg(a);
+            bad = 1;
+        }
     }
-    if (bad || !so.artifact || so.port < 1 || so.port > 65535 || so.ctx < 1) {
+    if (!bad && !so.artifact) fprintf(stderr, "missing <model.nnq>\n");
+    if (bad || !so.artifact) {
         fprintf(stderr, "usage: nomnom serve <model.nnq> [--host 127.0.0.1] [--port 8080] [--ctx 4096]\n");
         return 2;
     }

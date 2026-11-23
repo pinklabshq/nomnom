@@ -30,6 +30,7 @@ A test that exits with status 77 is skipped, the automake convention. Tests skip
 | `t_convert`, `t_exec_tiny` | `.venv/bin/python` with `requirements.txt` installed, and `tools/ref` |
 | `t_generate` | the `.venv`, and the real tokenizer files in `$NOMNOM_INKLING_DIR` (default `~/models/inkling-2-mini`) |
 | `t_tok_model` | the same |
+| `t_sample` | `python3` with numpy, to generate `build/fixtures/sample` when it does not exist |
 | `t_exec_real` | the q4 model at `$NOMNOM_INKLING_Q4` (default `~/models/inkling-2-mini-q4.nnq`) and its fixtures at `$NOMNOM_Q4_FIXTURES` (default `~/models/fixtures/q4_chat19`) |
 
 Set up the `.venv` with:
@@ -107,12 +108,15 @@ Fixtures are cached under `build/fixtures/exec_tiny/<hash>`, keyed by a hash of 
 
 Runs the real q4 model on the 19-token chat prompt of `docs/inkling2.md` §7 and compares against reference logits computed by `tools/ref` on the same q4 file. It teacher-forces the prompt both as one prefill with every row's logits and as single decode steps, and requires the fixture's top-1 token at every position and a logit error of at most `MAX_ABS`. The header of `tests/gpu/t_exec_real.m` lists its exact checks.
 
-To create its fixtures (the reference runs on the CPU):
+To create its fixtures (the reference runs on the CPU, with the engine's dequantization):
 
 ```bash
 .venv/bin/python tools/ref/dump_fixtures.py ~/models/inkling-2-mini-q4.nnq ~/models/fixtures/q4_chat19 \
+    --exact-dequant \
     --ids 200002,200004,34182,279,154554,150628,25,220,15,13,24,200010,200000,200004,32269,11,150770,0,200010
 ```
+
+`meta.txt` in the fixture directory records the settings, including `exact_dequant 1`.
 
 ### 2.7 Tokenizer and generation
 
@@ -126,7 +130,7 @@ To create its fixtures (the reference runs on the CPU):
 
 | Fixture | Location | How to regenerate |
 |---|---|---|
-| Sampler | `build/fixtures/sample` | Delete the directory; `t_sample` regenerates it with `tests/ref/ref_sample.py`. |
+| Sampler | `build/fixtures/sample` | Delete the directory; `t_sample` regenerates it with `tests/ref/ref_sample.py`, which needs `python3` with numpy (without it, `t_sample` skips). |
 | Tiny executor | `build/fixtures/exec_tiny/<hash>` | Automatic when `tools/ref/*.py` or `tests/ref/gen_exec_noise.py` change; delete the directory to force it. |
 | Tokenizer corpus | `build/fixtures/tok` | Automatic when `tests/ref/gen_tok_ref.py`, `tokenizer.json` or the `tokenizers` version changes. |
 | Chat template | `tests/fixtures/chat` (committed) | `.venv/bin/python tests/ref/gen_chat_ref.py [model_dir]`, then commit the output. |
@@ -141,7 +145,7 @@ Fixtures live under `build/fixtures` for every build directory, so `make asan` r
 | `inkling_ref.py` | Token-by-token implementation of `docs/inkling2.md`, reading either an HF checkpoint (lazily, only the experts each visit selects) or a `.nnq`. Modes: float32 with HF's bf16 rounding points (default), float64 exact math, and `--exact-dequant` (the engine's weight numerics, `docs/inkling2.md` §5.2). |
 | `selfcheck.py` | Checks `inkling_ref.py` against HF transformers' `Inkling2Loop` on a checkpoint: logits, `h` after every visit and router selections. In bf16 mode it is bit-exact against HF bf16 decode on CPU, with a `1e-2` limit only to absorb a BLAS change; in fp32 mode the limit is `1e-4`. This is what anchors every other tier to transformers 5.24.0. |
 | `make_tiny.py` | Writes the deterministic tiny checkpoint in the original layout. |
-| `dump_fixtures.py` | Writes golden fixtures (ids, logits, router ids and weights, `h` per visit) as raw little-endian arrays with a `meta.txt`. |
+| `dump_fixtures.py` | Writes golden fixtures (ids, logits, router ids and weights, `h` per visit) as raw little-endian arrays with a `meta.txt` that records the settings (dtype, rounding modes, `exact_dequant`). |
 | `nnq.py` | Independent `.nnq` reader; `NnqCheckpoint` feeds a `.nnq` to the reference. |
 | `nnq_check.py` | Converts a checkpoint with `build/nomnom` in both modes and checks that the reference reads back identical tensors and identical logits from the native file. |
 

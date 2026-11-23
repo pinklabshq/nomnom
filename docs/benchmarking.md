@@ -7,7 +7,7 @@ No results are published yet. Numbers go into `bench/results/` (section 6) when 
 ## 1. What `nomnom bench` measures
 
 ```
-nomnom bench <model.nnq> [--prompt-tokens N (512)] [--decode N (128)] [--reps R (3)] [--json]
+nomnom bench <model.nnq> [--prompt-tokens N (512)] [--decode N (128)] [--reps R (3, at most 50)] [--json]
 ```
 
 The implementation is `apps/nomnom/cmd_bench.c`. It opens the model with a context of `max(N_prompt, N_decode) + 16` positions and one context, then runs `R + 1` repetitions. Repetition 0 is a warm-up and is reported but excluded. The results are the **median** of repetitions 1..R.
@@ -17,16 +17,16 @@ Each repetition does two runs, each from an empty context (`nn_ctx_reset`):
 | Metric | Run | Definition |
 |---|---|---|
 | prefill tok/s (`pp`) | `nn_generate` on an N-token prompt, `max_tokens = 1` | N / time spent in `nn_prefill` |
-| TTFT | same run | time from the start of `nn_generate` to the first sampled token: prefill plus one argmax over the logits |
-| decode tok/s (`tg`) | `nn_generate` on a 1-token prompt, `max_tokens = N + 1`, `ignore_eos` | decode steps / time spent in `nn_decode_step` |
+| TTFT | same run | time from the start of `nn_generate` to the first token: prefill plus one argmax over the logits |
+| decode tok/s (`tg`) | `nn_generate` on a 1-token prompt, `max_tokens = N + 1`, `ignore_eos` | decode tokens / wall time of the pipelined greedy loop (`decode_ms`) |
 
 Details that affect comparisons:
 
 - **Token ids are synthetic.** A fixed linear congruential sequence over ids 1000..50999, the ordinary-text range. They are not a real prompt. Routing depends on the tokens, so a real prompt may route differently; the expert bytes read per token are the same (8 per visit), but cache locality may differ.
-- **Greedy decoding.** No sampler runs; each token is an argmax on the CPU.
-- **Decode time excludes the CPU between steps.** `decode_ms` sums the wall time of each `nn_decode_step` call (encode, commit, wait for the GPU). The argmax and detokenization between steps are outside it. A 128-token decode run therefore measures the GPU step rate, not end-to-end streaming.
+- **Greedy decoding.** No sampler runs. `nn_generate` takes the pipelined greedy path (`docs/architecture.md` §4, §5): the GPU picks each next token, and up to two steps are in flight.
+- **Decode time is end to end.** `decode_ms` runs from the first greedy submit to the end of the generation loop, so it includes encoding, the GPU work, waiting, and the detokenization and callback of every token. It is the rate a streaming client sees after the first token.
 - **Decode runs at short context.** Positions 1..N. Long-context decode is slower because global attention reads all earlier keys (section 4).
-- **Prefill runs in chunks** of up to 512 tokens, one command buffer per chunk (`docs/architecture.md` §4). Record the chunk size if it isn't the default.
+- **Prefill runs in chunks** of up to 512 tokens, one command buffer per chunk (`docs/architecture.md` §4).
 - **Load time** (`load_ms`, from `nn_model_open`) is reported once. On a cold page cache it is dominated by reading the file; run once to warm it, or record which case you measured.
 
 Output, text form:
@@ -143,7 +143,7 @@ GPU kernel tests accept `--bench` (`tests/gpu/gpu_test.h`) and print kernel time
 
 ## 6. Recording a result
 
-`bench/results/` does not exist yet; the first recorded run creates it. Store one JSON file per engine per run, named `<YYYY-MM-DD>-<chip>-<engine>.json`, for example `2026-11-23-m4pro-24gb-nomnom.json`.
+Store one JSON file per engine per run in `bench/results/`. `bench/results/README.md` defines the file name and the record fields: engine, version, weights, machine, macOS version, power source, Low Power Mode, `pp512`, `tg128`, `ttft_ms`, date, and the exact command and raw output.
 
 For nomnom, start from the `--json` line of `nomnom bench`:
 
@@ -158,18 +158,5 @@ For nomnom, start from the `--json` line of `nomnom bench`:
 | `prefill_tps`, `decode_tps` | medians, tokens per second |
 | `ttft_ms` | median time to first token |
 | `load_ms` | `nn_model_open` time |
-
-and add:
-
-| Field | Meaning |
-|---|---|
-| `engine` | `nomnom`, `llama.cpp` or `mlx-lm` |
-| `revision` | nomnom or llama.cpp commit, mlx-lm PR head commit |
-| `artifact` | file name, size in bytes, and for `.nnq` the `quant` mode |
-| `command` | the exact command line |
-| `raw` | the engine's full output as printed |
-| `pmset_batt`, `pmset_therm` | the full `pmset -g batt` output and `pmset -g therm` before and after |
-| `gpu_bw_gbs` | the GPU read bandwidth from `make probes` on that machine, if measured |
-| `notes` | anything unusual: cold cache, background load, a different prompt |
 
 A result without the command, the revision and the power state is not a result.

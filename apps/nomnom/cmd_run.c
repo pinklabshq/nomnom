@@ -14,7 +14,9 @@ static void usage(void) {
 
 int cmd_run(int argc, char **argv) {
     cli_t o;
-    if (parse_common(&o, argc, argv, 256) != 0 || !o.prompt) {
+    const int rc_args = parse_common(&o, argc, argv, 256);
+    if (rc_args == 0 && !o.prompt) fprintf(stderr, "missing --prompt\n");
+    if (rc_args != 0 || !o.prompt) {
         usage();
         return 2;
     }

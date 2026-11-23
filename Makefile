@@ -6,7 +6,7 @@
 #   make asan      ASan + UBSan build in build/asan, then its test suite
 #   make mutate    each binary listed in tests/mutate.txt must fail when run with --mutate
 #   make check     test + mutate + asan
-#   make fmt       clang-format -i over src apps tests include and the Metal kernels
+#   make fmt       clang-format -i over src apps tests include bench and the Metal kernels
 #   make probes    build and run the hardware probes in bench/probes
 #   make clean     remove $(BUILD)
 #
@@ -133,7 +133,7 @@ check:
 
 fmt:
 	@command -v clang-format >/dev/null 2>&1 || { echo "fmt: clang-format not found (brew install clang-format)" >&2; exit 1; }
-	clang-format -i $$(find src apps tests include -name '*.[chm]' ! -name unicode_tables.h)
+	clang-format -i $$(find src apps tests include bench -name '*.[chm]' ! -name unicode_tables.h)
 	clang-format -i --assume-filename=kernel.cpp $$(find src/gpu/kernels -name '*.metal')
 
 probes: $(BUILD)/membw $(BUILD)/gpuprobe
@@ -142,11 +142,11 @@ probes: $(BUILD)/membw $(BUILD)/gpuprobe
 
 $(BUILD)/membw: bench/probes/membw.c
 	@mkdir -p $(dir $@)
-	$(CC) -O3 -std=c11 -Wall -Wextra -Werror $< -o $@
+	$(CC) -O3 -std=c11 $(WARN) $< -o $@
 
 $(BUILD)/gpuprobe: bench/probes/gpuprobe.m
 	@mkdir -p $(dir $@)
-	$(CC) -O2 -Wall -Wextra -Werror -fobjc-arc $(FRAMEWORKS) $< -o $@
+	$(CC) -O2 $(WARN) $(OBJCFLAGS) $(FRAMEWORKS) $< -o $@
 
 clean:
 	rm -rf $(BUILD)

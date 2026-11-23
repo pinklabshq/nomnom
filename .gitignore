@@ -7,12 +7,3 @@ __pycache__/
 # model checkpoints and packed artifacts (GB-scale, fetched by the user)
 models/
 *.nnq
-
-# internal planning docs (never publish)
-openspec/
-
-# local assistant/agent configs
-.claude/
-.agents/
-CLAUDE.md
-AGENTS.md

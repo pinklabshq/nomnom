@@ -25,18 +25,7 @@
 #include "nomnom/nomnom.h"
 #include "ref/ref_quant.h"
 
-static int g_fail = 0;
-#define CHECK(cond, ...)                                                                                               \
-    do {                                                                                                               \
-        if (cond) {                                                                                                    \
-            printf("ok   - ");                                                                                         \
-        } else {                                                                                                       \
-            printf("FAIL - ");                                                                                         \
-            g_fail++;                                                                                                  \
-        }                                                                                                              \
-        printf(__VA_ARGS__);                                                                                           \
-        printf("\n");                                                                                                  \
-    } while (0)
+#include "check.h"
 
 #define PREFIX "model.llm."
 
@@ -180,8 +169,6 @@ static void check_output(const nnq_file_t *f, const st_file_t *s) {
     CHECK(n_nv > 0 && n_nv < c->num_hidden_layers, "both nvfp4 and mxfp8 layers present");
     CHECK(f->n_tensors == n_dense + n_uq + n_factor, "no tensors beyond the converted, fused and factor ones");
 }
-
-/* ---- q4 ---- */
 
 static double bf16_at(const void *p, int64_t i) {
     uint16_t h;
@@ -490,8 +477,7 @@ static void read_log(const char *path, char *log, size_t n) {
 int main(int argc, char **argv) {
     (void)argc;
     if (access(".venv/bin/python", X_OK) != 0 || access("tools/ref/make_tiny.py", R_OK) != 0) {
-        printf("skip: needs .venv and tools/ref/make_tiny.py\n");
-        return 77;
+        return test_skip("needs .venv/bin/python and tools/ref/make_tiny.py");
     }
     char bin[1100], arg0[1024];
     snprintf(arg0, sizeof arg0, "%s", argv[0]);

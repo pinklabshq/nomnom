@@ -14,17 +14,7 @@
 #include "tok/chat_template.h"
 #include "tok/tokenizer.h"
 
-static int g_fail = 0;
-#define CHECK(cond, msg)                                                                                               \
-    do {                                                                                                               \
-        if (cond) printf("ok   - %s\n", msg);                                                                          \
-        else {                                                                                                         \
-            printf("FAIL - %s\n", msg);                                                                                \
-            g_fail++;                                                                                                  \
-        }                                                                                                              \
-    } while (0)
-
-/* ---- pre-tokenizer ---- */
+#include "check.h"
 
 static const struct {
     const char *text;
@@ -123,12 +113,8 @@ static void test_pretok(void) {
         if (same && (k == 8 || !PRETOK[i].pieces[k])) ok++;
         else printf("  pre-tokenizer differs on case %d (piece %d)\n", i, k - 1);
     }
-    char msg[96];
-    snprintf(msg, sizeof msg, "pre-tokenizer splits %d of %d hand-written cases like HF", ok, n);
-    CHECK(ok == n, msg);
+    CHECK(ok == n, "pre-tokenizer splits %d of %d hand-written cases like HF", ok, n);
 }
-
-/* ---- synthetic tokenizer ---- */
 
 enum { T_BC = 256, T_AB, T_S, T_SX, T_LT, T_N };
 
@@ -238,8 +224,6 @@ static void test_synthetic(void) {
     free(blob);
 }
 
-/* ---- malformed blobs ---- */
-
 static void put_u32(uint8_t *p, uint32_t v) {
     for (int i = 0; i < 4; i++) p[i] = (uint8_t)(v >> (8 * i));
 }
@@ -328,8 +312,6 @@ static void test_malformed(void) {
     free(nb);
 }
 
-/* ---- chat template ---- */
-
 typedef struct {
     nn_chat_turn_t msgs[16];
     char text[16][4][1024];
@@ -408,9 +390,7 @@ static void test_chat_fixtures(void) {
         if (want) nn_unmap_file(want, wl);
     }
     if (dp) closedir(dp);
-    char msg[128];
-    snprintf(msg, sizeof msg, "chat renderer matches %d of %d transformers fixtures byte for byte", ok, total);
-    CHECK(total >= 20 && ok == total, msg);
+    CHECK(total >= 20 && ok == total, "chat renderer matches %d of %d transformers fixtures byte for byte", ok, total);
 }
 
 static void test_chat_errors(void) {

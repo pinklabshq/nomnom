@@ -33,8 +33,16 @@ typedef struct {
 
 double now_s(void);
 double rss_mb(void);
-/* Options shared by run and chat; max_tokens is the default for -n. 0, or -1
- * after printing why. */
+/* Parse all of s as a value in [lo, hi] into *out. 0, or -1 after printing an
+ * error that names opt. */
+int cli_i32(const char *opt, const char *s, int32_t lo, int32_t hi, int32_t *out);
+int cli_i64(const char *opt, const char *s, int64_t lo, int64_t hi, int64_t *out);
+int cli_f32(const char *opt, const char *s, float lo, float hi, float *out);
+int cli_u64(const char *opt, const char *s, uint64_t *out);
+/* Errors for an argument a command does not accept. */
+void cli_bad_arg(const char *a);
+/* Parses the options shared by run and chat into o; max_tokens is the default
+ * for -n. Returns 0, or -1 after printing what is wrong. */
 int parse_common(cli_t *o, int argc, char **argv, int32_t max_tokens);
 void print_stats(const nn_stats_t *st);
 void reply_parts_init(reply_parts_t *r, nn_model_t *m);

@@ -15,7 +15,7 @@ Files in OUT (raw little-endian, C row-major, no headers):
   visit_h.f32     float32 [T, NV, D]        hidden state h after each visit (bf16-representable in float32 mode)
   visit_attn.f32  float32 [T, NV, D]        attention output a (wo_ud output, before attn_sconv), only with --attn
   meta.txt        text, one "key value" per line: T D Vu k n_visits dtype bf16_rounding hf_bf16_scale_rounding
-                  visit_h visit_attn
+                  visit_h visit_attn exact_dequant
 
 Visits are numbered in execution order (docs/inkling2.md §1.2): 0-5 layers 0-5, 6-17 loop pass 1, 18-29 pass 2,
 30-41 pass 3, 42-47 layers 18-23. NV = n_visits = 48 for the Inkling-2 layer pattern.
@@ -78,7 +78,7 @@ def main():
     meta = {
         "T": len(ids), "D": c.D, "Vu": c.Vu, "k": c.k, "n_visits": c.n_visits, "dtype": a.dtype,
         "bf16_rounding": int(ref.bf), "hf_bf16_scale_rounding": int(scale_round),
-        "visit_h": int(a.visit_h), "visit_attn": int(a.attn),
+        "visit_h": int(a.visit_h), "visit_attn": int(a.attn), "exact_dequant": int(a.exact_dequant),
     }
     with open(os.path.join(a.out, "meta.txt"), "w") as f:
         f.writelines(f"{k} {v}\n" for k, v in meta.items())

@@ -13,15 +13,7 @@
 #include "../../apps/nomnom/convert_tok.c"
 #include "tok/chat_template.h"
 
-static int g_fail = 0;
-#define CHECK(cond, msg)                                                                                               \
-    do {                                                                                                               \
-        if (cond) printf("ok   - %s\n", msg);                                                                          \
-        else {                                                                                                         \
-            printf("FAIL - %s\n", msg);                                                                                \
-            g_fail++;                                                                                                  \
-        }                                                                                                              \
-    } while (0)
+#include "check.h"
 
 #define VENV_PY ".venv/bin/python"
 
@@ -99,7 +91,7 @@ static void test_corpus(const nn_tok_t *t, const char *dir) {
     const uint8_t *map;
     size_t size;
     if (nn_map_file(path, &map, &size, err, sizeof err) != 0) {
-        CHECK(0, err);
+        CHECK(0, "%s", err);
         return;
     }
     rd_t r = {map, map + size};
@@ -157,15 +149,10 @@ static void test_corpus(const nn_tok_t *t, const char *dir) {
         free(ids);
     }
     nn_unmap_file(map, size);
-    char msg[256];
-    snprintf(msg, sizeof msg, "corpus read whole (%u of %u strings)", rec, count);
-    CHECK(rec == count && r.p == r.end && count >= 2000, msg);
-    snprintf(msg, sizeof msg, "ids match HF tokenizers on %u of %u strings", n_ok, count);
-    CHECK(n_ok == count, msg);
-    snprintf(msg, sizeof msg, "pre-tokenizer pieces match HF on %u of %u strings", n_split, count);
-    CHECK(n_split == count, msg);
-    snprintf(msg, sizeof msg, "decode(encode(x)) == x on %u of %u strings", n_rt, count);
-    CHECK(n_rt == count, msg);
+    CHECK(rec == count && r.p == r.end && count >= 2000, "corpus read whole (%u of %u strings)", rec, count);
+    CHECK(n_ok == count, "ids match HF tokenizers on %u of %u strings", n_ok, count);
+    CHECK(n_split == count, "pre-tokenizer pieces match HF on %u of %u strings", n_split, count);
+    CHECK(n_rt == count, "decode(encode(x)) == x on %u of %u strings", n_rt, count);
 }
 
 static int bench(const nn_tok_t *t, const char *dir) {
@@ -210,10 +197,7 @@ int main(int argc, char **argv) {
         dir = def;
     }
     snprintf(tj, sizeof tj, "%s/tokenizer.json", dir);
-    if (!exists(tj) || !exists(VENV_PY)) {
-        printf("SKIP - needs %s and " VENV_PY "\n", tj);
-        return 77;
-    }
+    if (!exists(tj) || !exists(VENV_PY)) { return test_skip("needs %s and " VENV_PY, tj); }
     uint8_t *blob = NULL;
     size_t len = 0;
     const double t0 = now_s();

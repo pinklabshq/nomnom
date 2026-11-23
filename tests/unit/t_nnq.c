@@ -9,15 +9,7 @@
 #include "format/sha256.h"
 #include "nomnom/nomnom.h"
 
-static int g_fail = 0;
-#define CHECK(cond, msg)                                                                                               \
-    do {                                                                                                               \
-        if (cond) printf("ok   - %s\n", msg);                                                                          \
-        else {                                                                                                         \
-            printf("FAIL - %s\n", msg);                                                                                \
-            g_fail++;                                                                                                  \
-        }                                                                                                              \
-    } while (0)
+#include "check.h"
 
 /* One layer, hidden 32, intermediate 32, two NVFP4 experts. Dense region at 16384:
  * embed [8, 32] bf16, factor [2, 2] f32, w.q [4, 32] nvfp4, w.m [2, 32] mxfp8.
@@ -297,7 +289,7 @@ int main(void) {
         CHECK(nnq_open(&f, g_path, err, sizeof err) == NN_E_FORMAT, "file shorter than the preamble");
     }
 
-    /* Every truncation of the header must be refused without reading past it. */
+    /* Header lengths 0, 7, 14, ... short of the real one must be refused without reading past that length. */
     {
         s = good_spec();
         build(&s);
@@ -319,7 +311,7 @@ int main(void) {
             nnq_close(f);
         }
         free(buf);
-        CHECK(all, "every truncated header is refused");
+        CHECK(all, "header lengths 0, 7, 14, ... below the real one are refused");
     }
 
     unlink(g_path);

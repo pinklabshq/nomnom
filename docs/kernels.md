@@ -37,8 +37,8 @@ The parity target is the HF reference in bf16 (`docs/inkling2.md` §6). The engi
 
   A new constant takes the next free index in its block's range.
 - **One translation unit.** `tools/gen_kernels_src.py` concatenates every `src/gpu/kernels/*.metal` file, with local `#include`s expanded once, into a single source. The offline metallib and the runtime-compile fallback both compile that same text. Consequences:
-  - Two kernels may not declare the same function-constant index, and helper names must be unique across files. Files prefix their helpers (`ad_`, `af_`, `ap_`, `gm_`, `mt_`, `q_`, `seg_`, ...).
-  - **No file-scope `#define`s** in kernel sources. A macro would leak into every file concatenated after it. Use `constant constexpr` values; include guards in the shared headers are the only `#define`s.
+  - Two kernels may not declare the same function-constant index, and helper names must be unique across files. Files give their helpers file-specific prefixes.
+  - **No file-scope `#define`s** in `src/gpu/kernels/`. A macro would leak into every file concatenated after it. Use `constant constexpr` values; the include guards of the shared headers in that directory are its only `#define`s.
 - **Fast math.** The runtime compile sets `MTLMathModeFast`; the offline `metal` compile uses the compiler default, which is also fast math. Kernels therefore:
   - never rely on infinities: max and sum-exp reductions start from `-1.0e30f`, which is safe because attention logits are bounded by the clip (`docs/inkling2.md` §3.3 notes);
   - call `precise::exp`, `precise::tanh`, `precise::divide`, `precise::sqrt`, `precise::rsqrt` and `precise::log` wherever the result feeds a bf16 rounding point or a comparison;
@@ -109,7 +109,7 @@ Design:
 | `attn_fused` | `attn_fused.metal` | yes, up to 1024 keys | all five of the above in one launch, one threadgroup per KV head |
 
 Design:
-- **Two passes, because probabilities are rounded after normalization.** The reference computes the softmax (with the sink) in f32 and casts the normalized probabilities to bf16 before multiplying by V (`M:134-135`). That rounding needs the final max and denominator before any `p` exists, so an online (single-pass, rescaling) softmax cannot reproduce it. `attn_dec_qk` writes the bf16 logits and per-chunk stats; `attn_dec_pv` first merges every chunk's stats, so its probabilities are final and the partial sums need no rescaling.
+- **Two passes, because probabilities are rounded after normalization.** The reference computes the softmax (with the sink) in f32 and casts the normalized probabilities to bf16 before multiplying by V (`docs/inkling2.md` §6). That rounding needs the final max and denominator before any `p` exists, so an online (single-pass, rescaling) softmax cannot reproduce it. `attn_dec_qk` writes the bf16 logits and per-chunk stats; `attn_dec_pv` first merges every chunk's stats, so its probabilities are final and the partial sums need no rescaling.
 - **Split over keys.** The keys of a long context are split into up to 128 chunks of at least 64 keys (`nn_attn_split` in `src/gpu/kv_layout.h`), so long contexts still fill the GPU. Each threadgroup reads a key row once for its 3 query heads (GQA, `NN_ATTN_GROUP`).
 - **`attn_fused` at short context.** With 1024 or fewer keys, which covers every local visit and global visits up to position 1023, the five launches are each only a few threadgroups deep, so their cost is launch latency. `attn_fused` does the whole visit per KV head: appends its head's K and V row, then attends with all logits in threadgroup memory. It keeps the same two-pass rounding. The newest key is read from the threadgroup's own copy, so the cache write needs no device-memory barrier. Beyond 1024 keys the graph uses the split path.
 - **The sink is an extra logit with a zero value vector.** It joins the max and the denominator and is dropped from the weighted sum.
@@ -131,7 +131,7 @@ Design: the chunk's own K and V go to a separate buffer first, because a local r
 
 | Kernel | File | Decode graph | Computes |
 |---|---|---|---|
-| `sconv_res` | `sconv.metal` | no (now an epilogue) | P7: `x1 = bf16((sum_j w[c, j] x[t-3+j] + x_t) / sqrt(5))`, shifts the state; `out = [base +] x1`, rounded when asked (`r` unrounded, `h_out` rounded) |
+| `sconv_res` | `sconv.metal` | no (runs as an epilogue) | P7: `x1 = bf16((sum_j w[c, j] x[t-3+j] + x_t) / sqrt(5))`, shifts the state; `out = [base +] x1`, rounded when asked (`r` unrounded, `h_out` rounded) |
 | `sconv_res_T` | `prefill_misc.metal` | no (prefill) | `sconv_res` over T tokens |
 | `attn_res` | `attn_res.metal` | yes | P6: `out_j = sum_i softmax_i(Q_j . rms(s_i) / sqrt(D)) rms(s_i)` over up to 5 sources; with `NN_FC_ATTN_RES_NORM`, also `bf16(gamma_j * rms(out_j))` |
 | `attn_res_T` | `prefill_misc.metal` | no (prefill) | `attn_res` for each of T tokens |
@@ -140,7 +140,7 @@ Numerics: AttnRes is all f32, and the normalized sources are not rounded before 
 
 The static conv's tap 3 multiplies the current token; the dynamic conv (inside `kv_post`) has the opposite orientation, `static_w[0]` for the current token, and divides by 3 instead of `sqrt(5)` (ambiguities 7 and 8).
 
-`sconv_res` is no longer dispatched by the decode graph: the attention-side conv runs as the `gemv_seg` epilogue and the MLP-side conv as the `moe_w2_acc` epilogue. It remains the reference implementation those epilogues are tested against.
+The decode graph does not dispatch `sconv_res`: the attention-side conv runs as the `gemv_seg` epilogue and the MLP-side conv as the `moe_w2_acc` epilogue. `sconv_res` is the implementation those epilogues are tested against.
 
 ### 2.6 Loop message gates (`docs/inkling2.md` P9)
 

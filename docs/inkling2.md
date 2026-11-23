@@ -6,7 +6,7 @@ This is the contract the nomnom C/Metal engine implements for the Inkling-2-Mini
 
 | Short name | Path |
 |---|---|
-| `M:` | `.venv/lib/python3.13/site-packages/transformers/models/inkling2_loop/modeling_inkling2_loop.py` (transformers 5.24.0) |
+| `M:` | `transformers/models/inkling2_loop/modeling_inkling2_loop.py` (transformers 5.24.0) |
 | `CFG:` | `.../models/inkling2_loop/configuration_inkling2_loop.py` |
 | `CM:` | `.../transformers/conversion_mapping.py` (checkpoint name to module name mapping) |
 | `CML:` | `.../transformers/core_model_loading.py` (expert dequantization, interleave, query merge) |
@@ -16,13 +16,13 @@ This is the contract the nomnom C/Metal engine implements for the Inkling-2-Mini
 
 Every formula below cites `M:line`. Unless a citation says otherwise, it points into `modeling_inkling2_loop.py`.
 
-**Weights file.** When this spec was written the weights file was not yet downloaded, so some tensor shapes were derived (`D` below). Since then every derived shape has been checked against the downloaded checkpoint's header, and all 822 text tensors match.
+**Weights file.** Every tensor name, dtype and shape in section 2 has been checked against the full checkpoint: all 822 text tensors match.
 
-**Executable check.** I wrote an independent, token-by-token implementation of this spec, `appendix A`. It reads tensors by their original checkpoint names (`model.llm.*`). I ran it against the HF reference on a tiny random model: 24 layers, same layer pattern and loop schedule, `D=64`, window 8, `rel_extent` 8, `log_scaling_n_floor` 4, 21 tokens. That covers the sliding window, the relative-bias cutoff and log scaling. I saved the tiny checkpoint with HF's own reverse conversion, so its names, the row interleaving of `w13` and the split message queries all use the original layout.
+**Executable check.** Appendix A is an independent, token-by-token implementation of this spec. It reads tensors by their original checkpoint names (`model.llm.*`). It was run against the HF reference on a tiny random model: 24 layers, same layer pattern and loop schedule, `D=64`, window 8, `rel_extent` 8, `log_scaling_n_floor` 4, 21 tokens. That covers the sliding window, the relative-bias cutoff and log scaling. The tiny checkpoint was saved with HF's own reverse conversion, so its names, the row interleaving of `w13` and the split message queries all use the original layout.
 
 - Spec implementation vs HF full forward, fp32: max |Δlogit| = 5.8e-5. For comparison, HF's own prefill vs token-by-token decode differs by 6.9e-5, so the two agree to fp32 noise.
 - Mutation tests: reversing the static conv tap order, reversing the dynamic conv lag order, changing which previous-pass blocks feed the messages, or widening the sliding window by one each push the error to 4–5 logits. The test catches all of these mistakes.
-- I also built a synthetic NVFP4 + MXFP8 checkpoint and loaded it through HF. The loader reproduces the dequantization formula in section 5 exactly (fp32 load), including the nibble order and the gate/up interleave.
+- A synthetic NVFP4 + MXFP8 checkpoint loaded through HF shows that the loader reproduces the dequantization formula in section 5 exactly (fp32 load), including the nibble order and the gate/up interleave.
 
 ## 1. Configuration
 
@@ -56,7 +56,7 @@ Every formula below cites `M:line`. Unless a citation says otherwise, it points 
 | `cu` | mlp_up_softcap | 25.0 |
 | `ρs` | route_scale | 8.0 |
 | | scoring_func | `sigmoid` (default, `CFG:136`) |
-| | use_gate_bias | true (the bias only takes part in selection, see 3.6) |
+| | use_gate_bias | true (the bias only takes part in selection, see 3.4) |
 | `V` | vocab_size | 201024 (embedding and unembedding rows in the checkpoint) |
 | `Vu` | unpadded_vocab_size | 200058 (logit count) |
 | `cf` | final_logit_softcapping | 30.0 |
@@ -93,70 +93,70 @@ Global visits: 5, 11, 17, 23, 29, 35, 41, 47 (**8**). The other **40** visits ar
 
 ## 2. Tensors in the text model
 
-The checkpoint names are the originals. The "HF name" column gives the module path inside `M:`, from the renames in `CM:353-416` and `CM:2654-2708`. `H` = read from the partial header, `D` = derived (section 0).
+The checkpoint names are the originals. The "HF name" column gives the module path inside `M:`, from the renames in `CM:353-416` and `CM:2654-2708`.
 
 ### 2.1 Global tensors (prefix `model.llm.`)
 
-| Name | dtype | Shape | Src | HF name / role |
-|---|---|---|---|---|
-| `embed.weight` | BF16 | [201024, 2304] | H | `embed_tokens.weight`. All rows kept; rows ≥ 200058 are never indexed by text |
-| `embed_norm.weight` | BF16 | [2304] | H | `embed_tokens.embed_norm.weight` (`M:1240-1246`) |
-| `norm.weight` | BF16 | [2304] | H | final RMSNorm, `M:1284` |
-| `unembed.weight` | BF16 | [201024, 2304] | H | `lm_head.weight`. **Only rows 0..200057 are used**; the loader slices them (`CML:856-877`, `CM:356-359`) |
-| `attn_res.attn_queries.{N}`, N=0..22 | F32 | [2304], or **[3, 2304] for N ∈ {4,10,16,22}** | H | `layers.{N+1}.attention_input.query`. **Index offset +1** (`CM:407-411`): layer 0 has no attention-input query |
-| `attn_res.mlp_queries.{N}`, N=0..23 | F32 | [2304] | H | `layers.{N}.mlp_input.query` (`CM:412-414`) |
-| `attn_res.output_query` | F32 | [2304] | H | `final_input.query` (`CM:415`) |
-| `middle_cycle_cross_pass_queries` | F32 | [24, 2304] | H | rows `2j, 2j+1` = (query-message, mlp-message) queries of loop layer `j` = l−6 (`CML:823-849`) |
-| `middle_cycle_cross_pass_kv_queries` | F32 | [24, 2304] | H | rows `2j, 2j+1` = (key-message, value-message) queries of loop layer `j` |
+| Name | dtype | Shape | HF name / role |
+|---|---|---|---|
+| `embed.weight` | BF16 | [201024, 2304] | `embed_tokens.weight`. All rows kept; rows ≥ 200058 are never indexed by text |
+| `embed_norm.weight` | BF16 | [2304] | `embed_tokens.embed_norm.weight` (`M:1240-1246`) |
+| `norm.weight` | BF16 | [2304] | final RMSNorm, `M:1284` |
+| `unembed.weight` | BF16 | [201024, 2304] | `lm_head.weight`. **Only rows 0..200057 are used**; the loader slices them (`CML:856-877`, `CM:356-359`) |
+| `attn_res.attn_queries.{N}`, N=0..22 | F32 | [2304], or **[3, 2304] for N ∈ {4,10,16,22}** | `layers.{N+1}.attention_input.query`. **Index offset +1** (`CM:407-411`): layer 0 has no attention-input query |
+| `attn_res.mlp_queries.{N}`, N=0..23 | F32 | [2304] | `layers.{N}.mlp_input.query` (`CM:412-414`) |
+| `attn_res.output_query` | F32 | [2304] | `final_input.query` (`CM:415`) |
+| `middle_cycle_cross_pass_queries` | F32 | [24, 2304] | rows `2j, 2j+1` = (query-message, mlp-message) queries of loop layer `j` = l−6 (`CML:823-849`) |
+| `middle_cycle_cross_pass_kv_queries` | F32 | [24, 2304] | rows `2j, 2j+1` = (key-message, value-message) queries of loop layer `j` |
 
 HF merges the two message-query tensors into `message_input.query[j] = [q_j, k_j, v_j, mlp_j]` (`CML:848-849`). In checkpoint terms: `Qmsg[j] = [cpq[2j], cpkv[2j], cpkv[2j+1], cpq[2j+1]]`.
 
 ### 2.2 Per-layer attention (prefix `model.llm.layers.{l}.`)
 
-| Name | dtype | Shape | Layers | Src | Meaning |
-|---|---|---|---|---|---|
-| `attn.wq_du.weight` | BF16 | [3072, 2304] | all 24 | H | Q projection (`q_proj.linear`) |
-| `attn.wk_dv.weight` | BF16 | [1024, 2304] | all | H | K projection (`k_proj.linear`) |
-| `attn.wv_dv.weight` | BF16 | [1024, 2304] | all | H | V projection (`v_proj.linear`) |
-| `attn.wo_ud.weight` | BF16 | [2304, 3072] | all | H | output projection (`o_proj.linear`) |
-| `attn.gate_attn.weight` | BF16 | [3072, 2304] | all | H | output gate (`o_proj.gate_proj`) |
-| `attn.wr_du.weight` | BF16 | [384, 2304] | all | H | relative states, 24 heads × 16 (`relative_position_bias.linear`) |
-| `attn.rel_logits_proj.proj` | BF16 | [16, 1024] | all | H | bias-vs-distance bank (`relative_position_bias.proj`) |
-| `attn.rel_l2_clip.scale` | BF16 | [24, 16] | all | H | per-head, per-dim scale before the rel clip |
-| `attn.q_l2_clip.scale` | BF16 | [24, 128] | all | H | per-head, per-dim scale before the q clip |
-| `attn.attn_sink_proj.weight` | BF16 | [24, 2304] | all | H | per-token sink logit per head (`sink_proj`) |
-| `attn.k_sconv.weight` | BF16 | [1024, 1, 4] | local (20) | H | depthwise conv on K (`k_proj.sconv.conv1d.weight`) |
-| `attn.v_sconv.weight` | BF16 | [1024, 1, 4] | local | H | depthwise conv on V |
-| `attn.k_sconv.static_w` | BF16 | [4, 1024] | global (5,11,17,23) | H | static taps, **lag-indexed** (`k_proj.sconv.static_weight`) |
-| `attn.k_sconv.weight_proj` | BF16 | [32, 2304] | global | H | dynamic taps, 8 heads × 4 lags (`k_proj.sconv.weight_proj.weight`) |
-| `attn.v_sconv.static_w` | BF16 | [4, 1024] | global | H | as for K |
-| `attn.v_sconv.weight_proj` | BF16 | [32, 2304] | global | H | as for K |
-| `attn_norm.weight` | BF16 | [2304] | local | H | `input_layernorm` (shared by the q, k and v inputs) |
-| `q_input_norm.weight`, `k_input_norm.weight`, `v_input_norm.weight` | BF16 | [2304] | global | H | `{q,k,v}_input_layernorm` |
-| `attn_sconv.weight` | BF16 | [2304, 1, 4] | all | H | `post_attention_convolution.conv1d.weight` |
+| Name | dtype | Shape | Layers | Meaning |
+|---|---|---|---|---|
+| `attn.wq_du.weight` | BF16 | [3072, 2304] | all 24 | Q projection (`q_proj.linear`) |
+| `attn.wk_dv.weight` | BF16 | [1024, 2304] | all | K projection (`k_proj.linear`) |
+| `attn.wv_dv.weight` | BF16 | [1024, 2304] | all | V projection (`v_proj.linear`) |
+| `attn.wo_ud.weight` | BF16 | [2304, 3072] | all | output projection (`o_proj.linear`) |
+| `attn.gate_attn.weight` | BF16 | [3072, 2304] | all | output gate (`o_proj.gate_proj`) |
+| `attn.wr_du.weight` | BF16 | [384, 2304] | all | relative states, 24 heads × 16 (`relative_position_bias.linear`) |
+| `attn.rel_logits_proj.proj` | BF16 | [16, 1024] | all | bias-vs-distance bank (`relative_position_bias.proj`) |
+| `attn.rel_l2_clip.scale` | BF16 | [24, 16] | all | per-head, per-dim scale before the rel clip |
+| `attn.q_l2_clip.scale` | BF16 | [24, 128] | all | per-head, per-dim scale before the q clip |
+| `attn.attn_sink_proj.weight` | BF16 | [24, 2304] | all | per-token sink logit per head (`sink_proj`) |
+| `attn.k_sconv.weight` | BF16 | [1024, 1, 4] | local (20) | depthwise conv on K (`k_proj.sconv.conv1d.weight`) |
+| `attn.v_sconv.weight` | BF16 | [1024, 1, 4] | local | depthwise conv on V |
+| `attn.k_sconv.static_w` | BF16 | [4, 1024] | global (5,11,17,23) | static taps, **lag-indexed** (`k_proj.sconv.static_weight`) |
+| `attn.k_sconv.weight_proj` | BF16 | [32, 2304] | global | dynamic taps, 8 heads × 4 lags (`k_proj.sconv.weight_proj.weight`) |
+| `attn.v_sconv.static_w` | BF16 | [4, 1024] | global | as for K |
+| `attn.v_sconv.weight_proj` | BF16 | [32, 2304] | global | as for K |
+| `attn_norm.weight` | BF16 | [2304] | local | `input_layernorm` (shared by the q, k and v inputs) |
+| `q_input_norm.weight`, `k_input_norm.weight`, `v_input_norm.weight` | BF16 | [2304] | global | `{q,k,v}_input_layernorm` |
+| `attn_sconv.weight` | BF16 | [2304, 1, 4] | all | `post_attention_convolution.conv1d.weight` |
 
 Naming: `_du` means d_model→up (heads), `_dv` means d_model→kv, `_ud` means up→d_model. The conversion map renames them as listed (`CM:383-396`).
 
 ### 2.3 Per-layer MLP block (prefix `model.llm.layers.{l}.`)
 
-| Name | dtype | Shape | Layers | Src | Meaning |
-|---|---|---|---|---|---|
-| `mlp_norm.weight` | BF16 | [2304] | all | H | `post_attention_layernorm` |
-| `mlp_sconv.weight` | BF16 | [2304, 1, 4] | all | H | `post_mlp_convolution.conv1d.weight` |
-| `mlp.gate.weight` | BF16 | [128, 2304] | all | H | router (upcast to fp32 at load, `M:1192-1204`) |
-| `mlp.gate.bias` | F32 | [128] | all | H | selection bias (`e_score_correction_bias`, `CM:377`) |
-| `mlp.experts.w13_weight` | U8 | [128, 2304, 1152] | 0–19 | D | NVFP4 codes, gate/up **row-interleaved**, 2 codes/byte |
-| `mlp.experts.w13_weight_scale` | F8_E4M3 | [128, 2304, 144] | 0–19 | H | one scale per 16 input columns |
-| `mlp.experts.w13_weight_amax` | F32 | [128] | 0–19 | H | per-expert amax |
-| `mlp.experts.w13_weight_outer_scale_denominator` | F32 | [1] | 0–19 | H | per-tensor denominator |
-| `mlp.experts.w2_weight` | U8 | [128, 2304, 576] | 0–19 | D | NVFP4 codes |
-| `mlp.experts.w2_weight_scale` | F8_E4M3 | [128, 2304, 72] | 0–19 | H | |
-| `mlp.experts.w2_weight_amax` | F32 | [128] | 0–19 | H | |
-| `mlp.experts.w2_weight_outer_scale_denominator` | F32 | [1] | 0–19 | H | |
-| `mlp.experts.w13_weight` | F8_E4M3 | [128, 2304, 2304] | 20–23 | D | MXFP8 values, gate/up row-interleaved |
-| `mlp.experts.w13_weight_scale` | U8 (ue8m0) | [128, 2304, 72] | 20–23 | D | one exponent per 32 input columns |
-| `mlp.experts.w2_weight` | F8_E4M3 | [128, 2304, 1152] | 20–23 | D | |
-| `mlp.experts.w2_weight_scale` | U8 (ue8m0) | [128, 2304, 36] | 20–23 | D | |
+| Name | dtype | Shape | Layers | Meaning |
+|---|---|---|---|---|
+| `mlp_norm.weight` | BF16 | [2304] | all | `post_attention_layernorm` |
+| `mlp_sconv.weight` | BF16 | [2304, 1, 4] | all | `post_mlp_convolution.conv1d.weight` |
+| `mlp.gate.weight` | BF16 | [128, 2304] | all | router (upcast to fp32 at load, `M:1192-1204`) |
+| `mlp.gate.bias` | F32 | [128] | all | selection bias (`e_score_correction_bias`, `CM:377`) |
+| `mlp.experts.w13_weight` | U8 | [128, 2304, 1152] | 0–19 | NVFP4 codes, gate/up **row-interleaved**, 2 codes/byte |
+| `mlp.experts.w13_weight_scale` | F8_E4M3 | [128, 2304, 144] | 0–19 | one scale per 16 input columns |
+| `mlp.experts.w13_weight_amax` | F32 | [128] | 0–19 | per-expert amax |
+| `mlp.experts.w13_weight_outer_scale_denominator` | F32 | [1] | 0–19 | per-tensor denominator |
+| `mlp.experts.w2_weight` | U8 | [128, 2304, 576] | 0–19 | NVFP4 codes |
+| `mlp.experts.w2_weight_scale` | F8_E4M3 | [128, 2304, 72] | 0–19 | |
+| `mlp.experts.w2_weight_amax` | F32 | [128] | 0–19 | |
+| `mlp.experts.w2_weight_outer_scale_denominator` | F32 | [1] | 0–19 | |
+| `mlp.experts.w13_weight` | F8_E4M3 | [128, 2304, 2304] | 20–23 | MXFP8 values, gate/up row-interleaved |
+| `mlp.experts.w13_weight_scale` | U8 (ue8m0) | [128, 2304, 72] | 20–23 | one exponent per 32 input columns |
+| `mlp.experts.w2_weight` | F8_E4M3 | [128, 2304, 1152] | 20–23 | |
+| `mlp.experts.w2_weight_scale` | U8 (ue8m0) | [128, 2304, 36] | 20–23 | |
 
 There are no `amax` or `outer_scale_denominator` tensors for layers 20–23. Their presence is what tells the reference which format a layer uses (`CML:798-811`).
 
@@ -174,7 +174,7 @@ Here `c ∈ {attn, k, v, mlp}` maps to `g ∈ {q, k, v, mlp}` (`CM:2685-2697`). 
 
 - Text tensors: 822 (`model.llm.*`) = 54 global + 18 × 20 local + 22 × 4 global-layer + 176 expert + 144 controller.
 - Skip all 422 `model.visual.*` tensors.
-- The MTP drafter tensors (`hf_quant_config.json → mtp`: `fuse_weight`, `layers.{0..2}.*`, `markov_head.*`, `mask_embed`, `norm.weight`) are **not in this safetensors index**. Nothing to skip, but for later: `mtp_config.target_layer_ids = [5, 23, 41, 48]` indexes visit outputs.
+- The MTP drafter tensors (`hf_quant_config.json → mtp`: `fuse_weight`, `layers.{0..2}.*`, `markov_head.*`, `mask_embed`, `norm.weight`) are **not in this safetensors index**; they ship separately in `mtp.safetensors` (636 MB), which the text model does not need. `mtp_config.target_layer_ids = [5, 23, 41, 48]` indexes visit outputs.
 - Unembedding rows 200058..201023 must not reach the softmax: slice them off or mask them to −∞. If the padded rows are zero they would score logit 0, not −∞.
 
 ## 3. Forward pass
@@ -369,9 +369,9 @@ At context `n` the total is `32,768·n + 4,096·40·min(n,1023) + 1.9 MB`. 128k 
 - NVFP4 group: `format nvfp4_e2m1, block_size 16, scale_dtype float8_e4m3fn, amax_type per_token, scale_selection_rule fouroversix_mae, rounding nearest`.
 - MXFP8 group: `format mxfp8_e4m3, block_size 32, scale_dtype ue8m0, rounding nearest`.
 
-This describes the original serving or training numerics: the inputs to `w13` and `w2` were quantized to NVFP4 or MXFP8. The `fouroversix` package that implements the 4/6 MAE scale selection is not installed, and the HF code never calls it.
+This describes the original serving or training numerics: the inputs to `w13` and `w2` were quantized to NVFP4 or MXFP8. The HF code never calls the `fouroversix` package that implements the 4/6 MAE scale selection.
 
-**Conclusion for parity:** bf16 (or f16) activations against dequantized weights is what the reference computes. It is the parity target for this spec. Matching the original activation-quantized numerics would need a separate, unverified path. Section 8, item 4 has the details.
+**Conclusion for parity:** bf16 (or f16) activations against dequantized weights is what the reference computes. It is the parity target for this spec. Matching the original activation-quantized numerics would need a separate, unverified path. Section 9, item 4 has the details.
 
 ### 5.2 NVFP4 (layers 0–19): element reconstruction
 
@@ -390,7 +390,7 @@ w[e, r, c] = e2m1 · bs · f_e
 - Blocks run along the **input (reduction) dimension**, the last axis, in 1×16 blocks. Each row has its own scales.
 - `rows` = 2304 for w13 (interleaved gate/up, section 3.4) and 2304 for w2 (hidden).
 - e4m3fn decoding: bias 7, subnormals when exponent bits = 0, no infinities, 0x7F/0xFF = NaN.
-- Read `denominator` from the file; do not hard-code it. Standard NVFP4 uses 6·448 = 2688 here, but the value was not observable because the data bytes are not downloaded.
+- Read `denominator` from the file; do not hard-code it. In this checkpoint it is 2688 (6·448, the standard NVFP4 value) in every NVFP4 layer.
 - Engine form: `Σ_c w·x = f_e · Σ_blocks bs · Σ_{c∈block} e2m1·x_c`. Applying `f_e` once per expert-row output keeps tiny products out of the f16 subnormal range.
 - **Deliberate deviation.** HF rounds every dequantized weight `e2m1·bs·f_e` to bf16 at load (§5.1). nomnom applies the exact product instead, which costs nothing extra in the kernels. Engine parity fixtures therefore come from `tools/ref` in exact-dequant mode. The default mode stays bit-exact with HF.
 
@@ -402,7 +402,7 @@ w[e, r, c] = fp8_e4m3fn(W[e, r, c]) · 2^(Scale[e, r, c >> 5] − 127)       CML
 
 `Scale` is a raw unsigned byte (ue8m0 stored as bytes; `quantizer_finegrained_fp8.py:142` comments that Inkling2 MXFP8 checkpoints do this). It is applied as an exponent with bias 127. Blocks are 1×32 contiguous along the input dim.
 
-The metadata says `weight_block_shape [32, 32]`, but the stored scale shape is `[128, rows, K/32]`. I verified this from the index `total_size`: after subtracting every known or derived tensor, the remaining 127,401,984 B equals exactly 4 layers × (128·2304·72 + 128·2304·36) = 31,850,496 B per layer, the 1×32 layout. The 32×32 layout would need 995,328 B per layer. Scales may be replicated across 32-row groups; the per-element formula above holds either way.
+The metadata says `weight_block_shape [32, 32]`, but the checkpoint stores the scales as `[128, rows, K/32]`: `[128, 2304, 72]` for w13 and `[128, 2304, 36]` for w2, one exponent per 1×32 block along the input dimension. That is 31,850,496 B of scales per layer; a 32×32 layout would need 995,328 B.
 
 ### 5.4 Weight sizes
 
@@ -413,7 +413,7 @@ The metadata says `weight_block_shape [32, 32]`, but the stored scale shape is `
 
 ## 6. Numerics
 
-dtypes in the HF reference when loaded with `dtype=bfloat16`, the documented usage. I checked the runtime parameter dtypes on the tiny model. `_keep_in_fp32_modules_strict` is at `M:1192-1204`.
+dtypes in the HF reference when loaded with `dtype=bfloat16`, the documented usage. The runtime parameter dtypes were checked on the tiny model. `_keep_in_fp32_modules_strict` is at `M:1192-1204`.
 
 | Quantity | Reference dtype | Where |
 |---|---|---|
@@ -443,12 +443,12 @@ Where precision matters:
 - **AttnRes and message softmaxes** use fp32 queries with no clip. Compute them in fp32 and do not round the normalized sources before the dot product.
 - **The attention-logit range** is bounded by the clip (about ±45·τ + bias), so fp16 logits do not overflow. f16 accumulation is still not advisable; the reference rounds logits to bf16 only after an fp32-accumulated GEMM.
 - **Hidden states** stay in bf16 between layers. An engine that keeps the residual in fp32 will drift slightly from the reference. For parity, round `h` to bf16 at each layer output (L11) and when storing blocks.
-- **f16 vs bf16**: the residual partial sums (`h`, `r`) and the MoE output are unnormalized. bf16 storage is the safe default. f16 risks overflow; I have not measured magnitudes on real weights.
+- **f16 vs bf16**: the residual partial sums (`h`, `r`) and the MoE output are unnormalized. bf16 storage is the safe default; f16 storage risks overflow.
 
 ## 7. Tokenizer and chat template
 
 - **Model**: byte-level BPE (`tokenizer.json`: `type BPE`, `ignore_merges: true`, `byte_fallback: false`, no normalizer). 199,998 regular tokens (ids 0..199997) plus 60 added special tokens (ids 199998..200057), 200,058 in total = `unpadded_vocab_size`. The vocabulary is **not o200k**: "Hello" is id 32269.
-- `tiktoken/tokenizer.model` has the same vocabulary in tiktoken format (`base64(bytes) rank` per line, 200,058 lines). I checked all 199,998 regular tokens: the rank equals the HF id with 0 mismatches. An engine can implement tiktoken-style BPE where the merge priority is the rank of the merged byte string. `ignore_merges: true` gives the same whole-piece lookup tiktoken does.
+- `tiktoken/tokenizer.model` has the same vocabulary in tiktoken format (`base64(bytes) rank` per line, 200,058 lines). For all 199,998 regular tokens the rank equals the HF id, with 0 mismatches. An engine can implement tiktoken-style BPE where the merge priority is the rank of the merged byte string. `ignore_merges: true` gives the same whole-piece lookup tiktoken does.
 - **Pre-tokenizer**: the regex is identical to o200k's, `Split` with `Isolated` behavior, followed by ByteLevel (`use_regex: false`):
   ```
   [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+
@@ -493,9 +493,9 @@ FLOPs per token, excluding attention over the context: 4.88 G MACs = **9.76 GFLO
 
 1. **`local_layer_ids` in config.json is ignored.** Layer types come from `(l+1) % 6` (`CFG:150-153`). They agree for this checkpoint, but an engine must not read `local_layer_ids`.
 2. **The declared quantization is dropped.** `quant_method: "modelopt"` is unknown to transformers, which skips quantization (`quantizers/auto.py:296-302`). The experts are dequantized at load by a "temporary" op (`CM:2655-2656`, `CML:772-820`).
-3. **amax and the denominator are rounded to bf16 in the reference.** Without a quantizer, the loader casts all four source tensors to the param dtype before conversion (`CML:792` comment, `CML:1909-1927`). With `dtype=bfloat16`, `amax` (f32) and `outer_scale_denominator` (f32) are rounded to bf16 before `amax/denom`. I confirmed this with the synthetic checkpoint: bf16 load error vs the f32-amax formula is 5.4e-3, and vs the bf16-amax formula it is 3.6e-3, which is just output rounding. Under fp32 load it matches the f32 formula to 9e-8. Bit-exact HF parity needs `f_e = f32(bf16(amax)) / f32(bf16(denom))`. The intended semantics are f32.
-4. **Activation quantization is declared but not performed.** `required_activation_quantization` (NVFP4 per-token, 1×16, e4m3 scales, `fouroversix_mae`; MXFP8 1×32 ue8m0) is in `hf_quant_config.json`. The reference runs bf16 activations (`M:802-803`). The exact 4/6 selection rule is not available locally.
-5. **MXFP8 block shape.** The metadata says `[32, 32]`, but the scales are stored per 1×32 along K, shape `[E, rows, K/32]`. This was verified via `total_size`. Dequant: `CML:808-811`.
+3. **amax and the denominator are rounded to bf16 in the reference.** Without a quantizer, the loader casts all four source tensors to the param dtype before conversion (`CML:792` comment, `CML:1909-1927`). With `dtype=bfloat16`, `amax` (f32) and `outer_scale_denominator` (f32) are rounded to bf16 before `amax/denom`. The synthetic checkpoint confirms this: bf16 load error vs the f32-amax formula is 5.4e-3, and vs the bf16-amax formula it is 3.6e-3, which is just output rounding. Under fp32 load it matches the f32 formula to 9e-8. Bit-exact HF parity needs `f_e = f32(bf16(amax)) / f32(bf16(denom))`. The intended semantics are f32.
+4. **Activation quantization is declared but not performed.** `required_activation_quantization` (NVFP4 per-token, 1×16, e4m3 scales, `fouroversix_mae`; MXFP8 1×32 ue8m0) is in `hf_quant_config.json`. The reference runs bf16 activations (`M:802-803`). The HF code does not implement the 4/6 selection rule.
+5. **MXFP8 block shape.** The metadata says `[32, 32]`, but the scales are stored per 1×32 along K, shape `[E, rows, K/32]`. The checkpoint's scale shapes confirm it. Dequant: `CML:808-811`.
 6. **`w13` rows are interleaved gate/up** (row 2i = gate_i, 2i+1 = up_i). HF de-interleaves on load (`CM:2666`, `CML:232-251`) and then uses `chunk(2)` (`M:810`).
 7. **Opposite tap orientations.** Static conv: `weight[..., 3]` is the current token (`M:316-322`). Dynamic conv: `static_w[0]` is the current token (`M:410-411`, `M:444-446`).
 8. **Different conv output scales.** Static `(conv + x)/√5` (`M:392`). Dynamic `(conv + x)/√9` (`M:454`). The comment at `M:391` notes the scale differs from Inkling 1.
@@ -517,6 +517,8 @@ FLOPs per token, excluding attention over the context: 4.88 G MACs = **9.76 GFLO
 24. **The tokenizer vocabulary is custom**, despite the o200k-identical regex. Do not reuse o200k ranks.
 25. **AttnRes uses the class-default eps** (`Inkling2LoopUnweightedRMSNorm()` at `M:153`, `M:833`) rather than `config.rms_norm_eps`. Both are 1e-6 for this checkpoint.
 26. **`get_relative_distance` borrows the first full or sliding cache layer's sizes** for every visit (`M:1249-1268`). That is valid because every visit has seen the same tokens. An engine with per-visit eviction must keep the visits in lockstep.
+27. **HF `output_hidden_states` has 49 entries, and the last one is not visit 47's output.** Entry 48 is replaced by the final normalized state. Map `mtp_config.target_layer_ids` and per-visit dumps from decoder-layer hooks, not from that tuple.
+28. **The real checkpoint's NVFP4 `outer_scale_denominator` is 2688 in every layer**, which bf16 represents exactly, so ambiguity 3 only rounds `amax`. Engines must still read it from the file.
 
 ## Appendix A. Verified streaming reference (Python)
 
@@ -645,6 +647,3 @@ def step(tok, pos):
 ```
 
 The visit indices in `run` use the HF cache layout from section 1.2. Each visit's state is independent, so the numbering is only a label.
-
-27. **HF `output_hidden_states` has 49 entries, and the last one is not visit 47's output.** Entry 48 is replaced by the final normalized state. Map `mtp_config.target_layer_ids` and per-visit dumps from decoder-layer hooks, not from that tuple.
-28. **The real checkpoint's NVFP4 `outer_scale_denominator` is 2688 in every layer**, which bf16 represents exactly, so ambiguity 3 only rounds `amax`. Engines must still read it from the file.

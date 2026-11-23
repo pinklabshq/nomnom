@@ -28,7 +28,7 @@ nomnom runs one model, Inkling-2-Mini (`docs/inkling2.md`), on the GPU of an App
 |---|---|
 | `src/api` | `src/api/nomnom.c`: the public API in `include/nomnom/nomnom.h`. Opens the model, owns contexts, runs `nn_generate` (sampling loop, UTF-8 withholding, stop strings), keeps `nn_stats_t`. |
 | `src/format` | `nnq.c` (the `.nnq` reader, `docs/nnq-format.md`), `safetensors.c` (used by the converter), `sha256.c` (multithreaded region hashing), `map.c` (mmap), `json_walk.c`. |
-| `src/model` | `weights.m` (file to Metal buffers), `ctx.m` (per-sequence GPU state), `graph.m` (encodes one token), `exec.m` (runs tokens, owns command buffers). |
+| `src/model` | `weights.m` (file to Metal buffers), `ctx.m` (per-sequence GPU state), `graph.m` (encodes one token), `prefill.m` (encodes a chunk of prompt tokens with the batched kernels), `exec.m` (runs tokens, owns command buffers). |
 | `src/gpu` | `device.m` (device, queue, library, pipeline cache, no-copy wrapping, residency sets), `abi.h` (the host/kernel contract, `docs/kernels.md`), `kv_layout.h`, `kernels/` (Metal sources). |
 | `src/tok` | `tokenizer.c` (byte-level BPE over the blob in the `.nnq`), `pretok.c` (the o200k split regex, hand-written over the tables in `unicode_tables.h`), `chat_template.c`. |
 | `src/sample` | `sampler.c`: penalties, temperature, top-k, top-p, min-p, categorical draw; `nn_argmax` for greedy. |
@@ -114,19 +114,22 @@ Design points:
 
 **Prompts** run in chunks of `nn_open_opts_t.chunk` tokens (0 means 512; `src/model/prefill.m`). Each chunk is one command buffer that runs all 48 visits over every token of the chunk, visit by visit, using the batched kernels (`gemm_*`, `*_T`, `attn_prefill`). That order is exact because a visit depends only on earlier visits and earlier positions (`docs/inkling2.md` §3.6). Two chunks are in flight at once. Only the last token runs the vocabulary head unless every row's logits are requested; then the unembedding runs 64 rows at a time. Prefill scratch (213 MB at 512 tokens) is allocated on first use, and the chunk is halved until weights, contexts and scratch fit the Metal working set. `chunk = 1` runs prompts token by token through the decode graph.
 
-**Decode** is one `nn_exec_run` with `n = 1`, which waits for the command buffer.
+**Decode** has two paths.
+
+- **Greedy** (`nn_exec_greedy_submit`, `nn_exec_greedy_wait`, `nn_exec_greedy_cancel` in `src/model/exec.m`). The decode graph also runs `argmax` over the logits on the GPU (ties go to the lowest id) and writes the chosen id into the arena. A step submitted without a token reads its input from there, so the next step can be queued before the CPU has seen the current token. At most two steps are in flight. `nn_exec_greedy_wait` waits for the oldest and returns the token it picked. `nn_exec_greedy_cancel` rolls back a step that was queued behind another: it restores the conv states from a snapshot taken when the step was queued and moves the position back; the KV rows it wrote lie past the position, where the next step overwrites them.
+- **Sampled** (`nn_decode_step`). One `nn_exec_run` with `n = 1`, which waits for the command buffer; the CPU then reads the logits.
 
 ## 5. Generation
 
 `nn_generate` (`src/api/nomnom.c`) is the loop the CLI and server use:
 
 1. `nn_prefill` runs the prompt; only the last row's logits are kept.
-2. The CPU picks a token from the f32 logits in the shared arena: `nn_argmax` for greedy (ties go to the lowest id), or the sampler (`src/sample/sampler.c`) when temperature or a penalty is set.
+2. The CPU picks the first token from the prompt's f32 logits in the shared arena: `nn_argmax` for greedy (ties go to the lowest id), or the sampler (`src/sample/sampler.c`) when temperature or a penalty is set. With the sampler, every later token is picked the same way. Greedy generation is pipelined: the loop submits the first token and the step after it, then each iteration waits for the oldest step's token (picked on the GPU, section 4) and queues one more step, so the GPU computes the next token while the CPU detokenizes and delivers the current one.
 3. The streaming detokenizer withholds bytes until they form complete UTF-8. Text that could be the start of a stop string is held back too. The callback gets final text only.
-4. Generation ends at EOS (unless `ignore_eos`), `max_tokens`, a stop string, the callback's request, or the context end (`NN_E_CTX`). The token that ends generation is not run through the model.
-5. Otherwise `nn_decode_step` runs the token and the loop repeats.
+4. Generation ends at EOS (unless `ignore_eos`), `max_tokens`, a stop string, the callback's request, or the context end (`NN_E_CTX`). The token that ends generation is not run through the model: in greedy mode, a step already queued for it is rolled back with `nn_exec_greedy_cancel`.
+5. Otherwise the loop repeats. With the sampler, `nn_decode_step` first runs the token. In greedy mode that step is already in flight, and the loop queues the one after it unless that step would pass `max_tokens` or the end of the context.
 
-`nn_stats` accumulates prompt and generated token counts, prefill and decode time, TTFT of the last call, load time, mapped weight bytes and reserved KV bytes.
+`nn_stats` accumulates prompt and generated token counts, prefill and decode time, TTFT of the last call, load time, mapped weight bytes and reserved KV bytes. With the sampler, decode time sums the `nn_decode_step` calls. In greedy mode it is the wall time from the first submitted step to the end of the loop, including detokenization and the callback.
 
 ## 6. Tokenizer and chat
 
@@ -159,10 +162,9 @@ Each of these is a deliberate limit of the current code, not a bug:
 | Feature | Where it stops |
 |---|---|
 | Vision and audio | The converter skips `model.visual.*` (`apps/nomnom/convert.c`); the chat template is text only; the server rejects image and audio parts and tool fields (`apps/nomnom/http.c`). |
-| MTP drafter (speculative decoding) | The drafter tensors are not in the checkpoint index (`docs/inkling2.md` §2.5) and there is no code for it. |
+| MTP drafter (speculative decoding) | The drafter ships in a separate `mtp.safetensors` that the converter does not read (`docs/inkling2.md` §2.5), and there is no code for it. |
 | Context above 32k | `NN_CTX_MAX` is 32768 in `src/api/nomnom.c`. |
 | More than one context per model | `n_slots` other than 1 returns `NN_E_UNSUPPORTED`. The server handles one connection at a time and starts each request from an empty context. |
 | Dropping positions | `nn_ctx_trim` accepts only `n == 0` (section 3). |
-| Batched prefill | Prompts run one token per command buffer (section 4). |
 | Other models | `nnq_open` requires `"model": "inkling-2-mini"`, and `check_dims` requires Inkling-2's layer layout. |
 | Weights larger than the working set | All weights stay resident; there is no expert streaming from disk. |

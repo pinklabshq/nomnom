@@ -1,6 +1,6 @@
 ---
 name: Feature request
-about: New model support, kernel, CLI subcommand, format change
+about: A kernel, CLI or API change, or a format change
 labels: enhancement
 ---
 
@@ -8,7 +8,7 @@ labels: enhancement
 What can't you do today?
 
 **Proposed approach**
-API shape, kernel sketch, or format delta — a paragraph is enough.
+API shape, kernel sketch, or format delta. A paragraph is enough.
 
 **Performance expectations**
 If this touches the hot path, what would count as a win on your machine?

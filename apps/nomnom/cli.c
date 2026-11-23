@@ -1,3 +1,6 @@
+#include <errno.h>
+#include <math.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,23 +18,80 @@ double rss_mb(void) {
     return (double)ru.ru_maxrss / 1e6;
 }
 
+static int parse_ll(const char *opt, const char *s, long long lo, long long hi, long long *out) {
+    char *end;
+    errno = 0;
+    const long long v = strtoll(s, &end, 10);
+    if (end == s || *end || errno == ERANGE || v < lo || v > hi) {
+        fprintf(stderr, "%s expects an integer in [%lld, %lld], got '%s'\n", opt, lo, hi, s);
+        return -1;
+    }
+    *out = v;
+    return 0;
+}
+
+int cli_i32(const char *opt, const char *s, int32_t lo, int32_t hi, int32_t *out) {
+    long long v;
+    if (parse_ll(opt, s, lo, hi, &v) != 0) return -1;
+    *out = (int32_t)v;
+    return 0;
+}
+
+int cli_i64(const char *opt, const char *s, int64_t lo, int64_t hi, int64_t *out) {
+    long long v;
+    if (parse_ll(opt, s, lo, hi, &v) != 0) return -1;
+    *out = v;
+    return 0;
+}
+
+int cli_f32(const char *opt, const char *s, float lo, float hi, float *out) {
+    char *end;
+    errno = 0;
+    const float v = strtof(s, &end);
+    if (end == s || *end || errno == ERANGE || !isfinite(v) || v < lo || v > hi) {
+        if (isinf(hi)) fprintf(stderr, "%s expects a number >= %g, got '%s'\n", opt, lo, s);
+        else fprintf(stderr, "%s expects a number in [%g, %g], got '%s'\n", opt, lo, hi, s);
+        return -1;
+    }
+    *out = v;
+    return 0;
+}
+
+int cli_u64(const char *opt, const char *s, uint64_t *out) {
+    char *end;
+    errno = 0;
+    const unsigned long long v = strtoull(s, &end, 10);
+    if (*s < '0' || *s > '9' || *end || errno == ERANGE) {
+        fprintf(stderr, "%s expects an unsigned integer, got '%s'\n", opt, s);
+        return -1;
+    }
+    *out = v;
+    return 0;
+}
+
+void cli_bad_arg(const char *a) {
+    if (a[0] == '-') fprintf(stderr, "unknown option or missing value: %s\n", a);
+    else fprintf(stderr, "unexpected argument %s\n", a);
+}
+
 int parse_common(cli_t *o, int argc, char **argv, int32_t max_tokens) {
     memset(o, 0, sizeof *o);
     o->gen.max_tokens = max_tokens;
     for (int i = 0; i < argc; i++) {
         const char *a = argv[i];
         const char *v = i + 1 < argc ? argv[i + 1] : NULL;
+        int rc = 0;
 #define OPT(name) (strcmp(a, name) == 0 && v && ++i)
         if (OPT("--prompt")) o->prompt = v;
         else if (OPT("--system")) o->system = v;
         else if (OPT("--effort")) o->effort = v;
-        else if (OPT("-n") || OPT("--max-tokens")) o->gen.max_tokens = atoi(v);
-        else if (OPT("--temp")) o->gen.temp = (float)atof(v);
-        else if (OPT("--top-k")) o->gen.top_k = atoi(v);
-        else if (OPT("--top-p")) o->gen.top_p = (float)atof(v);
-        else if (OPT("--min-p")) o->gen.min_p = (float)atof(v);
-        else if (OPT("--seed")) o->gen.seed = (uint64_t)strtoull(v, NULL, 10);
-        else if (OPT("--ctx")) o->open.ctx = atoll(v);
+        else if (OPT("-n") || OPT("--max-tokens")) rc = cli_i32(a, v, 0, INT32_MAX, &o->gen.max_tokens);
+        else if (OPT("--temp")) rc = cli_f32(a, v, 0, INFINITY, &o->gen.temp);
+        else if (OPT("--top-k")) rc = cli_i32(a, v, 0, INT32_MAX, &o->gen.top_k);
+        else if (OPT("--top-p")) rc = cli_f32(a, v, 0, 1, &o->gen.top_p);
+        else if (OPT("--min-p")) rc = cli_f32(a, v, 0, 1, &o->gen.min_p);
+        else if (OPT("--seed")) rc = cli_u64(a, v, &o->gen.seed);
+        else if (OPT("--ctx")) rc = cli_i64(a, v, 1, INT64_MAX, &o->open.ctx);
         else if (OPT("--stop")) {
             if (o->gen.n_stop == 8) {
                 fprintf(stderr, "at most 8 --stop strings\n");
@@ -40,22 +100,20 @@ int parse_common(cli_t *o, int argc, char **argv, int32_t max_tokens) {
             o->stops[o->gen.n_stop++] = v;
         } else if (strcmp(a, "--chat") == 0) o->chat = 1;
         else if (strcmp(a, "--stats") == 0) o->stats = 1;
-        else if (a[0] == '-') {
-            fprintf(stderr, "unknown option or missing value: %s\n", a);
-            return -1;
-        } else if (!o->model) o->model = a;
+        else if (a[0] != '-' && !o->model) o->model = a;
         else {
-            fprintf(stderr, "unexpected argument %s\n", a);
+            cli_bad_arg(a);
             return -1;
         }
 #undef OPT
+        if (rc != 0) return -1;
     }
     o->gen.stop = o->stops;
-    if (o->gen.max_tokens < 0) {
-        fprintf(stderr, "-n must be >= 0\n");
+    if (!o->model) {
+        fprintf(stderr, "missing <model.nnq>\n");
         return -1;
     }
-    return o->model ? 0 : -1;
+    return 0;
 }
 
 void print_stats(const nn_stats_t *st) {

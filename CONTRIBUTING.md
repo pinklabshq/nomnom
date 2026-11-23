@@ -9,6 +9,7 @@ Read `docs/architecture.md` before changing the engine, and `docs/inkling2.md` b
 nomnom builds and runs only on Apple Silicon Macs with macOS 15 or later. You need:
 
 - Xcode Command Line Tools (`xcode-select --install`); full Xcode to compile the kernels ahead of time into an embedded metallib
+- `python3` with its standard library, which the build uses to generate the kernel source and embed the metallib
 - Python 3 with numpy for `make test`, and the pinned reference tooling for the tests that use it:
 
   ```bash

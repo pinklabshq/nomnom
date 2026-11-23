@@ -98,17 +98,6 @@ class Config:
         # docs §1.1: layer types come from (l+1) % 6, local_layer_ids is ignored (ambiguity 1)
         return (l + 1) % 6 == 0
 
-    def schedule(self):
-        """(visit, layer, pass) in execution order; pass 0 marks non-loop layers (docs §1.2)."""
-        out = [(l, l, 0) for l in range(self.LS)]
-        out += [(l, l, 1) for l in range(self.LS, self.LE)]
-        for p in range(2, self.NP + 1):
-            base = self.LE + (p - 2) * self.NL
-            out += [(base + j, self.LS + j, p) for j in range(self.NL)]
-        base = self.LE + (self.NP - 1) * self.NL
-        out += [(base + l - self.LE, l, 0) for l in range(self.LE, self.L)]
-        return out
-
 
 class Checkpoint:
     """Lazy tensor access over one or more safetensors files."""
@@ -458,7 +447,6 @@ def main():
     t0 = time.time()
     ref = InklingRef(a.nnq or a.ckpt, dtype=getattr(torch, a.dtype), bf16_rounding=a.bf16_rounding,
                      hf_bf16_scale_rounding=a.hf_bf16_scale_rounding, exact_dequant=a.exact_dequant)
-    ref.reset()
     for t, tok in enumerate(ids):
         lg, _ = ref.step(tok)
         if a.all_positions or t == len(ids) - 1:

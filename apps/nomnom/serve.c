@@ -63,7 +63,8 @@ static void respond(int fd, int code, const char *ctype, const char *body, size_
 static void error_json(http_buf_t *b, int code, const char *msg) {
     PUT(b, "{\"error\":{\"message\":");
     http_put_json_str(b, msg, strlen(msg));
-    http_printf(b, ",\"type\":\"%s\",\"code\":%d}}", code >= 500 ? "server_error" : "invalid_request_error", code);
+    http_printf(b, ",\"type\":\"%s\",\"code\":%d}}",
+                code >= 500 && code != 501 ? "server_error" : "invalid_request_error", code);
 }
 
 static void respond_error(int fd, int code, const char *msg) {

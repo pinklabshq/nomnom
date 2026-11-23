@@ -69,10 +69,15 @@ static int turn(nn_model_t *m, nn_ctx_t *c, history_t *h, const cli_t *o) {
 
 int cmd_chat(int argc, char **argv) {
     cli_t o;
-    if (parse_common(&o, argc, argv, 0) != 0) {
+    int bad = parse_common(&o, argc, argv, 0) != 0;
+    if (!bad && (o.prompt || o.chat)) {
+        fprintf(stderr, "chat reads user turns from standard input and takes neither --prompt nor --chat\n");
+        bad = 1;
+    }
+    if (bad) {
         fprintf(stderr, "usage: nomnom chat <model.nnq> [--system <text>] [--effort <level>] [-n N (0 = until EOS)]\n"
-                        "                   [--temp T] [--top-k K] [--top-p P] [--min-p M] [--seed S] [--ctx C] "
-                        "[--stats]\n"
+                        "                   [--temp T] [--top-k K] [--top-p P] [--min-p M] [--seed S]\n"
+                        "                   [--stop <text>]... [--ctx C] [--stats]\n"
                         "Reads one user turn per line; /quit or end of input leaves.\n");
         return 2;
     }

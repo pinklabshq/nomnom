@@ -12,18 +12,7 @@
 #include "../../apps/nomnom/quant.c"
 #include "ref/ref_quant.h"
 
-static int g_fail = 0;
-#define CHECK(cond, ...)                                                                                               \
-    do {                                                                                                               \
-        if (cond) {                                                                                                    \
-            printf("ok   - ");                                                                                         \
-        } else {                                                                                                       \
-            printf("FAIL - ");                                                                                         \
-            g_fail++;                                                                                                  \
-        }                                                                                                              \
-        printf(__VA_ARGS__);                                                                                           \
-        printf("\n");                                                                                                  \
-    } while (0)
+#include "check.h"
 
 static uint64_t g_rng = 0x9e3779b97f4a7c15ull;
 static double urand(void) {

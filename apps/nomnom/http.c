@@ -13,8 +13,6 @@
 
 #include "util/json.h"
 
-/* ---- framing ---- */
-
 size_t http_head_end(const char *buf, size_t n) {
     for (size_t i = 3; i < n; i++)
         if (buf[i] == '\n' && buf[i - 1] == '\r' && buf[i - 2] == '\n' && buf[i - 3] == '\r') return i + 1;
@@ -143,8 +141,6 @@ int http_read_request(int fd, int header_ms, int body_ms, http_req_t *r) {
     return rc;
 }
 
-/* ---- output ---- */
-
 void http_put(http_buf_t *b, const char *s, size_t n) {
     if (b->oom) return;
     if (b->len + n + 1 > b->cap) {
@@ -232,8 +228,6 @@ void http_put_json_str(http_buf_t *b, const char *s, size_t n) {
     http_put(b, s + n - run, run);
     http_put(b, "\"", 1);
 }
-
-/* ---- request bodies ---- */
 
 typedef struct {
     jl_cursor c;

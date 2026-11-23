@@ -1097,13 +1097,22 @@ int cmd_convert(int argc, char **argv) {
     const char *dir = NULL, *out = NULL, *quant = "q4";
     int n_threads = (int)sysconf(_SC_NPROCESSORS_ONLN), bad = 0;
     for (int i = 0; i < argc && !bad; i++) {
-        if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) out = argv[++i];
-        else if (strcmp(argv[i], "--quant") == 0 && i + 1 < argc) quant = argv[++i];
-        else if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc) n_threads = atoi(argv[++i]);
-        else if (argv[i][0] != '-' && !dir) dir = argv[i];
-        else bad = 1;
+        const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
+        if (strcmp(a, "-o") == 0 && v) out = argv[++i];
+        else if (strcmp(a, "--quant") == 0 && v) quant = argv[++i];
+        else if (strcmp(a, "--threads") == 0 && v) bad = cli_i32(a, argv[++i], 1, 1024, &n_threads);
+        else if (a[0] != '-' && !dir) dir = a;
+        else {
+            cli_bad_arg(a);
+            bad = 1;
+        }
     }
-    if (bad || !dir || !out || n_threads < 1 || (strcmp(quant, "q4") != 0 && strcmp(quant, "native") != 0)) {
+    if (!bad && strcmp(quant, "q4") != 0 && strcmp(quant, "native") != 0) {
+        fprintf(stderr, "--quant expects q4 or native, got '%s'\n", quant);
+        bad = 1;
+    }
+    if (!bad && (!dir || !out)) fprintf(stderr, "missing %s\n", !dir ? "<hf_dir>" : "-o <out.nnq>");
+    if (bad || !dir || !out) {
         fprintf(stderr, "usage: nomnom convert <hf_dir> -o <out.nnq> [--quant q4|native] [--threads N]\n");
         return 2;
     }
