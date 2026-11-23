@@ -56,7 +56,7 @@ static void encode_moe(id<MTLComputeCommandEncoder> enc,
     [enc setBuffer:act offset:0 atIndex:NN_MOE_BUF_X];
     [enc setBuffer:out offset:0 atIndex:NN_MOE_BUF_OUT];
     [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(L->D + NN_MOE_W2_ROWS_PER_TG - 1) / NN_MOE_W2_ROWS_PER_TG, 1, 1)
-        threadsPerThreadgroup:MTLSizeMake(NN_MOE_TG, 1, 1)];
+        threadsPerThreadgroup:MTLSizeMake(NN_MOE_W2_TG, 1, 1)];
 }
 
 /* Every act[j, i] must pass gq_act_ok for the exact gate/up dots, -+ GT_GEMV_TOL * sum|w y|. Returns
@@ -226,7 +226,7 @@ static void case_sconv(int fmt, const char *what, int64_t D, int64_t I, int E, i
         [d.enc setBuffer:cwb offset:0 atIndex:NN_MOE_BUF_CW];
         [d.enc setBuffer:s2 offset:0 atIndex:NN_MOE_BUF_CSTATE];
         [d.enc setBuffer:one offset:0 atIndex:NN_MOE_BUF_CBASE];
-        gt_run(d, (NSUInteger)D / NN_MOE_W2_ROWS_PER_TG, 1, NN_MOE_TG);
+        gt_run(d, (NSUInteger)D / NN_MOE_W2_ROWS_PER_TG, 1, NN_MOE_W2_TG);
         same &= memcmp(one.contents, two.contents, (size_t)D * 4) == 0;
         same &= memcmp(s1.contents, s2.contents, (size_t)D * 12) == 0;
     }
@@ -267,7 +267,7 @@ static void case_decode(void) {
     [d.enc setBuffer:gt_buf(a, sizeof a) offset:0 atIndex:NN_MOE_BUF_X];
     [d.enc setBuffer:out offset:0 atIndex:NN_MOE_BUF_OUT];
     [d.enc setBytes:&L.args length:sizeof L.args atIndex:NN_MOE_BUF_ARGS];
-    gt_run(d, (NSUInteger)D / NN_MOE_W2_ROWS_PER_TG, 1, NN_MOE_TG);
+    gt_run(d, (NSUInteger)D / NN_MOE_W2_ROWS_PER_TG, 1, NN_MOE_W2_TG);
     const float *o = out.contents;
     int64_t bad = 0;
     for (int64_t r = 0; r < D; r++) {
@@ -288,6 +288,7 @@ static int suite(int mut) {
         case_moe(fmt, "tiny", 256, 64, 16, 4, 0, mut);
         case_moe(fmt, "tiny routed", 256, 64, 16, 4, 1, mut);
         case_moe(fmt, "uneven chunks", 288, 96, 20, 5, 0, mut);
+        case_moe(fmt, "half-paired chunks", 256, 192, 16, 8, 0, mut);
         if (mut == MUT_NONE) {
             if (fmt == NN_QFMT_NVFP4) case_decode();
             case_sconv(fmt, "real", 2304, 1152, 128, 8);
@@ -328,7 +329,7 @@ static void bench_moe(int fmt) {
                     [d.enc setBuffer:out offset:0 atIndex:NN_MOE_BUF_OUT];
                     [d.enc setBytes:&L.args length:sizeof L.args atIndex:NN_MOE_BUF_ARGS];
                     [d.enc dispatchThreadgroups:MTLSizeMake((NSUInteger)D / NN_MOE_W2_ROWS_PER_TG, 1, 1)
-                          threadsPerThreadgroup:MTLSizeMake(NN_MOE_TG, 1, 1)];
+                          threadsPerThreadgroup:MTLSizeMake(NN_MOE_W2_TG, 1, 1)];
                 } else {
                     encode_moe(d.enc, &L, rb, (NSUInteger)v * sizeof(nn_route), yb, act, out, p13,
                                which == 0 ? p2 : nil);

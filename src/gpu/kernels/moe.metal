@@ -6,15 +6,22 @@ constant int fc_qfmt [[function_constant(NN_FC_QFMT)]];
 constant bool fc_moe_sconv [[function_constant(NN_FC_MOE_SCONV)]];
 constant bool moe_sconv = is_function_constant_defined(fc_moe_sconv) && fc_moe_sconv;
 
-/* lanes per row and rows per lane: K = D (w13) and K = I (w2) both give 9 chunks per lane at real
- * dims (2304 / 32 / 8, 1152 / 32 / 4) */
-constant constexpr int moe_w13_lpr = 8, moe_w13_rows = 4;
-constant constexpr int moe_w2_lpr = 4, moe_w2_rows = 4;
+/* Summing lanes per row, loading lanes per summing lane (q_rows_dot's P) and rows per lane. Two rows
+ * per lane leave room for enough resident simdgroups to cover the load latency. w2 gives each slot
+ * its own simdgroup over a small tile, so its narrow output still spreads over 288 threadgroups at
+ * real dims; it loads with 8 lanes per row but sums in the 4-lane order, which t_exec_real's decode
+ * fixtures hold it to (a reordered sum flips a near-tied token). */
+constant constexpr int moe_w13_lpr = 8, moe_w13_rows = 2;
+constant constexpr int moe_w2_lpr = 4, moe_w2_pair = 2, moe_w2_rows = 2;
+constant constexpr int moe_w2_group = moe_w2_lpr * moe_w2_pair;
 static_assert(NN_MOE_W13_ROWS_PER_TG == NN_MOE_TG / 32 * (32 / moe_w13_lpr) * moe_w13_rows, "w13 tile");
-static_assert(NN_MOE_W2_ROWS_PER_TG == 32 / moe_w2_lpr * moe_w2_rows, "w2 tile");
+static_assert(NN_MOE_W2_ROWS_PER_TG == 32 / moe_w2_group * moe_w2_rows, "w2 tile");
+static_assert(moe_w2_rows <= moe_w2_lpr, "rows finish on summing lanes");
+static_assert(NN_MOE_W2_TG / 32 == NN_MOE_MAX_K, "one simdgroup per slot");
+static_assert(NN_MOE_W2_TG >= NN_MOE_W2_ROWS_PER_TG, "w2 sum");
 static_assert(moe_w13_rows % 2 == 0, "a lane holds whole gate/up pairs");
 
-template <int LPR, int R>
+template <int LPR, int R, int P>
 static inline void moe_dot(device const uchar *codes,
                            device const uchar *scales,
                            int K,
@@ -29,8 +36,8 @@ static inline void moe_dot(device const uchar *codes,
         cp[r] = codes + row * (ulong)(nv ? K / 2 : K);
         sp[r] = scales + row * (ulong)(nv ? K / 16 : K / 32);
     }
-    if (nv) q_rows_dot<NN_QFMT_NVFP4, LPR, R>(cp, sp, x, (uint)K / 32, sub, false, acc);
-    else q_rows_dot<NN_QFMT_MXFP8, LPR, R>(cp, sp, x, (uint)K / 32, sub, false, acc);
+    if (nv) q_rows_dot<NN_QFMT_NVFP4, LPR, R, P>(cp, sp, x, (uint)K / 32, sub, false, acc);
+    else q_rows_dot<NN_QFMT_MXFP8, LPR, R, P>(cp, sp, x, (uint)K / 32, sub, false, acc);
 }
 
 kernel void moe_w13_act(device const uchar *w [[buffer(NN_MOE_BUF_W)]],
@@ -47,7 +54,7 @@ kernel void moe_w13_act(device const uchar *w [[buffer(NN_MOE_BUF_W)]],
     const uint sub = lane % moe_w13_lpr;
     const int first = (int)tg.x * NN_MOE_W13_ROWS_PER_TG + (int)(sg * 32 + lane - sub) / moe_w13_lpr * moe_w13_rows;
     float acc[moe_w13_rows];
-    moe_dot<moe_w13_lpr, moe_w13_rows>(base + a.w13_off, base + a.w13_scale_off, a.D, first, y, sub, acc);
+    moe_dot<moe_w13_lpr, moe_w13_rows, 1>(base + a.w13_off, base + a.w13_scale_off, a.D, first, y, sub, acc);
 
     /* lane sub < moe_w13_rows / 2 finishes pair sub: rows 2i (gate) and 2i + 1 (up), ambiguity 6 */
     const int i = first / 2 + (int)sub;
@@ -62,8 +69,8 @@ kernel void moe_w13_act(device const uchar *w [[buffer(NN_MOE_BUF_W)]],
     act[j * a.I + i] = q_mutate ? moe_act(u, g) : moe_act(g, u);
 }
 
-/* Simdgroup s computes the tile's rows for slots s, s + 4, ...; the slots meet in threadgroup memory
- * and are summed in slot order, which is ascending expert id (nn_route). */
+/* Simdgroup s computes the tile's rows for slot s; the slots meet in threadgroup memory and are summed
+ * in slot order, which is ascending expert id (nn_route). */
 kernel void moe_w2_acc(device const uchar *w [[buffer(NN_MOE_BUF_W)]],
                        device const float *factor [[buffer(NN_MOE_BUF_FACTOR)]],
                        device const nn_route &route [[buffer(NN_MOE_BUF_ROUTE)]],
@@ -78,15 +85,16 @@ kernel void moe_w2_acc(device const uchar *w [[buffer(NN_MOE_BUF_W)]],
                        uint lane [[thread_index_in_simdgroup]],
                        uint tid [[thread_index_in_threadgroup]]) {
     threadgroup float part[NN_MOE_MAX_K][NN_MOE_W2_ROWS_PER_TG];
-    const uint sub = lane % moe_w2_lpr;
-    const int local = (int)(lane - sub) / moe_w2_lpr * moe_w2_rows;
+    const uint sub = lane % moe_w2_group;
+    const int local = (int)(lane - sub) / moe_w2_group * moe_w2_rows;
     const int first = (int)tg * NN_MOE_W2_ROWS_PER_TG + local;
-    for (int j = (int)sg; j < a.k; j += NN_MOE_TG / 32) {
+    const int j = (int)sg;
+    if (j < a.k) {
         const int e = route.ids[j];
         device const uchar *base = w + (ulong)e * a.expert_stride;
         float acc[moe_w2_rows];
-        moe_dot<moe_w2_lpr, moe_w2_rows>(base + a.w2_off, base + a.w2_scale_off, a.I, first,
-                                         act + (ulong)j * (uint)a.I / 4, sub, acc);
+        moe_dot<moe_w2_lpr, moe_w2_rows, moe_w2_pair>(base + a.w2_off, base + a.w2_scale_off, a.I, first,
+                                                      act + (ulong)j * (uint)a.I / 4, sub, acc);
         if (sub < (uint)moe_w2_rows) {
             float v = acc[0];
             for (int r = 1; r < moe_w2_rows; r++) v = sub == (uint)r ? acc[r] : v;

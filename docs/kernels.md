@@ -101,6 +101,7 @@ Design:
 - **Ascending expert order.** The router emits the 8 selected ids in ascending order, ties going to the lower id. `moe_w2_acc` and `moe_sum` sum the weighted expert outputs in that slot order. The f32 sum is order-dependent at the bf16 level, and HF's `eager` path sums in ascending expert id (`docs/inkling2.md` §3.4); the default `grouped_mm` path does not, and differs by up to 0.07 in decode logits.
 - **The bias only selects.** Top-k uses `s + bias`; the weights use the unbiased `s` (ambiguity 21).
 - Expert weights are read straight from the `.nnq` expert block (`docs/nnq-format.md` §4.3); `w13` keeps the checkpoint's gate/up row interleave, so one lane holds a gate row and its matching up row.
+- **Tiles.** Each lane holds 2 rows: NVFP4 decode costs about as much ALU time as its bytes take to arrive from memory, and few live registers per lane leave room for the simdgroups that overlap the two. `moe_w13_act` gives a row 8 lanes and covers 32 rows per threadgroup. `moe_w2_acc` runs 8 simdgroups, one per route slot, over 8 output rows, so its narrow output (`D` rows) still spreads over 288 threadgroups at real dims. Its rows load with 8 lanes but sum as with 4 (`q_rows_dot` with `P = 2`: lane `s + 4` decodes every other chunk of lane `s` and hands it over), so its output is bit-identical to the 4-lane kernel the decode fixtures were checked against.
 - The NVFP4 factor of each expert comes from the layer's `[2, E]` factor tensor: row 0 for `w13`, row 1 for `w2`.
 
 ### 2.3 Attention, decode (`docs/inkling2.md` §3.3)

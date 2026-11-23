@@ -307,7 +307,7 @@ NN_ABI_SIZE(nn_router_args, 16);
  *   Grid: (ceil(2I / NN_MOE_W13_ROWS_PER_TG), k) threadgroups of NN_MOE_TG threads.
  * moe_w2_acc: out = bf16(sum_j w_j bf16(W2_{ids[j]} . act[j])), summed in f32 in slot order.
  *   act f32 [k, I], out f32 [D].
- *   Grid: ceil(D / NN_MOE_W2_ROWS_PER_TG) threadgroups of NN_MOE_TG threads. */
+ *   Grid: ceil(D / NN_MOE_W2_ROWS_PER_TG) threadgroups of NN_MOE_W2_TG threads. */
 enum {
     NN_MOE_BUF_W = 0,
     NN_MOE_BUF_FACTOR = 1,
@@ -323,8 +323,9 @@ typedef struct {
 NN_ABI_SIZE(nn_moe_args, 32);
 
 #define NN_MOE_TG 128
-#define NN_MOE_W13_ROWS_PER_TG 64
-#define NN_MOE_W2_ROWS_PER_TG 32
+#define NN_MOE_W13_ROWS_PER_TG 32
+#define NN_MOE_W2_TG 256
+#define NN_MOE_W2_ROWS_PER_TG 8
 
 /* ---- gemv_nvfp4, gemv_mxfp8 ---------------------------------------------------
  * y[i] = epilogue(W[row0 + i, :] . x) for i < N, x f32 [K], y f32 [N]; epilogue as gemv_bf16:

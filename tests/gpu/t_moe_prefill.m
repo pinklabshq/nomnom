@@ -268,7 +268,7 @@ static void case_moe(int fmt, const char *what, int64_t D, int64_t I, int E, int
             [g.enc setBuffer:ob offset:(NSUInteger)(t * D) * 4 atIndex:NN_MOE_BUF_OUT];
             [g.enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(D + NN_MOE_W2_ROWS_PER_TG - 1) / NN_MOE_W2_ROWS_PER_TG,
                                                     1, 1)
-                  threadsPerThreadgroup:MTLSizeMake(NN_MOE_TG, 1, 1)];
+                  threadsPerThreadgroup:MTLSizeMake(NN_MOE_W2_TG, 1, 1)];
         }
         gt_run_encoded(g);
         /* Each side is held to the exact reference above; this only catches gross disagreement (wrong

@@ -78,14 +78,16 @@ static inline float2 q_nv_scales(uint sb) {
     return s;
 }
 
-/* One lane's share of R row dots. Lanes form groups of LPR consecutive lanes; a group owns R rows
- * (pointers in codes/scales, already at the row start) and lane `sub` of the group takes chunks
- * sub, sub + LPR, ... of 32 elements. Each chunk is one 16-byte load (NVFP4) or two (MXFP8) per
- * row, shared x loads across the R rows. acc[r] ends as the full dot of row r for every lane of
- * the group. mutate plants a nibble-order (NVFP4) or element-order (MXFP8) bug. NVFP4 holds half of
- * x at a time: its decode costs about as much ALU time as the bytes take to arrive, so the registers
- * saved buy the occupancy that overlaps the two. */
-template <int FMT, int LPR, int R>
+/* One lane's share of R row dots. Lanes form groups of P * LPR consecutive lanes; a group owns R rows
+ * (pointers in codes/scales, already at the row start) and each row is summed as by LPR lanes: lane
+ * s < LPR adds chunks s, s + LPR, ... of 32 elements in order, then the LPR lanes combine with a
+ * shuffle tree. With P = 2, lane s + LPR loads and decodes every other of lane s's chunks and hands
+ * it over, which doubles the bytes in flight per row without changing a sum. Each chunk is one
+ * 16-byte load (NVFP4) or two (MXFP8) per row, shared x loads across the R rows. acc[r] ends as the
+ * full dot of row r on lanes s < LPR. mutate plants a nibble-order (NVFP4) or element-order (MXFP8)
+ * bug. NVFP4 holds half of x at a time: its decode costs about as much ALU time as the bytes take to
+ * arrive, so the registers saved buy the occupancy that overlaps the two. */
+template <int FMT, int LPR, int R, int P = 1>
 static inline void q_rows_dot(device const uchar *const thread *codes,
                               device const uchar *const thread *scales,
                               device const float4 *x,
@@ -93,8 +95,11 @@ static inline void q_rows_dot(device const uchar *const thread *codes,
                               uint sub,
                               bool mutate,
                               thread float *acc) {
+    static_assert(P == 1 || P == 2, "pair");
     for (int r = 0; r < R; r++) acc[r] = 0;
-    for (uint c = sub; c < nchunk; c += LPR) {
+    const uint s = sub % LPR;
+    for (uint c0 = s; c0 < nchunk; c0 += P * LPR) {
+        const uint c = sub < LPR || c0 + LPR >= nchunk ? c0 : c0 + LPR;
         float v[R];
         if (FMT == NN_QFMT_NVFP4) {
             uint4 u[R];
@@ -139,7 +144,13 @@ static inline void q_rows_dot(device const uchar *const thread *codes,
                 v[r] = q_ue8m0_x256(scales[r][c]) * d;
             }
         }
-        for (int r = 0; r < R; r++) acc[r] = acc[r] + v[r];
+        for (int r = 0; r < R; r++) {
+            acc[r] = acc[r] + v[r];
+            if (P == 2) {
+                const float t = simd_shuffle_xor(v[r], (ushort)LPR);
+                if (c0 + LPR < nchunk) acc[r] = acc[r] + t;
+            }
+        }
     }
     for (uint o = LPR / 2; o > 0; o >>= 1)
         for (int r = 0; r < R; r++) acc[r] += simd_shuffle_xor(acc[r], o);

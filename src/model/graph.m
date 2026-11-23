@@ -401,7 +401,7 @@ static void moe(gx_t *x, const nn_layer_wt_t *L, int v) {
     arg_w(x, &L->mlp_sconv, NN_MOE_BUF_CW);
     nn_set_buf(x->e, x->c->conv, x->c->conv_off[v][NN_CONV_MLP], NN_MOE_BUF_CSTATE);
     arg_a(x, S(x, x->nb), NN_MOE_BUF_CBASE);
-    nn_dispatch(x->e, x->p->w2[L->xfmt], nn_cdiv(m->D, NN_MOE_W2_ROWS_PER_TG), 1, 1, NN_MOE_TG);
+    nn_dispatch(x->e, x->p->w2[L->xfmt], nn_cdiv(m->D, NN_MOE_W2_ROWS_PER_TG), 1, 1, NN_MOE_W2_TG);
 }
 
 /* §3.2 L1-L11. j is the loop-layer index whose messages gate the inputs (passes 2 and 3), or -1. */
