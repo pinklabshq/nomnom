@@ -1,6 +1,6 @@
-/* nomnom convert <hf_dir> -o <out.nnq> [--quant q4|native] [--unembed mxfp8|nvfp4] [--threads N]
- * q4 (default): dense GEMV weights and the MXFP8 expert layers become NVFP4, the unembedding
- * MXFP8 (or NVFP4 with --unembed nvfp4); native keeps the checkpoint's encodings. */
+/* nomnom convert <hf_dir> -o <out.nnq> [--quant q4|native] [--unembed nvfp4|mxfp8] [--threads N]
+ * q4 (default): dense GEMV weights, the unembedding and the MXFP8 expert layers become NVFP4
+ * (--unembed mxfp8 keeps an MXFP8 unembedding); native keeps the checkpoint's encodings. */
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
@@ -1129,12 +1129,12 @@ int cmd_convert(int argc, char **argv) {
     if (bad || !dir || !out) {
         fprintf(
             stderr,
-            "usage: nomnom convert <hf_dir> -o <out.nnq> [--quant q4|native] [--unembed mxfp8|nvfp4] [--threads N]\n");
+            "usage: nomnom convert <hf_dir> -o <out.nnq> [--quant q4|native] [--unembed nvfp4|mxfp8] [--threads N]\n");
         return 2;
     }
     const double t0 = now_s();
     plan_t pl = {.q4 = strcmp(quant, "q4") == 0,
-                 .unembed_fmt = unembed && strcmp(unembed, "nvfp4") == 0 ? NNQ_NVFP4 : NNQ_MXFP8};
+                 .unembed_fmt = unembed && strcmp(unembed, "mxfp8") == 0 ? NNQ_MXFP8 : NNQ_NVFP4};
     src_t src;
     wants_t w = {0};
     sb_t hdr = {0};

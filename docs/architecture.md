@@ -38,7 +38,7 @@ nomnom runs one model, Inkling-2-Mini (`docs/inkling2.md`), on the GPU of an App
 
 | Command | File | What it does |
 |---|---|---|
-| `nomnom convert <hf_dir> -o <out.nnq> [--quant q4\|native] [--unembed mxfp8\|nvfp4] [--threads N]` | `convert.c`, `quant.c`, `convert_tok.c` | Checkpoint to `.nnq`. Checks every tensor name, dtype and shape against `docs/inkling2.md` §2, requantizes for q4, writes the regions in parallel, writes the header last, fsyncs and renames into place. |
+| `nomnom convert <hf_dir> -o <out.nnq> [--quant q4\|native] [--unembed nvfp4\|mxfp8] [--threads N]` | `convert.c`, `quant.c`, `convert_tok.c` | Checkpoint to `.nnq`. Checks every tensor name, dtype and shape against `docs/inkling2.md` §2, requantizes for q4, writes the regions in parallel, writes the header last, fsyncs and renames into place. |
 | `nomnom verify <file.nnq>` | `cmd_verify.c` | Opens the file with full validation and checks every SHA-256. |
 | `nomnom run <model.nnq> --prompt <text> [...]` | `cmd_run.c` | One generation. `--chat` renders the prompt as a user turn and prints only the answer. |
 | `nomnom chat <model.nnq> [...]` | `cmd_chat.c` | Interactive chat, one user turn per input line. |
@@ -146,7 +146,7 @@ For the real model converted with the default `--quant q4`:
 
 | Item | Size | Source |
 |---|---|---|
-| Weights file | 14,925,852,419 B (14.93 GB) | dense tensors 1.13 GB, experts 13.79 GB, tokenizer 2.1 MB (`docs/nnq-format.md` §8) |
+| Weights file | 14,709,796,611 B (14.71 GB) | dense tensors 0.92 GB, experts 13.79 GB, tokenizer 2.1 MB (`docs/nnq-format.md` §8) |
 | KV, global visits | 32,768 B per context position | 8 visits x 2 (K, V) x 8 heads x 128 x 2 B (`docs/inkling2.md` §4.2) |
 | KV, local visits | 4096 B x 40 x min(ctx, 1024) | 167.8 MB once the context reaches 1024 |
 | Conv states | 3.83 MB | 48 visits x 3 x (1024 + 1024 + 2304 + 2304) x 4 B (f32) |

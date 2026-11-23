@@ -211,11 +211,11 @@ The bytes of each part are the checkpoint's own bytes for that expert, copied ve
 | `attn.wk_dv`, `attn.wv_dv`, `attn.wo_ud` | bf16 | nvfp4 |
 | `attn.{k,v}_sconv.weight_proj` (global layers) | bf16 | nvfp4 |
 | `controllers.{attn,k,v,mlp}.{down,forget,gain}_weight` (loop layers) | bf16 | nvfp4 |
-| `unembed.weight` | bf16 | mxfp8, or nvfp4 with `--unembed nvfp4` |
+| `unembed.weight` | bf16 | nvfp4, or mxfp8 with `--unembed mxfp8` |
 | NVFP4 expert layers (0-19 in the real checkpoint) | nvfp4, copied | nvfp4, copied |
 | MXFP8 expert layers (20-23) | mxfp8, copied | nvfp4, requantized |
 
-`--unembed nvfp4` quantizes the unembedding from the checkpoint's bf16 rows with the same NVFP4 encoder and per-matrix factor as the other dense matrices. The header records the format per tensor, so the file stays `"quant":"q4"` and the engine reads either. On the real model it reads 259 MB per token instead of 475 MB and the file is 216 MB smaller; `bench/perf-ledger.md` ("2026-11-23: NVFP4 unembedding") has the speed and quality cost and why MXFP8 stays the default.
+The unembedding is quantized from the checkpoint's bf16 rows with the same NVFP4 encoder and per-matrix factor as the other dense matrices. The header records the format per tensor, so the file stays `"quant":"q4"` and the engine reads either. NVFP4 reads 259 MB per token instead of MXFP8's 475 MB, for +5.3% decode speed at +0.2-0.3% mean NLL; `bench/perf-ledger.md` ("2026-11-23: NVFP4 unembedding") has the numbers. `--unembed mxfp8` keeps the 8-bit unembedding.
 
 Everything else is copied unchanged in both modes: the router weight (bf16) and bias (f32), every norm weight, the conv taps and `static_w`, the clip scales, the relative-bias bank and the AttnRes and message queries (f32). The router stays exact because its top-k selection is discontinuous; the rest is too small to matter for size (`apps/nomnom/convert.c`, `q4_nvfp4`).
 

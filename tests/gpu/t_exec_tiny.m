@@ -3,7 +3,7 @@
  * Builds (and caches under build/fixtures/exec_tiny/<hash of the reference scripts>) the tiny
  * checkpoint, reference fixtures for T seeded token ids, a noise-floor run of the same reference and
  * four mutant runs (tests/ref/gen_exec_noise.py), converts the checkpoint with this build's CLI in
- * native and q4 mode (and q4 with an NVFP4 unembed), runs the engine teacher-forced through the public API and
+ * native and q4 mode (and q4 with an MXFP8 unembed), runs the engine teacher-forced through the public API and
  * compares, per position: the experts each of the 48 visits selects, the hidden state after each visit and the logits.
  * Batched prefill in chunks of 512 and 7 tokens is held to the same bounds, as the whole prompt and as half the prompt
  * continued by decode steps; chunk 1 is the token-by-token path, which must reproduce the decode steps bit for bit.
@@ -708,7 +708,7 @@ int main(int argc, char **argv) {
         printf("t_exec_tiny: no Python reference (%s, tools/ref); skipped\n", PY);
         return 77;
     }
-    char build[1024], cli[1100], nnq[1100], nnq4[1100], nnq4u[1100], base[512], ckpt[600], fxdir[1200], cmd[4096];
+    char build[1024], cli[1100], nnq[1100], nnq4[1100], nnq4mx[1100], base[512], ckpt[600], fxdir[1200], cmd[4096];
     snprintf(build, sizeof build, "%s", argv[0]);
     for (int up = 0; up < 2; up++) {
         char *sl = strrchr(build, '/');
@@ -718,7 +718,7 @@ int main(int argc, char **argv) {
     snprintf(cli, sizeof cli, "%s/nomnom", build);
     snprintf(nnq, sizeof nnq, "%s/tests/exec_tiny.nnq", build);
     snprintf(nnq4, sizeof nnq4, "%s/tests/exec_tiny_q4.nnq", build);
-    snprintf(nnq4u, sizeof nnq4u, "%s/tests/exec_tiny_q4u.nnq", build);
+    snprintf(nnq4mx, sizeof nnq4mx, "%s/tests/exec_tiny_q4mx.nnq", build);
     if (access(cli, X_OK) != 0) {
         fprintf(stderr, "t_exec_tiny: CLI %s not built\n", cli);
         return 1;
@@ -732,7 +732,7 @@ int main(int argc, char **argv) {
     run_file("native", nnq, fxdir, 1, bench);
 
     if (run_q4("q4", cli, ckpt, "", nnq4, base, bench) != 0) return 1;
-    if (run_q4("q4, nvfp4 unembed", cli, ckpt, " --unembed nvfp4", nnq4u, base, bench) != 0) return 1;
+    if (run_q4("q4, mxfp8 unembed", cli, ckpt, " --unembed mxfp8", nnq4mx, base, bench) != 0) return 1;
     printf("t_exec_tiny: %s\n", fails ? "FAILED" : "all passed");
     return fails ? 1 : 0;
 }

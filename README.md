@@ -9,7 +9,7 @@ nomnom runs [Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-M
 ## Highlights
 
 - **Single-file model format.** `nomnom convert` packs the Hugging Face checkpoint and its tokenizer into one `.nnq` file with a SHA-256 hash for the header and for every data region; `nomnom verify` checks them ([format spec](docs/nnq-format.md)).
-- **Fits a 24 GB Mac.** The default 4-bit build stores the experts and large dense matrices as NVFP4 (14.93 GB on disk). Weights plus a full 32k-token context need about 16.2 GB, inside Metal's 19.07 GB recommended working set on a 24 GB M4 Pro, so the whole model stays resident on the GPU.
+- **Fits a 24 GB Mac.** The default 4-bit build stores the experts and large dense matrices as NVFP4 (14.71 GB on disk). Weights plus a full 32k-token context need about 16.2 GB, inside Metal's 19.07 GB recommended working set on a 24 GB M4 Pro, so the whole model stays resident on the GPU.
 - **Batched prefill.** Prompts run in chunks of up to 512 tokens, one command buffer per chunk, with batched GEMM and attention kernels.
 - **Pipelined greedy decode.** The GPU picks each next token itself, so the next step is queued while the CPU detokenizes and streams the current one.
 - **OpenAI-compatible server.** `POST /v1/chat/completions` and `/v1/completions`, streaming or not, with the model's reasoning returned separately as `reasoning_content`.
@@ -100,7 +100,7 @@ The reply's `choices[0].message` holds the answer in `content` and the model's r
 
 | Command | Does | Key options |
 |---|---|---|
-| `nomnom convert <hf_dir> -o <out.nnq>` | Converts a Hugging Face checkpoint to `.nnq` | `--quant q4\|native` (default `q4`), `--unembed mxfp8\|nvfp4` (q4 only, default `mxfp8`), `--threads N` |
+| `nomnom convert <hf_dir> -o <out.nnq>` | Converts a Hugging Face checkpoint to `.nnq` | `--quant q4\|native` (default `q4`), `--unembed nvfp4\|mxfp8` (q4 only, default `nvfp4`), `--threads N` |
 | `nomnom verify <file.nnq>` | Checks the file's structure and every SHA-256 hash | |
 | `nomnom run <model.nnq> --prompt <text>` | Generates text for one prompt | `--chat`, `--system`, `--effort`, `-n N` (default 256), `--temp`, `--top-k`, `--top-p`, `--min-p`, `--seed`, `--stop` (repeatable), `--ctx`, `--stats` |
 | `nomnom chat <model.nnq>` | Interactive chat, one user turn per input line; `/quit` leaves | `--system`, `--effort`, sampling options as for `run` |

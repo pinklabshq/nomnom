@@ -2,10 +2,10 @@
  * --quant native: every dense tensor and expert block matches the source bytes, the fused uq
  * rows and the sliced unembed are in place, the NVFP4 factors use bf16-rounded
  * amax/denominator (docs/inkling2.md ambiguity 3).
- * --quant q4 (the default): the GEMV weights are NVFP4 and the unembed MXFP8 within the
+ * --quant q4 (the default): the GEMV weights and the unembed are NVFP4 within the
  * encoders' error bounds of the source, NVFP4 experts are still byte-identical, MXFP8 experts
- * are requantized to NVFP4 within bound, everything else is byte-identical. With --unembed nvfp4
- * the unembed is NVFP4 within bound instead; --unembed with --quant native is refused.
+ * are requantized to NVFP4 within bound, everything else is byte-identical. With --unembed mxfp8
+ * the unembed is MXFP8 within bound instead; --unembed with --quant native is refused.
  * Both: a bad checkpoint or a failed rename leaves no output or temp file, an index.json pointing
  * at one shard or splitting the tensors over two converts to the same bytes (with one or two
  * threads instead of four), and a tensor in both shards is refused. Skips without the generator
@@ -506,8 +506,8 @@ int main(int argc, char **argv) {
     st_file_t *s = NULL;
     snprintf(path, sizeof path, "%s/hf/model.safetensors", dir);
     st_open(&s, path, err, sizeof err);
-    static const char *const quants[] = {"native", "q4", "q4u"};
-    static const char *const qargs[] = {" --quant native", "", " --unembed nvfp4"};
+    static const char *const quants[] = {"native", "q4", "q4mx"};
+    static const char *const qargs[] = {" --quant native", "", " --unembed mxfp8"};
     for (int q = 0; q < 3; q++) {
         CHECK(run("'%s' convert '%s/hf' -o '%s/%s.nnq' --threads 4%s", bin, dir, dir, quants[q], qargs[q]) == 0,
               "convert%s succeeds", qargs[q]);
@@ -518,7 +518,7 @@ int main(int argc, char **argv) {
         if (f && s) {
             CHECK(nnq_verify_sha256(f, 0, err, sizeof err) == NN_OK, "%s output passes sha256 verify", quants[q]);
             CHECK(run("'%s' verify '%s' >/dev/null", bin, path) == 0, "nomnom verify passes on %s", quants[q]);
-            if (q) check_q4(f, s, q == 2);
+            if (q) check_q4(f, s, q == 1);
             else check_output(f, s);
         }
         nnq_close(f);
