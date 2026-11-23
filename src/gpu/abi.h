@@ -544,14 +544,29 @@ enum {
  * layouts above (bf16 [*, K] is codes, S unread). Grid z is a batch of up to NN_GEMM_MAX_BATCH
  * independent problems of equal shape: entry b offsets X and Y by b * x_bs, b * y_bs elements, the
  * codes and scales by b * w_bs, b * s_bs bytes, and uses factor[b].
- * K % 16 == 0 (K % 32 == 0 for MXFP8). Grid: (ceil(T / NN_GEMM_BM), ceil(N / NN_GEMM_BN), batch)
- * threadgroups of NN_GEMM_TG threads. */
-enum { NN_GEMM_BUF_W = 0, NN_GEMM_BUF_S = 1, NN_GEMM_BUF_X = 2, NN_GEMM_BUF_Y = 3, NN_GEMM_BUF_ARGS = 4 };
+ * Split K: with ksplit > 1, grid z runs over batch x ksplit, threadgroup z = b ksplit + s summing the
+ * K steps of split s (ceil(K / ksplit) rounded up to 32 per split) of a tile into PART f32
+ * [batch * ksplit * tiles][NN_GEMM_BM * NN_GEMM_BN], tiles = ceil(T / NN_GEMM_BM) ceil(N / NN_GEMM_BN).
+ * It then counts itself in CNT uint32 [batch * tiles], which must be zero at launch and is left zero;
+ * the tile's last threadgroup adds its ksplit partials in split order and applies the epilogue.
+ * batch * tiles * ksplit <= NN_GEMM_SPLIT_TGS. With ksplit 0 or 1 PART and CNT are unread.
+ * K % 16 == 0 (K % 32 == 0 for MXFP8). Grid: (ceil(T / NN_GEMM_BM), ceil(N / NN_GEMM_BN),
+ * batch max(ksplit, 1)) threadgroups of NN_GEMM_TG threads. */
+enum {
+    NN_GEMM_BUF_W = 0,
+    NN_GEMM_BUF_S = 1,
+    NN_GEMM_BUF_X = 2,
+    NN_GEMM_BUF_Y = 3,
+    NN_GEMM_BUF_ARGS = 4,
+    NN_GEMM_BUF_PART = 5,
+    NN_GEMM_BUF_CNT = 6
+};
 #define NN_GEMM_MAX_BATCH 4
 typedef struct {
     int32_t T, N, K, row0, ldx, ldy, x_bs, y_bs;
     uint32_t w_bs, s_bs;
-    float softcap, pad;
+    float softcap;
+    int32_t ksplit;
     float factor[NN_GEMM_MAX_BATCH];
 } nn_gemm_args;
 NN_ABI_SIZE(nn_gemm_args, 64);
@@ -559,6 +574,7 @@ NN_ABI_SIZE(nn_gemm_args, 64);
 #define NN_GEMM_BM 64
 #define NN_GEMM_BN 64
 #define NN_GEMM_TG 128
+#define NN_GEMM_SPLIT_TGS 256
 
 /* ---- route_T (M2-M3 over T tokens) -------------------------------------------------------------
  * z f32 [T, E] at ld ldz is the router logits (gemm_bf16 of y against mlp.gate.weight, unrounded).

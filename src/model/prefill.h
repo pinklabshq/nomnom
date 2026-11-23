@@ -21,6 +21,7 @@
 typedef struct {
     size_t S, sprev, msgs, xa, xg, u, qg, k0, v0, dk, dv, q, r, kc, vc, o;
     size_t umsg, z, fz, gz, zr, rids, rw, hdr, off, list, tiles, act, dout;
+    size_t kpart, kcnt; /* split-K GEMM partials and tile counters (gpu/abi.h gemm_*) */
     size_t total;
 } nn_pf_layout_t;
 

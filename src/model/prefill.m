@@ -45,6 +45,8 @@ nn_pf_layout_t nn_pf_layout(const nn_dims_t *m, int T) {
     a.tiles = nn_take(&top, (size_t)nn_moe_max_tiles(T, (int32_t)m->k, (int32_t)m->E) * 16);
     a.act = nn_take(&top, tk * (size_t)m->I * 2);
     a.dout = nn_take(&top, tk * D * 2);
+    a.kpart = nn_take(&top, (size_t)NN_GEMM_SPLIT_TGS * NN_GEMM_BM * NN_GEMM_BN * 4);
+    a.kcnt = nn_take(&top, (size_t)NN_GEMM_SPLIT_TGS * 4);
     a.total = top;
     return a;
 }
@@ -86,19 +88,30 @@ typedef struct {
     float factor[NN_GEMM_MAX_BATCH];
 } gemm_in_t;
 
+/* K splits for a GEMM of the given tiles: one with too few threadgroups to fill the GPU (the router,
+ * k and v, the message-gate down projections) takes up to 8 splits of at least 512 */
+static int ksplit(int64_t tiles, int K) {
+    int s = 1;
+    while (s < 8 && tiles * s <= NN_GEMM_SPLIT_TGS / 2 && K >= 1024 * s) s *= 2;
+    return s;
+}
+
 static void gemm_run(px_t *x, const gemm_in_t *g) {
     const nn_wt_t *t = g->t;
-    nn_gemm_args a = {g->n,    (int32_t)t->rows, (int32_t)t->cols, 0, g->ldx, g->ldy, g->x_bs, g->y_bs,
-                      g->w_bs, g->s_bs,          x->m->softcap,    0, {0}};
     const int batch = g->batch ? g->batch : 1;
+    const NSUInteger tx = nn_cdiv(g->n, NN_GEMM_BM), ty = nn_cdiv(t->rows, NN_GEMM_BN);
+    const int s = ksplit((int64_t)(tx * ty) * batch, (int)t->cols);
+    nn_gemm_args a = {g->n,    (int32_t)t->rows, (int32_t)t->cols, 0, g->ldx, g->ldy, g->x_bs, g->y_bs,
+                      g->w_bs, g->s_bs,          x->m->softcap,    s, {0}};
     for (int b = 0; b < NN_GEMM_MAX_BATCH; b++) a.factor[b] = g->batch ? g->factor[b] : t->factor;
     sw(x, t, NN_GEMM_BUF_W);
     nn_set_buf(x->e, t->sbuf, t->soff, NN_GEMM_BUF_S);
     nn_set_buf(x->e, g->xb, g->xo, NN_GEMM_BUF_X);
     nn_set_buf(x->e, g->yb, g->yo, NN_GEMM_BUF_Y);
     nn_set_bytes(x->e, &a, sizeof a, NN_GEMM_BUF_ARGS);
-    nn_dispatch(x->e, x->pp->gemm[fmt_index(t->fmt)][g->round][g->cap], nn_cdiv(g->n, NN_GEMM_BM),
-                nn_cdiv(t->rows, NN_GEMM_BN), (NSUInteger)batch, NN_GEMM_TG);
+    sx(x, x->L.kpart, NN_GEMM_BUF_PART);
+    sx(x, x->L.kcnt, NN_GEMM_BUF_CNT);
+    nn_dispatch(x->e, x->pp->gemm[fmt_index(t->fmt)][g->round][g->cap], tx, ty, (NSUInteger)(batch * s), NN_GEMM_TG);
 }
 
 /* bf16-rounded projection of the chunk: scratch [T, cols] at xo -> scratch [T, rows] at yo */
@@ -445,6 +458,10 @@ void nn_pf_encode(id<MTLCommandBuffer> cb,
               .T = T,
               .t0 = (int32_t)c->pos};
     const nn_pf_layout_t *P = &x.L;
+    /* the split-K counters start at zero; every GEMM leaves them so */
+    id<MTLBlitCommandEncoder> z = [cb blitCommandEncoder];
+    [z fillBuffer:scratch range:NSMakeRange(P->kcnt, (NSUInteger)NN_GEMM_SPLIT_TGS * 4) value:0];
+    [z endEncoding];
     x.e = [cb computeCommandEncoder];
 
     /* T1 */
