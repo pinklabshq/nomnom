@@ -69,15 +69,15 @@ int nn_pipes_init(nn_pipes_t *p, nn_gpu_t *g, char *err, size_t errlen) {
     }
     PIPE(pf->route, "route_T", NULL, 0);
     PIPE(pf->group, "moe_group", NULL, 0);
-    PIPE(pf->sum, "moe_sum_T", NULL, 0);
+    PIPE(pf->sum, "moe_sum", NULL, 0);
     PIPE(pf->qr, "qr_post_T", NULL, 0);
     PIPE(pf->kv, "kv_post_T", NULL, 0);
     PIPE(pf->attn, "attn_prefill", NULL, 0);
-    PIPE(pf->commit, "kv_commit_T", NULL, 0);
+    PIPE(pf->commit, "kv_commit", NULL, 0);
     PIPE(pf->sconv, "sconv_res_T", NULL, 0);
     PIPE(pf->attn_res, "attn_res_T", NULL, 0);
-    PIPE(pf->msg_norm, "msg_norm_T", NULL, 0);
-    PIPE(pf->msg_mix, "msg_mix_T", NULL, 0);
+    PIPE(pf->msg_norm, "msg_norm", NULL, 0);
+    PIPE(pf->msg_mix, "msg_mix", NULL, 0);
 #undef PIPE
     if (bad) {
         snprintf(err, errlen, "Metal kernel %s is missing or failed to build", bad);
@@ -493,10 +493,9 @@ void nn_graph_encode(
         attn_res(&x, 0, x.nb + 1, w->out_query.buf, w->out_query.off, 1, ar->yf, &w->norm);
         gemv(&x, &w->unembed, ar->yf, logits, 1);
         if (flags & NN_GRAPH_PICK) {
-            const nn_argmax_args aa = {(int32_t)w->dm.Vu, (int32_t)slot, 0};
+            const nn_argmax_args aa = {(int32_t)w->dm.Vu, (int32_t)slot};
             arg_a(&x, logits, NN_ARGMAX_BUF_LOGITS);
             arg_a(&x, ar->ids, NN_ARGMAX_BUF_RING);
-            arg_a(&x, ar->ids + 2 * 4, NN_ARGMAX_BUF_SEQ);
             sbytes(&x, &aa, sizeof aa, NN_ARGMAX_BUF_ARGS);
             run(&x, p->argmax, 1, 1, NN_ARGMAX_TG);
         }

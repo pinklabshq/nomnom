@@ -7,11 +7,12 @@ constant bool fc_seg_sconv [[function_constant(NN_FC_SEG_SCONV)]];
 constant bool seg_mutate = is_function_constant_defined(fc_seg_mutate) && fc_seg_mutate;
 constant bool seg_sconv = is_function_constant_defined(fc_seg_sconv) && fc_seg_sconv;
 
-/* Tiles and per-row summation order are those of the single-matrix kernels, so each segment's output
- * is bit-identical to gemv_nvfp4 / gemv_bf16 on it. NVFP4: 8 lanes per row and 2 rows per lane, 32
- * rows per tile; with uq, wk, wv (and the weight_proj rows) in one launch there are enough tiles to
- * run near the bandwidth of a large GEMV, where separately the small ones are latency bound. bf16:
- * gemv_bf16's 4-simdgroup K split. */
+/* Each row keeps the per-row summation order of the single-matrix kernel (its lanes per row and K
+ * split), so a segment's output is bit-identical to gemv_nvfp4 / gemv_bf16 on it; the tile shape may
+ * differ. NVFP4: 8 lanes per row as gemv_nvfp4, but 2 rows per lane and 32 rows per tile; with uq, wk,
+ * wv (and the weight_proj rows) in one launch there are enough tiles to run near the bandwidth of a
+ * large GEMV, where separately the small ones are latency bound. bf16: gemv_bf16's tile and
+ * 4-simdgroup K split. */
 constant constexpr int seg_lpr = 8, seg_rows = 2;
 constant constexpr uint seg_ks = NN_GEMV_KSPLIT;
 static_assert(NN_SEG_NVFP4_ROWS_PER_TG == NN_SEG_TG / 32 * (32 / seg_lpr) * seg_rows, "nvfp4 tile");

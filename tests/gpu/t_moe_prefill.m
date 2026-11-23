@@ -1,56 +1,20 @@
 #include "gpu/quant_test.h"
 #include "ref/ref_prefill.h"
 
-/* f32 accumulation error allowance relative to sum |w x| (t_gemm's GM_TOL) */
-#define GM_TOL 1e-6
-
-/* one layer: E expert blocks of w13 codes | w13 scales | w2 codes | w2 scales, as t_moe */
+/* one layer: the experts (gq_layer_t) and the router's bf16 W [E, D] and bias */
 typedef struct {
-    int fmt, E, k;
-    int64_t D, I;
-    nn_moe_t_args args;
-    id<MTLBuffer> blk, f13, f2, rw, bias;
+    gq_layer_t x;
+    id<MTLBuffer> rw, bias;
 } layer_t;
 
-static uint32_t align16(int64_t n) { return (uint32_t)((n + 15) & ~15); }
-
 static layer_t layer_new(int fmt, int64_t D, int64_t I, int E, int k) {
-    layer_t L = {fmt, E, k, D, I, {0}, nil, nil, nil, nil, nil};
-    nn_moe_t_args *a = &L.args;
-    a->D = (int32_t)D;
-    a->I = (int32_t)I;
-    a->k = k;
-    a->w13_scale_off = (uint32_t)gq_code_bytes(fmt, 2 * I, D);
-    a->w2_off = align16(a->w13_scale_off + gq_scale_bytes(fmt, 2 * I, D));
-    a->w2_scale_off = a->w2_off + (uint32_t)gq_code_bytes(fmt, D, I);
-    a->expert_stride = align16(a->w2_scale_off + gq_scale_bytes(fmt, D, I));
-    L.blk = gt_buf(NULL, (size_t)E * a->expert_stride);
-    for (int e = 0; e < E; e++) {
-        uint8_t *b = (uint8_t *)L.blk.contents + (size_t)e * a->expert_stride;
-        gq_fill_codes(fmt, b, gq_code_bytes(fmt, 2 * I, D));
-        gq_fill_scales(fmt, b + a->w13_scale_off, gq_scale_bytes(fmt, 2 * I, D));
-        gq_fill_codes(fmt, b + a->w2_off, gq_code_bytes(fmt, D, I));
-        gq_fill_scales(fmt, b + a->w2_scale_off, gq_scale_bytes(fmt, D, I));
-    }
-    float f13[NN_ROUTER_MAX_E], f2[NN_ROUTER_MAX_E], bias[NN_ROUTER_MAX_E];
-    for (int e = 0; e < E; e++) {
-        f13[e] = (3.0f + gt_frand()) / 2688.0f;
-        f2[e] = (3.0f + gt_frand()) / 2700.5f;
-        bias[e] = 0.1f * gt_frand();
-    }
-    L.f13 = gt_buf(f13, (size_t)E * 4);
-    L.f2 = gt_buf(f2, (size_t)E * 4);
+    layer_t L = {gq_layer_new(fmt, D, I, E, k), nil, nil};
+    float bias[NN_ROUTER_MAX_E];
+    for (int e = 0; e < E; e++) bias[e] = 0.1f * gt_frand();
     L.bias = gt_buf(bias, (size_t)E * 4);
     L.rw = gt_buf(NULL, (size_t)(E * D) * 2);
     gt_fill_bf16(L.rw.contents, E * D, 0.05f);
     return L;
-}
-
-static nn_ref_qmat expert_mat(const layer_t *L, int e, int w2) {
-    const uint8_t *b = (const uint8_t *)L->blk.contents + (size_t)e * L->args.expert_stride;
-    const float *f = (w2 ? L->f2 : L->f13).contents;
-    if (w2) return (nn_ref_qmat){L->fmt, L->D, L->I, b + L->args.w2_off, b + L->args.w2_scale_off, f[e]};
-    return (nn_ref_qmat){L->fmt, 2 * L->I, L->D, b, b + L->args.w13_scale_off, f[e]};
 }
 
 static id<MTLComputePipelineState> mt_pipe(const char *fn, int fmt, int mut) {
@@ -64,11 +28,11 @@ typedef struct {
 } run_t;
 
 /* The whole MoE of T tokens in one command buffer: router logits (gemm_bf16), route_T, moe_group,
- * moe_w13_T and moe_w2_T on the indirect grids (or the bounding grids), moe_sum_T. */
+ * moe_w13_T and moe_w2_T on the indirect grids (or the bounding grids), moe_sum. */
 static void
 encode_moe(id<MTLComputeCommandEncoder> enc, const layer_t *L, run_t *R, int indirect, int mut, int first, int last) {
-    const int64_t T = R->T, D = L->D, I = L->I;
-    const int E = L->E, k = L->k;
+    const int64_t T = R->T, D = L->x.D, I = L->x.I;
+    const int E = L->x.E, k = L->x.k;
     nn_fc_t gf[1] = {{NN_FC_PF_MUTATE, 0, mut}};
     if (first <= 1) {
         const nn_gemm_args ga = {(int32_t)T, E, (int32_t)D, 0, (int32_t)D, E, 0, 0, 0, 0, 0, 0, {1}};
@@ -84,9 +48,9 @@ encode_moe(id<MTLComputeCommandEncoder> enc, const layer_t *L, run_t *R, int ind
     }
     if (last < 2) return;
 
-    const nn_route_t_args ra = {(int32_t)T, E, k, E, 8.0f};
+    const nn_routet_args ra = {E, k, E, 8.0f};
     if (first <= 2) {
-        [enc setComputePipelineState:mt_pipe("route_T", L->fmt, mut)];
+        [enc setComputePipelineState:mt_pipe("route_T", L->x.fmt, mut)];
         [enc setBuffer:R->z offset:0 atIndex:NN_ROUTET_BUF_Z];
         [enc setBuffer:L->bias offset:0 atIndex:NN_ROUTET_BUF_BIAS];
         [enc setBuffer:R->ids offset:0 atIndex:NN_ROUTET_BUF_IDS];
@@ -101,7 +65,7 @@ encode_moe(id<MTLComputeCommandEncoder> enc, const layer_t *L, run_t *R, int ind
                   ncol2 = (int32_t)((D + NN_MOET_BN - 1) / NN_MOET_BN);
     const nn_moe_group_args gra = {(int32_t)T, k, E, ncol13, ncol2};
     if (first <= 3) {
-        [enc setComputePipelineState:mt_pipe("moe_group", L->fmt, mut)];
+        [enc setComputePipelineState:mt_pipe("moe_group", L->x.fmt, mut)];
         [enc setBuffer:R->ids offset:0 atIndex:NN_MGRP_BUF_IDS];
         [enc setBuffer:R->hdr offset:0 atIndex:NN_MGRP_BUF_HDR];
         [enc setBuffer:R->off offset:0 atIndex:NN_MGRP_BUF_OFF];
@@ -111,16 +75,16 @@ encode_moe(id<MTLComputeCommandEncoder> enc, const layer_t *L, run_t *R, int ind
         [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(NN_MGRP_TG, 1, 1)];
     }
 
-    nn_moe_t_args ma = L->args;
-    ma.T = (int32_t)T;
-    ma.ldx = (int32_t)D;
-    ma.ldo = (int32_t)D;
+    const nn_moe_args *la = &L->x.args;
+    const nn_moet_args ma = {
+        la->D,      la->I,           la->k, (int32_t)D, (int32_t)D, la->expert_stride, la->w13_off, la->w13_scale_off,
+        la->w2_off, la->w2_scale_off};
     const NSUInteger maxt = (NSUInteger)nn_moe_max_tiles((int32_t)T, k, E);
     for (int s = 0; s < 2; s++) {
         if (s + 4 < first || s + 4 > last) continue;
-        [enc setComputePipelineState:mt_pipe(s ? "moe_w2_T" : "moe_w13_T", L->fmt, mut)];
-        [enc setBuffer:L->blk offset:0 atIndex:NN_MOET_BUF_W];
-        [enc setBuffer:s ? L->f2 : L->f13 offset:0 atIndex:NN_MOET_BUF_FACTOR];
+        [enc setComputePipelineState:mt_pipe(s ? "moe_w2_T" : "moe_w13_T", L->x.fmt, mut)];
+        [enc setBuffer:L->x.blk offset:0 atIndex:NN_MOET_BUF_W];
+        [enc setBuffer:s ? L->x.f2 : L->x.f13 offset:0 atIndex:NN_MOET_BUF_FACTOR];
         [enc setBuffer:R->list offset:0 atIndex:NN_MOET_BUF_LIST];
         [enc setBuffer:R->tiles offset:0 atIndex:NN_MOET_BUF_TILES];
         [enc setBuffer:R->hdr offset:0 atIndex:NN_MOET_BUF_HDR];
@@ -137,7 +101,7 @@ encode_moe(id<MTLComputeCommandEncoder> enc, const layer_t *L, run_t *R, int ind
                 threadsPerThreadgroup:MTLSizeMake(NN_MOET_TG, 1, 1)];
     }
     if (last < 6) return;
-    [enc setComputePipelineState:mt_pipe("moe_sum_T", L->fmt, mut)];
+    [enc setComputePipelineState:mt_pipe("moe_sum", L->x.fmt, mut)];
     [enc setBuffer:R->dout offset:0 atIndex:NN_MOET_BUF_X];
     [enc setBuffer:R->w offset:0 atIndex:NN_MOET_BUF_RW];
     [enc setBuffer:R->out offset:0 atIndex:NN_MOET_BUF_OUT];
@@ -146,18 +110,18 @@ encode_moe(id<MTLComputeCommandEncoder> enc, const layer_t *L, run_t *R, int ind
 }
 
 static run_t run_new(const layer_t *L, int64_t T) {
-    const int64_t D = L->D, I = L->I, k = L->k;
+    const int64_t D = L->x.D, I = L->x.I, k = L->x.k;
     run_t R = {.T = T};
     float *y = gt_fill_act(T * D, 1.0f);
     R.y = gt_buf(y, (size_t)(T * D) * 4);
     free(y);
-    R.z = gt_buf(NULL, (size_t)(T * L->E) * 4);
+    R.z = gt_buf(NULL, (size_t)(T * L->x.E) * 4);
     R.ids = gt_buf(NULL, (size_t)(T * k) * 4);
     R.w = gt_buf(NULL, (size_t)(T * k) * 4);
     R.hdr = gt_buf(NULL, sizeof(nn_moe_group_hdr));
-    R.off = gt_buf(NULL, (size_t)(L->E + 1) * 4);
+    R.off = gt_buf(NULL, (size_t)(L->x.E + 1) * 4);
     R.list = gt_buf(NULL, (size_t)(T * k) * 4);
-    R.tiles = gt_buf(NULL, (size_t)nn_moe_max_tiles((int32_t)T, (int32_t)k, L->E) * 16);
+    R.tiles = gt_buf(NULL, (size_t)nn_moe_max_tiles((int32_t)T, (int32_t)k, L->x.E) * 16);
     R.act = gt_buf(NULL, (size_t)(T * k * I) * 2);
     R.dout = gt_buf(NULL, (size_t)(T * k * D) * 2);
     R.out = gt_buf(NULL, (size_t)(T * D) * 4);
@@ -165,29 +129,6 @@ static run_t run_new(const layer_t *L, int64_t T) {
 }
 
 static float bf(uint16_t b) { return nn_ref_bf16_to_f32(b); }
-static float bf16_at(double v) { return nn_ref_bf16_round((float)v); }
-static int on_bf16_grid(float v) { return nn_ref_bf16_round(v) == v; }
-
-static float bf16_next(float x) {
-    if (x == 0) return 0x1p-133f;
-    uint32_t u;
-    memcpy(&u, &x, 4);
-    u = u >> 31 ? u - 0x10000 : u + 0x10000;
-    memcpy(&x, &u, 4);
-    return x == 0 ? 0.0f : x;
-}
-
-/* act as t_moe's check_act: bf16(p(g, u)) for some bf16 g, u admissible for the exact dots */
-static int act_ok(float got, double g, double u, double dg, double du) {
-    const double ulo = 25.0 * tanh(bf16_at(u - du) / 25.0), uhi = 25.0 * tanh(bf16_at(u + du) / 25.0);
-    int ok = 0;
-    for (float gc = bf16_at(g - dg); gc <= bf16_at(g + dg) && !ok; gc = bf16_next(gc)) {
-        const double f = 4.0 * tanh(gc / 4.0) / (1.0 + exp(-(double)gc));
-        const double a = f * ulo, b = f * uhi, lo = fmin(a, b), hi = fmax(a, b);
-        ok = got >= bf16_at(lo - 1e-6 * fabs(lo)) && got <= bf16_at(hi + 1e-6 * fabs(hi));
-    }
-    return ok && on_bf16_grid(got);
-}
 
 static void report(const char *nm, int64_t bad, int64_t n) {
     printf("%-64s %s  bad=%lld/%lld\n", nm, bad ? "FAIL" : "ok  ", (long long)bad, (long long)n);
@@ -196,7 +137,7 @@ static void report(const char *nm, int64_t bad, int64_t n) {
 
 /* tokens whose entries are checked against the f64 reference */
 static int checked_token(int64_t t, int64_t T, const layer_t *L) {
-    if (T * L->k * L->D * L->I <= ((int64_t)1 << 27)) return 1;
+    if (T * L->x.k * L->x.D * L->x.I <= ((int64_t)1 << 27)) return 1;
     return t % 29 == 0 || t == T - 1;
 }
 
@@ -255,19 +196,20 @@ static void case_moe(int fmt, const char *what, int64_t D, int64_t I, int E, int
         if (!checked_token(t, T, &L)) continue;
         int e = 0;
         while (goff[e + 1] <= p) e++;
-        const nn_ref_qmat m13 = expert_mat(&L, e, 0), m2 = expert_mat(&L, e, 1);
-        nn_ref_gemv_q(&m13, y + t * D, 0, 0, gu, ga);
+        const nn_ref_qmat m13 = gq_expert(&L.x, e, 0), m2 = gq_expert(&L.x, e, 1);
+        nn_ref_gemv_q(&m13, y + t * D, gu, ga);
         for (int64_t i = 0; i < I; i++, n13++) {
             const float got = bf(act[p * I + i]);
-            if (!act_ok(got, gu[2 * i], gu[2 * i + 1], GM_TOL * ga[2 * i], GM_TOL * ga[2 * i + 1]) && bad13++ < 3)
+            if (!gq_act_ok(got, gu[2 * i], gu[2 * i + 1], GT_GEMM_TOL * ga[2 * i], GT_GEMM_TOL * ga[2 * i + 1]) &&
+                bad13++ < 3)
                 printf("  act[%lld, %lld] = %g\n", (long long)p, (long long)i, (double)got);
             a32[i] = got;
         }
-        nn_ref_gemv_q(&m2, a32, 0, 0, dv, da);
+        nn_ref_gemv_q(&m2, a32, dv, da);
         for (int64_t r = 0; r < D; r++, n2++) {
             const float got = bf(dout[(int64_t)entry * D + r]);
-            const double tol = GM_TOL * da[r];
-            if (!(on_bf16_grid(got) && got >= bf16_at(dv[r] - tol) && got <= bf16_at(dv[r] + tol)) && bad2++ < 3)
+            const double tol = GT_GEMM_TOL * da[r];
+            if (!(gt_on_bf16(got) && got >= gt_bf16_at(dv[r] - tol) && got <= gt_bf16_at(dv[r] + tol)) && bad2++ < 3)
                 printf("  dout[%d, %lld] = %g want %g\n", entry, (long long)r, (double)got, (double)dv[r]);
         }
     }
@@ -276,7 +218,7 @@ static void case_moe(int fmt, const char *what, int64_t D, int64_t I, int E, int
     snprintf(nm, sizeof nm, "moe_w2_T %s %s", fn, what);
     report(nm, bad2, n2);
 
-    /* moe_sum_T on the GPU's dout: bf16 of the f32 sum, within f32 error of the f64 one */
+    /* moe_sum on the GPU's dout: bf16 of the f32 sum, within f32 error of the f64 one */
     const float *out = R.out.contents;
     bad = 0;
     for (int64_t t = 0; t < T; t++)
@@ -288,10 +230,11 @@ static void case_moe(int fmt, const char *what, int64_t D, int64_t I, int E, int
                 mag += fabs(v);
             }
             const float got = out[t * D + c];
-            if (!(on_bf16_grid(got) && got >= bf16_at(s - 1e-6 * mag) && got <= bf16_at(s + 1e-6 * mag)) && bad++ < 3)
+            if (!(gt_on_bf16(got) && got >= gt_bf16_at(s - 1e-6 * mag) && got <= gt_bf16_at(s + 1e-6 * mag)) &&
+                bad++ < 3)
                 printf("  out[%lld, %lld] = %g want %g\n", (long long)t, (long long)c, (double)got, s);
         }
-    snprintf(nm, sizeof nm, "moe_sum_T %s %s", fn, what);
+    snprintf(nm, sizeof nm, "moe_sum %s %s", fn, what);
     report(nm, bad, T * D);
 
     /* prefill = decode: moe_w13_act + moe_w2_acc per token on the same routes */
@@ -305,14 +248,12 @@ static void case_moe(int fmt, const char *what, int64_t D, int64_t I, int E, int
         id<MTLBuffer> rb = gt_buf(routes, (size_t)T * sizeof(nn_route)), ab = gt_buf(NULL, (size_t)(T * k * I) * 4);
         id<MTLBuffer> ob = gt_buf(NULL, (size_t)(T * D) * 4);
         nn_fc_t fc[1] = {{NN_FC_QFMT, 0, fmt}};
-        const nn_moe_args ma = {(int32_t)D,           (int32_t)I,         k,
-                                L.args.expert_stride, L.args.w13_off,     L.args.w13_scale_off,
-                                L.args.w2_off,        L.args.w2_scale_off};
+        const nn_moe_args ma = L.x.args;
         gt_dispatch_t g = gt_begin(gt_pipeline("moe_w13_act", fc, 1));
         for (int64_t t = 0; t < T; t++) {
             [g.enc setComputePipelineState:gt_pipeline("moe_w13_act", fc, 1)];
-            [g.enc setBuffer:L.blk offset:0 atIndex:NN_MOE_BUF_W];
-            [g.enc setBuffer:L.f13 offset:0 atIndex:NN_MOE_BUF_FACTOR];
+            [g.enc setBuffer:L.x.blk offset:0 atIndex:NN_MOE_BUF_W];
+            [g.enc setBuffer:L.x.f13 offset:0 atIndex:NN_MOE_BUF_FACTOR];
             [g.enc setBuffer:rb offset:(NSUInteger)t * sizeof(nn_route) atIndex:NN_MOE_BUF_ROUTE];
             [g.enc setBuffer:R.y offset:(NSUInteger)(t * D) * 4 atIndex:NN_MOE_BUF_X];
             [g.enc setBuffer:ab offset:(NSUInteger)(t * k * I) * 4 atIndex:NN_MOE_BUF_OUT];
@@ -322,7 +263,7 @@ static void case_moe(int fmt, const char *what, int64_t D, int64_t I, int E, int
                                                     (NSUInteger)k, 1)
                   threadsPerThreadgroup:MTLSizeMake(NN_MOE_TG, 1, 1)];
             [g.enc setComputePipelineState:gt_pipeline("moe_w2_acc", fc, 1)];
-            [g.enc setBuffer:L.f2 offset:0 atIndex:NN_MOE_BUF_FACTOR];
+            [g.enc setBuffer:L.x.f2 offset:0 atIndex:NN_MOE_BUF_FACTOR];
             [g.enc setBuffer:ab offset:(NSUInteger)(t * k * I) * 4 atIndex:NN_MOE_BUF_X];
             [g.enc setBuffer:ob offset:(NSUInteger)(t * D) * 4 atIndex:NN_MOE_BUF_OUT];
             [g.enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(D + NN_MOE_W2_ROWS_PER_TG - 1) / NN_MOE_W2_ROWS_PER_TG,
@@ -390,7 +331,6 @@ static int suite(int mut) {
     return gt_fails;
 }
 
-/* one visit's MoE at real dims, best of 5 command buffers; the expert FLOPs are 2 T k (2I D + D I) */
 /* one visit's MoE at real dims. Each stage runs BENCH_REPS times per command buffer on the inputs a
  * full run left behind; best of 5 command buffers. The expert FLOPs are 2 T k (2I D + D I). */
 #define BENCH_REPS 10
@@ -432,17 +372,7 @@ int main(int argc, char **argv) {
         }
         return 0;
     }
-    if (!gt_mutate) {
-        suite(NN_PFM_NONE);
-        return gt_finish("t_moe_prefill");
-    }
-    const int m[5] = {NN_PFM_ROUTE, NN_PFM_GROUP, NN_PFM_W13, NN_PFM_W2, NN_PFM_MOE_SUM};
-    const char *names[5] = {"route_T", "moe_group", "moe_w13_T", "moe_w2_T", "moe_sum_T"};
-    int all = 1;
-    for (int i = 0; i < 5; i++) {
-        const int f = suite(m[i]);
-        printf("t_moe_prefill --mutate: %s %s\n", names[i], f ? "killed" : "SURVIVED");
-        all &= f != 0;
-    }
-    return all ? 1 : 0;
+    const int muts[5] = {NN_PFM_ROUTE, NN_PFM_GROUP, NN_PFM_W13, NN_PFM_W2, NN_PFM_MOE_SUM};
+    const char *const what[5] = {"route_T", "moe_group", "moe_w13_T", "moe_w2_T", "moe_sum"};
+    return gt_suites("t_moe_prefill", suite, NN_PFM_NONE, 5, muts, what);
 }

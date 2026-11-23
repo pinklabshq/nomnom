@@ -1,15 +1,10 @@
-#include "gpu/kernels/common.h"
+#include "gpu/kernels/attn.h"
 #include "gpu/kernels/sconv.h"
 
 constant bool fc_qr_mutate [[function_constant(NN_FC_QR_MUTATE)]];
 constant bool fc_kv_mutate [[function_constant(NN_FC_KV_MUTATE)]];
 constant bool qr_mutate = is_function_constant_defined(fc_qr_mutate) && fc_qr_mutate;
 constant bool kv_mutate = is_function_constant_defined(fc_kv_mutate) && fc_kv_mutate;
-
-/* P3: x * min(1, theta / (|x| + 1e-6)) with |x|^2 = ss, as M:183-187 computes it in f32 */
-static inline float qkv_clip(float x, float ss, float theta) {
-    return x * min(precise::divide(theta, precise::sqrt(ss) + 1e-6f), 1.0f);
-}
 
 /* One threadgroup per head. The relative-bias table is built here rather than per key in the
  * attention kernels: X * R MACs once instead of once per (key, head). */
@@ -26,8 +21,7 @@ kernel void qr_post(device const float *qin [[buffer(NN_QR_BUF_QIN)]],
                     uint sg [[simdgroup_index_in_threadgroup]],
                     uint lane [[thread_index_in_simdgroup]]) {
     const uint d = (uint)a.d, R = (uint)a.R;
-    /* M:215-220: f32 math on the query position */
-    const float tau = 1.0f + a.alpha * precise::log(max(precise::divide((float)(a.t + 1), a.n_floor), 1.0f));
+    const float tau = attn_tau(a.t, a.alpha, a.n_floor);
 
     float qv = 0;
     if (ti < d) qv = qin[h * d + ti] * float(qscale[(qr_mutate ? 0 : h) * d + ti]);
@@ -38,7 +32,7 @@ kernel void qr_post(device const float *qin [[buffer(NN_QR_BUF_QIN)]],
 
     if (sg == 0) {
         float rv = lane < R ? rin[h * R + lane] * float(rscale[h * R + lane]) : 0.0f;
-        rv = bf16_round(qkv_clip(rv, simd_sum(rv * rv), a.theta_rel));
+        rv = bf16_round(attn_clip(rv, simd_sum(rv * rv), a.theta_rel));
         if (a.log_scale) rv = bf16_round(rv * tau);
         rr[lane] = rv;
     }
@@ -47,7 +41,7 @@ kernel void qr_post(device const float *qin [[buffer(NN_QR_BUF_QIN)]],
     if (ti < d) {
         float ss = 0;
         for (uint i = 0; i < d / 32; i++) ss += part[i];
-        qv = bf16_round(qkv_clip(qv, ss, a.theta_qk));
+        qv = bf16_round(attn_clip(qv, ss, a.theta_qk));
         if (a.log_scale) qv = bf16_round(qv * tau);
         q[h * d + ti] = qv;
     }
@@ -83,11 +77,9 @@ kernel void kv_post(device const float *xk [[buffer(NN_KV_BUF_XK)]],
     const float xt = x[c], xm3 = st[c], xm2 = st[C + c], xm1 = st[2 * C + c];
     float y;
     if (a.dynamic) {
-        /* P8, ambiguities 7-8: lag 0 is the current token, taps shared per kv head, scale 1/3 */
         device const float *dl = (is_v ? dv : dk) + g * 4;
-        const float w0 = float(w[c]) + dl[0], w1 = float(w[C + c]) + dl[1];
-        const float w2 = float(w[2 * C + c]) + dl[2], w3 = float(w[3 * C + c]) + dl[3];
-        y = bf16_round(precise::divide(w0 * xt + w1 * xm1 + w2 * xm2 + w3 * xm3 + xt, 3.0f));
+        y = sconv_p8(float(w[c]) + dl[0], float(w[C + c]) + dl[1], float(w[2 * C + c]) + dl[2],
+                     float(w[3 * C + c]) + dl[3], xm3, xm2, xm1, xt);
     } else {
         float4 wc = float4(((device const bfloat4 *)w)[c]);
         if (kv_mutate) wc = wc.wzyx;
@@ -104,7 +96,7 @@ kernel void kv_post(device const float *xk [[buffer(NN_KV_BUF_XK)]],
     float ss = 0;
     for (uint i = 0; i < d / 32; i++) ss += part[i];
 
-    const float o = bf16_round(is_v ? y * precise::rsqrt(ss / (float)d + a.eps) : qkv_clip(y, ss, a.theta));
+    const float o = bf16_round(is_v ? y * precise::rsqrt(ss / (float)d + a.eps) : attn_clip(y, ss, a.theta));
     device ushort *cache = is_v ? vc : kc;
     cache[((ulong)g * (uint)a.rows + (uint)a.row) * d + ti] = (ushort)(as_type<uint>(o) >> 16);
 }

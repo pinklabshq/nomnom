@@ -20,15 +20,17 @@ float nn_ref_bf16_to_f32(uint16_t b) {
 
 float nn_ref_bf16_round(float x) { return nn_ref_bf16_to_f32(nn_ref_f32_to_bf16(x)); }
 
-void nn_ref_gemv_bf16(const uint16_t *w, const float *x, int64_t N, int64_t K, int round, float softcap, float *y) {
+void nn_ref_gemv_bf16(const uint16_t *w, const float *x, int64_t N, int64_t K, float *y, float *yabs) {
     for (int64_t i = 0; i < N; i++) {
         const uint16_t *r = w + i * K;
-        double acc = 0;
-        for (int64_t k = 0; k < K; k++) acc += (double)nn_ref_bf16_to_f32(r[k]) * (double)x[k];
-        float v = (float)acc;
-        if (round) v = nn_ref_bf16_round(v);
-        if (softcap > 0) v = (float)((double)softcap * tanh((double)v / (double)softcap));
-        y[i] = v;
+        double acc = 0, a = 0;
+        for (int64_t k = 0; k < K; k++) {
+            const double t = (double)nn_ref_bf16_to_f32(r[k]) * (double)x[k];
+            acc += t;
+            a += fabs(t);
+        }
+        y[i] = (float)acc;
+        if (yabs) yabs[i] = (float)a;
     }
 }
 
@@ -68,14 +70,18 @@ void nn_ref_attn_res(const float *src, int n, const float *q, int nq, int64_t D,
     free(s);
 }
 
-void nn_ref_msg_gate_down(
-    const float *x, const float *m, const uint16_t *down, int64_t D, int64_t R, float eps, float *z) {
-    float *u = malloc((size_t)(2 * D) * sizeof *u);
+void nn_ref_msg_input(const float *x, const float *m, int64_t D, float eps, float *u) {
     const double ix = inv_rms(x, D, eps), im = inv_rms(m, D, eps);
     for (int64_t k = 0; k < D; k++) {
         u[k] = nn_ref_bf16_round((float)((double)x[k] * ix));
         u[D + k] = nn_ref_bf16_round((float)((double)m[k] * im));
     }
+}
+
+void nn_ref_msg_gate_down(
+    const float *x, const float *m, const uint16_t *down, int64_t D, int64_t R, float eps, float *z) {
+    float *u = malloc((size_t)(2 * D) * sizeof *u);
+    nn_ref_msg_input(x, m, D, eps, u);
     for (int64_t r = 0; r < R; r++) {
         double acc = 0;
         for (int64_t k = 0; k < 2 * D; k++) acc += (double)nn_ref_bf16_to_f32(down[r * 2 * D + k]) * (double)u[k];

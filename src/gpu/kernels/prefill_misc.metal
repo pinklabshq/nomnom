@@ -1,4 +1,7 @@
-#include "gpu/kernels/gemm.h"
+#include "gpu/kernels/attn_res.h"
+#include "gpu/kernels/msg.h"
+#include "gpu/kernels/prefill.h"
+#include "gpu/kernels/quant.h"
 #include "gpu/kernels/sconv.h"
 
 constant int fc_pf_embed_fmt [[function_constant(NN_FC_PF_EMBED_FMT)]];
@@ -41,132 +44,51 @@ kernel void sconv_res_T(device const float *x [[buffer(NN_SCONV_BUF_X)]],
     }
 }
 
-constant constexpr int pf_ns = NN_ATTN_RES_MAX_SRC;
-
-/* attn_res (attn_res.metal) for query j of token t */
+/* attn_res (attn_res.h) for query j of token t */
 kernel void attn_res_T(device const float4 *src [[buffer(NN_ATTN_RES_BUF_SRC)]],
                        device const float4 *q [[buffer(NN_ATTN_RES_BUF_Q)]],
                        device float4 *out [[buffer(NN_ATTN_RES_BUF_OUT)]],
-                       constant nn_attn_res_t_args &a [[buffer(NN_ATTN_RES_BUF_ARGS)]],
+                       constant nn_attn_rest_args &a [[buffer(NN_ATTN_RES_BUF_ARGS)]],
                        uint2 tg [[threadgroup_position_in_grid]],
                        uint2 tid [[thread_position_in_threadgroup]],
                        uint sg [[simdgroup_index_in_threadgroup]],
                        uint lane [[thread_index_in_simdgroup]]) {
-    const uint n4 = (uint)a.D / 4, j = tg.x, t = tg.y, ti = tid.x, ss4 = (uint)a.src_stride / 4;
-    const int n = a.n;
-    device const float4 *st = src + t * n4;
-    device const float4 *qj = q + j * n4;
-
-    float ss[pf_ns], dt[pf_ns];
-    for (int s = 0; s < pf_ns; s++) ss[s] = dt[s] = 0;
-    for (uint i = ti; i < n4; i += NN_ATTN_RES_TG) {
-        const float4 qv = qj[i];
-        for (int s = 0; s < pf_ns; s++) {
-            if (s < n) {
-                const float4 v = st[s * ss4 + i];
-                ss[s] += dot(v, v);
-                dt[s] += dot(qv, v);
-            }
-        }
-    }
-
-    threadgroup float part[NN_ATTN_RES_TG / 32][2 * pf_ns];
-    for (int s = 0; s < pf_ns; s++) {
-        const float a0 = simd_sum(ss[s]), a1 = simd_sum(dt[s]);
-        if (lane == 0) {
-            part[sg][s] = a0;
-            part[sg][pf_ns + s] = a1;
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    const float scale = rsqrt((float)a.D);
-    float inv[pf_ns], wt[pf_ns];
-    for (int s = 0; s < pf_ns; s++) {
-        float sss = 0, dts = 0;
-        for (uint g = 0; g < NN_ATTN_RES_TG / 32; g++) {
-            sss += part[g][s];
-            dts += part[g][pf_ns + s];
-        }
-        inv[s] = rsqrt(sss / (float)a.D + a.eps);
-        wt[s] = dts * inv[s] * scale;
-    }
-    float mx = wt[0];
-    for (int s = 1; s < pf_ns; s++)
-        if (s < n) mx = max(mx, wt[s]);
-    float sum = 0;
-    for (int s = 0; s < pf_ns; s++) {
-        wt[s] = s < n ? exp(wt[s] - mx) : 0.0f;
-        sum += wt[s];
-    }
-    for (int s = 0; s < pf_ns; s++) wt[s] = wt[s] / sum * (pf_mutate == NN_PFM_ATTN_RES ? 1.0f : inv[s]);
-
-    device float4 *o = out + j * ((uint)a.out_stride / 4) + t * n4;
-    for (uint i = ti; i < n4; i += NN_ATTN_RES_TG) {
-        float4 acc = 0;
-        for (int s = 0; s < pf_ns; s++)
-            if (s < n) acc += wt[s] * st[s * ss4 + i];
-        o[i] = acc;
-    }
+    const uint n4 = (uint)a.D / 4, j = tg.x, t = tg.y;
+    threadgroup float part[NN_ATTN_RES_TG / 32][2 * attn_res_ns];
+    attn_res_query(src + t * n4, (uint)a.src_stride / 4, q + j * n4, out + j * ((uint)a.out_stride / 4) + t * n4, n4,
+                   a.n, a.D, a.eps, pf_mutate == NN_PFM_ATTN_RES, part, tid.x, sg, lane);
 }
 
-constant float pf_e2m1[16] = {0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
-                              -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f};
-
-/* embed_gather (embed.metal) for token t: the same single rounding of e2m1 * scale * factor */
+/* embed_gather for token t */
 kernel void embed_gather_T(device const uchar *w [[buffer(NN_EMBEDT_BUF_W)]],
                            device const uchar *s [[buffer(NN_EMBEDT_BUF_S)]],
                            device float *out [[buffer(NN_EMBEDT_BUF_OUT)]],
                            device const int *ids [[buffer(NN_EMBEDT_BUF_IDS)]],
-                           constant nn_embed_t_args &a [[buffer(NN_EMBEDT_BUF_ARGS)]],
+                           constant nn_embedt_args &a [[buffer(NN_EMBEDT_BUF_ARGS)]],
                            uint2 tg [[threadgroup_position_in_grid]],
                            uint2 tid [[thread_position_in_threadgroup]]) {
     const uint D = (uint)a.D, c = tg.x * NN_EMBED_TG + tid.x;
     if (c >= D) return;
-    const ulong row = (ulong)(uint)ids[tg.y];
     const uint odd = (c & 1u) ^ (pf_mutate == NN_PFM_EMBED ? 1u : 0u);
-    device float *o = out + (ulong)tg.y * D;
-    if (pf_embed_fmt == NN_EMBED_NVFP4) {
-        const uint b = w[row * (D / 2) + c / 2];
-        const float ws = pf_e2m1[odd ? b >> 4 : b & 15u] * q_e4m3(s[row * (D / 16) + c / 16]);
-        o[c] = fma(ws, a.factor, -0.0f);
-    } else {
-        const uint u = ((device const ushort *)w)[row * D + (c & ~1u) + odd];
-        o[c] = as_type<float>(u << 16);
-    }
+    out[(ulong)tg.y * D + c] = q_embed_elem(pf_embed_fmt, w, s, (ulong)(uint)ids[tg.y], c, D, odd, a.factor);
 }
 
-/* msg_gate_down's norms and bf16 input for gate g of token t (same reduction order: NN_MSG_TG threads) */
-kernel void msg_norm_T(device const float4 *x [[buffer(NN_MSGT_BUF_X)]],
-                       device const float4 *m [[buffer(NN_MSGT_BUF_M)]],
-                       device float4 *u [[buffer(NN_MSGT_BUF_U)]],
-                       constant nn_msgt_args &a [[buffer(NN_MSGT_BUF_ARGS)]],
-                       uint2 tg [[threadgroup_position_in_grid]],
-                       uint2 tid [[thread_position_in_threadgroup]],
-                       uint sg [[simdgroup_index_in_threadgroup]],
-                       uint lane [[thread_index_in_simdgroup]]) {
+/* msg_gate_down's norms (msg.h) and bf16 input for gate g of token t */
+kernel void msg_norm(device const float4 *x [[buffer(NN_MSGT_BUF_X)]],
+                     device const float4 *m [[buffer(NN_MSGT_BUF_M)]],
+                     device float4 *u [[buffer(NN_MSGT_BUF_U)]],
+                     constant nn_msgt_args &a [[buffer(NN_MSGT_BUF_ARGS)]],
+                     uint2 tg [[threadgroup_position_in_grid]],
+                     uint2 tid [[thread_position_in_threadgroup]],
+                     uint sg [[simdgroup_index_in_threadgroup]],
+                     uint lane [[thread_index_in_simdgroup]]) {
     const uint t = tg.x, g = tg.y, n4 = (uint)a.D / 4, ti = tid.x;
     device const float4 *xg = x + (g * (uint)a.x_gs + t * (uint)a.x_ts) / 4;
     device const float4 *mg = m + (g * (uint)a.m_gs + t * (uint)a.m_ts) / 4;
-    float sx = 0, sm = 0;
-    for (uint i = ti; i < n4; i += NN_MSG_TG) {
-        const float4 p = xg[i], q = mg[i];
-        sx += dot(p, p);
-        sm += dot(q, q);
-    }
     threadgroup float2 part[NN_MSG_TG / 32];
-    sx = simd_sum(sx);
-    sm = simd_sum(sm);
-    if (lane == 0) part[sg] = float2(sx, sm);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float2 ss = 0;
-    for (uint s = 0; s < NN_MSG_TG / 32; s++) ss += part[s];
-    float ix = rsqrt(ss.x / (float)a.D + a.eps), im = rsqrt(ss.y / (float)a.D + a.eps);
-    if (pf_mutate == NN_PFM_MSG_NORM) {
-        const float s = ix;
-        ix = im;
-        im = s;
-    }
+    float2 nrm = msg_inv_rms(xg, mg, n4, a.D, a.eps, part, ti, sg, lane);
+    if (pf_mutate == NN_PFM_MSG_NORM) nrm = nrm.yx;
+    const float ix = nrm.x, im = nrm.y;
     device float4 *ug = u + (g * (uint)a.T + t) * 2 * n4;
     for (uint i = ti; i < n4; i += NN_MSG_TG) {
         ug[i] = bf16_round(xg[i] * ix);
@@ -174,14 +96,14 @@ kernel void msg_norm_T(device const float4 *x [[buffer(NN_MSGT_BUF_X)]],
     }
 }
 
-kernel void msg_mix_T(device const float4 *x [[buffer(NN_MSGT_BUF_X)]],
-                      device const float4 *m [[buffer(NN_MSGT_BUF_M)]],
-                      device const float4 *fz [[buffer(NN_MSGT_BUF_FZ)]],
-                      device const float4 *gz [[buffer(NN_MSGT_BUF_GZ)]],
-                      device float4 *out [[buffer(NN_MSGT_BUF_OUT)]],
-                      constant nn_msgt_args &a [[buffer(NN_MSGT_BUF_ARGS)]],
-                      uint3 tg [[threadgroup_position_in_grid]],
-                      uint3 tid [[thread_position_in_threadgroup]]) {
+kernel void msg_mix(device const float4 *x [[buffer(NN_MSGT_BUF_X)]],
+                    device const float4 *m [[buffer(NN_MSGT_BUF_M)]],
+                    device const float4 *fz [[buffer(NN_MSGT_BUF_FZ)]],
+                    device const float4 *gz [[buffer(NN_MSGT_BUF_GZ)]],
+                    device float4 *out [[buffer(NN_MSGT_BUF_OUT)]],
+                    constant nn_msgt_args &a [[buffer(NN_MSGT_BUF_ARGS)]],
+                    uint3 tg [[threadgroup_position_in_grid]],
+                    uint3 tid [[thread_position_in_threadgroup]]) {
     const uint n4 = (uint)a.D / 4, c = tg.x * NN_MSG_TG + tid.x, t = tg.y, g = tg.z;
     if (c >= n4) return;
     const uint zi = (g * (uint)a.T + t) * n4 + c;

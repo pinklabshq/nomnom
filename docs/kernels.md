@@ -45,14 +45,20 @@ The parity target is the HF reference in bf16 (`docs/inkling2.md` §6). The engi
   - pin evaluation order where reassociation would change a rounding, as `embed_gather` does with an `fma(ws, factor, -0.0f)`.
 - **Mutation constants.** Every kernel except `argmax` has a `*_MUTATE` function constant (or shares its block's, such as `NN_FC_Q_MUTATE` and `NN_FC_PF_MUTATE`) that plants a known bug: a swapped nibble order, a wrong window, a dropped sink. Tests run with `--mutate` must fail (`docs/testing.md`).
 
+Naming: a `_T` suffix marks the T-token (prefill) form of a decode kernel or decode MoE stage; prefill kernels with no decode counterpart have plain names (`src/gpu/abi.h`).
+
 ### 1.3 Shared headers
 
 | File | Contents |
 |---|---|
 | `src/gpu/kernels/common.h` | `bf16_round`, 8-wide bf16 unpack |
 | `src/gpu/kernels/gemv.h` | bf16 row-dot core shared by `gemv_bf16` and `gemv_seg_bf16` |
-| `src/gpu/kernels/quant.h` | e4m3, ue8m0 and e2m1 decoders and the quantized row-dot core `q_rows_dot` |
-| `src/gpu/kernels/sconv.h` | the static short conv (P7) |
+| `src/gpu/kernels/quant.h` | e4m3, ue8m0 and e2m1 decoders, the e2m1 table, the embedding element decode and the quantized row-dot core `q_rows_dot` |
+| `src/gpu/kernels/sconv.h` | the static (P7) and dynamic (P8) short convs |
+| `src/gpu/kernels/attn.h` | attention helpers shared by decode, fused and prefill attention: clip (P3), tau (P5), first key, cache row, gated output, the finite softmax seed |
+| `src/gpu/kernels/attn_res.h` | the shared AttnRes body (P6) |
+| `src/gpu/kernels/moe.h` | top-k selection shared by `router` and `route_T`, the routing denominator, the softcapped SwiGLU activation |
+| `src/gpu/kernels/msg.h` | the RMS helper of the message gates |
 | `src/gpu/kernels/gemm.h` | the tiled simdgroup-matrix core of the prefill matmuls |
 | `src/gpu/kernels/prefill.h` | the prefill mutation switch |
 | `src/gpu/kv_layout.h` | KV cache layout and attention split sizes (host side, shared with tests) |
@@ -75,7 +81,7 @@ Numerics: `y = epilogue(dot)`, where the epilogue is, in order, times the NVFP4 
 Design:
 - `gemv_bf16` splits K over 4 simdgroups per row group. That shortens each simdgroup's chain of dependent loads, which bounds latency for the small matrices.
 - `gemv_q` gives a row 8 lanes and each lane 4 rows, so one load of `x` serves 4 rows.
-- `gemv_seg_*` exists because at batch 1 the per-visit projections (`uq_fused`, `wk`, `wv` and on global layers the two `weight_proj`) are each too small to fill the GPU. One launch over all of them does. Each segment keeps the tile shape and summation order of the single-matrix kernel, so its output is bit-identical to running that kernel on it alone. With `NN_FC_SEG_SCONV`, a one-segment launch also applies the attention short conv and the residual add (`r = [h +] SConv(a)`, unrounded) as an epilogue, which is how the output projection `wo` runs.
+- `gemv_seg_*` exists because at batch 1 the per-visit projections (`uq_fused`, `wk`, `wv` and on global layers the two `weight_proj`) are each too small to fill the GPU. One launch over all of them does. Each segment keeps the per-row summation order (lanes per row, split of K) of the single-matrix kernel, so its output is bit-identical to running that kernel on it alone; the tile shape may differ. With `NN_FC_SEG_SCONV`, a one-segment launch also applies the attention short conv and the residual add (`r = [h +] SConv(a)`, unrounded) as an epilogue, which is how the output projection `wo` runs.
 - `gemm_*` stage X (bf16 values) and decoded W as bfloat in threadgroup memory and multiply on simdgroup matrices. Products are exact and sums f32, so a GEMM row equals the GEMV's result up to summation order. `half` would not work: small bf16 activations and MXFP8 weights fall into its subnormal range (`src/gpu/kernels/gemm.h`).
 
 ### 2.2 Router and MoE (`docs/inkling2.md` §3.4)
@@ -88,11 +94,11 @@ Design:
 | `route_T` | `moe_prefill.metal` | no (prefill) | the router's selection for each of T tokens, from logits a GEMM computed |
 | `moe_group` | `moe_prefill.metal` | no (prefill) | per expert, the list of (token, slot) entries routed to it, in token order, cut into tiles; writes indirect dispatch sizes |
 | `moe_w13_T`, `moe_w2_T` | `moe_prefill.metal` | no (prefill) | the two expert matmuls over each expert's tile of tokens |
-| `moe_sum_T` | `moe_prefill.metal` | no (prefill) | `out[t] = bf16(sum_j w[t, j] dout[t, j])` per token |
+| `moe_sum` | `moe_prefill.metal` | no (prefill) | `out[t] = bf16(sum_j w[t, j] dout[t, j])` per token |
 
 Design:
 - **Routing stays on the GPU.** The router writes ids, weights and logits into an `nn_route` struct; the expert kernels read the ids from it. One launch per visit: every threadgroup computes some expert logits, and the threadgroup that finishes last (found with a device-scope counter) sees all of them and selects.
-- **Ascending expert order.** The router emits the 8 selected ids in ascending order, ties going to the lower id. `moe_w2_acc` and `moe_sum_T` sum the weighted expert outputs in that slot order. The f32 sum is order-dependent at the bf16 level, and HF's `eager` path sums in ascending expert id (`docs/inkling2.md` §3.4); the default `grouped_mm` path does not, and differs by up to 0.07 in decode logits.
+- **Ascending expert order.** The router emits the 8 selected ids in ascending order, ties going to the lower id. `moe_w2_acc` and `moe_sum` sum the weighted expert outputs in that slot order. The f32 sum is order-dependent at the bf16 level, and HF's `eager` path sums in ascending expert id (`docs/inkling2.md` §3.4); the default `grouped_mm` path does not, and differs by up to 0.07 in decode logits.
 - **The bias only selects.** Top-k uses `s + bias`; the weights use the unbiased `s` (ambiguity 21).
 - Expert weights are read straight from the `.nnq` expert block (`docs/nnq-format.md` §4.3); `w13` keeps the checkpoint's gate/up row interleave, so one lane holds a gate row and its matching up row.
 - The NVFP4 factor of each expert comes from the layer's `[2, E]` factor tensor: row 0 for `w13`, row 1 for `w2`.
@@ -114,7 +120,7 @@ Design:
 - **`attn_fused` at short context.** With 1024 or fewer keys, which covers every local visit and global visits up to position 1023, the five launches are each only a few threadgroups deep, so their cost is launch latency. `attn_fused` does the whole visit per KV head: appends its head's K and V row, then attends with all logits in threadgroup memory. It keeps the same two-pass rounding. The newest key is read from the threadgroup's own copy, so the cache write needs no device-memory barrier. Beyond 1024 keys the graph uses the split path.
 - **The sink is an extra logit with a zero value vector.** It joins the max and the denominator and is dropped from the weighted sum.
 - **The relative bias is tabulated once per head** by `qr_post` (`X * R` MACs) rather than per key and head. `attn_fused` and `attn_prefill` compute it per key instead, which gives the same bf16 values.
-- **KV layout.** Each visit has a K half and a V half, bf16 `[G][rows][d]`. Local visits are rings of `W` rows (`s mod W`), global visits linear (`docs/architecture.md` §3).
+- **KV layout.** Each visit has a K half and a V half, bf16 `[G][rows][d]`. Local visits are rings of `min(W, ctx)` rows (`s mod W`, `nn_kv_rows` in `src/gpu/kv_layout.h`), global visits linear (`docs/architecture.md` §3).
 
 ### 2.4 Attention, prefill
 
@@ -123,7 +129,7 @@ Design:
 | `qr_post_T` | `attn_prefill.metal` | `qr_post` per token, without the bias table, with `tau(t0 + t)` |
 | `kv_post_T` | `attn_prefill.metal` | `kv_post` over a chunk, writing to a chunk buffer; the conv state seeds the first three tokens and ends holding the last three inputs |
 | `attn_prefill` | `attn_prefill.metal` | causal, windowed attention for T queries; keys before the chunk from the cache, the rest from the chunk buffer |
-| `kv_commit_T` | `attn_prefill.metal` | copies the chunk's rows into the visit's cache (a local ring keeps only the last W) |
+| `kv_commit` | `attn_prefill.metal` | copies the chunk's rows into the visit's cache (a local ring keeps only the last W) |
 
 Design: the chunk's own K and V go to a separate buffer first, because a local ring of W rows cannot take T new rows while the chunk's earlier queries still need the rows they would replace. `attn_prefill` runs `S = Q K^T` and `O += P V` on simdgroup matrices with bf16 inputs (exact products, f32 sums). It keeps the post-normalization rounding with two passes over the keys: pass 1 computes each row's final max and denominator on the rounded logits, pass 2 recomputes the logits and accumulates `bf16(exp(l - M) / Z) V`.
 
@@ -149,7 +155,7 @@ The decode graph does not dispatch `sconv_res`: the attention-side conv runs as 
 | `msg_gate_down` | `msg_gate.metal` | yes (bf16 controllers) | `z = f32(bf16(Down . bf16([rms(x); rms(m)])))`, Down bf16 `[64, 4608]` |
 | `msg_gate_out` | `msg_gate.metal` | yes (bf16 controllers) | `out = (1 - tanh(F z)) x + tanh(Gn z) m`, f32 |
 | `msg_gate_down_q`, `msg_gate_out_q` | `msg_gate_q.metal` | yes (q4 controllers) | the same with NVFP4 `Down`, `F`, `Gn`, each with its own factor |
-| `msg_norm_T`, `msg_mix_T` | `prefill_misc.metal` | no (prefill) | the norm-and-round input and the final mix over T tokens; the projections run as batched GEMMs |
+| `msg_norm`, `msg_mix` | `prefill_misc.metal` | no (prefill) | the norm-and-round input and the final mix over T tokens; the projections run as batched GEMMs |
 
 One launch handles up to 4 gates (q, k, v, or mlp) of a layer: gate `g` is threadgroup row `g`, and its matrices sit at a fixed byte stride from gate 0's. `src/model/weights.m` checks at load that the converter laid the controllers out that way. Every threadgroup of `msg_gate_down` recomputes both RMS norms (cached reads of `2 D` values) so the 64 rows of `Down` can spread over several threadgroups.
 
@@ -160,7 +166,7 @@ One launch handles up to 4 gates (q, k, v, or mlp) of a layer: gate `g` is threa
 | `rmsnorm_w` | `rmsnorm_w.metal` | yes | P2: `bf16(gamma * x / sqrt(mean(x^2) + eps))` for n vectors |
 | `embed_gather` | `embed.metal` | yes | T1: one embedding row as f32; bf16 widened exactly, or NVFP4 `e2m1 * scale * factor` with one rounding. With `NN_FC_EMBED_ID` the row id is read from a buffer, so a token picked on the GPU can feed the next step |
 | `embed_gather_T` | `prefill_misc.metal` | no (prefill) | `embed_gather` for T ids |
-| `argmax` | `argmax.metal` | yes | index of the largest logit, ties to the lower index, written into a ring slot followed by a sequence number |
+| `argmax` | `argmax.metal` | yes | index of the largest logit, ties to the lower index, written into a ring slot |
 
 `e2m1 * e4m3` is exact in f32, so the NVFP4 embedding rounds once, when the factor is applied; the `fma` keeps fast math from reassociating that into `scale * factor` first.
 

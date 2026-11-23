@@ -1,5 +1,5 @@
-/* t_kernel_list - print every kernel entry point the Metal source exposes, one per line;
- * the coverage gate (tests/check_kernels.sh) checks them against tests/kernels.txt.
+/* t_kernel_list - print every kernel entry point the compiled Metal library exposes, one per line;
+ * the coverage gate (tests/check_kernels.sh) checks them against the source and tests/kernels.txt.
  * Exits non-zero when the source fails to compile. */
 #import <Metal/Metal.h>
 #include "gpu/device.h"

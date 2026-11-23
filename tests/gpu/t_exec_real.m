@@ -3,8 +3,8 @@
  * Teacher-forces the fixture ids twice, once as a batched prefill with every row's logits and once
  * as one token then 18 decode steps, and requires a logit error of at most MAX_ABS. The fixtures
  * come from tools/ref/dump_fixtures.py on the same weights; the engine's f32 summation order
- * differs from the reference's, which the 48 visits amplify into logit differences of a few units
- * (the decode steps alone reach 3.8). The decode steps must match the fixture's top-1 token at
+ * differs from the reference's, which the 48 visits amplify into logit differences of a few units.
+ * The decode steps must match the fixture's top-1 token at
  * every position. Batched prefill sums in yet another order, so it must match wherever the
  * fixture's top-1 leads the runner-up by more than TIE_MARGIN; near ties are reported. Then greedy
  * generation after the batched prompt against generation after a token-by-token prompt (chunk 1):
@@ -17,6 +17,7 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "gpu/gpu_test.h"
 #include "nomnom/nomnom.h"
 
 #define MAX_ABS 6.0
@@ -36,23 +37,6 @@ static int collect(void *user, int32_t id, const char *text, size_t len) {
     int32_t *v = user;
     if (id >= 0 && v[0] < N_GEN_LONG) v[1 + v[0]++] = id;
     return 0;
-}
-
-static void *slurp(const char *dir, const char *name, size_t want) {
-    char path[1024];
-    snprintf(path, sizeof path, "%s/%s", dir, name);
-    FILE *f = fopen(path, "rb");
-    if (!f) return NULL;
-    void *p = malloc(want ? want : 1);
-    const size_t got = fread(p, 1, want, f);
-    const int extra = fgetc(f) != EOF;
-    fclose(f);
-    if (got != want || extra) {
-        fprintf(stderr, "%s: expected %zu bytes\n", path, want);
-        free(p);
-        return NULL;
-    }
-    return p;
 }
 
 static void path_or(char *out, size_t n, const char *env, const char *rel) {
@@ -131,8 +115,8 @@ int main(void) {
         printf("FAIL: %s has no usable T / Vu\n", meta);
         return 1;
     }
-    int32_t *ids = slurp(fx, "ids.i32", (size_t)T * 4);
-    float *want = slurp(fx, "logits.f32", (size_t)T * (size_t)Vu * 4);
+    int32_t *ids = gt_slurp(fx, "ids.i32", (size_t)T * 4);
+    float *want = gt_slurp(fx, "logits.f32", (size_t)T * (size_t)Vu * 4);
     if (!ids || !want) return 1;
 
     nn_model_t *m = NULL;

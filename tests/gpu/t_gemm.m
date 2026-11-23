@@ -1,10 +1,11 @@
 #include "gpu/quant_test.h"
 
 #define SENTINEL 12345.0f
-/* f32 accumulation error allowance relative to sum |w x|. The decode GEMVs allow 2e-7 for their
- * short per-lane chains; an accumulator here adds K / 8 MMA results in sequence. */
-#define GM_TOL 1e-6
 #define FMT_BF16 2
+
+/* the kernel whose bug --mutate plants (gm_put_w16's path of its format): none, or format mut - 1 */
+enum { MUT_NONE, MUT_NVFP4, MUT_MXFP8, MUT_BF16 };
+static int g_mut;
 
 static const char *fmt_name(int fmt) {
     return fmt == NN_QFMT_NVFP4 ? "nvfp4" : fmt == NN_QFMT_MXFP8 ? "mxfp8" : "bf16";
@@ -15,11 +16,11 @@ static int64_t code_bytes(int fmt, int64_t N, int64_t K) {
 }
 static int64_t scale_bytes(int fmt, int64_t N, int64_t K) { return fmt == FMT_BF16 ? 16 : gq_scale_bytes(fmt, N, K); }
 
-static id<MTLComputePipelineState> gemm_pipe(int fmt, int round, int softcap, int mutate) {
+static id<MTLComputePipelineState> gemm_pipe(int fmt, int round, int softcap) {
     static const char *const fn[3] = {"gemm_nvfp4", "gemm_mxfp8", "gemm_bf16"};
     nn_fc_t fc[3] = {{NN_FC_GEMM_ROUND, 1, round},
                      {NN_FC_GEMM_SOFTCAP, 1, softcap},
-                     {NN_FC_PF_MUTATE, 0, mutate ? NN_PFM_GEMM : NN_PFM_NONE}};
+                     {NN_FC_PF_MUTATE, 0, g_mut == fmt + 1 ? NN_PFM_GEMM : NN_PFM_NONE}};
     return gt_pipeline(fn[fmt], fc, 3);
 }
 
@@ -61,21 +62,11 @@ static void ref_rows(int fmt,
                      float *v,
                      float *va) {
     if (fmt == FMT_BF16) {
-        const uint16_t *wb = (const uint16_t *)w + row0 * K;
-        for (int64_t i = 0; i < N; i++) {
-            double acc = 0, a = 0;
-            for (int64_t k = 0; k < K; k++) {
-                const double t = (double)nn_ref_bf16_to_f32(wb[i * K + k]) * (double)x[k];
-                acc += t;
-                a += fabs(t);
-            }
-            v[i] = (float)acc;
-            va[i] = (float)a;
-        }
+        nn_ref_gemv_bf16((const uint16_t *)w + row0 * K, x, N, K, v, va);
         return;
     }
     const nn_ref_qmat m = {fmt, N, K, w + code_bytes(fmt, row0, K), s + scale_bytes(fmt, row0, K), factor};
-    nn_ref_gemv_q(&m, x, 0, 0, v, va);
+    nn_ref_gemv_q(&m, x, v, va);
 }
 
 /* tokens checked against the f64 reference: all for small problems, else tile edges and a stride */
@@ -95,8 +86,7 @@ static void case_gemm(int fmt,
                       int64_t T,
                       int round,
                       float softcap,
-                      int batch,
-                      int mut) {
+                      int batch) {
     const int64_t ldx = K + 16, ldy = N + 3, cb = code_bytes(fmt, rows, K), sb = scale_bytes(fmt, rows, K);
     id<MTLBuffer> w = gt_buf(NULL, (size_t)(cb * batch)), s = gt_buf(NULL, (size_t)(sb * batch));
     float factor[NN_GEMM_MAX_BATCH] = {0};
@@ -127,7 +117,7 @@ static void case_gemm(int fmt,
                       0,
                       {0}};
     memcpy(a.factor, factor, sizeof factor);
-    gt_dispatch_t d = gt_begin(gemm_pipe(fmt, round, softcap > 0, mut));
+    gt_dispatch_t d = gt_begin(gemm_pipe(fmt, round, softcap > 0));
     encode_gemm(d.enc, w, s, xb, yb, a, batch);
     gt_run_encoded(d);
 
@@ -149,12 +139,12 @@ static void case_gemm(int fmt,
     char nm[192];
     snprintf(nm, sizeof nm, "gemm_%s %s T=%lld N=%lld K=%lld row0=%lld r=%d c=%g b=%d", fmt_name(fmt), what,
              (long long)T, (long long)N, (long long)K, (long long)row0, round, softcap, batch);
-    gt_check_dot(nm, got, v, va, n, round, softcap, GM_TOL);
+    gt_check_dot(nm, got, v, va, n, round, softcap, GT_GEMM_TOL);
     snprintf(nm, sizeof nm, "gemm_%s %s writes only Y[0..T)[0..N)", fmt_name(fmt), what);
     gt_expect(nm, clean);
 
     /* prefill = decode: the decode GEMV over the same tokens, at most one bf16 step apart */
-    if (batch == 1 && !mut && N * K * T <= (int64_t)1 << 28) {
+    if (batch == 1 && g_mut == MUT_NONE && N * K * T <= (int64_t)1 << 28) {
         id<MTLComputePipelineState> gp;
         if (fmt == FMT_BF16) {
             nn_fc_t fc[2] = {{NN_FC_GEMV_ROUND, 1, round}, {NN_FC_GEMV_SOFTCAP, 1, softcap > 0}};
@@ -188,7 +178,7 @@ static void case_gemm(int fmt,
             }
         }
         gt_run_encoded(g);
-        /* both are within GM_TOL * sum|w x| of the exact dot before the epilogue; rounding adds at most
+        /* both are within GT_GEMM_TOL * sum|w x| of the exact dot before the epilogue; rounding adds at most
          * one bf16 step, tanh a few f32 ulps of the cap */
         const float *gv = gy.contents;
         float *rv = malloc((size_t)N * 4), *ra = malloc((size_t)N * 4);
@@ -201,7 +191,7 @@ static void case_gemm(int fmt,
                 differ++;
                 const double e = fabs((double)p - q), m = fmax(fabs((double)p), fabs((double)q));
                 const double step = round && m > 0 ? ldexp(1.0, ilogb(m) - 7) : 0;
-                far += e > 2 * GM_TOL * ra[i] + step + (softcap > 0 ? 4e-6 * softcap : 0);
+                far += e > 2 * GT_GEMM_TOL * ra[i] + step + (softcap > 0 ? 4e-6 * softcap : 0);
             }
         }
         snprintf(nm, sizeof nm, "gemm_%s %s = gemv per token (differ %lld/%lld)", fmt_name(fmt), what,
@@ -216,11 +206,9 @@ static void case_gemm(int fmt,
     free(va);
 }
 
-static int same(float a, float b) { return a == b || (a != a && b != b); }
-
 /* The staged decoders, exhaustively: row r holds one code in column 0 (zeros elsewhere) under scale
  * r / 16 (NVFP4) or r / 256 (MXFP8), x = 1, so Y is exactly the decoded weight. */
-static void decoders(int mut) {
+static void decoders(void) {
     const int64_t K = 32;
     for (int fmt = NN_QFMT_NVFP4; fmt <= NN_QFMT_MXFP8; fmt++) {
         const int64_t N = fmt == NN_QFMT_NVFP4 ? 256 * 16 : 256 * 256, ncode = fmt == NN_QFMT_NVFP4 ? 16 : 256;
@@ -241,7 +229,7 @@ static void decoders(int mut) {
         for (int i = 0; i < 32; i++) x[i] = 1.0f;
         id<MTLBuffer> xb = gt_buf(x, sizeof x), yb = gt_buf(NULL, (size_t)N * 4);
         nn_gemm_args a = {1, (int32_t)N, (int32_t)K, 0, (int32_t)K, (int32_t)N, 0, 0, 0, 0, 0, 0, {1, 1, 1, 1}};
-        gt_dispatch_t d = gt_begin(gemm_pipe(fmt, 0, 0, mut));
+        gt_dispatch_t d = gt_begin(gemm_pipe(fmt, 0, 0));
         encode_gemm(d.enc, wb, sb, xb, yb, a, 1);
         gt_run_encoded(d);
         const float *y = yb.contents;
@@ -254,7 +242,7 @@ static void decoders(int mut) {
                                                     : nn_ref_e4m3((uint8_t)(r % 256)) * nn_ref_ue8m0((uint8_t)sc);
             /* bfloat staging flushes results below 2^-126 like the GEMV's f32 path may */
             const int flushed = fabsf(want) < 0x1p-126f && y[r] == 0;
-            if (!same(y[r], want) && !(want == 0 && y[r] == 0) && !flushed)
+            if (!gt_same(y[r], want) && !(want == 0 && y[r] == 0) && !flushed)
                 if (bad++ < 4)
                     printf("  %s scale %u code 0x%02llx: got %g want %g\n", fmt_name(fmt), sc, r % ncode, y[r], want);
         }
@@ -267,26 +255,27 @@ static void decoders(int mut) {
 
 static int suite(int mut) {
     gt_fails = 0;
-    decoders(mut);
+    g_mut = mut;
+    decoders();
     for (int fmt = NN_QFMT_NVFP4; fmt <= FMT_BF16; fmt++) {
         /* Inkling-2-Mini: the fused u_q projection [q | gate | wr | sink], k, wo */
-        case_gemm(fmt, "real fused", 6552, 2304, 0, 6552, 512, 1, 0, 1, mut);
-        case_gemm(fmt, "real fused gate rows", 6552, 2304, 3072, 3072, 64, 1, 0, 1, mut);
-        case_gemm(fmt, "real k f32", 1024, 2304, 0, 1024, 7, 0, 0, 1, mut);
-        case_gemm(fmt, "real fused f32", 6552, 2304, 0, 6552, 64, 0, 0, 1, mut);
-        case_gemm(fmt, "real wo", 2304, 3072, 0, 2304, 512, 1, 0, 1, mut);
-        case_gemm(fmt, "real wo T=1", 2304, 3072, 0, 2304, 1, 1, 0, 1, mut);
+        case_gemm(fmt, "real fused", 6552, 2304, 0, 6552, 512, 1, 0, 1);
+        case_gemm(fmt, "real fused gate rows", 6552, 2304, 3072, 3072, 64, 1, 0, 1);
+        case_gemm(fmt, "real k f32", 1024, 2304, 0, 1024, 7, 0, 0, 1);
+        case_gemm(fmt, "real fused f32", 6552, 2304, 0, 6552, 64, 0, 0, 1);
+        case_gemm(fmt, "real wo", 2304, 3072, 0, 2304, 512, 1, 0, 1);
+        case_gemm(fmt, "real wo T=1", 2304, 3072, 0, 2304, 1, 1, 0, 1);
         /* tiny model: hidden 256, 6 heads x 32, 2 kv heads, d_rel 16 */
         const int64_t tt[] = {1, 7, 64, 512};
-        for (int i = 0; i < 4; i++) case_gemm(fmt, "tiny fused", 486, 256, 0, 486, tt[i], 1, 0, 1, mut);
-        case_gemm(fmt, "tiny unembed", 2003, 256, 0, 2003, 65, 1, 30.0f, 1, mut);
-        case_gemm(fmt, "tiny softcap f32", 2003, 256, 0, 2003, 7, 0, 30.0f, 1, mut);
-        case_gemm(fmt, "N=1 T=1", 7, 256, 3, 1, 1, 0, 0, 1, mut);
+        for (int i = 0; i < 4; i++) case_gemm(fmt, "tiny fused", 486, 256, 0, 486, tt[i], 1, 0, 1);
+        case_gemm(fmt, "tiny unembed", 2003, 256, 0, 2003, 65, 1, 30.0f, 1);
+        case_gemm(fmt, "tiny softcap f32", 2003, 256, 0, 2003, 7, 0, 30.0f, 1);
+        case_gemm(fmt, "N=1 T=1", 7, 256, 3, 1, 1, 0, 0, 1);
         /* message gates: down [64, 2D] for 3 gates in one launch, and the tiny model's K = R = 16 */
-        case_gemm(fmt, "real msg down x3", 64, 4608, 0, 64, 64, 1, 0, 3, mut);
-        if (fmt != NN_QFMT_MXFP8) case_gemm(fmt, "tiny msg out K=16", 256, 16, 0, 256, 33, 0, 0, 2, mut);
+        case_gemm(fmt, "real msg down x3", 64, 4608, 0, 64, 64, 1, 0, 3);
+        if (fmt != NN_QFMT_MXFP8) case_gemm(fmt, "tiny msg out K=16", 256, 16, 0, 256, 33, 0, 0, 2);
     }
-    case_gemm(NN_QFMT_MXFP8, "real unembed", 200058, 2304, 0, 200058, 2, 1, 30.0f, 1, mut);
+    case_gemm(NN_QFMT_MXFP8, "real unembed", 200058, 2304, 0, 200058, 2, 1, 30.0f, 1);
     return gt_fails;
 }
 
@@ -300,7 +289,7 @@ static void bench_gemm(int fmt, const char *what, int64_t N, int64_t K, int64_t 
     float *x = gt_fill_act(T * K, 1.0f);
     id<MTLBuffer> xb = gt_buf(x, (size_t)(T * K) * 4), yb = gt_buf(NULL, (size_t)(T * N) * 4);
     nn_gemm_args a = {(int32_t)T, (int32_t)N, (int32_t)K, 0, (int32_t)K, (int32_t)N, 0, 0, 0, 0, 0, 0, {1e-3f}};
-    id<MTLComputePipelineState> p = gemm_pipe(fmt, 1, 0, 0);
+    id<MTLComputePipelineState> p = gemm_pipe(fmt, 1, 0);
     double best = INFINITY;
     for (int it = -3; it < BENCH_RUNS; it++) {
         gt_dispatch_t d = gt_begin(p);
@@ -328,6 +317,7 @@ int main(int argc, char **argv) {
         }
         return 0;
     }
-    suite(gt_mutate);
-    return gt_finish("t_gemm");
+    const int muts[3] = {MUT_NVFP4, MUT_MXFP8, MUT_BF16};
+    const char *const what[3] = {"gemm_nvfp4", "gemm_mxfp8", "gemm_bf16"};
+    return gt_suites("t_gemm", suite, MUT_NONE, 3, muts, what);
 }

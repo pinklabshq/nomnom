@@ -1,10 +1,9 @@
 #include "gpu/kernels/common.h"
 
-static inline bool better(float v, uint i, float bv, uint bi) { return v > bv || (v == bv && i < bi); }
+static inline bool argmax_better(float v, uint i, float bv, uint bi) { return v > bv || (v == bv && i < bi); }
 
 kernel void argmax(device const float *logits [[buffer(NN_ARGMAX_BUF_LOGITS)]],
                    device int32_t *ring [[buffer(NN_ARGMAX_BUF_RING)]],
-                   device atomic_uint *seq [[buffer(NN_ARGMAX_BUF_SEQ)]],
                    constant nn_argmax_args &args [[buffer(NN_ARGMAX_BUF_ARGS)]],
                    uint ti [[thread_position_in_threadgroup]],
                    uint tpg [[threads_per_threadgroup]],
@@ -14,7 +13,7 @@ kernel void argmax(device const float *logits [[buffer(NN_ARGMAX_BUF_LOGITS)]],
     uint besti = 0xFFFFFFFFu;
     for (uint i = ti; i < (uint)args.V; i += tpg) {
         float v = logits[i];
-        if (better(v, i, best, besti)) {
+        if (argmax_better(v, i, best, besti)) {
             best = v;
             besti = i;
         }
@@ -22,7 +21,7 @@ kernel void argmax(device const float *logits [[buffer(NN_ARGMAX_BUF_LOGITS)]],
     for (uint off = 16; off > 0; off >>= 1) {
         float ov = simd_shuffle_down(best, off);
         uint oi = simd_shuffle_down(besti, off);
-        if (sl + off < 32 && better(ov, oi, best, besti)) {
+        if (sl + off < 32 && argmax_better(ov, oi, best, besti)) {
             best = ov;
             besti = oi;
         }
@@ -39,12 +38,10 @@ kernel void argmax(device const float *logits [[buffer(NN_ARGMAX_BUF_LOGITS)]],
         float b = bv[0];
         uint b_i = bi[0];
         for (uint s = 1; s < n; s++)
-            if (better(bv[s], bi[s], b, b_i)) {
+            if (argmax_better(bv[s], bi[s], b, b_i)) {
                 b = bv[s];
                 b_i = bi[s];
             }
         ring[args.ring_slot] = (int32_t)b_i;
     }
-    threadgroup_barrier(mem_flags::mem_device);
-    if (ti == 0) atomic_store_explicit(seq, args.seq_value, memory_order_relaxed);
 }

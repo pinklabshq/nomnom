@@ -1,7 +1,6 @@
 #include "gpu/gpu_test.h"
 #include "ref/ref_quant.h"
 
-/* real dims share the 8.0 route scale of §1.1; ties and the selection gap are checked separately */
 typedef struct {
     int E, k;
     int64_t D;
@@ -37,21 +36,6 @@ static void encode_router(id<MTLComputeCommandEncoder> enc,
         threadsPerThreadgroup:MTLSizeMake(NN_ROUTER_TG, 1, 1)];
 }
 
-/* gap between the k-th and (k+1)-th biased score of the f64 reference: below the f32 error of
- * z, a different selection is not a kernel bug */
-static double selection_gap(const router_t *r, const float *z) {
-    double v[NN_ROUTER_MAX_E];
-    for (int e = 0; e < r->E; e++) v[e] = 1.0 / (1.0 + exp(-(double)z[e])) + r->bias[e];
-    double kth = INFINITY, next = -INFINITY;
-    for (int e = 0; e < r->E; e++) {
-        int rank = 0;
-        for (int j = 0; j < r->E; j++) rank += v[j] > v[e] || (v[j] == v[e] && j < e);
-        if (rank == r->k - 1) kth = v[e];
-        if (rank == r->k) next = v[e];
-    }
-    return r->E > r->k ? kth - next : INFINITY;
-}
-
 /* n launches in one command buffer, each on its own y, and each on its own route buffer or (shared)
  * all on one, zeroed once as the executor allocates it. The cross-threadgroup counter must hand over
  * cleanly between back-to-back launches; with a shared buffer only the last launch's route is left. */
@@ -83,7 +67,7 @@ static void case_router(const char *what, router_t r, int n, int shared) {
         memcpy(wg + o * r.k, rt->w, (size_t)r.k * 4);
         memcpy(wr + o * r.k, ww, (size_t)r.k * 4);
         done_ok &= rt->done == 0;
-        if (selection_gap(&r, zw) < 1e-5) {
+        if (nn_ref_route_gap(zw, r.bias, r.E, r.k) < 1e-5) {
             near_ties++;
             continue;
         }
@@ -205,6 +189,7 @@ int main(int argc, char **argv) {
         bench_router();
         return 0;
     }
+    /* every case uses §1.1's route scale 8.0 */
     router_t real = router_rand(128, 2304, 8), tiny = router_rand(16, 256, 4);
     case_router("real", real, 48, 0);
     case_router("real shared", real, 48, 1);

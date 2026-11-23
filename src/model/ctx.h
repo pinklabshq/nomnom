@@ -8,6 +8,7 @@
 #include <stdint.h>
 
 #include "gpu/device.h"
+#include "gpu/kv_layout.h"
 #include "model/weights.h"
 
 enum { NN_CONV_K, NN_CONV_V, NN_CONV_ATTN, NN_CONV_MLP };
@@ -37,9 +38,9 @@ typedef struct {
     id<MTLBuffer> trace_ph, trace_pr;
 } nn_ctx_bufs_t;
 
-/* KV rows per kv head of visit v: ctx for a global visit, a ring of min(W, ctx) for a local one */
+/* KV rows per kv head of visit v (gpu/kv_layout.h nn_kv_rows) */
 static inline int64_t nn_visit_kv_rows(const nn_dims_t *m, int v, int64_t ctx) {
-    return nn_layer_global(nn_visit_layer(v)) || m->W > ctx ? ctx : m->W;
+    return nn_kv_rows(nn_layer_global(nn_visit_layer(v)) ? 0 : (int32_t)m->W, ctx);
 }
 
 /* bytes a context of ctx positions allocates */

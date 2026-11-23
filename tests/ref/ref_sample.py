@@ -178,10 +178,10 @@ def logits_sets():
     rng = np.random.default_rng(20260906)
     out = {}
 
-    real = rng.standard_normal(151936, dtype=F) * F(3.0)
-    pos = rng.choice(151936, 12, replace=False)
-    real[pos] = rng.uniform(12.0, 20.0, 12).astype(F)
-    out["real"] = real
+    full = rng.standard_normal(200058, dtype=F) * F(3.0)
+    pos = rng.choice(200058, 12, replace=False)
+    full[pos] = rng.uniform(12.0, 20.0, 12).astype(F)
+    out["full_vocab"] = full
 
     mid = rng.standard_normal(32000, dtype=F) * F(3.0)
     pos = rng.choice(32000, 6, replace=False)
@@ -211,8 +211,8 @@ def logits_sets():
 
 def cases():
     P = Params
-    yield "real_spec", "real", P(42, 0.8, 40, 0.95), []
-    yield "real_p95", "real", P(7, 1.0, 0, 0.95), []
+    yield "full_spec", "full_vocab", P(42, 0.8, 40, 0.95), []
+    yield "full_p95", "full_vocab", P(7, 1.0, 0, 0.95), []
     yield "mid_k40", "mid", P(42, 1.0, 40, 0.95), []
     yield "mid_p90", "mid", P(1, 1.5, 0, 0.9), []
     yield "mid_minp", "mid", P(3, 0.8, 0, 1.0, 0.05), []

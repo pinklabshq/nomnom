@@ -10,4 +10,10 @@ static inline float sconv_p7(float4 w, float xm3, float xm2, float xm1, float x,
     return bf16_round(precise::divide(y + res, 2.2360679774997896f));
 }
 
+/* P8, ambiguities 7-8: the dynamic conv of a global visit, w_l = static tap + delta for lag l (lag 0
+ * the current token x), taps shared per kv head, scale 1/3; the result is bf16 (§6) */
+static inline float sconv_p8(float w0, float w1, float w2, float w3, float xm3, float xm2, float xm1, float x) {
+    return bf16_round(precise::divide(w0 * x + w1 * xm1 + w2 * xm2 + w3 * xm3 + x, 3.0f));
+}
+
 #endif

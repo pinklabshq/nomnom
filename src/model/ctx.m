@@ -38,7 +38,7 @@ static nn_arena_t arena_layout(const nn_dims_t *m, int64_t ctx) {
     a.z = take(&top, 4 * (size_t)m->rank * 4);
     a.yf = take(&top, D * 4);
     a.logits = take(&top, 2 * (size_t)m->Vu * 4);
-    a.ids = take(&top, 4 * sizeof(int32_t));
+    a.ids = take(&top, 2 * sizeof(int32_t));
     a.att_logits = take(&top, nn_attn_logits_bytes((int32_t)H, ctx)); /* a query attends at most ctx keys */
     a.att_stats = take(&top, nn_attn_stats_bytes((int32_t)H));
     a.att_part = take(&top, nn_attn_part_bytes((int32_t)H, (int32_t)m->d));

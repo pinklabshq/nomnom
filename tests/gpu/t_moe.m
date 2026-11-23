@@ -2,52 +2,8 @@
 
 #define PAD 64
 #define SENTINEL 12345.0f
-/* f32 accumulation error allowance relative to sum |w x| (t_gemv_q measures ~9e-8 worst) */
-#define GQ_TOL 2e-7
 
 enum { MUT_NONE, MUT_W13, MUT_W2 };
-
-/* one layer's experts: E blocks of w13 codes | w13 scales | w2 codes | w2 scales */
-typedef struct {
-    int fmt, E, k;
-    int64_t D, I;
-    nn_moe_args args;
-    id<MTLBuffer> blk, f13, f2;
-} layer_t;
-
-static uint32_t align16(int64_t n) { return (uint32_t)((n + 15) & ~15); }
-
-static layer_t layer_new(int fmt, int64_t D, int64_t I, int E, int k) {
-    layer_t L = {fmt, E, k, D, I, {(int32_t)D, (int32_t)I, k, 0, 0, 0, 0, 0}, nil, nil, nil};
-    L.args.w13_scale_off = (uint32_t)gq_code_bytes(fmt, 2 * I, D);
-    L.args.w2_off = align16(L.args.w13_scale_off + gq_scale_bytes(fmt, 2 * I, D));
-    L.args.w2_scale_off = L.args.w2_off + (uint32_t)gq_code_bytes(fmt, D, I);
-    L.args.expert_stride = align16(L.args.w2_scale_off + gq_scale_bytes(fmt, D, I));
-    L.blk = gt_buf(NULL, (size_t)E * L.args.expert_stride);
-    for (int e = 0; e < E; e++) {
-        uint8_t *b = (uint8_t *)L.blk.contents + (size_t)e * L.args.expert_stride;
-        gq_fill_codes(fmt, b, gq_code_bytes(fmt, 2 * I, D));
-        gq_fill_scales(fmt, b + L.args.w13_scale_off, gq_scale_bytes(fmt, 2 * I, D));
-        gq_fill_codes(fmt, b + L.args.w2_off, gq_code_bytes(fmt, D, I));
-        gq_fill_scales(fmt, b + L.args.w2_scale_off, gq_scale_bytes(fmt, D, I));
-    }
-    /* f_e = amax_e / denominator with the tiny checkpoint's distinct w13 / w2 denominators */
-    float f13[NN_ROUTER_MAX_E], f2[NN_ROUTER_MAX_E];
-    for (int e = 0; e < E; e++) {
-        f13[e] = (3.0f + gt_frand()) / 2688.0f;
-        f2[e] = (3.0f + gt_frand()) / 2700.5f;
-    }
-    L.f13 = gt_buf(f13, (size_t)E * 4);
-    L.f2 = gt_buf(f2, (size_t)E * 4);
-    return L;
-}
-
-static nn_ref_qmat expert_mat(const layer_t *L, int e, int w2) {
-    const uint8_t *b = (const uint8_t *)L->blk.contents + (size_t)e * L->args.expert_stride;
-    const float *f = (w2 ? L->f2 : L->f13).contents;
-    if (w2) return (nn_ref_qmat){L->fmt, L->D, L->I, b + L->args.w2_off, b + L->args.w2_scale_off, f[e]};
-    return (nn_ref_qmat){L->fmt, 2 * L->I, L->D, b, b + L->args.w13_scale_off, f[e]};
-}
 
 /* k distinct ascending ids including 0 and E - 1 (block-offset edges); weights sum to 8 */
 static nn_route route_rand(int E, int k) {
@@ -76,7 +32,7 @@ static id<MTLComputePipelineState> moe_pipe(const char *fn, int fmt, int mutate)
 }
 
 static void encode_moe(id<MTLComputeCommandEncoder> enc,
-                       const layer_t *L,
+                       const gq_layer_t *L,
                        id<MTLBuffer> route,
                        NSUInteger route_off,
                        id<MTLBuffer> y,
@@ -103,45 +59,22 @@ static void encode_moe(id<MTLComputeCommandEncoder> enc,
         threadsPerThreadgroup:MTLSizeMake(NN_MOE_TG, 1, 1)];
 }
 
-static float bf16_at(double v) { return nn_ref_bf16_round((float)v); }
-
-static int on_bf16_grid(float v) { return nn_ref_bf16_round(v) == v; }
-
-/* the next bf16 value above bf16 value x */
-static float bf16_next(float x) {
-    if (x == 0) return 0x1p-133f;
-    uint32_t u;
-    memcpy(&u, &x, 4);
-    u = u >> 31 ? u - 0x10000 : u + 0x10000;
-    memcpy(&x, &u, 4);
-    return x == 0 ? 0.0f : x;
-}
-
-/* Every act[j, i] must be bf16(p(g, u)), p evaluated to within 1e-6 relative (f32 tanh/exp), for
- * some bf16 g, u between the bf16 roundings of the exact gate/up dots -+ GQ_TOL * sum|w y|. Returns failures; *flips
- * counts outputs that differ from the nominal reference. */
-static int64_t check_act(const layer_t *L, const nn_route *rt, const float *y, const float *act, int64_t *flips) {
+/* Every act[j, i] must pass gq_act_ok for the exact gate/up dots, -+ GT_GEMV_TOL * sum|w y|. Returns
+ * failures; *flips counts outputs that differ from the nominal reference. */
+static int64_t check_act(const gq_layer_t *L, const nn_route *rt, const float *y, const float *act, int64_t *flips) {
     const int64_t I = L->I;
     float *gu = malloc((size_t)(2 * I) * 4), *ga = malloc((size_t)(2 * I) * 4);
     int64_t bad = 0;
     *flips = 0;
     for (int j = 0; j < L->k; j++) {
-        const nn_ref_qmat m = expert_mat(L, rt->ids[j], 0);
-        nn_ref_gemv_q(&m, y, 0, 0, gu, ga);
+        const nn_ref_qmat m = gq_expert(L, rt->ids[j], 0);
+        nn_ref_gemv_q(&m, y, gu, ga);
         for (int64_t i = 0; i < I; i++) {
             const float got = act[j * I + i];
-            const double g = gu[2 * i], u = gu[2 * i + 1], dg = GQ_TOL * ga[2 * i], du = GQ_TOL * ga[2 * i + 1];
-            /* p(g, u) = f(g) h(u) with h monotonic: for each g the admissible u give an interval */
-            const double ulo = 25.0 * tanh(bf16_at(u - du) / 25.0), uhi = 25.0 * tanh(bf16_at(u + du) / 25.0);
-            int ok = 0;
-            for (float gc = bf16_at(g - dg); gc <= bf16_at(g + dg) && !ok; gc = bf16_next(gc)) {
-                const double f = 4.0 * tanh(gc / 4.0) / (1.0 + exp(-(double)gc));
-                const double a = f * ulo, b = f * uhi, lo = fmin(a, b), hi = fmax(a, b);
-                ok = got >= bf16_at(lo - 1e-6 * fabs(lo)) && got <= bf16_at(hi + 1e-6 * fabs(hi));
-            }
-            ok &= on_bf16_grid(got);
-            if (!ok && bad++ < 3) printf("  act[%d, %lld] = %g: g %.9g u %.9g\n", j, (long long)i, (double)got, g, u);
-            *flips += got != nn_ref_swiglu_capped(bf16_at(g), bf16_at(u));
+            const double g = gu[2 * i], u = gu[2 * i + 1];
+            if (!gq_act_ok(got, g, u, GT_GEMV_TOL * ga[2 * i], GT_GEMV_TOL * ga[2 * i + 1]) && bad++ < 3)
+                printf("  act[%d, %lld] = %g: g %.9g u %.9g\n", j, (long long)i, (double)got, g, u);
+            *flips += got != nn_ref_swiglu_capped(gt_bf16_at(g), gt_bf16_at(u));
         }
     }
     free(gu);
@@ -150,15 +83,15 @@ static int64_t check_act(const layer_t *L, const nn_route *rt, const float *y, c
 }
 
 /* out[r] must be bf16 of a value within the f32 error of sum_j w_j d_j, each d_j among the bf16
- * roundings of values within GQ_TOL * sum|w act| of the exact down dot. act and weights are the
+ * roundings of values within GT_GEMV_TOL * sum|w act| of the exact down dot. act and weights are the
  * GPU's (each stage is checked on its own inputs). */
-static int64_t check_out(const layer_t *L, const nn_route *rt, const float *act, const float *out, int64_t *flips) {
+static int64_t check_out(const gq_layer_t *L, const nn_route *rt, const float *act, const float *out, int64_t *flips) {
     const int64_t D = L->D, I = L->I;
     float *d = malloc((size_t)(L->k * D) * 4), *da = malloc((size_t)(L->k * D) * 4), *nom = malloc((size_t)D * 4);
     nn_ref_qmat m[NN_MOE_MAX_K];
     for (int j = 0; j < L->k; j++) {
-        m[j] = expert_mat(L, rt->ids[j], 1);
-        nn_ref_gemv_q(&m[j], act + j * I, 0, 0, d + j * D, da + j * D);
+        m[j] = gq_expert(L, rt->ids[j], 1);
+        nn_ref_gemv_q(&m[j], act + j * I, d + j * D, da + j * D);
     }
     nn_ref_moe_w2_acc(m, rt->w, act, L->k, nom);
     int64_t bad = 0;
@@ -166,14 +99,14 @@ static int64_t check_out(const layer_t *L, const nn_route *rt, const float *act,
     for (int64_t r = 0; r < D; r++) {
         double lo = 0, hi = 0, mag = 0;
         for (int j = 0; j < L->k; j++) {
-            const double v = d[j * D + r], e = GQ_TOL * da[j * D + r];
-            lo += (double)rt->w[j] * bf16_at(v - e);
-            hi += (double)rt->w[j] * bf16_at(v + e);
+            const double v = d[j * D + r], e = GT_GEMV_TOL * da[j * D + r];
+            lo += (double)rt->w[j] * gt_bf16_at(v - e);
+            hi += (double)rt->w[j] * gt_bf16_at(v + e);
             mag += fabs((double)rt->w[j] * v);
         }
         const double eps = 1e-6 * mag + 1e-30;
         const float got = out[r];
-        const int ok = on_bf16_grid(got) && got >= bf16_at(lo - eps) && got <= bf16_at(hi + eps);
+        const int ok = gt_on_bf16(got) && got >= gt_bf16_at(lo - eps) && got <= gt_bf16_at(hi + eps);
         if (!ok && bad++ < 3) printf("  out[%lld] = %g: admissible [%g, %g]\n", (long long)r, (double)got, lo, hi);
         *flips += got != nom[r];
     }
@@ -192,7 +125,7 @@ static void report(const char *nm, int64_t bad, int64_t flips, int64_t n) {
 /* w13 then w2 in one command buffer reading the route on the GPU; with_router puts the router
  * kernel in front so the ids never visit the CPU */
 static void case_moe(int fmt, const char *what, int64_t D, int64_t I, int E, int k, int with_router, int mut) {
-    layer_t L = layer_new(fmt, D, I, E, k);
+    gq_layer_t L = gq_layer_new(fmt, D, I, E, k);
     float *y = gt_fill_act(D, 1.0f);
     id<MTLBuffer> yb = gt_buf(y, (size_t)D * 4);
     id<MTLBuffer> act = gt_buf(NULL, (size_t)(k * I + PAD) * 4), out = gt_buf(NULL, (size_t)(D + PAD) * 4);
@@ -256,7 +189,7 @@ static void case_moe(int fmt, const char *what, int64_t D, int64_t I, int E, int
 /* The NN_FC_MOE_SCONV epilogue must equal moe_w2_acc followed by sconv_res (mlp side: base r, bf16
  * out), output and conv state bit for bit, over a few tokens. */
 static void case_sconv(int fmt, const char *what, int64_t D, int64_t I, int E, int k) {
-    layer_t L = layer_new(fmt, D, I, E, k);
+    gq_layer_t L = gq_layer_new(fmt, D, I, E, k);
     float *y = gt_fill_act(D, 1.0f);
     uint16_t *cw = malloc((size_t)D * 8);
     gt_fill_bf16(cw, D * 4, 0.7f);
@@ -311,7 +244,7 @@ static void case_sconv(int fmt, const char *what, int64_t D, int64_t I, int E, i
  * the decoded weight */
 static void case_decode(void) {
     const int64_t N = 256 * 16, D = 2 * N, I = 32;
-    layer_t L = layer_new(NN_QFMT_NVFP4, D, I, 1, 1);
+    gq_layer_t L = gq_layer_new(NN_QFMT_NVFP4, D, I, 1, 1);
     uint8_t *w = (uint8_t *)L.blk.contents + L.args.w2_off, *sc = (uint8_t *)L.blk.contents + L.args.w2_scale_off;
     memset(w, 0, (size_t)gq_code_bytes(NN_QFMT_NVFP4, D, I));
     for (int64_t r = 0; r < D; r++) {
@@ -369,7 +302,7 @@ static int suite(int mut) {
 static void bench_moe(int fmt) {
     enum { VISITS = 48 };
     const int64_t D = 2304, I = 1152;
-    layer_t L = layer_new(fmt, D, I, 128, 8);
+    gq_layer_t L = gq_layer_new(fmt, D, I, 128, 8);
     nn_route routes[VISITS];
     for (int v = 0; v < VISITS; v++) routes[v] = route_rand(128, 8);
     id<MTLBuffer> rb = gt_buf(routes, sizeof routes);
@@ -411,7 +344,6 @@ static void bench_moe(int fmt) {
     free(y);
 }
 
-/* --mutate plants each kernel's bug in turn; the binary fails only if both are caught */
 int main(int argc, char **argv) {
     gt_init(argc, argv);
     if (gt_bench) {
@@ -419,11 +351,7 @@ int main(int argc, char **argv) {
         bench_moe(NN_QFMT_MXFP8);
         return 0;
     }
-    if (!gt_mutate) {
-        suite(MUT_NONE);
-        return gt_finish("t_moe");
-    }
-    const int w13 = suite(MUT_W13), w2 = suite(MUT_W2);
-    printf("t_moe --mutate: moe_w13_act %s, moe_w2_acc %s\n", w13 ? "killed" : "SURVIVED", w2 ? "killed" : "SURVIVED");
-    return w13 && w2 ? 1 : 0;
+    const int muts[2] = {MUT_W13, MUT_W2};
+    const char *const what[2] = {"moe_w13_act", "moe_w2_acc"};
+    return gt_suites("t_moe", suite, MUT_NONE, 2, muts, what);
 }

@@ -1,4 +1,4 @@
-#include "gpu/kernels/common.h"
+#include "gpu/kernels/msg.h"
 
 constant bool fc_msg_down_mutate [[function_constant(NN_FC_MSG_DOWN_MUTATE)]];
 constant bool fc_msg_out_mutate [[function_constant(NN_FC_MSG_OUT_MUTATE)]];
@@ -23,20 +23,9 @@ kernel void msg_gate_down(device const float4 *x [[buffer(NN_MSG_BUF_X)]],
     device const float4 *xg = x + g * (uint)a.x_stride / 4;
     device const float4 *mg = m + g * n4;
 
-    float sx = 0, sm = 0;
-    for (uint i = ti; i < n4; i += NN_MSG_TG) {
-        const float4 u = xg[i], v = mg[i];
-        sx += dot(u, u);
-        sm += dot(v, v);
-    }
     threadgroup float2 part[NN_MSG_TG / 32];
-    sx = simd_sum(sx);
-    sm = simd_sum(sm);
-    if (lane == 0) part[sg] = float2(sx, sm);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float2 ss = 0;
-    for (uint s = 0; s < NN_MSG_TG / 32; s++) ss += part[s];
-    const float ix = rsqrt(ss.x / (float)a.D + a.eps), im = rsqrt(ss.y / (float)a.D + a.eps);
+    const float2 nrm = msg_inv_rms(xg, mg, n4, a.D, a.eps, part, ti, sg, lane);
+    const float ix = nrm.x, im = nrm.y;
 
     /* input chunk c covers elements 8c..8c+7 of [rms(x); rms(m)]; D % 8 == 0 keeps a chunk on one side */
     device const float4 *lo = msg_down_mutate ? mg : xg, *hi = msg_down_mutate ? xg : mg;

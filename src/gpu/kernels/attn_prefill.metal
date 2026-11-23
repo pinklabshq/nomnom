@@ -1,10 +1,6 @@
+#include "gpu/kernels/attn.h"
 #include "gpu/kernels/gemm.h"
 #include "gpu/kernels/sconv.h"
-
-/* P3, as qkv_clip in qkv_post.metal */
-static inline float ap_clip(float x, float ss, float theta) {
-    return x * min(precise::divide(theta, precise::sqrt(ss) + 1e-6f), 1.0f);
-}
 
 /* qr_post for token t of the chunk: one threadgroup per (head, token) */
 kernel void qr_post_T(device const float *qin [[buffer(NN_QR_BUF_QIN)]],
@@ -19,22 +15,21 @@ kernel void qr_post_T(device const float *qin [[buffer(NN_QR_BUF_QIN)]],
                       uint sg [[simdgroup_index_in_threadgroup]],
                       uint lane [[thread_index_in_simdgroup]]) {
     const uint h = tg.x, t = tg.y, d = (uint)a.d, R = (uint)a.R, ti = tid.x;
-    /* M:215-220: f32 math on the query position */
-    const float tau = 1.0f + a.alpha * precise::log(max(precise::divide((float)(a.t0 + (int)t + 1), a.n_floor), 1.0f));
+    const float tau = attn_tau(a.t0 + (int)t, a.alpha, a.n_floor);
     const float qv = qin[(long)t * a.ldqin + h * d + ti] * float(qscale[(pf_mutate == NN_PFM_QR ? 0 : h) * d + ti]);
     threadgroup float part[32];
     const float s = simd_sum(qv * qv);
     if (lane == 0) part[sg] = s;
     if (sg == 0) {
         float rv = lane < R ? rin[(long)t * a.ldrin + h * R + lane] * float(rscale[h * R + lane]) : 0.0f;
-        rv = bf16_round(ap_clip(rv, simd_sum(rv * rv), a.theta_rel));
+        rv = bf16_round(attn_clip(rv, simd_sum(rv * rv), a.theta_rel));
         if (a.log_scale) rv = bf16_round(rv * tau);
         if (lane < R) r[(long)t * a.ldr + h * R + lane] = rv;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float ss = 0;
     for (uint i = 0; i < d / 32; i++) ss += part[i];
-    float qo = bf16_round(ap_clip(qv, ss, a.theta_qk));
+    float qo = bf16_round(attn_clip(qv, ss, a.theta_qk));
     if (a.log_scale) qo = bf16_round(qo * tau);
     q[(long)t * a.ldq + h * d + ti] = qo;
 }
@@ -92,10 +87,8 @@ kernel void kv_post_T(device const float *xk [[buffer(NN_KV_BUF_XK)]],
         const float xt = x[(long)t * a.ldx];
         float y;
         if (a.dynamic) {
-            /* P8, ambiguities 7-8: lag 0 is the current token, taps shared per kv head, scale 1/3 */
             device const float *dt = dl + (long)t * a.ldd;
-            const float w0 = s0 + dt[0], w1 = s1 + dt[1], w2 = s2 + dt[2], w3 = s3 + dt[3];
-            y = bf16_round(precise::divide(w0 * xt + w1 * xm1 + w2 * xm2 + w3 * xm3 + xt, 3.0f));
+            y = sconv_p8(s0 + dt[0], s1 + dt[1], s2 + dt[2], s3 + dt[3], xm3, xm2, xm1, xt);
         } else {
             y = sconv_p7(ws, xm3, xm2, xm1, xt, xt);
         }
@@ -108,24 +101,23 @@ kernel void kv_post_T(device const float *xk [[buffer(NN_KV_BUF_XK)]],
         threadgroup_barrier(mem_flags::mem_threadgroup);
         float ss = 0;
         for (uint i = 0; i < d / 32; i++) ss += part[t & 1][i];
-        const float o = bf16_round(is_v ? y * precise::rsqrt(ss / (float)d + a.eps) : ap_clip(y, ss, a.theta));
+        const float o = bf16_round(is_v ? y * precise::rsqrt(ss / (float)d + a.eps) : attn_clip(y, ss, a.theta));
         cache[(ulong)t * d] = (ushort)(as_type<uint>(o) >> 16);
     }
 }
 
 /* Copies one 16-byte piece of a chunk row into the cache. */
-kernel void kv_commit_T(device const uint4 *kc [[buffer(NN_KVC_BUF_KC)]],
-                        device const uint4 *vc [[buffer(NN_KVC_BUF_VC)]],
-                        device uint4 *k [[buffer(NN_KVC_BUF_K)]],
-                        device uint4 *v [[buffer(NN_KVC_BUF_V)]],
-                        constant nn_kvc_args &a [[buffer(NN_KVC_BUF_ARGS)]],
-                        uint3 tg [[threadgroup_position_in_grid]],
-                        uint3 tid [[thread_position_in_threadgroup]]) {
+kernel void kv_commit(device const uint4 *kc [[buffer(NN_KVC_BUF_KC)]],
+                      device const uint4 *vc [[buffer(NN_KVC_BUF_VC)]],
+                      device uint4 *k [[buffer(NN_KVC_BUF_K)]],
+                      device uint4 *v [[buffer(NN_KVC_BUF_V)]],
+                      constant nn_kvc_args &a [[buffer(NN_KVC_BUF_ARGS)]],
+                      uint3 tg [[threadgroup_position_in_grid]],
+                      uint3 tid [[thread_position_in_threadgroup]]) {
     const int pr = a.d / 8, n = min(a.T, a.rows), i = (int)(tg.x * NN_KVC_TG + tid.x);
     if (i >= n * pr) return;
     const int s = a.t0 + a.T - n + i / pr, part = i % pr, g = (int)tg.y;
-    const int w = pf_mutate == NN_PFM_KV_COMMIT && a.window ? a.window + 1 : a.window;
-    const long row = w ? s % w : s;
+    const long row = attn_cache_row(s, pf_mutate == NN_PFM_KV_COMMIT && a.window ? a.window + 1 : a.window);
     device const uint4 *src = tg.z ? vc : kc;
     device uint4 *dst = tg.z ? v : k;
     dst[((long)g * a.rows + row) * pr + part] = src[((long)g * a.crows + (s - a.t0)) * pr + part];
@@ -140,10 +132,7 @@ kernel void kv_commit_T(device const uint4 *kc [[buffer(NN_KVC_BUF_KC)]],
  * logits), pass 2 recomputes the same logits and accumulates bf16(exp(l - M) / Z) V. */
 constant constexpr int ap_kb = 32;                /* keys per block */
 constant constexpr int ap_nd = ap_kb + NN_APF_QB; /* distances one key block spans for the block */
-constant constexpr float ap_low = -1.0e30f;       /* fast math: no infinities; logits are bounded (§3.3) */
 static_assert(NN_APF_TG == 32 * 2 * NN_ATTN_GROUP && NN_APF_QB == 16, "two halves of 8 queries per head");
-
-static inline int ap_first_key(int t, int window) { return window && t >= window ? t - window + 1 : 0; }
 
 /* stage keys kb .. kb + ap_kb - 1 of head g (zeros past hi) from the cache or the chunk */
 static inline void ap_stage(device const uint4 *cache,
@@ -161,7 +150,7 @@ static inline void ap_stage(device const uint4 *cache,
         uint4 v = 0;
         if (s <= hi) {
             const long row =
-                s < a.t0 ? ((long)g * a.rows + (a.window ? s % a.window : s)) : ((long)g * a.crows + (s - a.t0));
+                s < a.t0 ? ((long)g * a.rows + attn_cache_row(s, a.window)) : ((long)g * a.crows + (s - a.t0));
             v = (s < a.t0 ? cache : chunk)[row * pr + part];
         }
         *(threadgroup uint4 *)(dst + i * ld + 8 * part) = v;
@@ -193,7 +182,7 @@ static inline void ap_body(device const float *q,
     const int tq0 = a.t0 + (int)tg.x * NN_APF_QB, tlast = min(tq0 + NN_APF_QB - 1, a.t0 + a.T - 1);
     const int tq = tq0 + (int)(sg / NN_ATTN_GROUP) * 8 + fr, t = min(tq, tlast), ri = t - a.t0;
     const int wm = pf_mutate == NN_PFM_ATTN && a.window ? a.window + 1 : a.window;
-    const int s0 = ap_first_key(t, wm), lo = ap_first_key(tq0, wm);
+    const int s0 = attn_first_key(t, wm), lo = attn_first_key(tq0, wm);
 
     simdgroup_bfloat8x8 qf[DF];
 #pragma clang loop unroll(full)
@@ -246,7 +235,7 @@ static inline void ap_body(device const float *q,
         }
     };
 
-    float m = ap_low, l = 0;
+    float m = attn_low, l = 0;
     for (int kb = lo; kb <= tlast; kb += ap_kb) {
         ap_stage(kcache, kchunk, ks, a, g, kb, tlast, ld, tid);
         stage_proj(kb);
@@ -314,8 +303,7 @@ static inline void ap_body(device const float *q,
         const long o = (long)ri * a.ldo + h * d + 8 * f + fc;
         const float2 gt = *(device const float2 *)(gate + (long)ri * a.ldgate + h * d + 8 * f + fc);
 #pragma clang loop unroll(full)
-        for (int e = 0; e < 2; e++) /* M:541-542: bf16 attention output times an f32 sigmoid gate, rounded to bf16 */
-            out[o + e] = bf16_round(bf16_round(v[e]) * precise::divide(1.0f, 1.0f + precise::exp(-gt[e])));
+        for (int e = 0; e < 2; e++) out[o + e] = attn_gate_out(v[e], gt[e]);
     }
 }
 

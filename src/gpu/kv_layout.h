@@ -9,8 +9,10 @@
 #define NN_ATTN_MAX_SPLIT 128
 #define NN_ATTN_MIN_CHUNK 64
 
-/* rows per kv head: the window for a local visit (a ring), the context capacity for a global one */
-static inline int64_t nn_kv_rows(int32_t window, int64_t max_ctx) { return window ? window : max_ctx; }
+/* rows per kv head: a local visit's ring of min(window, max_ctx) rows, a global visit's max_ctx */
+static inline int64_t nn_kv_rows(int32_t window, int64_t max_ctx) {
+    return window && window < max_ctx ? window : max_ctx;
+}
 
 /* cache row of position s; window = 0 for a global visit */
 static inline int64_t nn_kv_row(int64_t s, int32_t window) { return window ? s % window : s; }

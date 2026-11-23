@@ -93,8 +93,6 @@ static id<MTLBuffer> attn_fill(attn_t *A, int32_t t) {
     return kv;
 }
 
-static double bf16_step(double v) { return v == 0 ? 0 : ldexp(1.0, ilogb(v) - 7); }
-
 /* Logits are bf16(bf16(bf16(q . k) * scale) + bias). An f32-vs-f64 dot that lands on the other side
  * of the first rounding moves the pre-bias term by up to two of its bf16 steps; adding the bias can
  * shrink the result, so that is several steps of the final logit. A dot that cancels to near zero
@@ -112,7 +110,7 @@ check_logits(const char *name, const float *got, const float *want, const float 
         if (u & 0xffff) unrounded++;
         const double e = fabs((double)got[i] - (double)want[i]);
         if (got[i] != want[i]) diff++;
-        if (!(e <= 2 * bf16_step(pre[i]) + bf16_step(want[i]) + LOGIT_ABS)) bad++;
+        if (!(e <= 2 * gt_bf16_step(pre[i]) + gt_bf16_step(want[i]) + LOGIT_ABS)) bad++;
         if (e > worst || e != e) worst = e != e ? INFINITY : e;
         const int64_t s = gt_bf16_ulps(got[i], want[i]);
         if (s > ulps) ulps = s;
@@ -120,34 +118,6 @@ check_logits(const char *name, const float *got, const float *want, const float 
     const int ok = bad == 0 && unrounded == 0 && (double)diff <= max_frac * (double)n;
     printf("%-44s %s  max_abs_err=%.3e max_ulps=%lld differ=%lld/%lld bad=%lld\n", name, ok ? "ok  " : "FAIL", worst,
            (long long)ulps, (long long)diff, (long long)n, (long long)bad);
-    if (!ok) gt_fails++;
-}
-
-/* As gt_check_bf16 (bf16-valued, <= 1 bf16 step, at most max_frac differ), except that elements
- * within abs_frac * max|want| of want pass at any step count. The softmax denominator is an f32
- * sum here and f64 in the reference, so a p can round to the neighbouring bf16 value: that moves
- * o by one bf16 step of p_s * v_s, which is several steps of an o that cancels toward zero and,
- * at short contexts, shifts all d dims of the head at once. */
-static void
-check_out(const char *name, const float *got, const float *want, int64_t n, double max_frac, double abs_frac) {
-    double scale = 1e-30, worst = 0;
-    int64_t diff = 0, bad = 0, unrounded = 0, ulps = 0;
-    for (int64_t i = 0; i < n; i++)
-        if (fabs((double)want[i]) > scale) scale = fabs((double)want[i]);
-    for (int64_t i = 0; i < n; i++) {
-        uint32_t u;
-        memcpy(&u, &got[i], 4);
-        if (u & 0xffff) unrounded++;
-        const double e = fabs((double)got[i] - (double)want[i]);
-        const int64_t s = gt_bf16_ulps(got[i], want[i]);
-        if (got[i] != want[i]) diff++;
-        if (!(s <= 1 || e <= abs_frac * scale)) bad++;
-        if (e > worst || e != e) worst = e != e ? INFINITY : e;
-        if (s > ulps) ulps = s;
-    }
-    const int ok = bad == 0 && unrounded == 0 && (double)diff <= max_frac * (double)n;
-    printf("%-44s %s  max_abs_err=%.3e (rel %.3e) max_ulps=%lld differ=%lld/%lld bad=%lld\n", name,
-           ok ? "ok  " : "FAIL", worst, worst / scale, (long long)ulps, (long long)diff, (long long)n, (long long)bad);
     if (!ok) gt_fails++;
 }
 
@@ -174,7 +144,7 @@ case_attn(const char *what, int H, int G, int d, int X, int32_t window, int64_t 
     snprintf(nm, sizeof nm, "attn_dec_qk %s t=%d n=%d splits=%d", what, t, n, a.nsplit);
     check_logits(nm, got_l, want_l, pre, (int64_t)H * n, 0.001);
     snprintf(nm, sizeof nm, "attn_dec_pv+out %s t=%d", what, t);
-    check_out(nm, A.o.contents, want, (int64_t)H * d, 0.05, 1.0 / 256);
+    gt_check_out(nm, A.o.contents, want, (int64_t)H * d, 0.05, 1.0 / 256);
     free(want_l);
     free(got_l);
     free(want);
@@ -186,69 +156,35 @@ static int suite(int mut) {
     /* Inkling-2-Mini: H 24, G 8, d 128, W = X = 1024 */
     const int32_t lt[] = {0, 1, 500, 1022, 1023, 1024, 2000, 5000};
     for (size_t i = 0; i < sizeof lt / sizeof lt[0]; i++)
-        case_attn("real local", 24, 8, 128, 1024, 1024, 0, lt[i], mut);
+        case_attn("real local", 24, 8, 128, 1024, 1024, 8192, lt[i], mut);
     const int32_t gtt[] = {0, 1, 1023, 1024, 1500, 5000, 9000};
     for (size_t i = 0; i < sizeof gtt / sizeof gtt[0]; i++)
         case_attn("real global", 24, 8, 128, 1024, 0, 9001, gtt[i], mut);
     /* tiny: H 6, G 2, d 32, W = X = 8 */
-    for (int32_t t = 0; t <= 20; t += t < 10 ? 1 : 10) case_attn("tiny local", 6, 2, 32, 8, 8, 0, t, mut);
+    for (int32_t t = 0; t <= 20; t += t < 10 ? 1 : 10) case_attn("tiny local", 6, 2, 32, 8, 8, 64, t, mut);
     for (int32_t t = 0; t <= 300; t += t < 10 ? 1 : 290) case_attn("tiny global", 6, 2, 32, 8, 0, 301, t, mut);
     return gt_fails;
 }
-
-static int cmp_double(const void *x, const void *y) {
-    const double u = *(const double *)x, v = *(const double *)y;
-    return u < v ? -1 : u > v;
-}
-
-#define BENCH_RUNS 20
-#define BENCH_WARM_S 0.2
-#define BENCH_FOOTPRINT (512ull << 20)
 
 /* KV regions rotate over enough copies that consecutive runs miss the system-level cache, as a
  * decode step does: its 48 visits each read their own region. */
 static void bench_attn(const char *what, int32_t window, int32_t t) {
     attn_t A = attn_new(24, 8, 128, 1024, window, (int64_t)t + 1, MUT_NONE);
     const size_t vb = nn_kv_visit_bytes(8, 128, A.rows);
-    int copies = (int)((BENCH_FOOTPRINT + vb - 1) / vb);
+    int copies = (int)((GT_BENCH_FOOTPRINT + vb - 1) / vb);
     if (copies > 64) copies = 64;
-    id<MTLBuffer> kv[64];
-    kv[0] = attn_fill(&A, t);
-    for (int c = 1; c < copies; c++) kv[c] = gt_buf(kv[0].contents, vb);
-    nn_attn_args a = attn_args(&A, t);
-    for (double busy = 0; busy < BENCH_WARM_S;) {
-        gt_dispatch_t dp = gt_begin(A.qk);
-        for (int i = 0; i < 16; i++) encode_attn(dp.enc, &A, kv[i % copies], a, ST_ALL);
-        gt_run_encoded(dp);
-        busy += dp.cb.GPUEndTime - dp.cb.GPUStartTime;
-    }
-    id<MTLCommandBuffer> cbs[BENCH_RUNS];
-    for (int i = 0; i < BENCH_RUNS; i++) {
-        gt_dispatch_t dp = gt_begin(A.qk);
-        encode_attn(dp.enc, &A, kv[i % copies], a, ST_ALL);
-        [dp.enc endEncoding];
-        [dp.cb commit];
-        cbs[i] = dp.cb;
-    }
-    double tm[BENCH_RUNS];
-    for (int i = 0; i < BENCH_RUNS; i++) {
-        [cbs[i] waitUntilCompleted];
-        if (cbs[i].status != MTLCommandBufferStatusCompleted) {
-            fprintf(stderr, "bench: GPU error\n");
-            exit(1);
-        }
-        tm[i] = cbs[i].GPUEndTime - cbs[i].GPUStartTime;
-    }
-    qsort(tm, BENCH_RUNS, sizeof tm[0], cmp_double);
-    const double med = (tm[BENCH_RUNS / 2 - 1] + tm[BENCH_RUNS / 2]) / 2;
-    /* the same work, BENCH_RUNS calls in one command buffer; then each stage alone */
-    double batched[4];
+    NSMutableArray<id<MTLBuffer>> *kv = [NSMutableArray arrayWithObject:attn_fill(&A, t)];
+    for (int c = 1; c < copies; c++) [kv addObject:gt_buf(kv[0].contents, vb)];
+    const nn_attn_args a = attn_args(&A, t);
+    /* all stages, then (batched only) each stage alone */
     const int stage[4] = {ST_ALL, ST_QK, ST_PV, ST_OUT};
+    double med = 0, batched[4];
     for (int s = 0; s < 4; s++) {
-        gt_dispatch_t dp = gt_begin(A.qk);
-        for (int i = 0; i < BENCH_RUNS; i++) encode_attn(dp.enc, &A, kv[i % copies], a, stage[s]);
-        gt_run_encoded(dp);
-        batched[s] = (dp.cb.GPUEndTime - dp.cb.GPUStartTime) / BENCH_RUNS;
+        const int st = stage[s];
+        gt_encode_fn enc =
+            ^(id<MTLComputeCommandEncoder> e, int i) { encode_attn(e, &A, kv[(NSUInteger)(i % copies)], a, st); };
+        if (s == 0) med = gt_bench_median(A.qk, enc);
+        batched[s] = gt_bench_batched(A.qk, enc);
     }
 
     const int32_t n = t - nn_attn_first_key(t, window) + 1;
@@ -268,12 +204,7 @@ int main(int argc, char **argv) {
         bench_attn("global", 0, 32000);
         return 0;
     }
-    if (!gt_mutate) {
-        suite(MUT_NONE);
-        return gt_finish("t_attn_dec");
-    }
-    const int qk = suite(MUT_QK), pv = suite(MUT_PV), out = suite(MUT_OUT);
-    printf("t_attn_dec --mutate: attn_dec_qk %s, attn_dec_pv %s, attn_dec_out %s\n", qk ? "killed" : "SURVIVED",
-           pv ? "killed" : "SURVIVED", out ? "killed" : "SURVIVED");
-    return qk && pv && out ? 1 : 0;
+    const int muts[3] = {MUT_QK, MUT_PV, MUT_OUT};
+    const char *const what[3] = {"attn_dec_qk", "attn_dec_pv", "attn_dec_out"};
+    return gt_suites("t_attn_dec", suite, MUT_NONE, 3, muts, what);
 }

@@ -5,10 +5,13 @@
 #include "ref/ref_attn.h"
 
 #define PAD 16
-#define SEG_TOL 2e-7
 #define SENTINEL 12345.0f
 
 enum { F_BF16, F_NVFP4 };
+
+/* the kernel whose bug --mutate plants: none, or the one of format mut - 1 */
+enum { MUT_NONE, MUT_BF16, MUT_NVFP4 };
+static int g_mut;
 
 typedef struct {
     int64_t N;
@@ -20,7 +23,7 @@ typedef struct {
 static int rows_per_tg(int fmt) { return fmt == F_NVFP4 ? NN_SEG_NVFP4_ROWS_PER_TG : NN_SEG_BF16_ROWS_PER_TG; }
 
 static id<MTLComputePipelineState> seg_pipe(int fmt, int sconv) {
-    nn_fc_t fc[2] = {{NN_FC_SEG_MUTATE, 1, gt_mutate}, {NN_FC_SEG_SCONV, 1, sconv}};
+    nn_fc_t fc[2] = {{NN_FC_SEG_MUTATE, 1, g_mut == fmt + 1}, {NN_FC_SEG_SCONV, 1, sconv}};
     return gt_pipeline(fmt == F_NVFP4 ? "gemv_seg_nvfp4" : "gemv_seg_bf16", fc, 2);
 }
 
@@ -43,20 +46,10 @@ static void seg_fill(int fmt, seg_t *s, int64_t K) {
 static void seg_ref(int fmt, const seg_t *s, const float *x, int64_t K, float *v, float *va) {
     if (fmt == F_NVFP4) {
         nn_ref_qmat m = {NN_QFMT_NVFP4, s->N, K, s->w.contents, s->s.contents, s->factor};
-        nn_ref_gemv_q(&m, x, 0, 0, v, va);
+        nn_ref_gemv_q(&m, x, v, va);
         return;
     }
-    const uint16_t *w = s->w.contents;
-    for (int64_t i = 0; i < s->N; i++) {
-        double acc = 0, ab = 0;
-        for (int64_t k = 0; k < K; k++) {
-            const double p = (double)nn_ref_bf16_to_f32(w[i * K + k]) * x[k];
-            acc += p;
-            ab += fabs(p);
-        }
-        v[i] = (float)acc;
-        va[i] = (float)ab;
-    }
+    nn_ref_gemv_bf16(s->w.contents, x, s->N, K, v, va);
 }
 
 /* binds the segments and the epilogue buffers (unused ones get the X buffer) and dispatches */
@@ -116,7 +109,7 @@ static void case_seg(int fmt, const char *what, int64_t K, const int64_t *N, con
         char nm[160];
         snprintf(nm, sizeof nm, "gemv_seg_%s %s seg %d N=%lld K=%lld", fmt == F_NVFP4 ? "nvfp4" : "bf16", what, i,
                  (long long)N[i], (long long)K);
-        gt_check_dot(nm, y + a.s[i].y, v, va, N[i], 1, 0, SEG_TOL);
+        gt_check_dot(nm, y + a.s[i].y, v, va, N[i], 1, 0, GT_GEMV_TOL);
         for (int64_t k = a.s[i].y - PAD; k < a.s[i].y; k++) clean &= y[k] == SENTINEL;
         free(v);
         free(va);
@@ -152,17 +145,7 @@ static void case_sconv(int fmt, const char *what, int64_t N, int64_t K, int has_
         nn_ref_sconv_res(A.contents, cw, state, has_base ? b : NULL, N, 0, want);
         char nm[160];
         snprintf(nm, sizeof nm, "gemv_seg_%s sconv %s step %d", fmt == F_NVFP4 ? "nvfp4" : "bf16", what, st);
-        const float *got = Y.contents;
-        int64_t bad = 0;
-        double worst = 0;
-        for (int64_t c = 0; c < N; c++) {
-            const double e = fabs((double)got[c] - (double)want[c]);
-            const double ap = (double)want[c] - (has_base ? (double)b[c] : 0.0);
-            if (!(e <= (ap == 0 ? 0 : ldexp(1.0, ilogb(ap) - 7)))) bad++;
-            if (e > worst || e != e) worst = e != e ? INFINITY : e;
-        }
-        printf("%-52s %s  max_abs_err=%.3e bad=%lld\n", nm, bad ? "FAIL" : "ok  ", worst, (long long)bad);
-        if (bad) gt_fails++;
+        gt_check_r(nm, Y.contents, want, has_base ? b : NULL, N, 1.0);
     }
     char nm[160];
     snprintf(nm, sizeof nm, "gemv_seg_%s sconv %s conv state", fmt == F_NVFP4 ? "nvfp4" : "bf16", what);
@@ -172,8 +155,9 @@ static void case_sconv(int fmt, const char *what, int64_t N, int64_t K, int has_
     free(want);
 }
 
-int main(int argc, char **argv) {
-    gt_init(argc, argv);
+static int suite(int mut) {
+    gt_fails = 0;
+    g_mut = mut;
     /* Inkling-2-Mini: uq_fused, wk, wv over u_q, u_k, u_v, the global k_dyn, v_dyn rows; wo + conv.
      * tiny: D 256, Dq 192 */
     const int64_t real_n[5] = {6552, 1024, 1024, 32, 32}, tiny_n[5] = {486, 64, 64, 8, 8};
@@ -187,5 +171,12 @@ int main(int argc, char **argv) {
         case_sconv(fmt, "real boundary", 2304, 3072, 0, 2);
         case_sconv(fmt, "tiny", 256, 192, 1, 3);
     }
-    return gt_finish("t_gemv_seg");
+    return gt_fails;
+}
+
+int main(int argc, char **argv) {
+    gt_init(argc, argv);
+    const int muts[2] = {MUT_BF16, MUT_NVFP4};
+    const char *const what[2] = {"gemv_seg_bf16", "gemv_seg_nvfp4"};
+    return gt_suites("t_gemv_seg", suite, MUT_NONE, 2, muts, what);
 }

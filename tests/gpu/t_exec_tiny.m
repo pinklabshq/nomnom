@@ -7,10 +7,12 @@
  * position: the experts each of the 48 visits selects, the hidden state after each visit and the
  * logits. Batched prefill in chunks of 512 and 7 tokens is held to the same bounds, as the whole
  * prompt and as half the prompt continued by decode steps; chunk 1 is the token-by-token path, which
- * must reproduce the decode steps bit for bit. Exits 77 when the Python reference is unavailable.
+ * must reproduce the decode steps bit for bit. --bench also times prefill and decode steps. Exits 77
+ * when the Python reference is unavailable.
  *
  * Tolerances. The engine keeps every bf16 rounding point of the reference (docs/inkling2.md §6)
- * and, with --exact-dequant fixtures, its dequantization, so whole visits come out bit-identical.
+ * and, as the fixtures are made with --exact-dequant, its dequantization, so whole visits come out
+ * bit-identical.
  * What remains is f32 accumulation order and Metal-vs-libm transcendentals: an occasional bf16
  * rounding lands one step the other way. The 48-visit stack amplifies such a flip: AttnRes mixes it
  * into every element of the next layers, the KV and conv states carry it to later positions and
@@ -43,10 +45,11 @@
 #include <unistd.h>
 
 #include "format/nnq.h"
-#include "gpu/abi.h"
+#include "gpu/gpu_test.h"
 #include "model/exec.h"
 #include "model/weights.h"
 #include "nomnom/nomnom.h"
+#include "ref/ref_quant.h"
 
 #define PY ".venv/bin/python"
 #define T_TOKENS 32
@@ -85,23 +88,6 @@ static int sh_out(const char *cmd, char *out, size_t n) {
     const size_t got = fread(out, 1, n - 1, p);
     out[got] = 0;
     return pclose(p);
-}
-
-static void *slurp(const char *dir, const char *name, size_t want) {
-    char path[1024];
-    snprintf(path, sizeof path, "%s/%s", dir, name);
-    FILE *f = fopen(path, "rb");
-    if (!f) return NULL;
-    void *p = malloc(want ? want : 1);
-    const size_t got = fread(p, 1, want, f);
-    const int extra = fgetc(f) != EOF;
-    fclose(f);
-    if (got != want || extra) {
-        fprintf(stderr, "%s: expected %zu bytes\n", path, want);
-        free(p);
-        return NULL;
-    }
-    return p;
 }
 
 static double now_us(void) {
@@ -153,26 +139,26 @@ static int prepare_ckpt(char *base, size_t n, char *ckpt, size_t cn) {
 
 /* fixtures, the noise run and the mutants over src (checkpoint dir or .nnq) in fxdir, made when
  * missing; fas applies NVFP4 factors after the dot product in the noise and mutant runs */
-static int prepare_fixture(const char *src, const char *fxdir, int exact, int fas) {
+static int prepare_fixture(const char *src, const char *fxdir, int fas) {
     char meta[1100], cmd[8192];
     snprintf(meta, sizeof meta, "%s/meta.txt", fxdir);
     if (access(meta, R_OK) == 0) return 0;
     printf("generating fixtures in %s\n", fxdir);
-    const char *ex = exact ? " --exact-dequant" : "";
     const char *fa = fas ? " --factor-after-sum" : "";
-    snprintf(cmd, sizeof cmd,
-             "rm -rf '%s.tmp' && " PY
-             " tools/ref/dump_fixtures.py '%s' '%s.tmp' --tokens %d --seed %d%s >/dev/null && " PY
-             " tests/ref/gen_exec_noise.py '%s' '%s.tmp' '%s.tmp/noise'%s%s --mutants '%s.tmp/mutants' && "
-             "rm -rf '%s' && mv '%s.tmp' '%s'",
-             fxdir, src, fxdir, T_TOKENS, SEED, ex, src, fxdir, fxdir, ex, fa, fxdir, fxdir, fxdir, fxdir);
+    snprintf(
+        cmd, sizeof cmd,
+        "rm -rf '%s.tmp' && " PY
+        " tools/ref/dump_fixtures.py '%s' '%s.tmp' --tokens %d --seed %d --exact-dequant >/dev/null && " PY
+        " tests/ref/gen_exec_noise.py '%s' '%s.tmp' '%s.tmp/noise' --exact-dequant%s --mutants '%s.tmp/mutants' && "
+        "rm -rf '%s' && mv '%s.tmp' '%s'",
+        fxdir, src, fxdir, T_TOKENS, SEED, src, fxdir, fxdir, fa, fxdir, fxdir, fxdir, fxdir);
     return sh(cmd);
 }
 
 static int load_trace(trace_t *r, const char *dir, size_t R, size_t L, size_t H) {
-    r->router = slurp(dir, "router.i32", R * 4);
-    r->logits = slurp(dir, "logits.f32", L);
-    r->h = slurp(dir, "visit_h.f32", H);
+    r->router = gt_slurp(dir, "router.i32", R * 4);
+    r->logits = gt_slurp(dir, "logits.f32", L);
+    r->h = gt_slurp(dir, "visit_h.f32", H);
     return r->router && r->logits && r->h ? 0 : -1;
 }
 
@@ -205,7 +191,7 @@ static int load_fixture(fixture_t *fx, const char *dir) {
     const size_t T = (size_t)fx->T, R = T * 48 * (size_t)fx->k;
     const size_t L = T * (size_t)fx->Vu * 4, H = T * 48 * (size_t)fx->D * 4;
     char sub[1100];
-    fx->ids = slurp(dir, "ids.i32", T * 4);
+    fx->ids = gt_slurp(dir, "ids.i32", T * 4);
     int rc = fx->ids && load_trace(&fx->ref, dir, R, L, H) == 0 ? 0 : -1;
     snprintf(sub, sizeof sub, "%s/noise", dir);
     if (load_trace(&fx->noise, sub, R, L, H) != 0) rc = -1;
@@ -214,20 +200,6 @@ static int load_fixture(fixture_t *fx, const char *dir) {
         if (load_trace(&fx->mut[i], sub, R, L, H) != 0) rc = -1;
     }
     return rc;
-}
-
-/* gap between the k-th and (k+1)-th biased scores the engine saw at this visit */
-static double tie_gap(const nn_route *r, const float *bias, int E, int k) {
-    double s[NN_ROUTER_MAX_E];
-    for (int e = 0; e < E; e++) s[e] = 1.0 / (1.0 + exp(-(double)r->z[e])) + bias[e];
-    for (int i = 0; i <= k; i++)
-        for (int j = i + 1; j < E; j++)
-            if (s[j] > s[i]) {
-                const double t = s[i];
-                s[i] = s[j];
-                s[j] = t;
-            }
-    return s[k - 1] - s[k];
 }
 
 /* distance of one position's results from the fixture */
@@ -415,7 +387,8 @@ static int run_parity(nn_model_t *m, const fixture_t *fx, const nnq_file_t *nf, 
             if (!memcmp(tr[v].ids, fx->ref.router + ((size_t)t * 48 + (size_t)v) * (size_t)k, (size_t)k * 4)) continue;
             char name[64];
             snprintf(name, sizeof name, "layers.%d.mlp.gate.bias", nn_visit_layer(v));
-            const double gap = tie_gap(&tr[v], nnq_data(nf, nnq_find(nf, name)), E, k);
+            /* the gap between the k-th and (k+1)-th biased scores the engine saw at this visit */
+            const double gap = nn_ref_route_gap(tr[v].z, nnq_data(nf, nnq_find(nf, name)), E, k);
             ties += gap < TIE_EPS;
             gap_min = fmin(gap_min, gap);
         }
@@ -663,9 +636,9 @@ static void free_fixture(fixture_t *fx) {
 
 /* parity of one converted file against fixtures from src: decode steps, then batched prefill in
  * chunks of 512 and 7 (chunk 1, token by token, is the decode path); the native file also runs
- * the API, weight-buffer and short-context checks */
-static void run_file(const char *label, const char *nnq, const char *fxdir, int exact, int full) {
-    printf("== %s: %s against %s (%s dequantization)\n", label, nnq, fxdir, exact ? "exact" : "HF bf16");
+ * the API, weight-buffer and short-context checks, and bench the timing */
+static void run_file(const char *label, const char *nnq, const char *fxdir, int full, int bench) {
+    printf("== %s: %s against %s\n", label, nnq, fxdir);
     fixture_t fx = {0};
     nnq_file_t *nf = NULL;
     nn_model_t *m = NULL;
@@ -697,7 +670,7 @@ static void run_file(const char *label, const char *nnq, const char *fxdir, int 
                 continue;
             }
             run_prefill(mb, chunks[i], &fx, logits, dec_routes);
-            if (i == 0) run_timing(mb, &fx);
+            if (i == 0 && bench) run_timing(mb, &fx);
             nn_model_close(mb);
         }
         free(logits);
@@ -708,12 +681,12 @@ static void run_file(const char *label, const char *nnq, const char *fxdir, int 
 }
 
 int main(int argc, char **argv) {
-    (void)argc;
+    const int bench = argc > 1 && !strcmp(argv[1], "--bench");
     if (access(PY, X_OK) != 0 || access("tools/ref/inkling_ref.py", R_OK) != 0) {
         printf("t_exec_tiny: no Python reference (%s, tools/ref); skipped\n", PY);
         return 77;
     }
-    char build[1024], cli[1100], nnq[1100], nnq4[1100], base[512], ckpt[600], fxdir[1200], cmd[4096], help[8192];
+    char build[1024], cli[1100], nnq[1100], nnq4[1100], base[512], ckpt[600], fxdir[1200], cmd[4096];
     snprintf(build, sizeof build, "%s", argv[0]);
     for (int up = 0; up < 2; up++) {
         char *sl = strrchr(build, '/');
@@ -727,27 +700,25 @@ int main(int argc, char **argv) {
         fprintf(stderr, "t_exec_tiny: CLI %s not built\n", cli);
         return 1;
     }
-    sh_out(PY " tools/ref/dump_fixtures.py --help 2>/dev/null", help, sizeof help);
-    const int exact = strstr(help, "--exact-dequant") != NULL;
     if (prepare_ckpt(base, sizeof base, ckpt, sizeof ckpt) != 0) return 1;
 
     snprintf(cmd, sizeof cmd, "'%s' convert '%s' -o '%s' --quant native >/dev/null", cli, ckpt, nnq);
     if (sh(cmd)) return 1;
-    snprintf(fxdir, sizeof fxdir, "%s/native-t%d-s%d%s", base, T_TOKENS, SEED, exact ? "-exact" : "");
-    if (prepare_fixture(ckpt, fxdir, exact, 0) != 0) return 1;
-    run_file("native", nnq, fxdir, exact, 1);
+    snprintf(fxdir, sizeof fxdir, "%s/native-t%d-s%d-exact", base, T_TOKENS, SEED);
+    if (prepare_fixture(ckpt, fxdir, 0) != 0) return 1;
+    run_file("native", nnq, fxdir, 1, bench);
 
     /* the q4 reference reads the converted file itself, so its fixtures are keyed by its bytes */
     snprintf(cmd, sizeof cmd, "'%s' convert '%s' -o '%s' --quant q4 >/dev/null 2>&1", cli, ckpt, nnq4);
     char q4hash[128];
     snprintf(cmd + strlen(cmd), sizeof cmd - strlen(cmd), " && shasum -a 256 '%s'", nnq4);
     if (sh_out(cmd, q4hash, sizeof q4hash) != 0 || strlen(q4hash) < 16) {
-        printf("q4 conversion unavailable; q4 parity skipped\n");
+        expect("q4 conversion", 0, "%s", cmd);
     } else {
         q4hash[16] = 0;
-        snprintf(fxdir, sizeof fxdir, "%s/q4-%s-t%d-s%d%s", base, q4hash, T_TOKENS, SEED, exact ? "-exact" : "");
-        if (prepare_fixture(nnq4, fxdir, exact, 1) != 0) return 1;
-        run_file("q4", nnq4, fxdir, exact, 0);
+        snprintf(fxdir, sizeof fxdir, "%s/q4-%s-t%d-s%d-exact", base, q4hash, T_TOKENS, SEED);
+        if (prepare_fixture(nnq4, fxdir, 1) != 0) return 1;
+        run_file("q4", nnq4, fxdir, 0, bench);
     }
     printf("t_exec_tiny: %s\n", fails ? "FAILED" : "all passed");
     return fails ? 1 : 0;

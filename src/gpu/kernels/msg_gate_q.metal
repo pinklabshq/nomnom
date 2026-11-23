@@ -1,3 +1,4 @@
+#include "gpu/kernels/msg.h"
 #include "gpu/kernels/quant.h"
 
 constant bool fc_msgq_mutate [[function_constant(NN_FC_MSGQ_MUTATE)]];
@@ -6,7 +7,7 @@ constant bool msgq_mutate = is_function_constant_defined(fc_msgq_mutate) && fc_m
 constant constexpr int msgq_down_rps = NN_MSG_DOWN_ROWS_PER_TG / (NN_MSG_TG / 32);
 
 /* 8 NVFP4 weights (one code word) dotted with 8 inputs; the word's 16-element block scale is sc */
-static inline float mq_dot8(uint w, float sc, float4 u0, float4 u1) {
+static inline float msgq_dot8(uint w, float sc, float4 u0, float4 u1) {
     if (msgq_mutate) w = ((w >> 4) & 0x0f0f0f0fu) | ((w << 4) & 0xf0f0f0f0u);
     float4 lo, hi;
     q_e2m1x8(w, lo, hi);
@@ -29,20 +30,9 @@ kernel void msg_gate_down_q(device const float4 *x [[buffer(NN_MSGQ_BUF_X)]],
     device const float4 *xg = x + g * (uint)a.x_stride / 4;
     device const float4 *mg = m + g * n4;
 
-    float sx = 0, sm = 0;
-    for (uint i = ti; i < n4; i += NN_MSG_TG) {
-        const float4 u = xg[i], v = mg[i];
-        sx += dot(u, u);
-        sm += dot(v, v);
-    }
     threadgroup float2 part[NN_MSG_TG / 32];
-    sx = simd_sum(sx);
-    sm = simd_sum(sm);
-    if (lane == 0) part[sg] = float2(sx, sm);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float2 ss = 0;
-    for (uint s = 0; s < NN_MSG_TG / 32; s++) ss += part[s];
-    const float ix = rsqrt(ss.x / (float)a.D + a.eps), im = rsqrt(ss.y / (float)a.D + a.eps);
+    const float2 nrm = msg_inv_rms(xg, mg, n4, a.D, a.eps, part, ti, sg, lane);
+    const float ix = nrm.x, im = nrm.y;
 
     const uint K = 2 * (uint)a.D, kc = K / 8, hx = (uint)a.D / 8;
     const uint row0 = tg.x * NN_MSG_DOWN_ROWS_PER_TG + sg * msgq_down_rps;
@@ -58,7 +48,7 @@ kernel void msg_gate_down_q(device const float4 *x [[buffer(NN_MSGQ_BUF_X)]],
         const float4 u0 = bf16_round(src[e] * inv), u1 = bf16_round(src[e + 1] * inv);
         for (int r = 0; r < msgq_down_rps; r++) {
             const ulong row = row0 + (uint)r;
-            acc[r] += mq_dot8(codes[row * (K / 8) + c], q_e4m3(scales[row * (K / 16) + c / 2]), u0, u1);
+            acc[r] += msgq_dot8(codes[row * (K / 8) + c], q_e4m3(scales[row * (K / 16) + c / 2]), u0, u1);
         }
     }
     for (int r = 0; r < msgq_down_rps; r++) {
@@ -95,8 +85,8 @@ kernel void msg_gate_out_q(device const float *x [[buffer(NN_MSGQ_BUF_X)]],
     const uint end = (tg.x + 1) * NN_MSG_OUT_ROWS_PER_TG;
     for (uint row = tg.x * NN_MSG_OUT_ROWS_PER_TG + sg * rows_per_sg + lane / L; row < end; row += rows_per_pass) {
         const uint si = row * (R / 16) + part / 2;
-        float fz = mq_dot8(fw[row * L + part], q_e4m3(fsc[si]), z0, z1);
-        float gz = mq_dot8(gw[row * L + part], q_e4m3(gsc[si]), z0, z1);
+        float fz = msgq_dot8(fw[row * L + part], q_e4m3(fsc[si]), z0, z1);
+        float gz = msgq_dot8(gw[row * L + part], q_e4m3(gsc[si]), z0, z1);
         for (uint o = L / 2; o > 0; o >>= 1) {
             fz += simd_shuffle_xor(fz, (ushort)o);
             gz += simd_shuffle_xor(gz, (ushort)o);

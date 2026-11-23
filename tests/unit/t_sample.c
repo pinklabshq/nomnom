@@ -18,23 +18,10 @@
 #include <sys/stat.h>
 #include <time.h>
 
-static int g_fail = 0;
-#define CHECK(cond, ...)                                                                                               \
-    do {                                                                                                               \
-        if (cond) {                                                                                                    \
-            printf("ok   - ");                                                                                         \
-            printf(__VA_ARGS__);                                                                                       \
-            printf("\n");                                                                                              \
-        } else {                                                                                                       \
-            printf("FAIL - ");                                                                                         \
-            printf(__VA_ARGS__);                                                                                       \
-            printf("\n");                                                                                              \
-            g_fail++;                                                                                                  \
-        }                                                                                                              \
-    } while (0)
+#include "check.h"
 
 #define FIXDIR "build/fixtures/sample"
-#define VOCAB_BIG 151936
+#define VOCAB_BIG 200058 /* Inkling-2-Mini */
 
 typedef struct {
     char name[64], logits[64];
@@ -72,9 +59,11 @@ static float *load_logits(const char *name, long vocab) {
     return l;
 }
 
+/* 0 when the fixtures exist or were generated, 77 when python3 lacks numpy to generate them, else 1 */
 static int ensure_fixtures(void) {
     struct stat st;
-    if (stat(FIXDIR "/index.txt", &st) == 0) return 0;
+    if (stat(FIXDIR "/full_vocab.f32", &st) == 0) return 0;
+    if (system("python3 -c 'import numpy' >/dev/null 2>&1") != 0) return 77;
     printf("generating sampler fixtures (fixed seeds)...\n");
     return system("python3 tests/ref/ref_sample.py gen " FIXDIR) != 0;
 }
@@ -114,7 +103,6 @@ static float lcg_float(void) {
     return (float)(lcg_state >> 40) / 16777216.0f * 20.0f - 10.0f;
 }
 
-/* ---- 1. greedy ---- */
 static void test_greedy(void) {
     float *x = malloc(VOCAB_BIG * sizeof *x), *y = malloc(VOCAB_BIG * sizeof *y);
     nn_sampler_params_t p = {0};
@@ -148,7 +136,7 @@ static void test_greedy(void) {
     free(y);
 }
 
-/* ---- 3. fixtures: fast path vs Python, fast(libm expf) vs nn_ref_sample ---- */
+/* The fast path against the Python ids, and the exact-exp path against nn_ref_sample on the same RNG stream. */
 static int run_fixture(
     const fixture_t *f, const float *l, const int32_t *expect, int32_t *recent0, int *py_match, int *ref_match) {
     long vocab = f->vocab;
@@ -214,7 +202,7 @@ static void test_fixtures(const fixture_t *fx, int nfx, const float **logits, in
                 continue;
             }
         }
-        if (strcmp(f->name, "real_spec") == 0) *spec_first = expect[0];
+        if (strcmp(f->name, "full_spec") == 0) *spec_first = expect[0];
         int pm, rm;
         double t0 = now_us();
         int first_bad = run_fixture(f, logits[i], expect, recent0, &pm, &rm);
@@ -229,19 +217,18 @@ static void test_fixtures(const fixture_t *fx, int nfx, const float **logits, in
     }
 }
 
-/* ---- 2. determinism ---- */
-static void test_determinism(const float *real, int32_t spec_first) {
+static void test_determinism(const float *full, int32_t spec_first) {
     nn_sampler_params_t p = {.temp = 0.8f, .top_k = 40, .top_p = 0.95f, .seed = 42};
     float *buf = malloc(VOCAB_BIG * sizeof *buf);
     nn_sampler_t *a = nn_sampler_new(&p, VOCAB_BIG), *b = nn_sampler_new(&p, VOCAB_BIG);
-    memcpy(buf, real, VOCAB_BIG * sizeof *buf);
+    memcpy(buf, full, VOCAB_BIG * sizeof *buf);
     int32_t ia = nn_sample(a, buf, VOCAB_BIG, NULL, 0);
-    memcpy(buf, real, VOCAB_BIG * sizeof *buf);
+    memcpy(buf, full, VOCAB_BIG * sizeof *buf);
     int32_t ib = nn_sample(b, buf, VOCAB_BIG, NULL, 0);
     CHECK(ia == ib, "determinism: seed 42 / temp 0.8 / top_k 40 / top_p 0.95 twice → %d, %d", ia, ib);
     CHECK(ia == spec_first, "determinism: equals the Python fixture id %d", spec_first);
     nn_sampler_reset(a, 42);
-    memcpy(buf, real, VOCAB_BIG * sizeof *buf);
+    memcpy(buf, full, VOCAB_BIG * sizeof *buf);
     int32_t ic = nn_sample(a, buf, VOCAB_BIG, NULL, 0);
     CHECK(ic == ia, "determinism: nn_sampler_reset replays the stream");
     nn_sampler_free(a);
@@ -249,7 +236,6 @@ static void test_determinism(const float *real, int32_t spec_first) {
     free(buf);
 }
 
-/* ---- 4. penalties ---- */
 static int32_t greedy_pen(
     const float *l, int64_t n, float rep, float freq, float pres, const int32_t *recent, size_t nr, int32_t *ref_out) {
     nn_sampler_params_t p = {.rep_penalty = rep, .freq_penalty = freq, .presence_penalty = pres, .penalty_last_n = 64};
@@ -294,7 +280,6 @@ static void test_penalties(void) {
           "penalties: id 4 penalized, argmax unaffected");
 }
 
-/* ---- 5. edge cases ---- */
 static void test_edges(void) {
     const int64_t n = 1000;
     float *l = malloc((size_t)n * sizeof *l), *buf = malloc((size_t)n * sizeof *buf);
@@ -375,20 +360,19 @@ static void test_edges(void) {
     free(buf);
 }
 
-/* ---- 6. bench ---- */
 static int cmp_double(const void *a, const void *b) {
     double x = *(const double *)a, y = *(const double *)b;
     return (x > y) - (x < y);
 }
 
-static int bench_one(const char *label, const nn_sampler_params_t *p, const float *real, double budget) {
+static int bench_one(const char *label, const nn_sampler_params_t *p, const float *full, double budget) {
     const int n = 1000;
     float *buf = malloc(VOCAB_BIG * sizeof *buf);
     double *t = malloc((size_t)n * sizeof *t);
     nn_sampler_t *s = nn_sampler_new(p, VOCAB_BIG);
     int32_t last = -1;
     for (int d = -50; d < n; d++) {
-        memcpy(buf, real, VOCAB_BIG * sizeof *buf);
+        memcpy(buf, full, VOCAB_BIG * sizeof *buf);
         double t0 = now_us();
         last = nn_sample(s, buf, VOCAB_BIG, NULL, 0);
         double dt = now_us() - t0;
@@ -405,20 +389,22 @@ static int bench_one(const char *label, const nn_sampler_params_t *p, const floa
     return ok ? 0 : 1;
 }
 
-static int bench(const float *real) {
+static int bench(const float *full) {
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     int fail = 0;
     nn_sampler_params_t g = {.temp = 0.0f, .top_p = 1.0f, .seed = 42};
-    fail += bench_one("greedy", &g, real, 30.0);
+    fail += bench_one("greedy", &g, full, 30.0);
     nn_sampler_params_t k = {.temp = 0.8f, .top_k = 40, .top_p = 0.95f, .seed = 42};
-    fail += bench_one("temp 0.8, top_k 40, top_p 0.95", &k, real, 150.0);
+    fail += bench_one("temp 0.8, top_k 40, top_p 0.95", &k, full, 150.0);
     nn_sampler_params_t nk = {.temp = 0.8f, .top_k = 0, .top_p = 0.95f, .seed = 42};
-    fail += bench_one("temp 0.8, top_k 0, top_p 0.95", &nk, real, 250.0);
+    fail += bench_one("temp 0.8, top_k 0, top_p 0.95", &nk, full, 250.0);
     return fail;
 }
 
 int main(int argc, char **argv) {
-    if (ensure_fixtures() != 0) {
+    const int fx_rc = ensure_fixtures();
+    if (fx_rc == 77) return test_skip("needs python3 with numpy to generate " FIXDIR);
+    if (fx_rc != 0) {
         printf("FAIL - could not generate sampler fixtures\n");
         return 1;
     }
@@ -429,7 +415,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     const float **logits = calloc((size_t)nfx, sizeof *logits);
-    const float *real = NULL;
+    const float *full = NULL;
     for (int i = 0; i < nfx; i++) {
         for (int j = 0; j < i; j++)
             if (strcmp(fx[j].logits, fx[i].logits) == 0) {
@@ -441,19 +427,19 @@ int main(int argc, char **argv) {
             printf("FAIL - logits %s\n", fx[i].logits);
             return 1;
         }
-        if (strcmp(fx[i].logits, "real") == 0) real = logits[i];
+        if (strcmp(fx[i].logits, "full_vocab") == 0) full = logits[i];
     }
-    if (!real) {
-        printf("FAIL - no 'real' logits set\n");
+    if (!full) {
+        printf("FAIL - no 'full_vocab' logits set\n");
         return 1;
     }
 
-    if (argc > 1 && strcmp(argv[1], "--bench") == 0) return bench(real);
+    if (argc > 1 && strcmp(argv[1], "--bench") == 0) return bench(full);
 
     test_greedy();
     int32_t spec_first = -1;
     test_fixtures(fx, nfx, logits, &spec_first);
-    test_determinism(real, spec_first);
+    test_determinism(full, spec_first);
     test_penalties();
     test_edges();
 

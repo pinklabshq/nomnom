@@ -1,15 +1,18 @@
 #!/bin/sh
-# Coverage gate: every `kernel void NAME` in src/gpu/kernels must have a row in
-# tests/kernels.txt naming a test file, and that file must mention NAME.
-# An optional t_kernel_list binary adds entry points the compiled library exposes,
-# so macro-generated kernels are covered too.
+# Coverage gate: every `kernel void NAME` in src/gpu/kernels must have a row in tests/kernels.txt
+# naming a test file, and that file must mention NAME. The t_kernel_list binary ($1) lists the entry
+# points of the compiled library, which must be exactly the kernels found in the source.
 cd "$(dirname "$0")/.." || exit 2
-names=$(grep -ho 'kernel void [A-Za-z0-9_]*' src/gpu/kernels/*.metal | awk '{print $3}' | grep -v '^NAME$')
-if [ -n "${1:-}" ] && listed=$("$1" 2>/dev/null); then
-    names="$names
-$listed"
+[ -n "${1:-}" ] || { echo "usage: check_kernels.sh T_KERNEL_LIST" >&2; exit 2; }
+names=$(grep -ho 'kernel void [A-Za-z0-9_]*' src/gpu/kernels/*.metal | awk '{print $3}' | sort -u)
+lib=$("$1") || { echo "kernels.txt: $1 failed"; exit 1; }
+lib=$(printf '%s\n' "$lib" | sort -u)
+if [ "$names" != "$lib" ]; then
+    echo "kernels.txt: the compiled library's kernels differ from the source's"
+    echo "  source:  $(echo $names)"
+    echo "  library: $(echo $lib)"
+    exit 1
 fi
-names=$(printf '%s\n' "$names" | grep . | sort -u)
 rc=0
 n=0
 for k in $names; do

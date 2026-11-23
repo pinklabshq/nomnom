@@ -22,11 +22,20 @@ typedef struct {
 
 double nn_ref_q_weight(const nn_ref_qmat *m, int64_t r, int64_t c);
 
-/* y[i] = epilogue(m row i . x), epilogue = bf16 rounding (round), then softcap when softcap > 0.
- * yabs (may be NULL) gets sum_c |w x|, the scale of the accumulation error. */
-void nn_ref_gemv_q(const nn_ref_qmat *m, const float *x, int round, float softcap, float *y, float *yabs);
+/* row r . x, times f for NVFP4; abs_sum (may be NULL) gets the sum of the terms' magnitudes */
+double nn_ref_q_dot(const nn_ref_qmat *m, int64_t r, const float *x, double *abs_sum);
 
-/* M1-M3: w bf16 [E, D]. z (may be NULL) gets the logits; ids ascend, ties go to the lower id. */
+/* y[i] = m row i . x. yabs (may be NULL) gets sum_c |w x|, the scale of the accumulation error. */
+void nn_ref_gemv_q(const nn_ref_qmat *m, const float *x, float *y, float *yabs);
+
+/* M2-M3 from logits z [E] (f64 sigmoid): ids ascending, ties to the lower id */
+void nn_ref_route_sel(const float *z, const float *bias, int E, int k, float route_scale, int32_t *ids, float *w);
+
+/* the k-th minus the (k+1)-th biased score of z, f64: below the f32 error of z a different
+ * selection is not a kernel bug. INFINITY when E == k. */
+double nn_ref_route_gap(const float *z, const float *bias, int E, int k);
+
+/* M1-M3: w bf16 [E, D]; z = f32 W y, then nn_ref_route_sel. z may be NULL. */
 void nn_ref_router(const uint16_t *w,
                    const float *bias,
                    const float *y,
@@ -38,11 +47,8 @@ void nn_ref_router(const uint16_t *w,
                    int32_t *ids,
                    float *weights);
 
-/* bf16(softcap(g, 4) sigmoid(g) softcap(u, 25)), in f32 like the reference (M:768-771) */
+/* M4: bf16(softcap(g, 4) sigmoid(g) softcap(u, 25)), in f32 like the reference (M:768-771) */
 float nn_ref_swiglu_capped(float g, float u);
-
-/* M4 for one expert: w13 [2I, D] interleaved gate/up -> act [I] */
-void nn_ref_moe_w13_act(const nn_ref_qmat *w13, const float *y, float *act);
 
 /* M5: out [D] = bf16(sum_j weights[j] bf16(w2[j] . act[j])), w2[j] [D, I], act [k, I] */
 void nn_ref_moe_w2_acc(const nn_ref_qmat *w2, const float *weights, const float *act, int k, float *out);

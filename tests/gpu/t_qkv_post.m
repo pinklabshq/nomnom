@@ -4,19 +4,11 @@
 
 enum { MUT_NONE, MUT_QR, MUT_KV };
 
-#define THETA_QK 22.627416997969522f
-#define THETA_REL 8.0f
-#define ALPHA 0.1f
-#define EPS 1e-6f
-
-/* per-head magnitudes spread so some heads clip and some do not */
-static float head_mult(int h) { return 0.4f + 0.7f * (float)(h % 4); }
-
 static void case_qr(const char *what, int H, int d, int R, int X, int32_t t, int log_scale, float n_floor, int mut) {
     float *qin = gt_fill_act((int64_t)H * d, 3.0f), *rin = gt_fill_act((int64_t)H * R, 4.0f);
     for (int h = 0; h < H; h++) {
-        for (int i = 0; i < d; i++) qin[h * d + i] = nn_ref_bf16_round(qin[h * d + i] * head_mult(h));
-        for (int j = 0; j < R; j++) rin[h * R + j] = nn_ref_bf16_round(rin[h * R + j] * head_mult(h + 1));
+        for (int i = 0; i < d; i++) qin[h * d + i] = nn_ref_bf16_round(qin[h * d + i] * gt_head_mult(h));
+        for (int j = 0; j < R; j++) rin[h * R + j] = nn_ref_bf16_round(rin[h * R + j] * gt_head_mult(h + 1));
     }
     uint16_t *qs = malloc((size_t)H * d * 2), *rs = malloc((size_t)H * R * 2), *proj = malloc((size_t)R * X * 2);
     for (int i = 0; i < H * d; i++) qs[i] = nn_ref_f32_to_bf16(1.0f + 0.5f * gt_frand());
@@ -27,7 +19,7 @@ static void case_qr(const char *what, int H, int d, int R, int X, int32_t t, int
     id<MTLBuffer> qsb = gt_buf(qs, (size_t)H * d * 2), rsb = gt_buf(rs, (size_t)H * R * 2);
     id<MTLBuffer> pb = gt_buf(proj, (size_t)R * X * 2);
     id<MTLBuffer> qb = gt_buf(NULL, (size_t)H * d * 4), lb = gt_buf(NULL, (size_t)H * X * 4);
-    nn_qr_args args = {d, R, X, t, log_scale, THETA_QK, THETA_REL, ALPHA, n_floor};
+    nn_qr_args args = {d, R, X, t, log_scale, GT_THETA_QK, GT_THETA_REL, GT_ALPHA, n_floor};
     nn_fc_t fc[1] = {{NN_FC_QR_MUTATE, 1, mut == MUT_QR}};
     gt_dispatch_t dp = gt_begin(gt_pipeline("qr_post", fc, 1));
     [dp.enc setBuffer:qib offset:0 atIndex:NN_QR_BUF_QIN];
@@ -41,9 +33,10 @@ static void case_qr(const char *what, int H, int d, int R, int X, int32_t t, int
     gt_run(dp, (NSUInteger)H, 1, NN_QR_TG);
 
     float *lrel = malloc((size_t)H * X * 4);
-    nn_ref_qr_post(qin, rin, qs, rs, proj, H, d, R, X, t, log_scale, THETA_QK, THETA_REL, ALPHA, n_floor, lrel);
+    nn_ref_qr_post(qin, rin, qs, rs, proj, H, d, R, X, t, log_scale, GT_THETA_QK, GT_THETA_REL, GT_ALPHA, n_floor,
+                   lrel);
     char nm[128];
-    snprintf(nm, sizeof nm, "qr_post q %s t=%d tau=%.4f", what, t, log_scale ? nn_ref_tau(t, ALPHA, n_floor) : 1.0f);
+    snprintf(nm, sizeof nm, "qr_post q %s t=%d tau=%.4f", what, t, log_scale ? nn_ref_tau(t, GT_ALPHA, n_floor) : 1.0f);
     gt_check_bf16(nm, qb.contents, qin, (int64_t)H * d, 0.01);
     snprintf(nm, sizeof nm, "qr_post lrel %s t=%d", what, t);
     gt_check_bf16(nm, lb.contents, lrel, (int64_t)H * X, 0.01);
@@ -83,10 +76,10 @@ case_kv(const char *what, int G, int d, int32_t window, int64_t max_ctx, int32_t
         const int32_t t = t0 + st;
         for (int y = 0; y < 2; y++) {
             float *x = xb[y].contents, *dl = db[y].contents;
-            for (int c = 0; c < C; c++) x[c] = nn_ref_bf16_round(gt_frand() * 4.0f * head_mult(c / d));
+            for (int c = 0; c < C; c++) x[c] = nn_ref_bf16_round(gt_frand() * 4.0f * gt_head_mult(c / d));
             for (int i = 0; i < G * 4; i++) dl[i] = nn_ref_bf16_round(gt_frand() * 0.5f);
         }
-        nn_kv_args args = {G, d, (int32_t)rows, (int32_t)nn_kv_row(t, window), dynamic, THETA_QK, EPS};
+        nn_kv_args args = {G, d, (int32_t)rows, (int32_t)nn_kv_row(t, window), dynamic, GT_THETA_QK, GT_EPS};
         gt_dispatch_t dp = gt_begin(p);
         [dp.enc setBuffer:xb[0] offset:0 atIndex:NN_KV_BUF_XK];
         [dp.enc setBuffer:xb[1] offset:0 atIndex:NN_KV_BUF_XV];
@@ -102,7 +95,7 @@ case_kv(const char *what, int G, int d, int32_t window, int64_t max_ctx, int32_t
         gt_run(dp, (NSUInteger)G, 2, (NSUInteger)d);
 
         for (int y = 0; y < 2; y++) {
-            nn_ref_kv_post(xb[y].contents, w[y], db[y].contents, state[y], G, d, dynamic, y, THETA_QK, EPS, want);
+            nn_ref_kv_post(xb[y].contents, w[y], db[y].contents, state[y], G, d, dynamic, y, GT_THETA_QK, GT_EPS, want);
             for (int g = 0; g < G; g++) {
                 const uint16_t *row = cp + y * half / 2 + nn_kv_row_offset(g, args.row, d, rows) / 2;
                 for (int i = 0; i < d; i++) got[g * d + i] = nn_ref_bf16_to_f32(row[i]);
@@ -147,20 +140,16 @@ static int suite(int mut) {
     case_qr("tiny global", 6, 32, 16, 8, 2, 1, 4, mut);
     case_qr("tiny global log", 6, 32, 16, 8, 50, 1, 4, mut);
     /* G 8 x d 128, window 1024; the local case wraps the ring */
-    case_kv("real local", 8, 128, 1024, 0, 1021, 5, 0, mut);
+    case_kv("real local", 8, 128, 1024, 8192, 1021, 5, 0, mut);
     case_kv("real global", 8, 128, 0, 64, 0, 5, 1, mut);
-    case_kv("tiny local", 2, 32, 8, 0, 0, 12, 0, mut);
+    case_kv("tiny local", 2, 32, 8, 64, 0, 12, 0, mut);
     case_kv("tiny global", 2, 32, 0, 16, 0, 6, 1, mut);
     return gt_fails;
 }
 
 int main(int argc, char **argv) {
     gt_init(argc, argv);
-    if (!gt_mutate) {
-        suite(MUT_NONE);
-        return gt_finish("t_qkv_post");
-    }
-    const int qr = suite(MUT_QR), kv = suite(MUT_KV);
-    printf("t_qkv_post --mutate: qr_post %s, kv_post %s\n", qr ? "killed" : "SURVIVED", kv ? "killed" : "SURVIVED");
-    return qr && kv ? 1 : 0;
+    const int muts[2] = {MUT_QR, MUT_KV};
+    const char *const what[2] = {"qr_post", "kv_post"};
+    return gt_suites("t_qkv_post", suite, MUT_NONE, 2, muts, what);
 }

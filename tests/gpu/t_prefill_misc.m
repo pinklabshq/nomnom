@@ -8,23 +8,7 @@ static id<MTLComputePipelineState> pf_pipe(const char *fn, int mut) {
     return gt_pipeline(fn, fc, 1);
 }
 
-static int64_t pf_mut;
-
-/* f32 r = base + a' (a' bf16): a conv rounding flip moves r by one bf16 step of a' (t_sconv) */
-static void check_r(const char *name, const float *got, const float *want, const float *base, int64_t n) {
-    int64_t diff = 0, bad = 0;
-    for (int64_t i = 0; i < n; i++) {
-        const double e = fabs((double)got[i] - (double)want[i]);
-        const double a = (double)want[i] - (base ? (double)base[i] : 0.0);
-        const double step = a == 0 ? 0 : ldexp(1.0, ilogb(a) - 7);
-        diff += got[i] != want[i];
-        bad += !(e <= step);
-    }
-    const int ok = bad == 0 && diff * 100 <= n;
-    printf("%-52s %s  differ=%lld/%lld bad=%lld\n", name, ok ? "ok  " : "FAIL", (long long)diff, (long long)n,
-           (long long)bad);
-    if (!ok) gt_fails++;
-}
+static int pf_mut;
 
 /* T tokens through one conv from a random (t0 > 0) or zero state; mlp mode writes out over base */
 static void case_sconv(const char *what, int64_t C, int has_base, int round, int64_t T, int zero_state) {
@@ -41,7 +25,7 @@ static void case_sconv(const char *what, int64_t C, int has_base, int round, int
     id<MTLBuffer> wb = gt_buf(w, (size_t)C * 8), sb = gt_buf(st, (size_t)C * 12), xb = gt_buf(x, (size_t)(T * ld) * 4);
     id<MTLBuffer> bb = gt_buf(base, (size_t)(T * ld) * 4), ob = round ? bb : gt_buf(NULL, (size_t)(T * ld) * 4);
     const nn_sconvt_args a = {(int32_t)C, has_base, round, (int32_t)T, (int32_t)ld};
-    gt_dispatch_t d = gt_begin(pf_pipe("sconv_res_T", (int)pf_mut));
+    gt_dispatch_t d = gt_begin(pf_pipe("sconv_res_T", pf_mut));
     [d.enc setBuffer:xb offset:0 atIndex:NN_SCONV_BUF_X];
     [d.enc setBuffer:wb offset:0 atIndex:NN_SCONV_BUF_W];
     [d.enc setBuffer:sb offset:0 atIndex:NN_SCONV_BUF_STATE];
@@ -62,7 +46,7 @@ static void case_sconv(const char *what, int64_t C, int has_base, int round, int
     char nm[128];
     snprintf(nm, sizeof nm, "sconv_res_T %s C=%lld T=%lld", what, (long long)C, (long long)T);
     if (round) gt_check_bf16(nm, got, want, T * C, 0.01);
-    else check_r(nm, got, want, has_base ? bs : NULL, T * C);
+    else gt_check_r(nm, got, want, has_base ? bs : NULL, T * C, 0.01);
     snprintf(nm, sizeof nm, "sconv_res_T %s conv state", what);
     gt_expect(nm, !memcmp(sb.contents, st, (size_t)C * 12));
     free(w);
@@ -81,8 +65,8 @@ static void case_attn_res(const char *what, int64_t D, int n, int nq, int64_t T,
         for (int64_t k = 0; k < T * D; k++) src[i * T * D + k] = nn_ref_bf16_round(src[i * T * D + k] * scales[i]);
     id<MTLBuffer> sb = gt_buf(src, (size_t)(n * T * D) * 4), qb = gt_buf(q, (size_t)(nq * D) * 4);
     id<MTLBuffer> ob = gt_buf(NULL, (size_t)(nq * T * D) * 4);
-    const nn_attn_res_t_args a = {(int32_t)D, n, (int32_t)(T * D), (int32_t)(T * D), eps};
-    gt_dispatch_t d = gt_begin(pf_pipe("attn_res_T", (int)pf_mut));
+    const nn_attn_rest_args a = {(int32_t)D, n, (int32_t)(T * D), (int32_t)(T * D), eps};
+    gt_dispatch_t d = gt_begin(pf_pipe("attn_res_T", pf_mut));
     [d.enc setBuffer:sb offset:0 atIndex:NN_ATTN_RES_BUF_SRC];
     [d.enc setBuffer:qb offset:0 atIndex:NN_ATTN_RES_BUF_Q];
     [d.enc setBuffer:ob offset:0 atIndex:NN_ATTN_RES_BUF_OUT];
@@ -121,9 +105,8 @@ static void case_embed(int nvfp4, int64_t V, int64_t D, int64_t T) {
     for (int64_t t = 0; t < T; t++)
         ids[t] = t == 0 ? 0 : t == 1 ? (int32_t)(V - 1) : (int32_t)(gq_bits() % (uint64_t)V);
     id<MTLBuffer> ib = gt_buf(ids, (size_t)T * 4), ob = gt_buf(NULL, (size_t)(T * D) * 4);
-    nn_fc_t fc[2] = {{NN_FC_PF_EMBED_FMT, 0, nvfp4 ? NN_EMBED_NVFP4 : NN_EMBED_BF16},
-                     {NN_FC_PF_MUTATE, 0, (int)pf_mut}};
-    const nn_embed_t_args a = {(int32_t)D, nvfp4 ? factor : 1.0f};
+    nn_fc_t fc[2] = {{NN_FC_PF_EMBED_FMT, 0, nvfp4 ? NN_EMBED_NVFP4 : NN_EMBED_BF16}, {NN_FC_PF_MUTATE, 0, pf_mut}};
+    const nn_embedt_args a = {(int32_t)D, nvfp4 ? factor : 1.0f};
     gt_dispatch_t d = gt_begin(gt_pipeline("embed_gather_T", fc, 2));
     [d.enc setBuffer:wb offset:0 atIndex:NN_EMBEDT_BUF_W];
     [d.enc setBuffer:sb offset:0 atIndex:NN_EMBEDT_BUF_S];
@@ -148,7 +131,7 @@ static void case_embed(int nvfp4, int64_t V, int64_t D, int64_t T) {
 }
 
 /* z = bf16(Down u): within one bf16 step, or for a z that cancels toward zero within the f32
- * accumulation error, about 1e-6 sum |w u| ~ 1e-4 max |z| at K = 2D (t_gemm's GM_TOL) */
+ * accumulation error, about GT_GEMM_TOL sum |w u| ~ 1e-4 max |z| at K = 2D */
 static void check_z(const char *name, const float *got, const float *want, int64_t n) {
     double scale = 1e-30;
     int64_t diff = 0, bad = 0, unrounded = 0;
@@ -198,10 +181,7 @@ typedef struct {
 
 static void fill_mat(int q4, __strong id<MTLBuffer> *codes, __strong id<MTLBuffer> *scales, int64_t n_el, float scale) {
     if (q4) {
-        *codes = gt_buf(NULL, (size_t)(n_el / 2));
-        *scales = gt_buf(NULL, (size_t)(n_el / 16));
-        gq_fill_codes(NN_QFMT_NVFP4, (*codes).contents, n_el / 2);
-        gq_fill_scales(NN_QFMT_NVFP4, (*scales).contents, n_el / 16);
+        gq_new_nvfp4(codes, scales, n_el);
     } else {
         *codes = gt_buf(NULL, (size_t)n_el * 2);
         *scales = gt_buf(NULL, 16);
@@ -209,13 +189,13 @@ static void fill_mat(int q4, __strong id<MTLBuffer> *codes, __strong id<MTLBuffe
     }
 }
 
-/* the whole gate: msg_norm_T, the down GEMM (rounded), the F and Gn GEMMs, msg_mix_T */
+/* the whole gate: msg_norm, the down GEMM (rounded), the F and Gn GEMMs, msg_mix */
 static void encode_msg(id<MTLComputeCommandEncoder> enc, msg_t *g) {
     const int64_t D = g->D, R = g->R, T = g->T;
     const nn_msgt_args ma = {(int32_t)D,       (int32_t)T,       g->shared_x ? 0 : (int32_t)(T * D),
                              (int32_t)D,       (int32_t)(T * D), (int32_t)D,
                              (int32_t)(T * D), (int32_t)D,       1e-6f};
-    [enc setComputePipelineState:pf_pipe("msg_norm_T", (int)pf_mut)];
+    [enc setComputePipelineState:pf_pipe("msg_norm", pf_mut)];
     [enc setBuffer:g->xb offset:0 atIndex:NN_MSGT_BUF_X];
     [enc setBuffer:g->mb offset:0 atIndex:NN_MSGT_BUF_M];
     [enc setBuffer:g->ub offset:0 atIndex:NN_MSGT_BUF_U];
@@ -255,7 +235,7 @@ static void encode_msg(id<MTLComputeCommandEncoder> enc, msg_t *g) {
     encode_gemm(enc, g->q4, g->f[0], g->f[1], g->zb, g->fzb, a, g->ng, 0);
     memcpy(a.factor, g->fg, sizeof a.factor);
     encode_gemm(enc, g->q4, g->gn[0], g->gn[1], g->zb, g->gzb, a, g->ng, 0);
-    [enc setComputePipelineState:pf_pipe("msg_mix_T", (int)pf_mut)];
+    [enc setComputePipelineState:pf_pipe("msg_mix", pf_mut)];
     [enc setBuffer:g->xb offset:0 atIndex:NN_MSGT_BUF_X];
     [enc setBuffer:g->mb offset:0 atIndex:NN_MSGT_BUF_M];
     [enc setBuffer:g->fzb offset:0 atIndex:NN_MSGT_BUF_FZ];
@@ -291,18 +271,9 @@ static msg_t msg_new(int q4, int64_t D, int64_t R, int ng, int shared_x, int64_t
     return g;
 }
 
-static nn_ref_qmat qmat(id<MTLBuffer> codes, id<MTLBuffer> scales, int g, int64_t N, int64_t K, float f) {
-    return (nn_ref_qmat){NN_QFMT_NVFP4,
-                         N,
-                         K,
-                         (const uint8_t *)codes.contents + g * N * K / 2,
-                         (const uint8_t *)scales.contents + g * N * K / 16,
-                         f};
-}
-
 static void case_msg(const char *what, int q4, int64_t D, int64_t R, int ng, int shared_x, int64_t T) {
     msg_t g = msg_new(q4, D, R, ng, shared_x, T);
-    gt_dispatch_t d = gt_begin(pf_pipe("msg_norm_T", 0));
+    gt_dispatch_t d = gt_begin(pf_pipe("msg_norm", 0));
     encode_msg(d.enc, &g);
     gt_run_encoded(d);
     const float *gz = g.zb.contents;
@@ -313,9 +284,9 @@ static void case_msg(const char *what, int q4, int64_t D, int64_t R, int ng, int
             const float *z = gz + (k * T + t) * R;
             float *zo = wz + (k * T + t) * R, *oo = wo + (k * T + t) * D;
             if (q4) {
-                const nn_ref_qmat dm = qmat(g.down[0], g.down[1], k, R, 2 * D, g.fd[k]);
-                const nn_ref_qmat fm = qmat(g.f[0], g.f[1], k, D, R, g.ff[k]),
-                                  gm = qmat(g.gn[0], g.gn[1], k, D, R, g.fg[k]);
+                const nn_ref_qmat dm = gq_nvfp4_mat(g.down[0], g.down[1], k, R, 2 * D, g.fd[k]);
+                const nn_ref_qmat fm = gq_nvfp4_mat(g.f[0], g.f[1], k, D, R, g.ff[k]),
+                                  gm = gq_nvfp4_mat(g.gn[0], g.gn[1], k, D, R, g.fg[k]);
                 nn_ref_msg_gate_down_q(xg, mg, &dm, D, 1e-6f, zo);
                 nn_ref_msg_gate_out_q(xg, mg, &fm, &gm, z, oo);
             } else {
@@ -328,10 +299,10 @@ static void case_msg(const char *what, int q4, int64_t D, int64_t R, int ng, int
         }
     /* each stage against its reference; the out stage takes the GPU's z (t_msg_gate) */
     char nm[160];
-    snprintf(nm, sizeof nm, "msg_norm_T + gemm down %s %s D=%lld R=%lld ng=%d T=%lld", q4 ? "nvfp4" : "bf16", what,
+    snprintf(nm, sizeof nm, "msg_norm + gemm down %s %s D=%lld R=%lld ng=%d T=%lld", q4 ? "nvfp4" : "bf16", what,
              (long long)D, (long long)R, ng, (long long)T);
     check_z(nm, gz, wz, ng * T * R);
-    snprintf(nm, sizeof nm, "gemm F, Gn + msg_mix_T %s %s", q4 ? "nvfp4" : "bf16", what);
+    snprintf(nm, sizeof nm, "gemm F, Gn + msg_mix %s %s", q4 ? "nvfp4" : "bf16", what);
     gt_check(nm, g.ob.contents, wo, ng * T * D, 5e-6);
     free(g.x);
     free(g.m);
@@ -378,7 +349,7 @@ static int suite(int mut) {
 static double bench_cb(void (^enc)(id<MTLComputeCommandEncoder>)) {
     double best = INFINITY;
     for (int it = -2; it < BENCH_RUNS; it++) {
-        gt_dispatch_t d = gt_begin(pf_pipe("msg_norm_T", 0));
+        gt_dispatch_t d = gt_begin(pf_pipe("msg_norm", 0));
         for (int r = 0; r < 10; r++) enc(d.enc);
         gt_run_encoded(d);
         if (it >= 0) best = fmin(best, (d.cb.GPUEndTime - d.cb.GPUStartTime) / 10);
@@ -406,7 +377,7 @@ static void bench(void) {
     double tr[2];
     const int nq[2] = {1, 48}, ns[2] = {5, 2};
     for (int i = 0; i < 2; i++) {
-        const nn_attn_res_t_args aa = {(int32_t)D, ns[i], (int32_t)(T * D), (int32_t)(T * D), 1e-6f};
+        const nn_attn_rest_args aa = {(int32_t)D, ns[i], (int32_t)(T * D), (int32_t)(T * D), 1e-6f};
         const int n = nq[i];
         tr[i] = bench_cb(^(id<MTLComputeCommandEncoder> e) {
             [e setComputePipelineState:pf_pipe("attn_res_T", 0)];
@@ -434,17 +405,7 @@ int main(int argc, char **argv) {
         bench();
         return 0;
     }
-    if (!gt_mutate) {
-        suite(NN_PFM_NONE);
-        return gt_finish("t_prefill_misc");
-    }
-    const int m[5] = {NN_PFM_SCONV, NN_PFM_ATTN_RES, NN_PFM_EMBED, NN_PFM_MSG_NORM, NN_PFM_MSG_MIX};
-    const char *names[5] = {"sconv_res_T", "attn_res_T", "embed_gather_T", "msg_norm_T", "msg_mix_T"};
-    int all = 1;
-    for (int i = 0; i < 5; i++) {
-        const int f = suite(m[i]);
-        printf("t_prefill_misc --mutate: %s %s\n", names[i], f ? "killed" : "SURVIVED");
-        all &= f != 0;
-    }
-    return all ? 1 : 0;
+    const int muts[5] = {NN_PFM_SCONV, NN_PFM_ATTN_RES, NN_PFM_EMBED, NN_PFM_MSG_NORM, NN_PFM_MSG_MIX};
+    const char *const what[5] = {"sconv_res_T", "attn_res_T", "embed_gather_T", "msg_norm", "msg_mix"};
+    return gt_suites("t_prefill_misc", suite, NN_PFM_NONE, 5, muts, what);
 }

@@ -1,3 +1,4 @@
+#include "gpu/kernels/moe.h"
 #include "gpu/kernels/quant.h"
 
 /* One simdgroup per expert row computes z (f32, §6). The threadgroup that finishes last, found
@@ -50,54 +51,17 @@ kernel void router(device const uint4 *w [[buffer(NN_ROUTER_BUF_W)]],
     threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
     if (!last) return;
 
-    /* M2: k rounds of argmax over s + bias, ties to the lower id. Thread t owns expert t. */
+    /* M2-M3: thread t owns expert t */
     threadgroup float pm[NN_ROUTER_TG / 32], ssel[NN_MOE_MAX_K];
     threadgroup uint pi[NN_ROUTER_TG / 32], pc[NN_ROUTER_TG / 32];
-    static_assert(NN_ROUTER_TG >= NN_ROUTER_MAX_E, "one thread per expert");
     const bool live = (int)tid < a.E;
     const float st = live ? precise::divide(1.0f, 1.0f + precise::exp(-rt->z[tid])) : 0.0f;
     const float vt = live ? st + bias[tid] : -FLT_MAX;
-    float cur = vt;
-    bool sel = false;
-    for (int r = 0; r < a.k; r++) {
-        const float m = simd_max(cur);
-        const uint idx = simd_min(cur == m ? tid : 0xffffu);
-        if (lane == 0) {
-            pm[sg] = m;
-            pi[sg] = idx;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        float bm = pm[0];
-        uint bi = pi[0];
-        for (uint g = 1; g < NN_ROUTER_TG / 32; g++)
-            if (pm[g] > bm) {
-                bm = pm[g];
-                bi = pi[g];
-            }
-        if (tid == bi) {
-            sel = true;
-            cur = -FLT_MAX;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-
-    /* selected experts in ascending id order */
-    const simd_vote vote = simd_ballot(sel);
-    const uint below = popcount((uint)((ulong)vote & ((1ul << lane) - 1)));
-    if (lane == 0) pc[sg] = popcount((uint)(ulong)vote);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sel) {
-        uint n = below;
-        for (uint g = 0; g < sg; g++) n += pc[g];
-        rt->ids[n] = (int)tid;
-        /* ambiguity 21: the weights use the unbiased score */
-        ssel[n] = q_mutate ? vt : st;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const int slot = route_select(st, vt, a.k, q_mutate, pm, pi, pc, ssel, tid, sg, lane);
+    if (slot >= 0) rt->ids[slot] = (int)tid;
     if (tid == 0) {
-        float sum = 0;
-        for (int j = 0; j < a.k; j++) sum += ssel[j];
-        for (int j = 0; j < a.k; j++) rt->w[j] = precise::divide(ssel[j], sum + 1e-20f) * a.route_scale;
+        const float den = route_denom(ssel, a.k);
+        for (int j = 0; j < a.k; j++) rt->w[j] = precise::divide(ssel[j], den) * a.route_scale;
         atomic_store_explicit((device atomic_uint *)&rt->done, 0u, memory_order_relaxed);
     }
 }

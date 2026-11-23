@@ -5,37 +5,6 @@
 #include "gpu/kv_layout.h"
 #include "ref/ref_attn.h"
 
-#define THETA_QK 22.627416997969522f
-#define THETA_REL 8.0f
-#define ALPHA 0.1f
-#define EPS 1e-6f
-
-static float head_mult(int h) { return 0.4f + 0.7f * (float)(h % 4); }
-
-/* As t_attn_dec's check_out: bf16-valued, within 1 bf16 step or abs_frac of the largest |want|, and
- * at most max_frac differ. The reference here also recomputes q, the bias and the logits, so a
- * rounding flip in any of them can reach the output; the bounds are t_attn_dec's. */
-static void
-check_out(const char *name, const float *got, const float *want, int64_t n, double max_frac, double abs_frac) {
-    double scale = 1e-30, worst = 0;
-    int64_t diff = 0, bad = 0, unrounded = 0;
-    for (int64_t i = 0; i < n; i++)
-        if (fabs((double)want[i]) > scale) scale = fabs((double)want[i]);
-    for (int64_t i = 0; i < n; i++) {
-        uint32_t u;
-        memcpy(&u, &got[i], 4);
-        if (u & 0xffff) unrounded++;
-        const double e = fabs((double)got[i] - (double)want[i]);
-        if (got[i] != want[i]) diff++;
-        if (!(gt_bf16_ulps(got[i], want[i]) <= 1 || e <= abs_frac * scale)) bad++;
-        if (e > worst || e != e) worst = e != e ? INFINITY : e;
-    }
-    const int ok = bad == 0 && unrounded == 0 && (double)diff <= max_frac * (double)n;
-    printf("%-44s %s  max_abs_err=%.3e (rel %.3e) differ=%lld/%lld bad=%lld\n", name, ok ? "ok  " : "FAIL", worst,
-           worst / scale, (long long)diff, (long long)n, (long long)bad);
-    if (!ok) gt_fails++;
-}
-
 /* positions t0 .. t0 + steps - 1 of one visit; rows of positions before t0 are random, rows the
  * window has not reached are NaN */
 static void case_af(const char *what,
@@ -92,15 +61,15 @@ static void case_af(const char *what,
         const int32_t n = t - nn_attn_first_key(t, window) + 1;
         float *qi = qib.contents;
         for (int h = 0; h < H; h++) {
-            for (int i = 0; i < d; i++) qi[h * d + i] = nn_ref_bf16_round(gt_frand() * 3.0f * head_mult(h));
+            for (int i = 0; i < d; i++) qi[h * d + i] = nn_ref_bf16_round(gt_frand() * 3.0f * gt_head_mult(h));
             for (int i = 0; i < d; i++) qi[H * d + h * d + i] = nn_ref_bf16_round(gt_frand() * 4.0f);
             for (int j = 0; j < R; j++)
-                qi[2 * H * d + h * R + j] = nn_ref_bf16_round(gt_frand() * 4.0f * head_mult(h + 1));
+                qi[2 * H * d + h * R + j] = nn_ref_bf16_round(gt_frand() * 4.0f * gt_head_mult(h + 1));
             qi[2 * H * d + H * R + h] = nn_ref_bf16_round(2.0f + 4.0f * gt_frand());
         }
         for (int y = 0; y < 2; y++) {
             float *x = xb[y].contents, *dl = db[y].contents;
-            for (int c = 0; c < C; c++) x[c] = nn_ref_bf16_round(gt_frand() * 4.0f * head_mult(c / d));
+            for (int c = 0; c < C; c++) x[c] = nn_ref_bf16_round(gt_frand() * 4.0f * gt_head_mult(c / d));
             for (int i = 0; i < G * 4; i++) dl[i] = nn_ref_bf16_round(gt_frand() * 0.5f);
         }
         const nn_af_args a = {H,
@@ -113,11 +82,11 @@ static void case_af(const char *what,
                               (int32_t)rows,
                               (int32_t)nn_kv_row(t, window),
                               global,
-                              THETA_QK,
-                              THETA_REL,
-                              ALPHA,
+                              GT_THETA_QK,
+                              GT_THETA_REL,
+                              GT_ALPHA,
                               n_floor,
-                              EPS,
+                              GT_EPS,
                               (float)(1.0 / sqrt((double)d))};
         gt_dispatch_t dp = gt_begin(p);
         [dp.enc setBuffer:qib offset:0 atIndex:NN_AF_BUF_QIN];
@@ -140,7 +109,7 @@ static void case_af(const char *what,
 
         char nm[128];
         for (int y = 0; y < 2; y++) {
-            nn_ref_kv_post(xb[y].contents, w[y], db[y].contents, state[y], G, d, global, y, THETA_QK, EPS, kv);
+            nn_ref_kv_post(xb[y].contents, w[y], db[y].contents, state[y], G, d, global, y, GT_THETA_QK, GT_EPS, kv);
             for (int g = 0; g < G; g++) {
                 const uint16_t *row = cp + y * half / 2 + nn_kv_row_offset(g, a.row, d, rows) / 2;
                 for (int i = 0; i < d; i++) got[g * d + i] = nn_ref_bf16_to_f32(row[i]);
@@ -150,12 +119,14 @@ static void case_af(const char *what,
         }
         memcpy(q, qi, (size_t)H * d * 4);
         memcpy(r, qi + 2 * H * d, (size_t)H * R * 4);
-        nn_ref_qr_post(q, r, qs, rs, proj, H, d, R, X, t, global, THETA_QK, THETA_REL, ALPHA, n_floor, lrel);
+        nn_ref_qr_post(q, r, qs, rs, proj, H, d, R, X, t, global, GT_THETA_QK, GT_THETA_REL, GT_ALPHA, n_floor, lrel);
         float *lg = malloc((size_t)H * n * 4);
         nn_ref_attn_logits(q, cp, lrel, H, G, d, X, t, window, rows, a.scale, lg, NULL);
         nn_ref_attn_out(lg, cp + half / 2, qi + 2 * H * d + H * R, qi + H * d, H, G, d, t, window, rows, want);
+        /* the reference recomputes q, the bias and the logits, so a rounding flip in any of them can
+         * reach the output; t_attn_dec's bounds hold */
         snprintf(nm, sizeof nm, "attn_fused %s out t=%d n=%d", what, t, n);
-        check_out(nm, ob.contents, want, (int64_t)H * d, 0.05, 1.0 / 256);
+        gt_check_out(nm, ob.contents, want, (int64_t)H * d, 0.05, 1.0 / 256);
         free(lg);
     }
     int states = 1;
@@ -199,11 +170,11 @@ static void bench_af(const char *what, int32_t window, int32_t t) {
                           (int32_t)rows,
                           (int32_t)nn_kv_row(t, window),
                           !window,
-                          THETA_QK,
-                          THETA_REL,
-                          ALPHA,
+                          GT_THETA_QK,
+                          GT_THETA_REL,
+                          GT_ALPHA,
                           8192.0f,
-                          EPS,
+                          GT_EPS,
                           (float)(1.0 / sqrt((double)d))};
     id<MTLComputePipelineState> p = gt_pipeline("attn_fused", NULL, 0);
     double best = INFINITY;
@@ -248,15 +219,15 @@ int main(int argc, char **argv) {
     }
     /* Inkling-2-Mini: H 24, G 8, d 128, R 16, X = W = 1024; the local ring wraps, the global case
      * reaches NN_AF_MAX_KEYS keys */
-    case_af("real local", 24, 8, 128, 16, 1024, 1024, 0, 0, 3, 8192);
-    case_af("real local", 24, 8, 128, 16, 1024, 1024, 0, 500, 2, 8192);
-    case_af("real local wrap", 24, 8, 128, 16, 1024, 1024, 0, 1022, 3, 8192);
-    case_af("real local far", 24, 8, 128, 16, 1024, 1024, 0, 5000, 2, 8192);
+    case_af("real local", 24, 8, 128, 16, 1024, 1024, 8192, 0, 3, 8192);
+    case_af("real local", 24, 8, 128, 16, 1024, 1024, 8192, 500, 2, 8192);
+    case_af("real local wrap", 24, 8, 128, 16, 1024, 1024, 8192, 1022, 3, 8192);
+    case_af("real local far", 24, 8, 128, 16, 1024, 1024, 8192, 5000, 2, 8192);
     case_af("real global", 24, 8, 128, 16, 1024, 0, NN_AF_MAX_KEYS, 0, 3, 8192);
     case_af("real global", 24, 8, 128, 16, 1024, 0, NN_AF_MAX_KEYS, 1021, 3, 8192);
     /* tiny: H 6, G 2, d 32, X = W = 8, n_floor 4 so tau > 1 from t = 4 and the global bias stops at
      * distance 8 */
-    case_af("tiny local", 6, 2, 32, 16, 8, 8, 0, 0, 12, 4);
+    case_af("tiny local", 6, 2, 32, 16, 8, 8, 64, 0, 12, 4);
     case_af("tiny global", 6, 2, 32, 16, 8, 0, 64, 0, 12, 4);
     case_af("tiny global", 6, 2, 32, 16, 8, 0, 64, 50, 3, 4);
     return gt_finish("t_attn_fused");

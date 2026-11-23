@@ -1,66 +1,28 @@
 #include "gpu/kernels/gemm.h"
+#include "gpu/kernels/moe.h"
 
 constant int fc_pf_qfmt [[function_constant(NN_FC_PF_QFMT)]];
 
-/* router's selection (router.metal) for one token per threadgroup, from logits computed by a GEMM */
+/* router's selection (moe.h route_select) for one token per threadgroup, from logits computed by a GEMM */
 kernel void route_T(device const float *z [[buffer(NN_ROUTET_BUF_Z)]],
                     device const float *bias [[buffer(NN_ROUTET_BUF_BIAS)]],
                     device int *ids [[buffer(NN_ROUTET_BUF_IDS)]],
                     device float *wout [[buffer(NN_ROUTET_BUF_W)]],
-                    constant nn_route_t_args &a [[buffer(NN_ROUTET_BUF_ARGS)]],
+                    constant nn_routet_args &a [[buffer(NN_ROUTET_BUF_ARGS)]],
                     uint t [[threadgroup_position_in_grid]],
                     uint sg [[simdgroup_index_in_threadgroup]],
                     uint lane [[thread_index_in_simdgroup]],
                     uint tid [[thread_index_in_threadgroup]]) {
     threadgroup float pm[NN_ROUTER_TG / 32], ssel[NN_MOE_MAX_K];
     threadgroup uint pi[NN_ROUTER_TG / 32], pc[NN_ROUTER_TG / 32];
-    static_assert(NN_ROUTER_TG >= NN_ROUTER_MAX_E, "one thread per expert");
     const bool live = (int)tid < a.E;
     const float st = live ? precise::divide(1.0f, 1.0f + precise::exp(-z[(long)t * a.ldz + tid])) : 0.0f;
     const float vt = live ? st + bias[tid] : -FLT_MAX;
-
-    /* M2: k rounds of argmax over s + bias, ties to the lower id */
-    float cur = vt;
-    bool sel = false;
-    for (int r = 0; r < a.k; r++) {
-        const float m = simd_max(cur);
-        const uint idx = simd_min(cur == m ? tid : 0xffffu);
-        if (lane == 0) {
-            pm[sg] = m;
-            pi[sg] = idx;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        float bm = pm[0];
-        uint bi = pi[0];
-        for (uint g = 1; g < NN_ROUTER_TG / 32; g++)
-            if (pm[g] > bm) {
-                bm = pm[g];
-                bi = pi[g];
-            }
-        if (tid == bi) {
-            sel = true;
-            cur = -FLT_MAX;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-
-    const simd_vote vote = simd_ballot(sel);
-    const uint below = popcount((uint)((ulong)vote & ((1ul << lane) - 1)));
-    if (lane == 0) pc[sg] = popcount((uint)(ulong)vote);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sel) {
-        uint n = below;
-        for (uint g = 0; g < sg; g++) n += pc[g];
-        ids[t * (uint)a.k + n] = (int)tid;
-        /* ambiguity 21: the weights use the unbiased score */
-        ssel[n] = pf_mutate == NN_PFM_ROUTE ? vt : st;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const int slot = route_select(st, vt, a.k, pf_mutate == NN_PFM_ROUTE, pm, pi, pc, ssel, tid, sg, lane);
+    if (slot >= 0) ids[t * (uint)a.k + (uint)slot] = (int)tid;
     if (tid == 0) {
-        float sum = 0;
-        for (int j = 0; j < a.k; j++) sum += ssel[j];
-        for (int j = 0; j < a.k; j++)
-            wout[t * (uint)a.k + (uint)j] = precise::divide(ssel[j], sum + 1e-20f) * a.route_scale;
+        const float den = route_denom(ssel, a.k);
+        for (int j = 0; j < a.k; j++) wout[t * (uint)a.k + (uint)j] = precise::divide(ssel[j], den) * a.route_scale;
     }
 }
 
@@ -154,7 +116,7 @@ static inline void mt_w13(device const uchar *w,
                           device const float *factor,
                           device const int *list,
                           device const int4 *tiles,
-                          constant nn_moe_t_args &a,
+                          constant nn_moet_args &a,
                           device const float *y,
                           device ushort *act,
                           threadgroup bfloat *xs,
@@ -181,17 +143,8 @@ static inline void mt_w13(device const uchar *w,
             const int col = (int)tg.y * NN_MOET_BN + (int)sg * 32 + 8 * j + fc;
             if (r >= n || col >= 2 * I) continue;
             const auto v = acc[4 * i + j].thread_elements();
-            /* §6: the expert GEMM output is bf16; the activation runs in f32 on it and rounds (M:768-771) */
-            float g = bf16_round(f * v[0]), u = bf16_round(f * v[1]);
-            if (pf_mutate == NN_PFM_W13) {
-                const float t = g;
-                g = u;
-                u = t;
-            }
-            const float gc = 4.0f * precise::tanh(precise::divide(g, 4.0f));
-            const float uc = 25.0f * precise::tanh(precise::divide(u, 25.0f));
-            act[(long)(p0 + r) * I + col / 2] =
-                mt_bits(bf16_round(gc * precise::divide(1.0f, 1.0f + precise::exp(-g)) * uc));
+            const float g = bf16_round(f * v[0]), u = bf16_round(f * v[1]);
+            act[(long)(p0 + r) * I + col / 2] = mt_bits(pf_mutate == NN_PFM_W13 ? moe_act(u, g) : moe_act(g, u));
         }
     }
 }
@@ -201,7 +154,7 @@ static inline void mt_w2(device const uchar *w,
                          device const float *factor,
                          device const int *list,
                          device const int4 *tiles,
-                         constant nn_moe_t_args &a,
+                         constant nn_moet_args &a,
                          device const ushort *act,
                          device ushort *dout,
                          threadgroup bfloat *xs,
@@ -244,7 +197,7 @@ kernel void moe_w13_T(device const uchar *w [[buffer(NN_MOET_BUF_W)]],
                       device const nn_moe_group_hdr &hdr [[buffer(NN_MOET_BUF_HDR)]],
                       device const float *y [[buffer(NN_MOET_BUF_X)]],
                       device ushort *act [[buffer(NN_MOET_BUF_OUT)]],
-                      constant nn_moe_t_args &a [[buffer(NN_MOET_BUF_ARGS)]],
+                      constant nn_moet_args &a [[buffer(NN_MOET_BUF_ARGS)]],
                       uint2 tg [[threadgroup_position_in_grid]],
                       uint tid [[thread_index_in_threadgroup]],
                       uint sg [[simdgroup_index_in_threadgroup]],
@@ -268,7 +221,7 @@ kernel void moe_w2_T(device const uchar *w [[buffer(NN_MOET_BUF_W)]],
                      device const nn_moe_group_hdr &hdr [[buffer(NN_MOET_BUF_HDR)]],
                      device const ushort *act [[buffer(NN_MOET_BUF_X)]],
                      device ushort *dout [[buffer(NN_MOET_BUF_OUT)]],
-                     constant nn_moe_t_args &a [[buffer(NN_MOET_BUF_ARGS)]],
+                     constant nn_moet_args &a [[buffer(NN_MOET_BUF_ARGS)]],
                      uint2 tg [[threadgroup_position_in_grid]],
                      uint tid [[thread_index_in_threadgroup]],
                      uint sg [[simdgroup_index_in_threadgroup]],
@@ -285,12 +238,12 @@ kernel void moe_w2_T(device const uchar *w [[buffer(NN_MOET_BUF_W)]],
     }
 }
 
-kernel void moe_sum_T(device const ushort4 *dout [[buffer(NN_MOET_BUF_X)]],
-                      device const float *rw [[buffer(NN_MOET_BUF_RW)]],
-                      device float *out [[buffer(NN_MOET_BUF_OUT)]],
-                      constant nn_moe_t_args &a [[buffer(NN_MOET_BUF_ARGS)]],
-                      uint2 tg [[threadgroup_position_in_grid]],
-                      uint tid [[thread_index_in_threadgroup]]) {
+kernel void moe_sum(device const ushort4 *dout [[buffer(NN_MOET_BUF_X)]],
+                    device const float *rw [[buffer(NN_MOET_BUF_RW)]],
+                    device float *out [[buffer(NN_MOET_BUF_OUT)]],
+                    constant nn_moet_args &a [[buffer(NN_MOET_BUF_ARGS)]],
+                    uint2 tg [[threadgroup_position_in_grid]],
+                    uint tid [[thread_index_in_threadgroup]]) {
     const uint c4 = tg.x * NN_MOE_SUM_TG + tid, t = tg.y, D4 = (uint)a.D / 4, k = (uint)a.k;
     if (c4 >= D4) return;
     float4 o = 0;

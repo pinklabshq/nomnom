@@ -1,14 +1,17 @@
 #include "gpu/quant_test.h"
 
 #define PAD 64
-/* f32 accumulation error allowance relative to sum |w x|; measured worst is ~9e-8 (K = 32) */
-#define GQ_TOL 2e-7
 #define SENTINEL 12345.0f
+
+/* the kernel whose bug --mutate plants: none, or the one of format mut - 1 */
+enum { MUT_NONE, MUT_NVFP4, MUT_MXFP8 };
+static int g_mut;
 
 static const char *fmt_name(int fmt) { return fmt == NN_QFMT_NVFP4 ? "nvfp4" : "mxfp8"; }
 
 static id<MTLComputePipelineState> gemvq_pipe(int fmt, int round, int softcap) {
-    nn_fc_t fc[3] = {{NN_FC_GEMVQ_ROUND, 1, round}, {NN_FC_GEMVQ_SOFTCAP, 1, softcap}, {NN_FC_Q_MUTATE, 1, gt_mutate}};
+    nn_fc_t fc[3] = {
+        {NN_FC_GEMVQ_ROUND, 1, round}, {NN_FC_GEMVQ_SOFTCAP, 1, softcap}, {NN_FC_Q_MUTATE, 1, g_mut == fmt + 1}};
     return gt_pipeline(fmt == NN_QFMT_NVFP4 ? "gemv_nvfp4" : "gemv_mxfp8", fc, 3);
 }
 
@@ -69,11 +72,11 @@ case_gemvq(int fmt, const char *what, int64_t rows, int64_t K, int64_t row0, int
                      (const uint8_t *)sb.contents + gq_scale_bytes(fmt, row0, K),
                      factor};
     float *v = malloc((size_t)N * 4), *va = malloc((size_t)N * 4);
-    nn_ref_gemv_q(&m, x, 0, 0, v, va);
+    nn_ref_gemv_q(&m, x, v, va);
     char nm[160];
     snprintf(nm, sizeof nm, "gemv_%s %s N=%lld K=%lld row0=%lld r=%d c=%g", fmt_name(fmt), what, (long long)N,
              (long long)K, (long long)row0, round, softcap);
-    gt_check_dot(nm, y, v, va, N, round, softcap, GQ_TOL);
+    gt_check_dot(nm, y, v, va, N, round, softcap, GT_GEMV_TOL);
     int clean = 1;
     for (int64_t i = N; i < N + PAD; i++) clean &= y[i] == SENTINEL;
     snprintf(nm, sizeof nm, "gemv_%s %s writes only y[0..N)", fmt_name(fmt), what);
@@ -82,8 +85,6 @@ case_gemvq(int fmt, const char *what, int64_t rows, int64_t K, int64_t row0, int
     free(v);
     free(va);
 }
-
-static int same(float a, float b) { return a == b || (a != a && b != b); }
 
 /* minifloat with ebits exponent bits, mbits mantissa bits and the given bias, by repeated
  * doubling/halving rather than ldexp: an independent check of the nn_ref_* decoders */
@@ -98,12 +99,12 @@ static double slow_minifloat(unsigned bits, int ebits, int mbits, int bias) {
 
 static void decoders_ref(void) {
     int ok = 1;
-    for (unsigned c = 0; c < 16; c++) ok &= same(nn_ref_e2m1((uint8_t)c), (float)slow_minifloat(c, 2, 1, 1));
+    for (unsigned c = 0; c < 16; c++) ok &= gt_same(nn_ref_e2m1((uint8_t)c), (float)slow_minifloat(c, 2, 1, 1));
     gt_expect("decode e2m1 ref, all 16 codes", ok);
     ok = 1;
     for (unsigned b = 0; b < 256; b++) {
         const float want = (b & 0x7f) == 0x7f ? NAN : (float)slow_minifloat(b, 4, 3, 7);
-        ok &= same(nn_ref_e4m3((uint8_t)b), want);
+        ok &= gt_same(nn_ref_e4m3((uint8_t)b), want);
     }
     ok &= nn_ref_e4m3(0x7e) == 448.0f && nn_ref_e4m3(0x01) == 0x1p-9f && nn_ref_e4m3(0x38) == 1.0f;
     gt_expect("decode e4m3fn ref, all 256 codes (0x7F/0xFF NaN)", ok);
@@ -112,7 +113,7 @@ static void decoders_ref(void) {
         double want = 1;
         for (int p = (int)s - 127; p > 0; p--) want *= 2;
         for (int p = (int)s - 127; p < 0; p++) want /= 2;
-        ok &= same(nn_ref_ue8m0((uint8_t)s), s == 255 ? NAN : (float)want);
+        ok &= gt_same(nn_ref_ue8m0((uint8_t)s), s == 255 ? NAN : (float)want);
     }
     gt_expect("decode ue8m0 ref, all 256 codes (255 NaN)", ok);
 }
@@ -137,7 +138,7 @@ static void decoders_gpu(void) {
     const float *y = run_gemvq(NN_QFMT_NVFP4, wb, sb, x, K, 0, N, 0, 0, 1.0f, &yb);
     for (int64_t r = 0; r < N; r++) {
         const float want = nn_ref_e2m1((uint8_t)(r % 16)) * nn_ref_e4m3((uint8_t)(r / 16));
-        if (!same(y[r], want) && !(want == 0 && y[r] == 0)) {
+        if (!gt_same(y[r], want) && !(want == 0 && y[r] == 0)) {
             if (bad++ < 4) printf("  nvfp4 scale 0x%02llx code %lld: got %g want %g\n", r / 16, r % 16, y[r], want);
         }
     }
@@ -162,7 +163,7 @@ static void decoders_gpu(void) {
         checked++;
         const float want = nn_ref_e4m3((uint8_t)(r % 256)) * nn_ref_ue8m0((uint8_t)sc);
         const int flushed = fabsf(want) < 0x1p-126f && y[r] == 0;
-        if (!same(y[r], want) && !(want == 0 && y[r] == 0) && !flushed) {
+        if (!gt_same(y[r], want) && !(want == 0 && y[r] == 0) && !flushed) {
             if (bad++ < 4) printf("  mxfp8 scale %u value 0x%02llx: got %g want %g\n", sc, r % 256, y[r], want);
         }
     }
@@ -172,27 +173,18 @@ static void decoders_gpu(void) {
     free(x);
 }
 
-static int cmp_double(const void *a, const void *b) {
-    const double x = *(const double *)a, y = *(const double *)b;
-    return x < y ? -1 : x > y;
-}
-
-#define BENCH_RUNS 20
-#define BENCH_WARM_S 0.2
-#define BENCH_FOOTPRINT (512ull << 20)
-
 /* as t_gemv_bf16's bench: weights rotate over copies so runs miss the system-level cache */
 static void bench_gemvq(int fmt, int64_t N, int64_t K, int softcap) {
     const size_t cb = (size_t)gq_code_bytes(fmt, N, K), sb = (size_t)gq_scale_bytes(fmt, N, K);
-    const int copies = (int)((BENCH_FOOTPRINT + cb + sb - 1) / (cb + sb)) + 1;
-    id<MTLBuffer> w[128], s[128];
+    const int copies = (int)((GT_BENCH_FOOTPRINT + cb + sb - 1) / (cb + sb)) + 1;
     if (copies > 128) {
         fprintf(stderr, "bench: %lld x %lld too small\n", (long long)N, (long long)K);
         exit(1);
     }
+    NSMutableArray<id<MTLBuffer>> *w = [NSMutableArray array], *s = [NSMutableArray array];
     for (int c = 0; c < copies; c++) {
-        w[c] = gt_buf(NULL, cb);
-        s[c] = gt_buf(NULL, sb);
+        [w addObject:gt_buf(NULL, cb)];
+        [s addObject:gt_buf(NULL, sb)];
         if (c) {
             memcpy(w[c].contents, w[0].contents, cb);
             memcpy(s[c].contents, s[0].contents, sb);
@@ -203,37 +195,12 @@ static void bench_gemvq(int fmt, int64_t N, int64_t K, int softcap) {
     }
     float *x = gt_fill_act(K, 1.0f);
     id<MTLBuffer> xb = gt_buf(x, (size_t)K * 4), yb = gt_buf(NULL, (size_t)N * 4);
+    const nn_gemvq_args args = {(int32_t)N, (int32_t)K, 0, 30.0f, 1e-3f};
+    gt_encode_fn enc = ^(id<MTLComputeCommandEncoder> e, int i) {
+        encode_gemvq(e, w[(NSUInteger)(i % copies)], s[(NSUInteger)(i % copies)], xb, yb, args);
+    };
     id<MTLComputePipelineState> p = gemvq_pipe(fmt, 1, softcap);
-    nn_gemvq_args args = {(int32_t)N, (int32_t)K, 0, 30.0f, 1e-3f};
-    for (double busy = 0; busy < BENCH_WARM_S;) {
-        gt_dispatch_t d = gt_begin(p);
-        for (int i = 0; i < 64; i++) encode_gemvq(d.enc, w[i % copies], s[i % copies], xb, yb, args);
-        gt_run_encoded(d);
-        busy += d.cb.GPUEndTime - d.cb.GPUStartTime;
-    }
-    id<MTLCommandBuffer> cbs[BENCH_RUNS];
-    for (int i = 0; i < BENCH_RUNS; i++) {
-        gt_dispatch_t d = gt_begin(p);
-        encode_gemvq(d.enc, w[i % copies], s[i % copies], xb, yb, args);
-        [d.enc endEncoding];
-        [d.cb commit];
-        cbs[i] = d.cb;
-    }
-    double t[BENCH_RUNS];
-    for (int i = 0; i < BENCH_RUNS; i++) {
-        [cbs[i] waitUntilCompleted];
-        if (cbs[i].status != MTLCommandBufferStatusCompleted) {
-            fprintf(stderr, "bench: GPU error\n");
-            exit(1);
-        }
-        t[i] = cbs[i].GPUEndTime - cbs[i].GPUStartTime;
-    }
-    qsort(t, BENCH_RUNS, sizeof t[0], cmp_double);
-    const double med = (t[BENCH_RUNS / 2 - 1] + t[BENCH_RUNS / 2]) / 2;
-    gt_dispatch_t d = gt_begin(p);
-    for (int i = 0; i < BENCH_RUNS; i++) encode_gemvq(d.enc, w[i % copies], s[i % copies], xb, yb, args);
-    gt_run_encoded(d);
-    const double batched = (d.cb.GPUEndTime - d.cb.GPUStartTime) / BENCH_RUNS;
+    const double med = gt_bench_median(p, enc), batched = gt_bench_batched(p, enc);
     const double bytes = (double)(cb + sb) + (double)K * 4 + (double)N * 4;
     printf("bench gemv_%s %6lld x %4lld  %7.1f MB  median %8.1f us %6.1f GB/s   batched %8.1f us %6.1f GB/s\n",
            fmt_name(fmt), (long long)N, (long long)K, bytes / 1e6, med * 1e6, bytes / med / 1e9, batched * 1e6,
@@ -241,16 +208,10 @@ static void bench_gemvq(int fmt, int64_t N, int64_t K, int softcap) {
     free(x);
 }
 
-int main(int argc, char **argv) {
-    gt_init(argc, argv);
-    if (gt_bench) {
-        bench_gemvq(NN_QFMT_NVFP4, 6552, 2304, 0);
-        bench_gemvq(NN_QFMT_MXFP8, 6552, 2304, 0);
-        bench_gemvq(NN_QFMT_NVFP4, 200058, 2304, 1);
-        bench_gemvq(NN_QFMT_MXFP8, 200058, 2304, 1);
-        return 0;
-    }
-    if (!gt_mutate) decoders_ref();
+static int suite(int mut) {
+    gt_fails = 0;
+    g_mut = mut;
+    if (mut == MUT_NONE) decoders_ref();
     decoders_gpu();
     /* Inkling-2-Mini fused u_q projection and unembedding; tiny model equivalents */
     for (int fmt = NN_QFMT_NVFP4; fmt <= NN_QFMT_MXFP8; fmt++) {
@@ -265,5 +226,19 @@ int main(int argc, char **argv) {
         case_gemvq(fmt, "N=7 K=32", 7, 32, 0, 7, 0, 0);
     }
     case_gemvq(NN_QFMT_MXFP8, "real unembed", 200058, 2304, 0, 200058, 1, 30.0f);
-    return gt_finish("t_gemv_q");
+    return gt_fails;
+}
+
+int main(int argc, char **argv) {
+    gt_init(argc, argv);
+    if (gt_bench) {
+        bench_gemvq(NN_QFMT_NVFP4, 6552, 2304, 0);
+        bench_gemvq(NN_QFMT_MXFP8, 6552, 2304, 0);
+        bench_gemvq(NN_QFMT_NVFP4, 200058, 2304, 1);
+        bench_gemvq(NN_QFMT_MXFP8, 200058, 2304, 1);
+        return 0;
+    }
+    const int muts[2] = {MUT_NVFP4, MUT_MXFP8};
+    const char *const what[2] = {"gemv_nvfp4", "gemv_mxfp8"};
+    return gt_suites("t_gemv_q", suite, MUT_NONE, 2, muts, what);
 }

@@ -71,15 +71,9 @@ static int suite(int mut) {
     return gt_fails;
 }
 
-/* --mutate plants each kernel's bug in turn; the binary fails only if both are caught */
 int main(int argc, char **argv) {
     gt_init(argc, argv);
-    if (!gt_mutate) {
-        suite(MUT_NONE);
-        return gt_finish("t_msg_gate");
-    }
-    const int down = suite(MUT_DOWN), out = suite(MUT_OUT);
-    printf("t_msg_gate --mutate: msg_gate_down %s, msg_gate_out %s\n", down ? "killed" : "SURVIVED",
-           out ? "killed" : "SURVIVED");
-    return down && out ? 1 : 0;
+    const int muts[2] = {MUT_DOWN, MUT_OUT};
+    const char *const what[2] = {"msg_gate_down", "msg_gate_out"};
+    return gt_suites("t_msg_gate", suite, MUT_NONE, 2, muts, what);
 }

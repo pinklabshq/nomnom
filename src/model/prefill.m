@@ -142,7 +142,7 @@ static void rmsw(px_t *x, id<MTLBuffer> xb, size_t xo, const nn_wt_t *gamma, id<
 static void
 attn_res(px_t *x, size_t so, int nsrc, size_t ss, id<MTLBuffer> qb, uint64_t qo, int nq, size_t out, int n) {
     /* ambiguity 25: the class-default eps, not rms_norm_eps */
-    const nn_attn_res_t_args a = {(int32_t)x->m->D, nsrc, (int32_t)(ss / 4), (int32_t)(slot(x) / 4), 1e-6f};
+    const nn_attn_rest_args a = {(int32_t)x->m->D, nsrc, (int32_t)(ss / 4), (int32_t)(slot(x) / 4), 1e-6f};
     sx(x, so, NN_ATTN_RES_BUF_SRC);
     sbuf(x, qb, qo, NN_ATTN_RES_BUF_Q);
     sx(x, out, NN_ATTN_RES_BUF_OUT);
@@ -238,8 +238,7 @@ static void attention(px_t *x, const nn_layer_wt_t *L, int v, const size_t u[3],
         proj(x, &L->v_dyn, u[2], P->dv);
     }
 
-    const nn_qrt_args qa = {d,  R,  (int32_t)m->X, T,        x->t0,     L->global, Nq,
-                            Nq, Dq, H * R,         m->th_qk, m->th_rel, m->alpha,  (float)m->n0};
+    const nn_qrt_args qa = {d, R, x->t0, L->global, Nq, Nq, Dq, H * R, m->th_qk, m->th_rel, m->alpha, (float)m->n0};
     sx(x, P->qg, NN_QR_BUF_QIN);
     sx(x, P->qg + (size_t)(2 * Dq) * 4, NN_QR_BUF_RIN);
     sw(x, &L->q_scale, NN_QR_BUF_QSCALE);
@@ -265,8 +264,8 @@ static void attention(px_t *x, const nn_layer_wt_t *L, int v, const size_t u[3],
 
     const int32_t window = L->global ? 0 : (int32_t)m->W, rows = (int32_t)nn_visit_kv_rows(m, v, x->c->ctx);
     const size_t kv = x->c->kv_off[v], half = nn_kv_half_bytes(G, d, rows);
-    const nn_apf_args aa = {
-        H, d, R, (int32_t)m->X, T, x->t0, window, rows, T, Dq, H * R, Nq, Nq, Dq, (float)(1.0 / sqrt((double)d))};
+    const nn_apf_args aa = {d, R,  (int32_t)m->X, T,  x->t0, window, rows,
+                            T, Dq, H * R,         Nq, Nq,    Dq,     (float)(1.0 / sqrt((double)d))};
     sx(x, P->q, NN_APF_BUF_Q);
     sx(x, P->r, NN_APF_BUF_R);
     sw(x, &L->rel_proj, NN_APF_BUF_PROJ);
@@ -280,7 +279,7 @@ static void attention(px_t *x, const nn_layer_wt_t *L, int v, const size_t u[3],
     sbytes(x, &aa, sizeof aa, NN_APF_BUF_ARGS);
     run(x, x->pp->attn, cdiv(T, NN_APF_QB), (NSUInteger)G, 1, NN_APF_TG);
 
-    const nn_kvc_args ca = {G, d, T, x->t0, window, rows, T};
+    const nn_kvc_args ca = {d, T, x->t0, window, rows, T};
     sx(x, P->kc, NN_KVC_BUF_KC);
     sx(x, P->vc, NN_KVC_BUF_VC);
     sbuf(x, x->c->kv, kv, NN_KVC_BUF_K);
@@ -304,7 +303,7 @@ static void moe(px_t *x, const nn_layer_wt_t *L, int v, size_t yo) {
         .t = &L->router_w, .xb = x->X, .yb = x->X, .xo = yo, .yo = P->zr, .n = T, .ldx = (int)m->D, .ldy = E};
     gemm_run(x, &rg);
 
-    const nn_route_t_args ra = {T, E, k, E, m->route_scale};
+    const nn_routet_args ra = {E, k, E, m->route_scale};
     sx(x, P->zr, NN_ROUTET_BUF_Z);
     sw(x, &L->router_b, NN_ROUTET_BUF_BIAS);
     sx(x, P->rids, NN_ROUTET_BUF_IDS);
@@ -322,8 +321,8 @@ static void moe(px_t *x, const nn_layer_wt_t *L, int v, size_t yo) {
     sbytes(x, &ga, sizeof ga, NN_MGRP_BUF_ARGS);
     run(x, x->pp->group, 1, 1, 1, NN_MGRP_TG);
 
-    const nn_moe_t_args ma = {T,         (int32_t)m->D, (int32_t)m->I, k,         (int32_t)m->D, (int32_t)m->D,
-                              L->stride, L->w13_off,    L->w13_soff,   L->w2_off, L->w2_soff,    0};
+    const nn_moet_args ma = {(int32_t)m->D, (int32_t)m->I, k,           (int32_t)m->D, (int32_t)m->D,
+                             L->stride,     L->w13_off,    L->w13_soff, L->w2_off,     L->w2_soff};
     const int nv = L->xfmt == NN_QFMT_NVFP4;
     sbuf(x, L->xbuf, L->xoff, NN_MOET_BUF_W);
     /* MXFP8 reads no factor; any buffer satisfies the binding */
@@ -455,7 +454,7 @@ void nn_pf_encode(id<MTLCommandBuffer> cb,
     x.e = [cb computeCommandEncoder];
 
     /* T1 */
-    const nn_embed_t_args ea = {(int32_t)w->dm.D, w->embed.factor};
+    const nn_embedt_args ea = {(int32_t)w->dm.D, w->embed.factor};
     sw(&x, &w->embed, NN_EMBEDT_BUF_W);
     sbuf(&x, w->embed.sbuf, w->embed.soff, NN_EMBEDT_BUF_S);
     sx(&x, P->xa, NN_EMBEDT_BUF_OUT);

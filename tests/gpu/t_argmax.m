@@ -8,13 +8,11 @@ static void case_argmax(int64_t V, void (*tweak)(float *, int64_t), const char *
     int64_t want = nn_ref_argmax(l, V);
     int32_t ring[RING_SLOTS];
     for (int i = 0; i < RING_SLOTS; i++) ring[i] = -7;
-    uint32_t seq0 = 41;
-    id<MTLBuffer> lb = gt_buf(l, (size_t)V * 4), rb = gt_buf(ring, sizeof ring), sb = gt_buf(&seq0, 4);
-    nn_argmax_args args = {(int32_t)V, 5, 42};
+    id<MTLBuffer> lb = gt_buf(l, (size_t)V * 4), rb = gt_buf(ring, sizeof ring);
+    nn_argmax_args args = {(int32_t)V, 5};
     gt_dispatch_t d = gt_begin(gt_pipeline("argmax", NULL, 0));
     [d.enc setBuffer:lb offset:0 atIndex:NN_ARGMAX_BUF_LOGITS];
     [d.enc setBuffer:rb offset:0 atIndex:NN_ARGMAX_BUF_RING];
-    [d.enc setBuffer:sb offset:0 atIndex:NN_ARGMAX_BUF_SEQ];
     [d.enc setBytes:&args length:sizeof args atIndex:NN_ARGMAX_BUF_ARGS];
     gt_run(d, 1, 1, NN_ARGMAX_TG);
     const int32_t *r = rb.contents;
@@ -26,7 +24,6 @@ static void case_argmax(int64_t V, void (*tweak)(float *, int64_t), const char *
     for (int i = 0; i < RING_SLOTS; i++)
         if (i != 5 && r[i] != -7) others = 0;
     gt_expect("argmax other ring slots untouched", others);
-    gt_expect("argmax seq written", *(uint32_t *)sb.contents == 42);
     free(l);
 }
 
@@ -51,10 +48,11 @@ static void neg(float *l, int64_t V) {
 
 int main(int argc, char **argv) {
     gt_init(argc, argv);
-    case_argmax(151936, ties, "tie 17/151000");
-    case_argmax(151936, NULL, "random");
-    case_argmax(151936, ties_cross, "tie 1040/3072");
-    case_argmax(151936, last_wins, "last index");
+    /* Inkling-2-Mini's vocabulary */
+    case_argmax(200058, ties, "tie 17/151000");
+    case_argmax(200058, NULL, "random");
+    case_argmax(200058, ties_cross, "tie 1040/3072");
+    case_argmax(200058, last_wins, "last index");
     case_argmax(1000, ties_small, "tie 0/999");
     case_argmax(1000, neg, "all negative");
     case_argmax(1, NULL, "V=1");

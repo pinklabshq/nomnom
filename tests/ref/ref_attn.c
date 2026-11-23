@@ -98,8 +98,71 @@ void nn_ref_kv_post(const float *x,
     }
 }
 
-static const uint16_t *kv_row(const uint16_t *c, int g, int32_t s, int32_t window, int64_t rows, int d) {
-    return c + ((int64_t)g * rows + nn_kv_row(s, window)) * d;
+/* where the keys of one visit live: positions below t0 in the cache halves (rows per kv head,
+ * window as nn_kv_row), the rest in a prefill chunk's own rows (s - t0 of crows) */
+typedef struct {
+    const uint16_t *cache, *chunk;
+    int64_t rows, crows;
+    int32_t t0, window;
+    int d;
+} kv_src;
+
+static const uint16_t *kv_row(const kv_src *k, int g, int32_t s) {
+    if (s < k->t0) return k->cache + ((int64_t)g * k->rows + nn_kv_row(s, k->window)) * k->d;
+    return k->chunk + ((int64_t)g * k->crows + (s - k->t0)) * k->d;
+}
+
+static void attn_logits(const float *q,
+                        const kv_src *k,
+                        const float *lrel,
+                        int H,
+                        int G,
+                        int X,
+                        int32_t t,
+                        float scale,
+                        float *logits,
+                        float *pre) {
+    const int d = k->d;
+    const int32_t s0 = nn_attn_first_key(t, k->window), n = t - s0 + 1;
+    for (int h = 0; h < H; h++) {
+        const int g = h / (H / G);
+        for (int32_t i = 0; i < n; i++) {
+            const uint16_t *kr = kv_row(k, g, s0 + i);
+            double acc = 0;
+            for (int j = 0; j < d; j++) acc += (double)q[h * d + j] * BF(kr[j]);
+            float lg = nn_ref_bf16_round(nn_ref_bf16_round((float)acc) * scale);
+            if (pre) pre[(int64_t)h * n + i] = lg;
+            const int32_t dist = t - (s0 + i);
+            if (dist < X) lg = nn_ref_bf16_round(lg + lrel[h * X + dist]);
+            logits[(int64_t)h * n + i] = lg;
+        }
+    }
+}
+
+static void attn_out(
+    const float *logits, const kv_src *v, const float *sink, const float *gate, int H, int G, int32_t t, float *out) {
+    const int d = v->d;
+    const int32_t s0 = nn_attn_first_key(t, v->window), n = t - s0 + 1;
+    double *o = malloc((size_t)d * sizeof *o);
+    for (int h = 0; h < H; h++) {
+        const int g = h / (H / G);
+        const float *lg = logits + (int64_t)h * n;
+        double mx = sink[h], z;
+        for (int32_t i = 0; i < n; i++) mx = fmax(mx, lg[i]);
+        z = exp(sink[h] - mx);
+        for (int32_t i = 0; i < n; i++) z += exp(lg[i] - mx);
+        for (int j = 0; j < d; j++) o[j] = 0;
+        for (int32_t i = 0; i < n; i++) {
+            const double p = nn_ref_bf16_round((float)(exp(lg[i] - mx) / z));
+            const uint16_t *vr = kv_row(v, g, s0 + i);
+            for (int j = 0; j < d; j++) o[j] += p * BF(vr[j]);
+        }
+        for (int j = 0; j < d; j++) {
+            const float sg = (float)(1.0 / (1.0 + exp(-(double)gate[h * d + j])));
+            out[h * d + j] = nn_ref_bf16_round(nn_ref_bf16_round((float)o[j]) * sg);
+        }
+    }
+    free(o);
 }
 
 void nn_ref_attn_logits(const float *q,
@@ -115,20 +178,8 @@ void nn_ref_attn_logits(const float *q,
                         float scale,
                         float *logits,
                         float *pre) {
-    const int32_t s0 = nn_attn_first_key(t, window), n = t - s0 + 1;
-    for (int h = 0; h < H; h++) {
-        const int g = h / (H / G);
-        for (int32_t i = 0; i < n; i++) {
-            const uint16_t *k = kv_row(kc, g, s0 + i, window, rows, d);
-            double acc = 0;
-            for (int j = 0; j < d; j++) acc += (double)q[h * d + j] * BF(k[j]);
-            float lg = nn_ref_bf16_round(nn_ref_bf16_round((float)acc) * scale);
-            if (pre) pre[(int64_t)h * n + i] = lg;
-            const int32_t dist = t - (s0 + i);
-            if (dist < X) lg = nn_ref_bf16_round(lg + lrel[h * X + dist]);
-            logits[(int64_t)h * n + i] = lg;
-        }
-    }
+    const kv_src k = {kc, NULL, rows, 0, INT32_MAX, window, d};
+    attn_logits(q, &k, lrel, H, G, X, t, scale, logits, pre);
 }
 
 void nn_ref_attn_out(const float *logits,
@@ -142,27 +193,35 @@ void nn_ref_attn_out(const float *logits,
                      int32_t window,
                      int64_t rows,
                      float *out) {
-    const int32_t s0 = nn_attn_first_key(t, window), n = t - s0 + 1;
-    double *o = malloc((size_t)d * sizeof *o);
-    for (int h = 0; h < H; h++) {
-        const int g = h / (H / G);
-        const float *lg = logits + (int64_t)h * n;
-        double mx = sink[h], z;
-        for (int32_t i = 0; i < n; i++) mx = fmax(mx, lg[i]);
-        z = exp(sink[h] - mx);
-        for (int32_t i = 0; i < n; i++) z += exp(lg[i] - mx);
-        for (int j = 0; j < d; j++) o[j] = 0;
-        for (int32_t i = 0; i < n; i++) {
-            const double p = nn_ref_bf16_round((float)(exp(lg[i] - mx) / z));
-            const uint16_t *v = kv_row(vc, g, s0 + i, window, rows, d);
-            for (int j = 0; j < d; j++) o[j] += p * BF(v[j]);
-        }
-        for (int j = 0; j < d; j++) {
-            const float sg = (float)(1.0 / (1.0 + exp(-(double)gate[h * d + j])));
-            out[h * d + j] = nn_ref_bf16_round(nn_ref_bf16_round((float)o[j]) * sg);
-        }
-    }
-    free(o);
+    const kv_src v = {vc, NULL, rows, 0, INT32_MAX, window, d};
+    attn_out(logits, &v, sink, gate, H, G, t, out);
+}
+
+void nn_ref_attn_query(const float *q,
+                       const float *lrel,
+                       const float *sink,
+                       const float *gate,
+                       const uint16_t *kc,
+                       const uint16_t *vc,
+                       int64_t rows,
+                       const uint16_t *kch,
+                       const uint16_t *vch,
+                       int64_t crows,
+                       int H,
+                       int G,
+                       int d,
+                       int X,
+                       int32_t t,
+                       int32_t t0,
+                       int32_t window,
+                       float scale,
+                       float *out) {
+    const kv_src k = {kc, kch, rows, crows, t0, window, d}, v = {vc, vch, rows, crows, t0, window, d};
+    const int32_t n = t - nn_attn_first_key(t, window) + 1;
+    float *lg = malloc((size_t)H * (size_t)n * sizeof *lg);
+    attn_logits(q, &k, lrel, H, G, X, t, scale, lg, NULL);
+    attn_out(lg, &v, sink, gate, H, G, t, out);
+    free(lg);
 }
 
 void nn_ref_sconv_res(

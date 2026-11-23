@@ -24,8 +24,6 @@ static void run_gemv(id<MTLBuffer> w, id<MTLBuffer> x, id<MTLBuffer> y, nn_gemv_
     gt_run_encoded(d);
 }
 
-/* f32 accumulation error allowance relative to sum |w x| */
-#define GEMV_TOL 2e-7
 #define SOFTCAP_ULPS 4
 
 /* rows [row0, row0 + N) of a random [rows, K] weight. softcap > 0 also runs the softcap epilogue,
@@ -50,16 +48,11 @@ static void case_gemv(const char *what, int64_t rows, int64_t K, int64_t row0, i
 
     const uint16_t *w = (const uint16_t *)wb.contents + row0 * K;
     float *v = malloc((size_t)N * 4), *va = malloc((size_t)N * 4);
-    nn_ref_gemv_bf16(w, x, N, K, 0, 0, v);
-    for (int64_t i = 0; i < N; i++) {
-        double a = 0;
-        for (int64_t k = 0; k < K; k++) a += fabs((double)nn_ref_bf16_to_f32(w[i * K + k]) * (double)x[k]);
-        va[i] = (float)a;
-    }
+    nn_ref_gemv_bf16(w, x, N, K, v, va);
     char nm[128];
     snprintf(nm, sizeof nm, "gemv %s N=%lld K=%lld row0=%lld r=%d", what, (long long)N, (long long)K, (long long)row0,
              round);
-    gt_check_dot(nm, p, v, va, N, round, 0, GEMV_TOL);
+    gt_check_dot(nm, p, v, va, N, round, 0, GT_GEMV_TOL);
     if (softcap > 0) {
         double worst = 0;
         int64_t bad = 0, wi = 0;
@@ -87,68 +80,27 @@ static void case_gemv(const char *what, int64_t rows, int64_t K, int64_t row0, i
     free(va);
 }
 
-static int cmp_double(const void *a, const void *b) {
-    const double x = *(const double *)a, y = *(const double *)b;
-    return x < y ? -1 : x > y;
-}
-
-#define BENCH_RUNS 20
-#define BENCH_WARM_S 0.2
-#define BENCH_FOOTPRINT (512ull << 20)
-
 /* Weights rotate over enough copies that consecutive runs miss the system-level cache. */
 static void bench_gemv(int64_t N, int64_t K) {
     const size_t wbytes = (size_t)(N * K) * 2;
-    const int copies = (int)((BENCH_FOOTPRINT + wbytes - 1) / wbytes);
-    id<MTLBuffer> w[128];
+    const int copies = (int)((GT_BENCH_FOOTPRINT + wbytes - 1) / wbytes);
     if (copies > 128) {
         fprintf(stderr, "bench: %lld x %lld too small\n", (long long)N, (long long)K);
         exit(1);
     }
+    NSMutableArray<id<MTLBuffer>> *w = [NSMutableArray array];
     for (int c = 0; c < copies; c++) {
-        w[c] = gt_buf(NULL, wbytes);
+        [w addObject:gt_buf(NULL, wbytes)];
         if (c) memcpy(w[c].contents, w[0].contents, wbytes);
         else gt_fill_bf16(w[0].contents, N * K, 1.0f);
     }
     float *x = gt_fill_act(K, 1.0f);
     id<MTLBuffer> xb = gt_buf(x, (size_t)K * 4), yb = gt_buf(NULL, (size_t)N * 4);
+    const nn_gemv_args args = {(int32_t)N, (int32_t)K, 0, 0};
+    gt_encode_fn enc =
+        ^(id<MTLComputeCommandEncoder> e, int i) { encode_gemv(e, w[(NSUInteger)(i % copies)], xb, yb, args); };
     id<MTLComputePipelineState> p = gemv_pipe(1, 0);
-    nn_gemv_args args = {(int32_t)N, (int32_t)K, 0, 0};
-    /* The timed command buffers are committed back to back so the GPU never idles between runs;
-     * after an idle gap it drops its clocks, which a decode step (one long command buffer) never sees.
-     * Warmup is >= BENCH_WARM_S of the same work. */
-    for (double busy = 0; busy < BENCH_WARM_S;) {
-        gt_dispatch_t d = gt_begin(p);
-        for (int i = 0; i < 64; i++) encode_gemv(d.enc, w[i % copies], xb, yb, args);
-        gt_run_encoded(d);
-        busy += d.cb.GPUEndTime - d.cb.GPUStartTime;
-    }
-    id<MTLCommandBuffer> cbs[BENCH_RUNS];
-    for (int i = 0; i < BENCH_RUNS; i++) {
-        gt_dispatch_t d = gt_begin(p);
-        encode_gemv(d.enc, w[i % copies], xb, yb, args);
-        [d.enc endEncoding];
-        [d.cb commit];
-        cbs[i] = d.cb;
-    }
-    double t[BENCH_RUNS];
-    for (int i = 0; i < BENCH_RUNS; i++) {
-        [cbs[i] waitUntilCompleted];
-        if (cbs[i].status != MTLCommandBufferStatusCompleted) {
-            fprintf(stderr, "bench: GPU error\n");
-            exit(1);
-        }
-        t[i] = cbs[i].GPUEndTime - cbs[i].GPUStartTime;
-    }
-    qsort(t, BENCH_RUNS, sizeof t[0], cmp_double);
-    const double med = (t[BENCH_RUNS / 2 - 1] + t[BENCH_RUNS / 2]) / 2;
-
-    /* the same work, BENCH_RUNS dispatches in one command buffer: per-command-buffer overhead amortized */
-    gt_dispatch_t d = gt_begin(p);
-    for (int i = 0; i < BENCH_RUNS; i++) encode_gemv(d.enc, w[i % copies], xb, yb, args);
-    gt_run_encoded(d);
-    const double batched = (d.cb.GPUEndTime - d.cb.GPUStartTime) / BENCH_RUNS;
-
+    const double med = gt_bench_median(p, enc), batched = gt_bench_batched(p, enc);
     const double bytes = (double)wbytes + (double)K * 4 + (double)N * 4;
     printf("bench gemv_bf16 %6lld x %4lld  %7.1f MB  median %8.1f us %6.1f GB/s   batched %8.1f us %6.1f GB/s\n",
            (long long)N, (long long)K, bytes / 1e6, med * 1e6, bytes / med / 1e9, batched * 1e6, bytes / batched / 1e9);

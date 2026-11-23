@@ -72,6 +72,30 @@ void nn_ref_attn_out(const float *logits,
                      int64_t rows,
                      float *out);
 
+/* A7-A8 for the query at t of a prefill chunk starting at t0 (nn_ref_attn_logits, then
+ * nn_ref_attn_out): key s < t0 from row nn_kv_row(s, window) of the cache halves kc, vc (bf16
+ * [G][rows][d]), key s >= t0 from row s - t0 of the chunk's kch, vch ([G][crows][d]). q [H d],
+ * lrel [H, X], sink [H], gate [H d] of the query; out [H d]. */
+void nn_ref_attn_query(const float *q,
+                       const float *lrel,
+                       const float *sink,
+                       const float *gate,
+                       const uint16_t *kc,
+                       const uint16_t *vc,
+                       int64_t rows,
+                       const uint16_t *kch,
+                       const uint16_t *vch,
+                       int64_t crows,
+                       int H,
+                       int G,
+                       int d,
+                       int X,
+                       int32_t t,
+                       int32_t t0,
+                       int32_t window,
+                       float scale,
+                       float *out);
+
 /* P7 with residual: out = base + bf16(conv) (base may be NULL), optionally bf16-rounded; state [3, C] */
 void nn_ref_sconv_res(
     const float *x, const uint16_t *w, float *state, const float *base, int64_t C, int round, float *out);

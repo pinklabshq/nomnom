@@ -2,7 +2,7 @@
 #include "gpu/abi.h"
 #include "ref/ref_kernels.h"
 #include <math.h>
-#include <stdlib.h>
+#include <string.h>
 
 float nn_ref_e2m1(uint8_t code) {
     static const float lut[8] = {0, 0.5f, 1, 1.5f, 2, 3, 4, 6};
@@ -28,7 +28,7 @@ double nn_ref_q_weight(const nn_ref_qmat *m, int64_t r, int64_t c) {
     return (double)nn_ref_e4m3(m->codes[r * m->K + c]) * (double)nn_ref_ue8m0(m->scales[r * (m->K / 32) + c / 32]);
 }
 
-static double row_dot(const nn_ref_qmat *m, int64_t r, const float *x, double *abs_sum) {
+double nn_ref_q_dot(const nn_ref_qmat *m, int64_t r, const float *x, double *abs_sum) {
     double acc = 0, a = 0;
     for (int64_t c = 0; c < m->K; c++) {
         const double t = nn_ref_q_weight(m, r, c) * (double)x[c];
@@ -40,15 +40,48 @@ static double row_dot(const nn_ref_qmat *m, int64_t r, const float *x, double *a
     return acc * f;
 }
 
-void nn_ref_gemv_q(const nn_ref_qmat *m, const float *x, int round, float softcap, float *y, float *yabs) {
+void nn_ref_gemv_q(const nn_ref_qmat *m, const float *x, float *y, float *yabs) {
     for (int64_t i = 0; i < m->N; i++) {
         double a;
-        float v = (float)row_dot(m, i, x, &a);
-        if (round) v = nn_ref_bf16_round(v);
-        if (softcap > 0) v = (float)((double)softcap * tanh((double)v / (double)softcap));
-        y[i] = v;
+        y[i] = (float)nn_ref_q_dot(m, i, x, &a);
         if (yabs) yabs[i] = (float)a;
     }
+}
+
+static void scores(const float *z, const float *bias, int E, double *s, double *v) {
+    for (int e = 0; e < E; e++) {
+        s[e] = 1.0 / (1.0 + exp(-(double)z[e]));
+        v[e] = s[e] + (double)bias[e];
+    }
+}
+
+static int rank_of(const double *v, int E, int e) {
+    int r = 0;
+    for (int j = 0; j < E; j++) r += v[j] > v[e] || (v[j] == v[e] && j < e);
+    return r;
+}
+
+void nn_ref_route_sel(const float *z, const float *bias, int E, int k, float route_scale, int32_t *ids, float *w) {
+    double s[NN_ROUTER_MAX_E], v[NN_ROUTER_MAX_E], sum = 0;
+    scores(z, bias, E, s, v);
+    int n = 0;
+    for (int e = 0; e < E; e++)
+        if (rank_of(v, E, e) < k) {
+            ids[n++] = e;
+            sum += s[e];
+        }
+    for (int j = 0; j < k; j++) w[j] = (float)((double)route_scale * s[ids[j]] / (sum + 1e-20));
+}
+
+double nn_ref_route_gap(const float *z, const float *bias, int E, int k) {
+    double s[NN_ROUTER_MAX_E], v[NN_ROUTER_MAX_E], kth = INFINITY, next = -INFINITY;
+    scores(z, bias, E, s, v);
+    for (int e = 0; e < E; e++) {
+        const int r = rank_of(v, E, e);
+        if (r == k - 1) kth = v[e];
+        if (r == k) next = v[e];
+    }
+    return E > k ? kth - next : INFINITY;
 }
 
 void nn_ref_router(const uint16_t *w,
@@ -61,25 +94,10 @@ void nn_ref_router(const uint16_t *w,
                    float *z,
                    int32_t *ids,
                    float *weights) {
-    double s[NN_ROUTER_MAX_E], v[NN_ROUTER_MAX_E];
-    for (int e = 0; e < E; e++) {
-        double acc = 0;
-        for (int64_t c = 0; c < D; c++) acc += (double)nn_ref_bf16_to_f32(w[e * D + c]) * (double)y[c];
-        if (z) z[e] = (float)acc;
-        s[e] = 1.0 / (1.0 + exp(-acc));
-        v[e] = s[e] + (double)bias[e];
-    }
-    double sum = 0;
-    int n = 0;
-    for (int e = 0; e < E; e++) {
-        int rank = 0;
-        for (int j = 0; j < E; j++) rank += v[j] > v[e] || (v[j] == v[e] && j < e);
-        if (rank < k) {
-            ids[n++] = e;
-            sum += s[e];
-        }
-    }
-    for (int j = 0; j < k; j++) weights[j] = (float)((double)route_scale * s[ids[j]] / (sum + 1e-20));
+    float zz[NN_ROUTER_MAX_E];
+    nn_ref_gemv_bf16(w, y, E, D, zz, NULL);
+    if (z) memcpy(z, zz, (size_t)E * sizeof *z);
+    nn_ref_route_sel(zz, bias, E, k, route_scale, ids, weights);
 }
 
 float nn_ref_swiglu_capped(float g, float u) {
@@ -88,20 +106,12 @@ float nn_ref_swiglu_capped(float g, float u) {
     return nn_ref_bf16_round(gc * sig * uc);
 }
 
-void nn_ref_moe_w13_act(const nn_ref_qmat *w13, const float *y, float *act) {
-    for (int64_t i = 0; i < w13->N / 2; i++) {
-        const float g = nn_ref_bf16_round((float)row_dot(w13, 2 * i, y, NULL));
-        const float u = nn_ref_bf16_round((float)row_dot(w13, 2 * i + 1, y, NULL));
-        act[i] = nn_ref_swiglu_capped(g, u);
-    }
-}
-
 void nn_ref_moe_w2_acc(const nn_ref_qmat *w2, const float *weights, const float *act, int k, float *out) {
     const int64_t D = w2[0].N, I = w2[0].K;
     for (int64_t r = 0; r < D; r++) {
         double acc = 0;
         for (int j = 0; j < k; j++)
-            acc += (double)weights[j] * (double)nn_ref_bf16_round((float)row_dot(&w2[j], r, act + j * I, NULL));
+            acc += (double)weights[j] * (double)nn_ref_bf16_round((float)nn_ref_q_dot(&w2[j], r, act + j * I, NULL));
         out[r] = nn_ref_bf16_round((float)acc);
     }
 }
