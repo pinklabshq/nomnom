@@ -127,6 +127,8 @@ void nn_ctx_free(nn_ctx_t *c) {
     free(c);
 }
 
+nn_exec_model_t *nn_model_exec(nn_model_t *m) { return m->x; }
+
 nn_exec_ctx_t *nn_ctx_exec(nn_ctx_t *c) { return c->x; }
 
 int64_t nn_ctx_pos(const nn_ctx_t *c) { return c ? nn_exec_ctx_pos(c->x) : 0; }

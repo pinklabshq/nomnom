@@ -17,6 +17,7 @@ typedef struct {
     int64_t vocab;   /* logits per token (unpadded vocabulary) */
     int64_t n_embed; /* embedding rows; token ids must be below this */
     int64_t eos;
+    int64_t hidden;
     int64_t weights_bytes; /* file bytes wrapped into GPU buffers */
 } nn_exec_info_t;
 
@@ -74,6 +75,9 @@ int nn_exec_greedy_cancel(nn_exec_ctx_t *c, char *err, size_t errlen);
 int nn_exec_ctx_trace(nn_exec_ctx_t *c, int on);
 const float *nn_exec_trace_h(const nn_exec_ctx_t *c);
 const void *nn_exec_trace_route(const nn_exec_ctx_t *c);
+/* the final normed state y (T7) of the last token that ran the head, f32 [hidden]; a greedy step in
+ * flight overwrites it */
+const float *nn_exec_trace_y(const nn_exec_ctx_t *c);
 /* Batched prefill traces by position instead: h after each visit f32 [n_visits][capacity][hidden]
  * and each visit's expert ids int32 [n_visits][capacity][k]. */
 const float *nn_exec_trace_ph(const nn_exec_ctx_t *c);

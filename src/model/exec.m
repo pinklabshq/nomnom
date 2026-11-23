@@ -57,8 +57,8 @@ int nn_exec_model_open(
                 (double)m->w->bytes / 1e9, (long long)ctx, (double)need / 1e9, (double)have / 1e9);
             rc = NN_E_UNSUPPORTED;
         }
-        m->info =
-            (nn_exec_info_t){.vocab = dm->Vu, .n_embed = dm->V, .eos = dm->eos, .weights_bytes = (int64_t)m->w->bytes};
+        m->info = (nn_exec_info_t){
+            .vocab = dm->Vu, .n_embed = dm->V, .eos = dm->eos, .hidden = dm->D, .weights_bytes = (int64_t)m->w->bytes};
     }
     if (rc != NN_OK) {
         nn_exec_model_close(m);
@@ -368,6 +368,10 @@ int nn_exec_ctx_trace(nn_exec_ctx_t *c, int on) { return nn_ctx_bufs_trace(&c->b
 const float *nn_exec_trace_h(const nn_exec_ctx_t *c) { return c->b.trace_h ? c->b.trace_h.contents : NULL; }
 
 const void *nn_exec_trace_route(const nn_exec_ctx_t *c) { return c->b.trace_route ? c->b.trace_route.contents : NULL; }
+
+const float *nn_exec_trace_y(const nn_exec_ctx_t *c) {
+    return (const float *)((const char *)c->b.arena.contents + c->b.ar.yf);
+}
 
 const float *nn_exec_trace_ph(const nn_exec_ctx_t *c) { return c->b.trace_ph ? c->b.trace_ph.contents : NULL; }
 

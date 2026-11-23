@@ -5,6 +5,8 @@
 #include "model/exec.h"
 #include "nomnom/nomnom.h"
 
+/* the executor model behind a public model */
+nn_exec_model_t *nn_model_exec(nn_model_t *m);
 /* the executor context behind a public context */
 nn_exec_ctx_t *nn_ctx_exec(nn_ctx_t *c);
 
