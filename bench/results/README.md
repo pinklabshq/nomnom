@@ -13,7 +13,7 @@ One JSON object per file.
 | Field | Type | Meaning |
 |---|---|---|
 | `date` | string | Day of the run, `YYYY-MM-DD` |
-| `engine` | string | `nomnom`, `llama.cpp` or `mlx-lm` |
+| `engine` | string | `nomnom`, `llama.cpp`, `mlx-lm` or `ollama` |
 | `version` | string | nomnom or llama.cpp commit; for mlx-lm, the pull request head commit |
 | `weights` | object | `file` (name), `format` (for example `nnq q4`, `GGUF IQ4_NL`, `MLX 4bit`), `bytes` (file size) |
 | `machine` | object | `chip` (`sysctl -n machdep.cpu.brand_string`), `mem_gb` (`hw.memsize` in GiB) |
@@ -25,6 +25,8 @@ One JSON object per file.
 | `ttft_ms` | number | Time to first token for the 512-token prompt, milliseconds; `null` if the engine does not report it |
 | `command` | string | The exact command line |
 | `raw` | string | The engine's full output as printed |
+
+`pp512`, `tg128` and `ttft_ms` are `null` when the engine could not run the model; `raw` then holds the error.
 
 Optional fields: `pmset_therm` (`pmset -g therm` before and after the run), `gpu_bw_gbs` (GPU read bandwidth from `make probes` on the same machine) and `notes` (anything unusual, such as a cold page cache or background load).
 

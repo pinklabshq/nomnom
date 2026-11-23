@@ -1,0 +1,23 @@
+{
+  "date": "2026-11-23",
+  "engine": "nomnom",
+  "version": "f6161c2",
+  "weights": {
+    "file": "inkling-2-mini-q4.nnq",
+    "format": "nnq q4",
+    "bytes": 14925852419
+  },
+  "machine": {
+    "chip": "Apple M4 Pro",
+    "mem_gb": 24
+  },
+  "macos": "27.2",
+  "power": "AC Power",
+  "lowpowermode": 0,
+  "pp512": 541.59,
+  "tg128": 57.15,
+  "ttft_ms": 945.42,
+  "command": "nomnom bench ~/models/inkling-2-mini-q4.nnq --prompt-tokens 512 --decode 128 --reps 3 --json",
+  "raw": "{\"model\": \"inkling-2-mini\", \"chip\": \"Apple M4 Pro\", \"mem_gb\": 24, \"macos\": \"27.2\", \"power\": \"AC Power\", \"prompt_tokens\": 512, \"decode_tokens\": 128, \"reps\": 3, \"prefill_tps\": 541.59, \"decode_tps\": 57.15, \"ttft_ms\": 945.42, \"load_ms\": 3227.6}",
+  "notes": "powermode 2 (high power); stages built from their commits and run back to back with a 60 s pause; nothing else running"
+}

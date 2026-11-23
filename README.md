@@ -17,15 +17,37 @@ nomnom runs [Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-M
 
 ## Benchmarks
 
-Same machine, same model, back to back:
+Inkling-2-Mini on an Apple M4 Pro with 24 GB, macOS 27.2, AC power, high-power mode, other applications closed. Every engine ran in the same session with a warmup and 5 trials; higher is better.
 
-| Engine | Version | Weights (format, size) | Prefill pp512 (tok/s) | Decode tg128 (tok/s) | TTFT, 512 tokens |
+| Engine | Version | Weights (format, size) | Prefill pp512 (tok/s) | Decode tg128 (tok/s) | Time to first token, 512-token prompt |
 |---|---|---|---|---|---|
-| nomnom | latest | `.nnq` q4 (NVFP4), 14.93 GB | — | — | — |
-| llama.cpp | `1f8baae` | GGUF IQ4_NL ([ggml-org/Inkling-2-Mini-GGUF](https://huggingface.co/ggml-org/Inkling-2-Mini-GGUF)), 16.42 GiB | — | — | — |
-| MLX (mlx-lm) | PR [#2086](https://github.com/ml-explore/mlx-lm/pull/2086) | MLX 4-bit ([mlx-community/Inkling-2-Mini-4bit](https://huggingface.co/mlx-community/Inkling-2-Mini-4bit)), 17.33 GB | — | — | — |
+| **nomnom** | `c932f33` | `.nnq` q4 (NVFP4), 14.93 GB | **548.4** | **57.8** | **0.93 s** |
+| MLX (mlx-lm) | PR [#2086](https://github.com/ml-explore/mlx-lm/pull/2086) (`e2b5bbd`), mlx 0.32.4 | MLX 4-bit ([mlx-community/Inkling-2-Mini-4bit](https://huggingface.co/mlx-community/Inkling-2-Mini-4bit)), 17.31 GB | 438.5 | 25.2 | not reported |
+| llama.cpp | `1f8baae` | GGUF IQ4_NL ([ggml-org/Inkling-2-Mini-GGUF](https://huggingface.co/ggml-org/Inkling-2-Mini-GGUF)), 17.63 GB | 261.2 | 27.1 | not reported |
+| Ollama | 0.40.17 | nvfp4 (Ollama library, the only published variant), 20.2 GB | does not load | does not load | — |
 
-Conditions: one Mac (chip, memory and macOS version recorded with each run), AC power, Low Power Mode off; protocol in [docs/benchmarking.md](docs/benchmarking.md), raw records in [bench/results/](bench/results/).
+nomnom decodes 2.1x faster than llama.cpp and 2.3x faster than MLX, and prefills 2.1x and 1.25x faster. Notes from the runs:
+
+- **Memory.** On a 24 GB Mac the GPU may use 19.07 GB. MLX peaked at 18.7 GB and warns that the model is close to that limit. llama.cpp ran its benchmark, but `llama-cli` failed with a GPU out-of-memory error at a 4096-token context and worked at 1024. Ollama refuses to load the model: "model requires 18.8 GiB but only 17.3 GiB are available". nomnom runs contexts up to 32,768 tokens at 16.2 GB.
+- **Formats differ.** Each engine runs its own 4-bit build of the same checkpoint, so the weights are not bit-identical across engines. The sizes above are the files each engine loads.
+- **Time to first token.** `llama-bench` and `mlx_lm.benchmark` do not report it. Their prefill rates imply about 1.96 s and 1.17 s for 512 tokens, before the first decode step.
+- **Output checked.** Every engine that ran answered a short factual prompt correctly before its numbers were recorded.
+
+Protocol: [docs/benchmarking.md](docs/benchmarking.md). Raw records, with commands and full output: [bench/results/](bench/results/).
+
+### nomnom by milestone
+
+The same machine and protocol, 3 trials each, run back to back in one session. Each row is the engine built from that commit.
+
+| Milestone | Commit | Prefill pp512 (tok/s) | Decode tg128 (tok/s) | Time to first token |
+|---|---|---|---|---|
+| First end-to-end generation (prompts token by token) | `863ba79` | 55.0 | 47.8 | 9.30 s |
+| Fused launches, pipelined greedy decode | `10bfc98` | 63.3 | 55.7 | 8.10 s |
+| Batched prefill | `dc093f5` | 540.2 | 56.0 | 0.95 s |
+| Cheaper NVFP4 expert decode | `f6161c2` | 541.6 | 57.2 | 0.95 s |
+| Code-quality pass (no performance changes) | `c932f33` | 525.3 | 55.9 | 0.97 s |
+
+The last row and the headline nomnom row are the same build; the headline numbers come from the 5-trial run in the comparison session.
 
 ## Requirements
 
