@@ -392,6 +392,7 @@ w[e, r, c] = e2m1 · bs · f_e
 - e4m3fn decoding: bias 7, subnormals when exponent bits = 0, no infinities, 0x7F/0xFF = NaN.
 - Read `denominator` from the file; do not hard-code it. Standard NVFP4 uses 6·448 = 2688 here, but the value was not observable because the data bytes are not downloaded.
 - Engine form: `Σ_c w·x = f_e · Σ_blocks bs · Σ_{c∈block} e2m1·x_c`. Applying `f_e` once per expert-row output keeps tiny products out of the f16 subnormal range.
+- **Deliberate deviation.** HF rounds every dequantized weight `e2m1·bs·f_e` to bf16 at load (§5.1). nomnom applies the exact product instead, which costs nothing extra in the kernels. Engine parity fixtures therefore come from `tools/ref` in exact-dequant mode. The default mode stays bit-exact with HF.
 
 ### 5.3 MXFP8 (layers 20–23): element reconstruction
 

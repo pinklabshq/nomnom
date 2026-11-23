@@ -18,7 +18,18 @@ kernel void router(
         const uint kv = (uint)a.D / 8;
         device const uint4 *row = w + (ulong)e * kv;
         float acc = 0;
-        for (uint c = lane; c < kv; c += 32) {
+        uint c = lane;
+        for (; c + 64 < kv; c += 96) {
+            const uint4 u0 = row[c], u1 = row[c + 32], u2 = row[c + 64];
+            float4 w0, w1;
+            bf16x8(u0, w0, w1);
+            acc += dot(w0, y[2 * c]) + dot(w1, y[2 * c + 1]);
+            bf16x8(u1, w0, w1);
+            acc += dot(w0, y[2 * c + 64]) + dot(w1, y[2 * c + 65]);
+            bf16x8(u2, w0, w1);
+            acc += dot(w0, y[2 * c + 128]) + dot(w1, y[2 * c + 129]);
+        }
+        for (; c < kv; c += 32) {
             float4 w0, w1;
             bf16x8(row[c], w0, w1);
             acc += dot(w0, y[2 * c]) + dot(w1, y[2 * c + 1]);
@@ -27,6 +38,7 @@ kernel void router(
         if (lane == 0) rt->z[e] = acc;
     }
 
+    /* both device fences are needed: without them the last threadgroup can read stale z */
     threadgroup bool last;
     threadgroup_barrier(mem_flags::mem_device);
     if (tid == 0) {
@@ -38,32 +50,39 @@ kernel void router(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (!last) return;
 
-    /* M2: rank by s + bias, ties to the lower id; selected ids are written in ascending order */
-    threadgroup float v[NN_ROUTER_MAX_E], s[NN_ROUTER_MAX_E], ssel[NN_MOE_MAX_K];
-    threadgroup int slot[NN_ROUTER_MAX_E];
-    for (uint t = tid; t < NN_ROUTER_MAX_E; t += NN_ROUTER_TG) {
-        if ((int)t < a.E) {
-            const float st = 1.0f / (1.0f + precise::exp(-rt->z[t]));
-            s[t] = st;
-            v[t] = st + bias[t];
-        } else {
-            v[t] = -FLT_MAX;
-        }
+    /* M2: k rounds of argmax over s + bias, ties to the lower id. Thread t owns expert t. */
+    threadgroup float pm[NN_ROUTER_TG / 32], ssel[NN_MOE_MAX_K];
+    threadgroup uint pi[NN_ROUTER_TG / 32], pc[NN_ROUTER_TG / 32];
+    static_assert(NN_ROUTER_TG >= NN_ROUTER_MAX_E, "one thread per expert");
+    const bool live = (int)tid < a.E;
+    const float st = live ? 1.0f / (1.0f + precise::exp(-rt->z[tid])) : 0.0f;
+    const float vt = live ? st + bias[tid] : -FLT_MAX;
+    float cur = vt;
+    bool sel = false;
+    for (int r = 0; r < a.k; r++) {
+        const float m = simd_max(cur);
+        const uint idx = simd_min(cur == m ? tid : 0xffffu);
+        if (lane == 0) { pm[sg] = m; pi[sg] = idx; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float bm = pm[0];
+        uint bi = pi[0];
+        for (uint g = 1; g < NN_ROUTER_TG / 32; g++)
+            if (pm[g] > bm) { bm = pm[g]; bi = pi[g]; }
+        if (tid == bi) { sel = true; cur = -FLT_MAX; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
+
+    /* selected experts in ascending id order */
+    const simd_vote vote = simd_ballot(sel);
+    const uint below = popcount((uint)((ulong)vote & ((1ul << lane) - 1)));
+    if (lane == 0) pc[sg] = popcount((uint)(ulong)vote);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint t = tid; t < (uint)a.E; t += NN_ROUTER_TG) {
-        int rank = 0;
-        for (int j = 0; j < a.E; j++) rank += v[j] > v[t] || (v[j] == v[t] && j < (int)t);
-        slot[t] = rank < a.k;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint t = tid; t < (uint)a.E; t += NN_ROUTER_TG) {
-        if (!slot[t]) continue;
-        int n = 0;
-        for (uint j = 0; j < t; j++) n += slot[j];
-        rt->ids[n] = (int)t;
+    if (sel) {
+        uint n = below;
+        for (uint g = 0; g < sg; g++) n += pc[g];
+        rt->ids[n] = (int)tid;
         /* ambiguity 21: the weights use the unbiased score */
-        ssel[n] = q_mutate ? v[t] : s[t];
+        ssel[n] = q_mutate ? vt : st;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid == 0) {

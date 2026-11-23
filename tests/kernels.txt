@@ -12,3 +12,8 @@ attn_dec_qk         | nn_ref_attn_logits         | gpu/t_attn_dec.m
 attn_dec_pv         | nn_ref_attn_out            | gpu/t_attn_dec.m
 attn_dec_out        | nn_ref_attn_out            | gpu/t_attn_dec.m
 sconv_res           | nn_ref_sconv_res           | gpu/t_sconv.m
+router              | nn_ref_router              | gpu/t_router.m
+moe_w13_act         | nn_ref_moe_w13_act         | gpu/t_moe.m
+moe_w2_acc          | nn_ref_moe_w2_acc          | gpu/t_moe.m
+gemv_nvfp4          | nn_ref_gemv_q              | gpu/t_gemv_q.m
+gemv_mxfp8          | nn_ref_gemv_q              | gpu/t_gemv_q.m

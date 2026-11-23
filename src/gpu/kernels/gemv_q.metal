@@ -7,7 +7,7 @@ constant bool gemvq_softcap = is_function_constant_defined(fc_gemvq_softcap) && 
 
 /* 8 lanes per row and 4 rows per lane: a simdgroup covers 16 rows with 128 contiguous bytes per
  * row per load, and each x chunk serves 4 rows. */
-constant constexpr int gemvq_lpr = 4, gemvq_rows = 8;
+constant constexpr int gemvq_lpr = 8, gemvq_rows = 4;
 static_assert(NN_GEMVQ_ROWS_PER_TG == NN_GEMVQ_TG / 32 * (32 / gemvq_lpr) * gemvq_rows, "gemvq tile");
 
 template <int FMT>

@@ -5,3 +5,6 @@ t_rmsnorm_w
 t_qkv_post
 t_attn_dec
 t_sconv
+t_router
+t_moe
+t_gemv_q

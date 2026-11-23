@@ -270,8 +270,8 @@ NN_ABI_SIZE(nn_route, 592);
 
 /* ---- router (M1-M3) -------------------------------------------------------
  * z = W y (W bf16 [E, D]), s = sigmoid(z), ids = top-k of s + bias (ties: lower id wins),
- * w_e = route_scale * s_e / (sum_ids s + 1e-20). E <= NN_ROUTER_MAX_E, k <= NN_MOE_MAX_K,
- * D % 256 == 0. Grid: ceil(E / NN_ROUTER_ROWS_PER_TG) threadgroups of NN_ROUTER_TG threads; the
+ * w_e = route_scale * s_e / (sum_ids s + 1e-20). k <= E <= NN_ROUTER_MAX_E, k <= NN_MOE_MAX_K,
+ * D % 8 == 0. Grid: ceil(E / NN_ROUTER_ROWS_PER_TG) threadgroups of NN_ROUTER_TG threads; the
  * last threadgroup to finish selects. */
 enum { NN_ROUTER_BUF_W = 0, NN_ROUTER_BUF_BIAS = 1, NN_ROUTER_BUF_Y = 2, NN_ROUTER_BUF_ROUTE = 3, NN_ROUTER_BUF_ARGS = 4 };
 typedef struct {
