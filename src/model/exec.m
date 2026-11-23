@@ -49,13 +49,8 @@ int nn_exec_model_open(nn_exec_model_t **out, const char *path, int64_t ctx, int
                      (double)m->w->bytes / 1e9, n_slots, (long long)ctx, (double)need / 1e9, (double)have / 1e9);
             rc = NN_E_UNSUPPORTED;
         }
-        m->info = (nn_exec_info_t){.vocab = dm->Vu,
-                                   .n_embed = dm->V,
-                                   .eos = dm->eos,
-                                   .hidden = dm->D,
-                                   .n_experts_per_tok = dm->k,
-                                   .weights_bytes = (int64_t)m->w->bytes,
-                                   .n_visits = NN_VISITS};
+        m->info =
+            (nn_exec_info_t){.vocab = dm->Vu, .n_embed = dm->V, .eos = dm->eos, .weights_bytes = (int64_t)m->w->bytes};
     }
     if (rc != NN_OK) {
         nn_exec_model_close(m);

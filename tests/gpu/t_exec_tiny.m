@@ -1,11 +1,11 @@
 /* t_exec_tiny - the executor end to end against tools/ref on the tiny random checkpoint.
  *
  * Builds (and caches under build/fixtures/exec_tiny/<hash of the reference scripts>) the tiny
- * checkpoint, reference fixtures for T seeded token ids and a noise-floor run of the same reference
- * (tests/ref/gen_exec_noise.py), converts the checkpoint with this build's CLI in native mode, runs
- * the engine teacher-forced through the public API and compares, per position: the experts each of
- * the 48 visits selects, the hidden state after each visit and the logits. Exits 77 when the Python
- * reference is unavailable.
+ * checkpoint, reference fixtures for T seeded token ids, a noise-floor run of the same reference and
+ * four mutant runs (tests/ref/gen_exec_noise.py), converts the checkpoint with this build's CLI in
+ * native and q4 mode, runs the engine teacher-forced through the public API and compares, per
+ * position: the experts each of the 48 visits selects, the hidden state after each visit and the
+ * logits. Exits 77 when the Python reference is unavailable.
  *
  * Tolerances. The engine keeps every bf16 rounding point of the reference (docs/inkling2.md §6)
  * and, with --exact-dequant fixtures, its dequantization, so whole visits come out bit-identical.
@@ -14,13 +14,21 @@
  * into every element of the next layers, the KV and conv states carry it to later positions and
  * near-tied routers then pick other experts. On the tiny model one flip grows to several bf16 steps
  * of the logits, so a fixed bound in steps would only measure that chaos. The bounds are relative
- * instead: the noise run, the same reference with float64 accumulation and identical rounding
- * points, shows how far a correct implementation lands from the fixture, and the engine must stay
- * within NOISE_X times that distance (mean and worst over positions, for h, logits and routing), and
- * agree on the top-1 token wherever the fixture's lead over the runner-up exceeds NOISE_X times the
- * largest logit change the noise run shows. A wrong formula or state bug moves visits
- * by many steps from the first position it touches; position 0, before any state carries over,
- * is reported separately. */
+ * instead. The noise run is the same reference with every projection's f32 reduction split into
+ * four interleaved slices summed separately, as a GPU kernel splits it, and identical rounding
+ * points; for q4 it also multiplies each NVFP4 factor into the finished dot product, as the
+ * engine's kernels do (§5.2). Its distance from the fixture is how far a correct implementation
+ * lands, and the engine must stay within NOISE_X times it (mean and worst over positions, for h,
+ * logits and routing), and agree on the top-1 token wherever the fixture's lead over the runner-up
+ * exceeds NOISE_X times the largest logit change the noise run shows.
+ *
+ * Before any chaos, the error is small: where the engine first departs from the fixture at a visit
+ * of position t, and no earlier position departed at that visit or before it, everything feeding
+ * the visit is bit-identical, so its h may differ by at most FIRST_STEPS bf16 steps.
+ *
+ * The mutants are the noise run with one deliberate bug each (gen_exec_noise.py lists them). Each
+ * must fail at least one of the checks the engine passes, which shows the checks can see that
+ * class of bug on this checkpoint. */
 #import <Metal/Metal.h>
 
 #include <math.h>
@@ -42,8 +50,13 @@
 #define T_TOKENS 32
 #define SEED 0
 #define NOISE_X 2.0
+#define FIRST_STEPS 2.0
+#define MAX_T 256
+#define N_MUTANTS 4
 /* a selection whose k-th and (k+1)-th biased scores lie this close counts as a tie */
 #define TIE_EPS 1e-6
+
+static const char *const mutant_names[N_MUTANTS] = {"alpha0", "msg_p1p2", "window_plus1", "query_offset0"};
 
 static int fails;
 
@@ -104,10 +117,16 @@ static int64_t argmax(const float *x, int64_t n) {
     return b;
 }
 
+/* one run's record: router ids [T][48][k], logits [T][Vu], h after each visit [T][48][D] */
+typedef struct {
+    int32_t *router;
+    float *logits, *h;
+} trace_t;
+
 typedef struct {
     int T, D, Vu, k;
-    int32_t *ids, *router, *nz_router;
-    float *logits, *visit_h, *nz_logits, *nz_h;
+    int32_t *ids;
+    trace_t ref, noise, mut[N_MUTANTS];
 } fixture_t;
 
 /* the tiny checkpoint for the current reference scripts under build/fixtures/exec_tiny, made when
@@ -130,19 +149,35 @@ static int prepare_ckpt(char *base, size_t n, char *ckpt, size_t cn) {
     return sh(cmd);
 }
 
-/* fixtures and the noise run over src (checkpoint dir or .nnq) in fxdir, made when missing */
-static int prepare_fixture(const char *src, const char *fxdir, int exact) {
+/* fixtures, the noise run and the mutants over src (checkpoint dir or .nnq) in fxdir, made when
+ * missing; fas applies NVFP4 factors after the dot product in the noise and mutant runs */
+static int prepare_fixture(const char *src, const char *fxdir, int exact, int fas) {
     char meta[1100], cmd[8192];
     snprintf(meta, sizeof meta, "%s/meta.txt", fxdir);
     if (access(meta, R_OK) == 0) return 0;
     printf("generating fixtures in %s\n", fxdir);
     const char *ex = exact ? " --exact-dequant" : "";
+    const char *fa = fas ? " --factor-after-sum" : "";
     snprintf(cmd, sizeof cmd,
              "rm -rf '%s.tmp' && " PY
              " tools/ref/dump_fixtures.py '%s' '%s.tmp' --tokens %d --seed %d%s >/dev/null && " PY
-             " tests/ref/gen_exec_noise.py '%s' '%s.tmp' '%s.tmp/noise'%s && rm -rf '%s' && mv '%s.tmp' '%s'",
-             fxdir, src, fxdir, T_TOKENS, SEED, ex, src, fxdir, fxdir, ex, fxdir, fxdir, fxdir);
+             " tests/ref/gen_exec_noise.py '%s' '%s.tmp' '%s.tmp/noise'%s%s --mutants '%s.tmp/mutants' && "
+             "rm -rf '%s' && mv '%s.tmp' '%s'",
+             fxdir, src, fxdir, T_TOKENS, SEED, ex, src, fxdir, fxdir, ex, fa, fxdir, fxdir, fxdir, fxdir);
     return sh(cmd);
+}
+
+static int load_trace(trace_t *r, const char *dir, size_t R, size_t L, size_t H) {
+    r->router = slurp(dir, "router.i32", R * 4);
+    r->logits = slurp(dir, "logits.f32", L);
+    r->h = slurp(dir, "visit_h.f32", H);
+    return r->router && r->logits && r->h ? 0 : -1;
+}
+
+static void free_trace(trace_t *r) {
+    free(r->router);
+    free(r->logits);
+    free(r->h);
 }
 
 static int load_fixture(fixture_t *fx, const char *dir) {
@@ -164,19 +199,19 @@ static int load_fixture(fixture_t *fx, const char *dir) {
         }
     }
     fclose(f);
-    if (nv != 48) return -1;
+    if (nv != 48 || fx->T < 1 || fx->T > MAX_T) return -1;
     const size_t T = (size_t)fx->T, R = T * 48 * (size_t)fx->k;
     const size_t L = T * (size_t)fx->Vu * 4, H = T * 48 * (size_t)fx->D * 4;
-    char nz[1024];
-    snprintf(nz, sizeof nz, "%s/noise", dir);
+    char sub[1100];
     fx->ids = slurp(dir, "ids.i32", T * 4);
-    fx->logits = slurp(dir, "logits.f32", L);
-    fx->router = slurp(dir, "router.i32", R * 4);
-    fx->visit_h = slurp(dir, "visit_h.f32", H);
-    fx->nz_logits = slurp(nz, "logits.f32", L);
-    fx->nz_router = slurp(nz, "router.i32", R * 4);
-    fx->nz_h = slurp(nz, "visit_h.f32", H);
-    return fx->ids && fx->logits && fx->router && fx->visit_h && fx->nz_logits && fx->nz_router && fx->nz_h ? 0 : -1;
+    int rc = fx->ids && load_trace(&fx->ref, dir, R, L, H) == 0 ? 0 : -1;
+    snprintf(sub, sizeof sub, "%s/noise", dir);
+    if (load_trace(&fx->noise, sub, R, L, H) != 0) rc = -1;
+    for (int i = 0; i < N_MUTANTS; i++) {
+        snprintf(sub, sizeof sub, "%s/mutants/%s", dir, mutant_names[i]);
+        if (load_trace(&fx->mut[i], sub, R, L, H) != 0) rc = -1;
+    }
+    return rc;
 }
 
 /* gap between the k-th and (k+1)-th biased scores the engine saw at this visit */
@@ -198,25 +233,32 @@ typedef struct {
     double h_steps, l_steps; /* worst over visits / logits, in bf16 steps of the fixture's max |.| */
     double l_abs, margin;    /* worst |dlogit|; the fixture's top-1 minus top-2 logit */
     int routes, exact, top1; /* visits with other experts, visits with h bit-identical, top-1 agrees */
+    int first;               /* first visit whose h differs, 48 when none */
+    double first_steps;      /* that visit's h error in bf16 steps */
 } dist_t;
 
 static dist_t distance(const fixture_t *fx, int t, const float *h, const int32_t *ids, size_t ids_stride,
                        const float *logits) {
     const size_t D = (size_t)fx->D, k = (size_t)fx->k, Vu = (size_t)fx->Vu;
-    dist_t d = {0};
+    dist_t d = {.first = 48};
     for (int v = 0; v < 48; v++) {
-        const int32_t *want = fx->router + ((size_t)t * 48 + (size_t)v) * k;
+        const int32_t *want = fx->ref.router + ((size_t)t * 48 + (size_t)v) * k;
         d.routes += memcmp(ids + (size_t)v * ids_stride, want, k * 4) != 0;
-        const float *gh = h + (size_t)v * D, *wh = fx->visit_h + ((size_t)t * 48 + (size_t)v) * D;
+        const float *gh = h + (size_t)v * D, *wh = fx->ref.h + ((size_t)t * 48 + (size_t)v) * D;
         double mx = 0, dm = 0;
         for (size_t i = 0; i < D; i++) {
             mx = fmax(mx, fabs((double)wh[i]));
             dm = fmax(dm, fabs((double)gh[i] - (double)wh[i]));
         }
+        const double steps = dm / bf16_step(mx);
         d.exact += dm == 0;
-        d.h_steps = fmax(d.h_steps, dm / bf16_step(mx));
+        d.h_steps = fmax(d.h_steps, steps);
+        if (dm != 0 && d.first == 48) {
+            d.first = v;
+            d.first_steps = steps;
+        }
     }
-    const float *wl = fx->logits + (size_t)t * Vu;
+    const float *wl = fx->ref.logits + (size_t)t * Vu;
     double mx = 0, dm = 0;
     for (size_t i = 0; i < Vu; i++) {
         mx = fmax(mx, fabs((double)wl[i]));
@@ -233,12 +275,19 @@ static dist_t distance(const fixture_t *fx, int t, const float *h, const int32_t
     return d;
 }
 
+static dist_t trace_distance(const fixture_t *fx, const trace_t *r, int t) {
+    const size_t o = (size_t)t * 48;
+    return distance(fx, t, r->h + o * (size_t)fx->D, r->router + o * (size_t)fx->k, (size_t)fx->k,
+                    r->logits + (size_t)t * (size_t)fx->Vu);
+}
+
 typedef struct {
     double h_sum, h_max, l_sum, l_max, l_abs;
     int routes, exact, top1_bad;
+    dist_t at[MAX_T];
 } total_t;
 
-static void add(total_t *s, dist_t d) {
+static void add(total_t *s, int t, dist_t d) {
     s->h_sum += d.h_steps;
     s->h_max = fmax(s->h_max, d.h_steps);
     s->l_sum += d.l_steps;
@@ -247,12 +296,84 @@ static void add(total_t *s, dist_t d) {
     s->routes += d.routes;
     s->exact += d.exact;
     s->top1_bad += !d.top1;
+    s->at[t] = d;
 }
 
-static void within(const char *name, double eng, double noise) {
-    char nm[96];
-    snprintf(nm, sizeof nm, "%s <= %.0fx noise", name, NOISE_X);
-    expect(nm, eng <= NOISE_X * noise, "engine %.2f, noise %.2f", eng, noise);
+typedef struct {
+    char name[64], detail[200];
+    int ok;
+} check_t;
+
+#define N_CHECKS 8
+
+static void ratio_check(check_t *c, const char *name, double run, double noise) {
+    snprintf(c->name, sizeof c->name, "%s <= %.0fx noise", name, NOISE_X);
+    c->ok = run <= NOISE_X * noise;
+    snprintf(c->detail, sizeof c->detail, "%.2f, noise %.2f", run, noise);
+}
+
+/* the parity checks of run e against the noise run n */
+static void judge(const total_t *e, const total_t *n, int T, check_t c[N_CHECKS]) {
+    snprintf(c[0].name, sizeof c[0].name, "position 0: routing identical");
+    c[0].ok = e->at[0].routes == 0;
+    snprintf(c[0].detail, sizeof c[0].detail, "%d visits differ, %d of 48 h bit-identical", e->at[0].routes,
+             e->at[0].exact);
+    ratio_check(&c[1], "mean h steps", e->h_sum / T, n->h_sum / T);
+    ratio_check(&c[2], "worst h steps", e->h_max, n->h_max);
+    ratio_check(&c[3], "mean logit steps", e->l_sum / T, n->l_sum / T);
+    ratio_check(&c[4], "worst logit steps", e->l_max, n->l_max);
+    snprintf(c[5].name, sizeof c[5].name, "routing mismatches <= %.0fx noise + 4", NOISE_X);
+    c[5].ok = e->routes <= NOISE_X * n->routes + 4;
+    snprintf(c[5].detail, sizeof c[5].detail, "%d of %d visits, noise %d", e->routes, 48 * T, n->routes);
+
+    /* top-1 must agree wherever the fixture's lead exceeds what the noise can move a logit */
+    const double need = NOISE_X * n->l_abs;
+    int decided = 0, missed = 0;
+    for (int t = 0; t < T; t++)
+        if (e->at[t].margin > need) decided++, missed += !e->at[t].top1;
+    snprintf(c[6].name, sizeof c[6].name, "top-1 agreement where decided");
+    c[6].ok = missed == 0;
+    snprintf(c[6].detail, sizeof c[6].detail,
+             "%d of %d positions lead by > %.3f (%.0fx the noise's worst |dlogit|), %d missed; all positions: "
+             "%d misses, noise %d",
+             decided, T, need, NOISE_X, missed, e->top1_bad, n->top1_bad);
+
+    /* a first departure at (t, v) with every earlier position intact through visit v */
+    int bound = 48, checked = 0, bad = 0, wt = -1, wv = -1;
+    double worst = 0;
+    for (int t = 0; t < T; t++) {
+        const dist_t *d = &e->at[t];
+        if (d->first < bound) {
+            checked++;
+            bad += d->first_steps > FIRST_STEPS;
+            if (wt < 0 || d->first_steps > worst) worst = d->first_steps, wt = t, wv = d->first;
+        }
+        if (d->first < bound) bound = d->first;
+    }
+    snprintf(c[7].name, sizeof c[7].name, "clean first divergence <= %.0f steps", FIRST_STEPS);
+    c[7].ok = bad == 0;
+    if (checked)
+        snprintf(c[7].detail, sizeof c[7].detail, "%d (position, visit) pairs checked, %d over; worst %.2f at (%d, %d)",
+                 checked, bad, worst, wt, wv);
+    else snprintf(c[7].detail, sizeof c[7].detail, "no visit departs from the fixture");
+}
+
+/* each mutant must fail a check the engine has to pass */
+static void run_mutants(const fixture_t *fx, const total_t *nz) {
+    static total_t mt;
+    for (int i = 0; i < N_MUTANTS; i++) {
+        memset(&mt, 0, sizeof mt);
+        for (int t = 0; t < fx->T; t++) add(&mt, t, trace_distance(fx, &fx->mut[i], t));
+        check_t c[N_CHECKS];
+        judge(&mt, nz, fx->T, c);
+        int failed = 0;
+        for (int j = 0; j < N_CHECKS; j++) failed += !c[j].ok;
+        char name[64];
+        snprintf(name, sizeof name, "mutant %s detected", mutant_names[i]);
+        expect(name, failed > 0, "fails %d of %d checks", failed, N_CHECKS);
+        for (int j = 0; j < N_CHECKS; j++)
+            if (!c[j].ok) printf("    %-40s %s\n", c[j].name, c[j].detail);
+    }
 }
 
 /* teacher-forced decode over the fixture ids; every visit and position against the fixture and
@@ -266,23 +387,24 @@ static void run_parity(nn_model_t *m, const fixture_t *fx, const nnq_file_t *nf,
     nn_exec_ctx_t *x = nn_ctx_exec(c);
     expect("trace on", nn_exec_ctx_trace(x, 1) == NN_OK, " ");
     const int T = fx->T, k = fx->k, Vu = fx->Vu, E = (int)nf->cfg.n_routed_experts;
-    total_t eng = {0}, nz = {0};
-    double margin[256];
-    int top1[256];
-    int ties = 0;
+    static total_t eng, nz;
+    memset(&eng, 0, sizeof eng);
+    memset(&nz, 0, sizeof nz);
+    int ties = 0, ran = 1;
     double gap_min = INFINITY;
     printf(
         "  pos | engine: h steps  logit steps  route  exact  top1 | noise: h steps  logit steps  route  exact  top1\n");
     for (int t = 0; t < T; t++) {
         if (nn_decode_step(c, fx->ids[t]) != NN_OK) {
             expect("nn_decode_step", 0, "pos %d: %s", t, nn_last_error());
+            ran = 0;
             break;
         }
         const nn_route *tr = nn_exec_trace_route(x);
         int32_t ids[48 * NN_MOE_MAX_K];
         for (int v = 0; v < 48; v++) {
             memcpy(ids + v * k, tr[v].ids, (size_t)k * 4);
-            if (!memcmp(tr[v].ids, fx->router + ((size_t)t * 48 + (size_t)v) * (size_t)k, (size_t)k * 4)) continue;
+            if (!memcmp(tr[v].ids, fx->ref.router + ((size_t)t * 48 + (size_t)v) * (size_t)k, (size_t)k * 4)) continue;
             char name[64];
             snprintf(name, sizeof name, "layers.%d.mlp.gate.bias", nn_visit_layer(v));
             const double gap = tie_gap(&tr[v], nnq_data(nf, nnq_find(nf, name)), E, k);
@@ -291,39 +413,22 @@ static void run_parity(nn_model_t *m, const fixture_t *fx, const nnq_file_t *nf,
         }
         memcpy(got_logits + (size_t)t * (size_t)Vu, nn_logits(c), (size_t)Vu * 4);
         const dist_t de = distance(fx, t, nn_exec_trace_h(x), ids, (size_t)k, nn_logits(c));
-        const size_t o = (size_t)t * 48;
-        const dist_t dn = distance(fx, t, fx->nz_h + o * (size_t)fx->D, fx->nz_router + o * (size_t)k, (size_t)k,
-                                   fx->nz_logits + (size_t)t * (size_t)Vu);
-        add(&eng, de);
-        add(&nz, dn);
-        margin[t] = de.margin;
-        top1[t] = de.top1;
+        const dist_t dn = trace_distance(fx, &fx->noise, t);
+        add(&eng, t, de);
+        add(&nz, t, dn);
         printf("  %3d |  %14.2f  %11.2f  %5d  %5d  %4s |  %13.2f  %11.2f  %5d  %5d  %4s\n", t, de.h_steps, de.l_steps,
                de.routes, de.exact, de.top1 ? "same" : "DIFF", dn.h_steps, dn.l_steps, dn.routes, dn.exact,
                dn.top1 ? "same" : "DIFF");
-        if (t == 0)
-            expect("position 0: routing identical", de.routes == 0, "%d visits differ, %d of 48 h bit-identical",
-                   de.routes, de.exact);
     }
+    nn_ctx_free(c);
+    if (!ran) return;
     printf("engine routing mismatches: %d visits of %d, %d within %.0e of a tie (closest gap %.3g)\n", eng.routes,
            48 * T, ties, TIE_EPS, gap_min);
     printf("bit-identical visit outputs: engine %d, noise %d of %d\n", eng.exact, nz.exact, 48 * T);
-    within("mean h steps", eng.h_sum / T, nz.h_sum / T);
-    within("worst h steps", eng.h_max, nz.h_max);
-    within("mean logit steps", eng.l_sum / T, nz.l_sum / T);
-    within("worst logit steps", eng.l_max, nz.l_max);
-    expect("routing mismatches <= 2x noise + 4", eng.routes <= 2 * nz.routes + 4, "engine %d, noise %d", eng.routes,
-           nz.routes);
-    /* top-1 must agree wherever the fixture's lead exceeds what the noise can move a logit */
-    const double need = NOISE_X * nz.l_abs;
-    int decided = 0, missed = 0;
-    for (int t = 0; t < T; t++)
-        if (margin[t] > need) decided++, missed += !top1[t];
-    expect("top-1 agreement where decided", missed == 0,
-           "%d of %d positions lead by > %.3f (%.0fx the noise's worst |dlogit|), %d missed; all positions: engine "
-           "misses %d, noise %d",
-           decided, T, need, NOISE_X, missed, eng.top1_bad, nz.top1_bad);
-    nn_ctx_free(c);
+    check_t ck[N_CHECKS];
+    judge(&eng, &nz, T, ck);
+    for (int j = 0; j < N_CHECKS; j++) expect(ck[j].name, ck[j].ok, "engine %s", ck[j].detail);
+    run_mutants(fx, &nz);
 }
 
 /* prefill paths and context bookkeeping must reproduce the decode loop bit for bit */
@@ -331,6 +436,10 @@ static void run_api(nn_model_t *m, const fixture_t *fx, const float *ref) {
     const int T = fx->T, Vu = fx->Vu;
     const size_t row = (size_t)Vu * 4;
     nn_ctx_t *c = nn_ctx_new(m, 0);
+    if (!c) {
+        expect("nn_ctx_new", 0, "%s", nn_last_error());
+        return;
+    }
     expect("second context on a busy slot fails", nn_ctx_new(m, 0) == NULL, "%s", nn_last_error());
     expect("logits before any token are NULL", nn_logits(c) == NULL, " ");
 
@@ -354,11 +463,12 @@ static void run_api(nn_model_t *m, const fixture_t *fx, const float *ref) {
     expect("decode after prefill", same, "rc %d", rc);
 
     const nn_stats_t *st = nn_stats(c);
+    const nn_stats_t s = st ? *st : (nn_stats_t){0};
     expect("stats",
-           st && st->prompt_tokens == 2 * T - 1 && st->gen_tokens == 1 && st->pos == T && st->weights_bytes > 0 &&
-               st->kv_reserved_bytes > 0,
-           "prompt %lld gen %lld pos %lld kv %lld", (long long)st->prompt_tokens, (long long)st->gen_tokens,
-           (long long)st->pos, (long long)st->kv_reserved_bytes);
+           st && s.prompt_tokens == 2 * T - 1 && s.gen_tokens == 1 && s.pos == T && s.weights_bytes > 0 &&
+               s.kv_reserved_bytes > 0,
+           "prompt %lld gen %lld pos %lld kv %lld", (long long)s.prompt_tokens, (long long)s.gen_tokens,
+           (long long)s.pos, (long long)s.kv_reserved_bytes);
 
     int32_t bad = (int32_t)nn_model_vocab(m) + 100000;
     expect("out-of-range id rejected", nn_decode_step(c, bad) == NN_E_ARG, "%s", nn_last_error());
@@ -390,29 +500,51 @@ static void run_chunked(const char *nnq, const fixture_t *fx, const float *ref) 
     nn_exec_model_close(m);
 }
 
+/* a context shorter than the local window: local visits keep rings of ctx rows */
+static void run_short_ctx(const char *nnq, const fixture_t *fx, const float *ref) {
+    const int n = 4;
+    nn_open_opts_t o = {.ctx = n};
+    nn_model_t *m = NULL;
+    if (nn_model_open(nnq, &o, &m) != NN_OK) {
+        expect("short context: open", 0, "%s", nn_last_error());
+        return;
+    }
+    nn_ctx_t *c = nn_ctx_new(m, 0);
+    const int rc = c ? nn_prefill(c, fx->ids, (size_t)n, -1) : NN_E_GPU;
+    int same = rc == NN_OK;
+    for (int t = 0; same && t < n; t++)
+        same = nn_logits_row(c, (size_t)t) &&
+               !memcmp(nn_logits_row(c, (size_t)t), ref + (size_t)t * (size_t)fx->Vu, (size_t)fx->Vu * 4);
+    expect("4-position context: same logits", same, "rc %d %s", rc, rc == NN_OK ? "" : nn_last_error());
+    nn_ctx_free(c);
+    nn_model_close(m);
+}
+
 static void run_timing(nn_model_t *m, const fixture_t *fx) {
     nn_ctx_t *c = nn_ctx_new(m, 0);
-    nn_prefill(c, fx->ids, 4, 0); /* warm up pipelines and residency */
+    if (!c) {
+        expect("timing: nn_ctx_new", 0, "%s", nn_last_error());
+        return;
+    }
+    int rc = nn_prefill(c, fx->ids, 4, 0); /* warm up pipelines and residency */
     nn_ctx_reset(c);
     double t0 = now_us();
-    nn_prefill(c, fx->ids, (size_t)fx->T, 0);
+    if (rc == NN_OK) rc = nn_prefill(c, fx->ids, (size_t)fx->T, 0);
     const double pre = (now_us() - t0) / fx->T;
     nn_ctx_reset(c);
     t0 = now_us();
-    for (int t = 0; t < fx->T; t++) nn_decode_step(c, fx->ids[t]);
+    for (int t = 0; rc == NN_OK && t < fx->T; t++) rc = nn_decode_step(c, fx->ids[t]);
     const double dec = (now_us() - t0) / fx->T;
-    printf("timing (tiny): prefill %.1f us/token, decode step %.1f us/token\n", pre, dec);
+    if (rc != NN_OK) expect("timing runs", 0, "rc %d: %s", rc, nn_last_error());
+    else printf("timing (tiny): prefill %.1f us/token, decode step %.1f us/token\n", pre, dec);
     nn_ctx_free(c);
 }
 
 static void free_fixture(fixture_t *fx) {
     free(fx->ids);
-    free(fx->logits);
-    free(fx->router);
-    free(fx->visit_h);
-    free(fx->nz_logits);
-    free(fx->nz_router);
-    free(fx->nz_h);
+    free_trace(&fx->ref);
+    free_trace(&fx->noise);
+    for (int i = 0; i < N_MUTANTS; i++) free_trace(&fx->mut[i]);
 }
 
 /* parity of one converted file against fixtures from src; the native file also runs the API,
@@ -439,6 +571,7 @@ static void run_file(const char *label, const char *nnq, const char *fxdir, int 
         if (full) {
             run_api(m, &fx, logits);
             run_chunked(nnq, &fx, logits);
+            run_short_ctx(nnq, &fx, logits);
         }
         run_timing(m, &fx);
         free(logits);
@@ -475,7 +608,7 @@ int main(int argc, char **argv) {
     snprintf(cmd, sizeof cmd, "'%s' convert '%s' -o '%s' --quant native >/dev/null", cli, ckpt, nnq);
     if (sh(cmd)) return 1;
     snprintf(fxdir, sizeof fxdir, "%s/native-t%d-s%d%s", base, T_TOKENS, SEED, exact ? "-exact" : "");
-    if (prepare_fixture(ckpt, fxdir, exact) != 0) return 1;
+    if (prepare_fixture(ckpt, fxdir, exact, 0) != 0) return 1;
     run_file("native", nnq, fxdir, exact, 1);
 
     /* the q4 reference reads the converted file itself, so its fixtures are keyed by its bytes */
@@ -487,7 +620,7 @@ int main(int argc, char **argv) {
     } else {
         q4hash[16] = 0;
         snprintf(fxdir, sizeof fxdir, "%s/q4-%s-t%d-s%d%s", base, q4hash, T_TOKENS, SEED, exact ? "-exact" : "");
-        if (prepare_fixture(nnq4, fxdir, exact) != 0) return 1;
+        if (prepare_fixture(nnq4, fxdir, exact, 1) != 0) return 1;
         run_file("q4", nnq4, fxdir, exact, 0);
     }
     printf("t_exec_tiny: %s\n", fails ? "FAILED" : "all passed");

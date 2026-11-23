@@ -17,9 +17,7 @@ typedef struct {
     int64_t vocab;   /* logits per token (unpadded vocabulary) */
     int64_t n_embed; /* embedding rows; token ids must be below this */
     int64_t eos;
-    int64_t hidden, n_experts_per_tok;
     int64_t weights_bytes; /* file bytes wrapped into GPU buffers */
-    int n_visits;
 } nn_exec_info_t;
 
 /* ctx positions per context, n_slots contexts; max_chunk bounds each weight buffer (0 = the device

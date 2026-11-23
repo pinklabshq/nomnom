@@ -15,7 +15,6 @@ static size_t take(size_t *top, size_t n) {
 
 static nn_arena_t arena_layout(const nn_dims_t *m, int64_t ctx) {
     const size_t D = (size_t)m->D, Dq = (size_t)(m->H * m->d), Dkv = (size_t)(m->G * m->d), H = (size_t)m->H;
-    const int64_t max_keys = ctx > m->W ? ctx : m->W;
     nn_arena_t a = {0};
     size_t top = 0;
     a.S = take(&top, NN_ATTN_RES_MAX_SRC * D * 4);
@@ -42,7 +41,7 @@ static nn_arena_t arena_layout(const nn_dims_t *m, int64_t ctx) {
     a.xf = take(&top, D * 4);
     a.yf = take(&top, D * 4);
     a.logits = take(&top, (size_t)m->Vu * 4);
-    a.att_logits = take(&top, nn_attn_logits_bytes((int32_t)H, max_keys));
+    a.att_logits = take(&top, nn_attn_logits_bytes((int32_t)H, ctx)); /* a query attends at most ctx keys */
     a.att_stats = take(&top, nn_attn_stats_bytes((int32_t)H));
     a.att_part = take(&top, nn_attn_part_bytes((int32_t)H, (int32_t)m->d));
     a.route = take(&top, sizeof(nn_route));
@@ -53,8 +52,7 @@ static nn_arena_t arena_layout(const nn_dims_t *m, int64_t ctx) {
 static size_t kv_layout(const nn_dims_t *m, int64_t ctx, uint64_t *off) {
     size_t top = 0;
     for (int v = 0; v < NN_VISITS; v++) {
-        const int64_t rows = nn_kv_rows(nn_layer_global(nn_visit_layer(v)) ? 0 : (int32_t)m->W, ctx);
-        const size_t at = take(&top, nn_kv_visit_bytes((int32_t)m->G, (int32_t)m->d, rows));
+        const size_t at = take(&top, nn_kv_visit_bytes((int32_t)m->G, (int32_t)m->d, nn_visit_kv_rows(m, v, ctx)));
         if (off) off[v] = at;
     }
     return top;

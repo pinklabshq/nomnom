@@ -197,6 +197,34 @@ static int load_experts(nn_weights_t *w, nn_layer_wt_t *L, int l, char *err, siz
     return resolve(w, &L->factors, F_F32, 2, 2, E, 0, err, errlen, "layers.%d.mlp.experts.factor", l);
 }
 
+/* The message-gate kernels reach controller g's matrices at a fixed byte stride from controller 0's,
+ * as the converter lays them out: one stride per matrix role for the data and one for the scales,
+ * forget and gain sharing theirs. */
+static int ctl_strides(nn_layer_wt_t *L, int l, char *err, size_t errlen) {
+    static const char *const role[3] = {"down", "forget", "gain"};
+    const nn_wt_t *const t[3] = {L->ctl_down, L->ctl_forget, L->ctl_gain};
+    int64_t dd[3], ds[3];
+    for (int r = 0; r < 3; r++) {
+        dd[r] = (int64_t)t[r][1].off - (int64_t)t[r][0].off;
+        ds[r] = (int64_t)t[r][1].soff - (int64_t)t[r][0].soff;
+        int ok = dd[r] > 0 && ds[r] > 0 && dd[r] <= INT32_MAX && ds[r] <= INT32_MAX;
+        for (int g = 1; ok && g < 4; g++)
+            ok = t[r][g].buf == t[r][0].buf && t[r][g].sbuf == t[r][0].sbuf &&
+                 t[r][g].off == t[r][0].off + (uint64_t)(g * dd[r]) &&
+                 t[r][g].soff == t[r][0].soff + (uint64_t)(g * ds[r]);
+        if (!ok)
+            return fail(NN_E_UNSUPPORTED, err, errlen,
+                        "layers.%d.controllers: the %s matrices are not at a fixed stride", l, role[r]);
+    }
+    if (dd[1] != dd[2] || ds[1] != ds[2])
+        return fail(NN_E_UNSUPPORTED, err, errlen, "layers.%d.controllers: forget and gain strides differ", l);
+    L->ctl_stride[0] = (uint32_t)dd[0];
+    L->ctl_sstride[0] = (uint32_t)ds[0];
+    L->ctl_stride[1] = (uint32_t)dd[1];
+    L->ctl_sstride[1] = (uint32_t)ds[1];
+    return 0;
+}
+
 static int load_layer(nn_weights_t *w, int l, char *err, size_t errlen) {
     const nn_dims_t *m = &w->dm;
     nn_layer_wt_t *L = &w->layer[l];
@@ -243,6 +271,7 @@ static int load_layer(nn_weights_t *w, int l, char *err, size_t errlen) {
                 L->ctl_gain[c].fmt != L->ctl_down[0].fmt)
                 return fail(NN_E_UNSUPPORTED, err, errlen, "layers.%d.controllers: mixed bf16 / nvfp4 formats", l);
         }
+        if ((rc = ctl_strides(L, l, err, errlen))) return rc;
     }
 #undef R
     /* attn_queries.N belongs to layer N + 1 (ambiguity 10) */

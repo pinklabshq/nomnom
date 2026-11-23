@@ -7,10 +7,12 @@ nibble, F8_E4M3 1x16 scales, F32 amax[E], F32 outer_scale_denominator[1]) and MX
 (F8_E4M3 values, U8 ue8m0 1x32 scales). w13 rows interleave gate and up (row 2i gate_i, 2i+1 up_i).
 
 The layer pattern and loop schedule match the real model (24 layers, global when (l+1)%6==0, core 6..17 x 3
-passes). Window 8, rel_extent 8 and log_scaling_n_floor 4 make the window, the relative-bias cutoff and the log
-scaling all trigger within a couple dozen tokens. The w13 denominator is the standard 6*448 that every layer of the
-real checkpoint stores; the w2 denominator is deliberately non-standard and not bf16-representable, so an engine
-that hard-codes 2688 or ignores ambiguity 3 shows up in the fixtures.
+passes). Window 8 and rel_extent 8 make the window and the relative-bias cutoff trigger within a couple dozen
+tokens. log_scaling_n_floor 1 and log_scaling_alpha 1 make the log scale large from position 1 on (τ = 1.69 at
+position 1, 4.47 at 31) so an engine that drops or misplaces it lands far from the fixtures; the clipped q norms
+keep the global attention logits below 15 at that scale. The w13 denominator is the standard 6*448 that every layer
+of the real checkpoint stores; the w2 denominator is deliberately non-standard and not bf16-representable, so an
+engine that hard-codes 2688 or ignores ambiguity 3 shows up in the fixtures.
 
 Usage: make_tiny.py --out DIR [--seed 0] [--no-check]
 The check runs the reference over 32 tokens and fails unless every visit selects at least half of the experts.
@@ -42,8 +44,8 @@ TEXT_CONFIG = {
     "rel_extent": 8,
     "q_bias": False,
     "o_bias": False,
-    "log_scaling_n_floor": 4,
-    "log_scaling_alpha": 0.1,
+    "log_scaling_n_floor": 1,
+    "log_scaling_alpha": 1.0,
     "rms_norm_eps": 1e-06,
     "use_value_norm_no_gamma": True,
     "qk_l2_clip_threshold": 5.0,

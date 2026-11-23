@@ -42,7 +42,8 @@ id<MTLBuffer> nn_gpu_wrap(nn_gpu_t *g, const void *p, size_t len);
 id<MTLBuffer> nn_gpu_alloc(nn_gpu_t *g, size_t len, int priv);
 
 /* Keeps bufs resident for every command buffer of g's queue through a committed residency set
- * (macOS 15+; earlier systems fall back to per-encoder residency and get NSNull). nil on failure. */
+ * (macOS 15+). Earlier systems get NSNull and no residency request; nothing calls useResource
+ * instead. nil on failure. */
 id nn_gpu_residency_new(nn_gpu_t *g, NSArray<id<MTLBuffer>> *bufs, char *err, size_t errsz);
 void nn_gpu_residency_free(nn_gpu_t *g, id set);
 

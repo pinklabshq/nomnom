@@ -58,8 +58,7 @@ void nn_pipes_free(nn_pipes_t *p) {
 }
 
 /* One token's encoding state. Every dispatch goes to one serial compute encoder, so each sees the
- * previous one's writes without explicit barriers; correctness first, the overlap a concurrent
- * encoder could win is left on the table. */
+ * previous one's writes without explicit barriers. */
 typedef struct {
     id<MTLCommandBuffer> cb;
     id<MTLComputeCommandEncoder> e;
@@ -125,37 +124,14 @@ static void attn_res(gx_t *x, int first, int n, id<MTLBuffer> qb, uint64_t qo, i
     run(x, x->p->attn_res, (NSUInteger)nq, 1, NN_ATTN_RES_TG);
 }
 
-/* byte strides between controllers t[0..ng) when they sit at fixed strides in one buffer (codes and
- * scales separately), as the converter lays them out */
-static int ctl_stride(const nn_wt_t *t, int ng, int64_t *dd, int64_t *ds) {
-    *dd = *ds = 0;
-    if (ng == 1) return 1;
-    *dd = (int64_t)t[1].off - (int64_t)t[0].off;
-    *ds = (int64_t)t[1].soff - (int64_t)t[0].soff;
-    if (*dd <= 0 || *ds <= 0 || *dd > INT32_MAX || *ds > INT32_MAX) return 0;
-    for (int g = 1; g < ng; g++)
-        if (t[g].buf != t[0].buf || t[g].sbuf != t[0].sbuf || t[g].off != t[0].off + (uint64_t)(g * *dd) ||
-            t[g].soff != t[0].soff + (uint64_t)(g * *ds))
-            return 0;
-    return 1;
-}
-
 /* P9 for controllers c0..c0+ng-1 of L: gate g reads x + g * x_stride (elements) and the message at
- * mo + g * D, writes out + g * D. One launch pair when the controllers sit at fixed strides,
- * otherwise one pair per gate. The controllers of a layer are all bf16 or all NVFP4 (q4). */
+ * mo + g * D, writes out + g * D. The controllers of a layer sit at the fixed strides weights.m
+ * checks and are all bf16 or all NVFP4 (q4). */
 static void msg_gate(gx_t *x, size_t xo, int32_t x_stride, size_t mo, const nn_layer_wt_t *L, int c0, int ng,
                      size_t out) {
     const nn_wt_t *dn = &L->ctl_down[c0], *fg = &L->ctl_forget[c0], *gn = &L->ctl_gain[c0];
     const int64_t D = x->m->D;
-    int64_t dd, ds, fd, fs, gd, gs;
-    const int regular = ctl_stride(dn, ng, &dd, &ds) && ctl_stride(fg, ng, &fd, &fs) && ctl_stride(gn, ng, &gd, &gs) &&
-                        fd == gd && fs == gs;
-    if (!regular) {
-        for (int g = 0; g < ng; g++)
-            msg_gate(x, xo + (size_t)(g * x_stride) * 4, 0, mo + (size_t)(g * D) * 4, L, c0 + g, 1,
-                     out + (size_t)(g * D) * 4);
-        return;
-    }
+    const uint32_t dd = L->ctl_stride[0], ds = L->ctl_sstride[0], fd = L->ctl_stride[1], fs = L->ctl_sstride[1];
     const NSUInteger down_tg = (NSUInteger)(x->m->rank / NN_MSG_DOWN_ROWS_PER_TG);
     const NSUInteger out_tg = (NSUInteger)(D / NN_MSG_OUT_ROWS_PER_TG);
     if (dn->fmt == NNQ_BF16) {
@@ -173,7 +149,7 @@ static void msg_gate(gx_t *x, size_t xo, int32_t x_stride, size_t mo, const nn_l
         run(x, x->p->msg_out, out_tg, (NSUInteger)ng, NN_MSG_TG);
         return;
     }
-    nn_msgq_args a = {(int32_t)D, (int32_t)x->m->rank, x_stride, (uint32_t)dd, (uint32_t)ds, x->m->eps, {0}, {0}};
+    nn_msgq_args a = {(int32_t)D, (int32_t)x->m->rank, x_stride, dd, ds, x->m->eps, {0}, {0}};
     for (int g = 0; g < ng; g++) a.f[g] = dn[g].factor;
     arg_a(x, xo, NN_MSGQ_BUF_X);
     arg_a(x, mo, NN_MSGQ_BUF_M);
@@ -182,8 +158,8 @@ static void msg_gate(gx_t *x, size_t xo, int32_t x_stride, size_t mo, const nn_l
     arg_a(x, x->ar->z, NN_MSGQ_BUF_Z);
     [x->e setBytes:&a length:sizeof a atIndex:NN_MSGQ_BUF_ARGS];
     run(x, x->p->msg_down_q, down_tg, (NSUInteger)ng, NN_MSG_TG);
-    a.w_stride = (uint32_t)fd;
-    a.s_stride = (uint32_t)fs;
+    a.w_stride = fd;
+    a.s_stride = fs;
     for (int g = 0; g < ng; g++) {
         a.f[g] = fg[g].factor;
         a.f2[g] = gn[g].factor;
@@ -237,7 +213,7 @@ static void attention(gx_t *x, const nn_layer_wt_t *L, int v, size_t uq, size_t 
     run(x, x->p->qr, (NSUInteger)m->H, 1, NN_QR_TG);
 
     const int32_t window = L->global ? 0 : (int32_t)m->W;
-    const int64_t rows = nn_kv_rows(window, x->c->ctx);
+    const int64_t rows = nn_visit_kv_rows(m, v, x->c->ctx);
     const size_t kv = x->c->kv_off[v], half = nn_kv_half_bytes((int32_t)m->G, (int32_t)m->d, rows);
     const nn_kv_args ka = {(int32_t)m->G, (int32_t)m->d, (int32_t)rows, (int32_t)nn_kv_row(x->t, window),
                            L->global,     m->th_qk,      m->eps};

@@ -53,8 +53,10 @@ typedef struct {
     nn_wt_t attn_query;     /* [1 or 3, D]; none for layer 0 (ambiguity 10) */
     nn_wt_t mlp_query, attn_sconv, mlp_norm, mlp_sconv, router_w, router_b;
     nn_wt_t ctl_down[4], ctl_forget[4], ctl_gain[4]; /* q (controllers.attn, ambiguity 12), k, v, mlp */
-    int xfmt;                                        /* NN_QFMT_* */
-    __unsafe_unretained id<MTLBuffer> xbuf;          /* expert e at xoff + e * stride */
+    /* bytes from one controller's data / scales to the next one's: [0] down, [1] forget and gain */
+    uint32_t ctl_stride[2], ctl_sstride[2];
+    int xfmt;                               /* NN_QFMT_* */
+    __unsafe_unretained id<MTLBuffer> xbuf; /* expert e at xoff + e * stride */
     uint64_t xoff;
     nn_wt_t factors; /* NVFP4: f32 [2, E], row 0 w13, row 1 w2 */
     uint32_t stride, w13_off, w13_soff, w2_off, w2_soff;

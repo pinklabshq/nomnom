@@ -33,6 +33,11 @@ typedef struct {
     id<MTLBuffer> trace_h, trace_route; /* shared: f32 [NN_VISITS][D], nn_route [NN_VISITS] */
 } nn_ctx_bufs_t;
 
+/* KV rows per kv head of visit v: ctx for a global visit, a ring of min(W, ctx) for a local one */
+static inline int64_t nn_visit_kv_rows(const nn_dims_t *m, int v, int64_t ctx) {
+    return nn_layer_global(nn_visit_layer(v)) || m->W > ctx ? ctx : m->W;
+}
+
 /* bytes a context of ctx positions allocates */
 size_t nn_ctx_bytes(const nn_dims_t *dm, int64_t ctx);
 
