@@ -52,6 +52,14 @@ Include before and after numbers from `nomnom bench` on the same machine, with t
 - No references to plans, task lists or tickets in code, comments or commit messages. A commit message says what changed and why.
 - Keep the docs true. If you change behavior that a document in `docs/` or the README describes, update the document in the same PR.
 
+## Releasing
+
+Maintainers cut releases from `main`:
+
+1. Commit the version bump: set `NOMNOM_VERSION` in `include/nomnom/nomnom.h` to the release version (for example `0.2.0`, no `-dev` suffix).
+2. Run `scripts/release.sh --dry-run 0.2.0`. It checks that `main` is clean and identical to `origin/main`, that the tag is new and that the header version matches, runs `make check`, and prints the release notes. The notes are the README's Benchmarks section plus the commit subjects since the previous tag.
+3. Run `scripts/release.sh 0.2.0` to create and push the annotated tag `v0.2.0` and publish the GitHub release.
+
 ## Reporting bugs
 
 Open a [bug report](https://github.com/pinklabshq/nomnom/issues/new?template=bug_report.md) with your machine model, memory size, macOS version, the command that failed and its output. For a wrong-output bug, include the `.nnq` header's `quant` value and whether `nomnom verify` passes.
