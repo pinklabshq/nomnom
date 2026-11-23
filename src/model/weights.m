@@ -15,6 +15,7 @@ enum {
     F_NVFP4 = 1 << NNQ_NVFP4,
     F_MXFP8 = 1 << NNQ_MXFP8,
     F_GEMV = F_BF16 | F_NVFP4 | F_MXFP8,
+    F_SEG = F_BF16 | F_NVFP4, /* the gemv_seg formats: attention projections */
 };
 
 static int fail(int rc, char *err, size_t errlen, const char *fmt, ...) __attribute__((format(printf, 4, 5)));
@@ -234,18 +235,18 @@ static int load_layer(nn_weights_t *w, int l, char *err, size_t errlen) {
     int rc;
 #define R(o, f, nd, a, b, c, ...)                                                                                      \
     if ((rc = resolve(w, o, f, nd, a, b, c, err, errlen, "layers.%d." __VA_ARGS__))) return rc
-    R(&L->uq, F_GEMV, 2, 2 * Dq + m->H * m->R + m->H, D, 0, "attn.uq_fused", l);
-    R(&L->wk, F_GEMV, 2, Dkv, D, 0, "attn.wk_dv.weight", l);
-    R(&L->wv, F_GEMV, 2, Dkv, D, 0, "attn.wv_dv.weight", l);
-    R(&L->wo, F_GEMV, 2, D, Dq, 0, "attn.wo_ud.weight", l);
+    R(&L->uq, F_SEG, 2, 2 * Dq + m->H * m->R + m->H, D, 0, "attn.uq_fused", l);
+    R(&L->wk, F_SEG, 2, Dkv, D, 0, "attn.wk_dv.weight", l);
+    R(&L->wv, F_SEG, 2, Dkv, D, 0, "attn.wv_dv.weight", l);
+    R(&L->wo, F_SEG, 2, D, Dq, 0, "attn.wo_ud.weight", l);
     R(&L->rel_proj, F_BF16, 2, m->R, m->X, 0, "attn.rel_logits_proj.proj", l);
     R(&L->rel_scale, F_BF16, 2, m->H, m->R, 0, "attn.rel_l2_clip.scale", l);
     R(&L->q_scale, F_BF16, 2, m->H, m->d, 0, "attn.q_l2_clip.scale", l);
     if (L->global) {
         R(&L->k_conv, F_BF16, 2, 4, Dkv, 0, "attn.k_sconv.static_w", l);
         R(&L->v_conv, F_BF16, 2, 4, Dkv, 0, "attn.v_sconv.static_w", l);
-        R(&L->k_dyn, F_GEMV, 2, m->G * 4, D, 0, "attn.k_sconv.weight_proj", l);
-        R(&L->v_dyn, F_GEMV, 2, m->G * 4, D, 0, "attn.v_sconv.weight_proj", l);
+        R(&L->k_dyn, F_SEG, 2, m->G * 4, D, 0, "attn.k_sconv.weight_proj", l);
+        R(&L->v_dyn, F_SEG, 2, m->G * 4, D, 0, "attn.v_sconv.weight_proj", l);
         R(&L->in_norm[0], F_BF16, 1, D, 0, 0, "q_input_norm.weight", l);
         R(&L->in_norm[1], F_BF16, 1, D, 0, 0, "k_input_norm.weight", l);
         R(&L->in_norm[2], F_BF16, 1, D, 0, 0, "v_input_norm.weight", l);

@@ -1,8 +1,8 @@
 /* abi - the host <-> Metal kernel contract: argument structs, buffer indices and
  * function-constant indices. Included by both C (host, tests) and MSL.
  * Activations live in device memory as f32; where docs/inkling2.md §6 rounds to bf16, kernels
- * store bf16_round(v) (round-to-nearest-even) in that f32. Weights are bf16, row-major [N, K]
- * exactly as in the checkpoint. Reductions accumulate in f32. Buffer offsets bound by the host
+ * store bf16_round(v) (round-to-nearest-even) in that f32. Weights are row-major [N, K] in bf16 or
+ * in the NVFP4 / MXFP8 layouts below, as the .nnq file stores them. Reductions accumulate in f32. Buffer offsets bound by the host
  * must be 16-byte aligned (kernels load 16-byte vectors). Function-constant indices are global:
  * tools/gen_kernels_src.py concatenates every kernel into one source, which is compiled as one
  * unit. MUTATE constants plant a known bug for tests. */
@@ -215,12 +215,14 @@ NN_ABI_SIZE(nn_attn_args, 36);
 #define NN_ATTN_TG 128
 #define NN_ATTN_GROUP 3 /* query heads per kv head (§1.1: 24 / 8) */
 
-/* ---- sconv_res (P7; L5-L6, L10-L11) ---------------------------------------
+/* ---- sconv_res (P7 with the residual add) -----------------------------------
  * x1 = bf16((sum_j w[c, j] x_{t-3+j} + x_t) / sqrt(5)), w bf16 [C, 4]; shifts the conv state;
- * out = base + x1 (has_base) or x1, then bf16-rounded when round != 0. Attention side:
- * x = a, base = h (has_base = 0 at a block boundary), round = 0 gives r (f32, §6); MLP side:
- * x = m, base = r, round = 1 gives h_out. out may alias base. Grid: ceil(C / NN_SCONV_TG)
- * threadgroups of NN_SCONV_TG threads. */
+ * out = base + x1 (has_base) or x1, then bf16-rounded when round != 0. Attention side (L5-L6):
+ * x = a, base = h (has_base = 0 at a block boundary), round = 0 gives r (f32, §6); MLP side
+ * (L10-L11): x = m, base = r, round = 1 gives h_out. out may alias base. The decode graph runs
+ * these as the epilogues of gemv_seg_* (NN_FC_SEG_SCONV) and moe_w2_acc (NN_FC_MOE_SCONV), which
+ * share sconv_p7; this launch is their reference. Grid: ceil(C / NN_SCONV_TG) threadgroups of
+ * NN_SCONV_TG threads. */
 enum {
     NN_SCONV_BUF_X = 0,
     NN_SCONV_BUF_W = 1,
@@ -381,7 +383,12 @@ enum nn_fc_fused {
     NN_FC_ATTN_RES_NORM = 162,   /* bool: attn_res also applies rmsnorm_w to each output */
     NN_FC_MOE_SCONV = 163,       /* bool: moe_w2_acc epilogue sconv_res (MLP side) */
     NN_FC_AF_MUTATE = 164,       /* bool */
+    NN_FC_EMBED_ID = 165,        /* bool: embed_gather reads the row from NN_EMBED_BUF_ID */
 };
+
+/* ---- embed_gather with NN_FC_EMBED_ID: row = int32 at NN_EMBED_BUF_ID (args.row unread), the token a
+ * previous launch picked on the GPU */
+enum { NN_EMBED_BUF_ID = 4 };
 
 /* ---- gemv_seg_bf16, gemv_seg_nvfp4 ------------------------------------------------------------
  * Up to NN_SEG_MAX GEMVs of one K and format in one launch. Segment s: y[y_s + i] = bf16(f_s W_s[i, :]

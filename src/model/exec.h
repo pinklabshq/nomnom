@@ -45,6 +45,18 @@ int64_t nn_exec_ctx_kv_bytes(const nn_exec_ctx_t *c); /* KV cache plus conv stat
 int nn_exec_run(nn_exec_ctx_t *c, const int32_t *ids, size_t n, float *rows, char *err, size_t errlen);
 const float *nn_exec_logits(const nn_exec_ctx_t *c); /* f32 [vocab] of the last token run */
 
+/* Greedy decoding with the next token picked on the GPU, so a decode loop can keep the next step in
+ * flight while it handles the previous token. nn_exec_greedy_submit runs tok at the next position
+ * without waiting; with tok < 0 the input is the token the step at the previous position picked. At
+ * most two steps are in flight. nn_exec_greedy_wait waits for the oldest, makes its logits those of
+ * nn_exec_logits and returns the token it picked. nn_exec_greedy_cancel undoes the one step in
+ * flight, which must have been submitted while another was: the position, conv states and logits
+ * return to before it (its KV rows lie past the position, where the next step overwrites them).
+ * Errors as nn_exec_run; nn_exec_run and nn_exec_ctx_reset first wait for any step in flight. */
+int nn_exec_greedy_submit(nn_exec_ctx_t *c, int32_t tok, char *err, size_t errlen);
+int nn_exec_greedy_wait(nn_exec_ctx_t *c, int32_t *next, char *err, size_t errlen);
+int nn_exec_greedy_cancel(nn_exec_ctx_t *c, char *err, size_t errlen);
+
 /* Test hook: with trace on, every token records h after each visit, f32 [n_visits][hidden], and
  * the router output of each visit, nn_route [n_visits] (gpu/abi.h). */
 int nn_exec_ctx_trace(nn_exec_ctx_t *c, int on);

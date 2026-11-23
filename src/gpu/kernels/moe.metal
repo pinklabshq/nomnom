@@ -1,6 +1,9 @@
 #include "gpu/kernels/quant.h"
+#include "gpu/kernels/sconv.h"
 
 constant int fc_qfmt [[function_constant(NN_FC_QFMT)]];
+constant bool fc_moe_sconv [[function_constant(NN_FC_MOE_SCONV)]];
+constant bool moe_sconv = is_function_constant_defined(fc_moe_sconv) && fc_moe_sconv;
 
 /* lanes per row and rows per lane: K = D (w13) and K = I (w2) both give 9 chunks per lane at real
  * dims (2304 / 32 / 8, 1152 / 32 / 4) */
@@ -68,6 +71,9 @@ kernel void moe_w2_acc(
     device const float4 *act [[buffer(NN_MOE_BUF_X)]],
     device float *out [[buffer(NN_MOE_BUF_OUT)]],
     constant nn_moe_args &a [[buffer(NN_MOE_BUF_ARGS)]],
+    device const bfloat4 *cw [[buffer(NN_MOE_BUF_CW), function_constant(moe_sconv)]],
+    device float *st [[buffer(NN_MOE_BUF_CSTATE), function_constant(moe_sconv)]],
+    device const float *base [[buffer(NN_MOE_BUF_CBASE), function_constant(moe_sconv)]],
     uint tg [[threadgroup_position_in_grid]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
@@ -95,5 +101,16 @@ kernel void moe_w2_acc(
     if (tid >= (uint)NN_MOE_W2_ROWS_PER_TG) return;
     float o = 0;
     for (int j = 0; j < a.k; j++) o += route.w[j] * part[j][tid];
-    out[row] = bf16_round(o);
+    o = bf16_round(o);
+    if (moe_sconv) {
+        /* L10-L11 as sconv_res with round 1: h = bf16(r + SConv(m)) */
+        const uint D = (uint)a.D, c = (uint)row;
+        const float xm3 = st[c], xm2 = st[D + c], xm1 = st[2 * D + c];
+        const float x1 = sconv_p7(float4(cw[c]), xm3, xm2, xm1, o, o);
+        st[c] = xm2;
+        st[D + c] = xm1;
+        st[2 * D + c] = o;
+        o = bf16_round(base[c] + x1);
+    }
+    out[row] = o;
 }

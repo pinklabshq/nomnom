@@ -359,14 +359,21 @@ int nn_generate(nn_ctx_t *c, const int32_t *prompt, size_t n, const nn_gen_param
         else nn_detok_set_render_special(dt, p->render_special);
     }
     int stopped = 0;
+    /* Greedy runs pipelined: the GPU picks each next token itself, and the step after the token being
+     * handled is already submitted, then undone if that token ends generation. */
+    int inflight = 0;
+    double td = 0;
     for (int32_t i = 0; rc == NN_OK; i++) {
-        const float *l = nn_logits(c);
         int32_t id;
-        if (smp) {
-            memcpy(scratch, l, (size_t)vocab * sizeof *scratch);
+        if (!smp && i > 0) {
+            inflight--;
+            if ((rc = nn_exec_greedy_wait(c->x, &id, g_err, sizeof g_err)) != NN_OK) break;
+            c->st.gen_tokens++;
+        } else if (smp) {
+            memcpy(scratch, nn_logits(c), (size_t)vocab * sizeof *scratch);
             id = nn_sample(smp, scratch, vocab, recent, n_recent);
         } else {
-            id = nn_argmax(l, vocab);
+            id = nn_argmax(nn_logits(c), vocab);
         }
         if (i == 0) c->st.ttft_ms = now_ms() - t0;
         if (penalized) {
@@ -392,13 +399,37 @@ int nn_generate(nn_ctx_t *c, const int32_t *prompt, size_t n, const nn_gen_param
             else if (!done && !(nn_tok_is_special(m->tok, id) && !p->render_special)) keep = pend_hold(&g);
         }
         if (pend_emit(&g, id, keep)) done = 1;
-        if (done) break;
+        if (done) {
+            if (inflight && (rc = nn_exec_greedy_cancel(c->x, g_err, sizeof g_err)) == NN_OK) inflight = 0;
+            break;
+        }
+        if (!smp && inflight) {
+            /* id is already running; queue the step after it unless generation ends at id + 1 */
+            if ((!p->max_tokens || i + 2 < p->max_tokens) && nn_exec_ctx_pos(c->x) < nn_exec_ctx_capacity(c->x)) {
+                rc = nn_exec_greedy_submit(c->x, -1, g_err, sizeof g_err);
+                inflight += rc == NN_OK;
+            }
+            continue;
+        }
         if (nn_exec_ctx_pos(c->x) >= nn_exec_ctx_capacity(c->x)) {
             rc = fail(NN_E_CTX, "nn_generate: the context is full");
             break;
         }
-        rc = nn_decode_step(c, id);
+        if (smp) {
+            rc = nn_decode_step(c, id);
+            continue;
+        }
+        drop_logits(c);
+        td = now_ms();
+        if ((rc = nn_exec_greedy_submit(c->x, id, g_err, sizeof g_err)) != NN_OK) break;
+        c->have_logits = 1;
+        inflight = 1;
+        if ((!p->max_tokens || i + 2 < p->max_tokens) && nn_exec_ctx_pos(c->x) < nn_exec_ctx_capacity(c->x)) {
+            rc = nn_exec_greedy_submit(c->x, -1, g_err, sizeof g_err);
+            inflight += rc == NN_OK;
+        }
     }
+    if (td > 0) c->st.decode_ms += now_ms() - td;
     if (rc == NN_OK || rc == NN_E_CTX) {
         if (dt && !stopped) {
             size_t len = 0;

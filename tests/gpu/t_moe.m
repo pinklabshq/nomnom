@@ -242,6 +242,56 @@ static void case_moe(int fmt, const char *what, int64_t D, int64_t I, int E, int
     free(y);
 }
 
+/* The NN_FC_MOE_SCONV epilogue must equal moe_w2_acc followed by sconv_res (mlp side: base r, bf16
+ * out), output and conv state bit for bit, over a few tokens. */
+static void case_sconv(int fmt, const char *what, int64_t D, int64_t I, int E, int k) {
+    layer_t L = layer_new(fmt, D, I, E, k);
+    float *y = gt_fill_act(D, 1.0f);
+    uint16_t *cw = malloc((size_t)D * 8);
+    gt_fill_bf16(cw, D * 4, 0.7f);
+    id<MTLBuffer> yb = gt_buf(y, (size_t)D * 4), act = gt_buf(NULL, (size_t)(k * I) * 4), m = gt_buf(NULL, (size_t)D * 4);
+    id<MTLBuffer> cwb = gt_buf(cw, (size_t)D * 8), s1 = gt_buf(NULL, (size_t)D * 12), s2 = gt_buf(NULL, (size_t)D * 12);
+    id<MTLBuffer> two = gt_buf(NULL, (size_t)D * 4), one = gt_buf(NULL, (size_t)D * 4);
+    nn_fc_t fc[3] = { { NN_FC_QFMT, 0, fmt }, { NN_FC_Q_MUTATE, 1, 0 }, { NN_FC_MOE_SCONV, 1, 1 } };
+    const nn_sconv_args sa = { (int32_t)D, 1, 1 };
+    int same = 1;
+    for (int st = 0; st < 3; st++) {
+        nn_route r = route_rand(E, k);
+        id<MTLBuffer> rb = gt_buf(&r, sizeof r);
+        float *b1 = two.contents, *b2 = one.contents;
+        for (int64_t c = 0; c < D; c++) b1[c] = b2[c] = gt_frand() * 5.0f;
+        gt_dispatch_t d = gt_begin(moe_pipe("moe_w13_act", fmt, 0));
+        encode_moe(d.enc, &L, rb, 0, yb, act, m, moe_pipe("moe_w13_act", fmt, 0), moe_pipe("moe_w2_acc", fmt, 0));
+        [d.enc setComputePipelineState:gt_pipeline("sconv_res", NULL, 0)];
+        [d.enc setBuffer:m offset:0 atIndex:NN_SCONV_BUF_X];
+        [d.enc setBuffer:cwb offset:0 atIndex:NN_SCONV_BUF_W];
+        [d.enc setBuffer:s1 offset:0 atIndex:NN_SCONV_BUF_STATE];
+        [d.enc setBuffer:two offset:0 atIndex:NN_SCONV_BUF_BASE];
+        [d.enc setBuffer:two offset:0 atIndex:NN_SCONV_BUF_OUT];
+        [d.enc setBytes:&sa length:sizeof sa atIndex:NN_SCONV_BUF_ARGS];
+        [d.enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(D + NN_SCONV_TG - 1) / NN_SCONV_TG, 1, 1)
+              threadsPerThreadgroup:MTLSizeMake(NN_SCONV_TG, 1, 1)];
+        [d.enc setComputePipelineState:gt_pipeline("moe_w2_acc", fc, 3)];
+        [d.enc setBuffer:L.blk offset:0 atIndex:NN_MOE_BUF_W];
+        [d.enc setBuffer:L.f2 offset:0 atIndex:NN_MOE_BUF_FACTOR];
+        [d.enc setBuffer:rb offset:0 atIndex:NN_MOE_BUF_ROUTE];
+        [d.enc setBuffer:act offset:0 atIndex:NN_MOE_BUF_X];
+        [d.enc setBuffer:one offset:0 atIndex:NN_MOE_BUF_OUT];
+        [d.enc setBytes:&L.args length:sizeof L.args atIndex:NN_MOE_BUF_ARGS];
+        [d.enc setBuffer:cwb offset:0 atIndex:NN_MOE_BUF_CW];
+        [d.enc setBuffer:s2 offset:0 atIndex:NN_MOE_BUF_CSTATE];
+        [d.enc setBuffer:one offset:0 atIndex:NN_MOE_BUF_CBASE];
+        gt_run(d, (NSUInteger)D / NN_MOE_W2_ROWS_PER_TG, 1, NN_MOE_TG);
+        same &= memcmp(one.contents, two.contents, (size_t)D * 4) == 0;
+        same &= memcmp(s1.contents, s2.contents, (size_t)D * 12) == 0;
+    }
+    char nm[160];
+    snprintf(nm, sizeof nm, "moe_w2_acc %s sconv epilogue %s = moe_w2_acc + sconv_res",
+             fmt == NN_QFMT_NVFP4 ? "nvfp4" : "mxfp8", what);
+    gt_expect(nm, same);
+    free(y); free(cw);
+}
+
 static int suite(int mut) {
     gt_fails = 0;
     for (int fmt = NN_QFMT_NVFP4; fmt <= NN_QFMT_MXFP8; fmt++) {
@@ -250,6 +300,10 @@ static int suite(int mut) {
         case_moe(fmt, "tiny", 256, 64, 16, 4, 0, mut);
         case_moe(fmt, "tiny routed", 256, 64, 16, 4, 1, mut);
         case_moe(fmt, "uneven chunks", 288, 96, 20, 5, 0, mut);
+        if (mut == MUT_NONE) {
+            case_sconv(fmt, "real", 2304, 1152, 128, 8);
+            case_sconv(fmt, "tiny", 256, 64, 16, 4);
+        }
     }
     return gt_fails;
 }

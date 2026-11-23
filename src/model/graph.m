@@ -7,8 +7,10 @@
 #include "gpu/kv_layout.h"
 #include "nomnom/nomnom.h"
 
+
 int nn_pipes_init(nn_pipes_t *p, nn_gpu_t *g, char *err, size_t errlen) {
     static const char *const gemv_fn[3] = {"gemv_bf16", "gemv_nvfp4", "gemv_mxfp8"};
+    static const char *const seg_fn[2] = {"gemv_seg_bf16", "gemv_seg_nvfp4"};
     const char *bad = NULL;
 #define PIPE(dst, fn, fcs, n)                                                                                          \
     do {                                                                                                               \
@@ -22,14 +24,22 @@ int nn_pipes_init(nn_pipes_t *p, nn_gpu_t *g, char *err, size_t errlen) {
             PIPE(p->gemv[f][cap], gemv_fn[f], fc, 2);
         }
     for (int f = 0; f < 2; f++) {
-        nn_fc_t fe[1] = {{NN_FC_EMBED_FMT, 0, f}};
-        PIPE(p->embed[f], "embed_gather", fe, 1);
-        nn_fc_t fq[1] = {{NN_FC_QFMT, 0, f}};
+        for (int epi = 0; epi < 2; epi++) {
+            nn_fc_t fs[1] = {{NN_FC_SEG_SCONV, 1, epi}};
+            PIPE(p->seg[f][epi], seg_fn[f], fs, 1);
+        }
+        for (int byid = 0; byid < 2; byid++) {
+            nn_fc_t fe[2] = {{NN_FC_EMBED_FMT, 0, f}, {NN_FC_EMBED_ID, 1, byid}};
+            PIPE(p->embed[f][byid], "embed_gather", fe, 2);
+        }
+        nn_fc_t fq[2] = {{NN_FC_QFMT, 0, f}, {NN_FC_MOE_SCONV, 1, 1}};
         PIPE(p->w13[f], "moe_w13_act", fq, 1);
-        PIPE(p->w2[f], "moe_w2_acc", fq, 1);
+        PIPE(p->w2[f], "moe_w2_acc", fq, 2);
     }
+    nn_fc_t fn[1] = {{NN_FC_ATTN_RES_NORM, 1, 1}};
     PIPE(p->rmsw, "rmsnorm_w", NULL, 0);
     PIPE(p->attn_res, "attn_res", NULL, 0);
+    PIPE(p->attn_res_norm, "attn_res", fn, 1);
     PIPE(p->msg_down, "msg_gate_down", NULL, 0);
     PIPE(p->msg_out, "msg_gate_out", NULL, 0);
     PIPE(p->msg_down_q, "msg_gate_down_q", NULL, 0);
@@ -39,8 +49,9 @@ int nn_pipes_init(nn_pipes_t *p, nn_gpu_t *g, char *err, size_t errlen) {
     PIPE(p->qk, "attn_dec_qk", NULL, 0);
     PIPE(p->pv, "attn_dec_pv", NULL, 0);
     PIPE(p->out, "attn_dec_out", NULL, 0);
-    PIPE(p->sconv, "sconv_res", NULL, 0);
+    PIPE(p->attn_fused, "attn_fused", NULL, 0);
     PIPE(p->router, "router", NULL, 0);
+    PIPE(p->argmax, "argmax", NULL, 0);
 #undef PIPE
     if (bad) {
         snprintf(err, errlen, "Metal kernel %s is missing or failed to build", bad);
@@ -50,12 +61,7 @@ int nn_pipes_init(nn_pipes_t *p, nn_gpu_t *g, char *err, size_t errlen) {
     return NN_OK;
 }
 
-void nn_pipes_free(nn_pipes_t *p) {
-    for (int f = 0; f < 3; f++) p->gemv[f][0] = p->gemv[f][1] = nil;
-    for (int f = 0; f < 2; f++) p->embed[f] = p->w13[f] = p->w2[f] = nil;
-    p->rmsw = p->attn_res = p->msg_down = p->msg_out = p->msg_down_q = p->msg_out_q = p->qr = p->kv = nil;
-    p->qk = p->pv = p->out = p->sconv = p->router = nil;
-}
+void nn_pipes_free(nn_pipes_t *p) { *p = (nn_pipes_t){0}; }
 
 /* One token's encoding state. Every dispatch goes to one serial compute encoder, so each sees the
  * previous one's writes without explicit barriers. */
@@ -74,9 +80,13 @@ typedef struct {
 
 static size_t S(const gx_t *x, int i) { return x->ar->S + (size_t)i * (size_t)x->m->D * 4; }
 
-static void arg_a(gx_t *x, size_t off, NSUInteger i) { [x->e setBuffer:x->A offset:off atIndex:i]; }
+static void sbuf(gx_t *x, id<MTLBuffer> b, NSUInteger off, NSUInteger i) { [x->e setBuffer:b offset:off atIndex:i]; }
 
-static void arg_w(gx_t *x, const nn_wt_t *t, NSUInteger i) { [x->e setBuffer:t->buf offset:t->off atIndex:i]; }
+static void sbytes(gx_t *x, const void *p, NSUInteger n, NSUInteger i) { [x->e setBytes:p length:n atIndex:i]; }
+
+static void arg_a(gx_t *x, size_t off, NSUInteger i) { sbuf(x, x->A, off, i); }
+
+static void arg_w(gx_t *x, const nn_wt_t *t, NSUInteger i) { sbuf(x, t->buf, t->off, i); }
 
 static void run(gx_t *x, id<MTLComputePipelineState> ps, NSUInteger gx, NSUInteger gy, NSUInteger tg) {
     [x->e setComputePipelineState:ps];
@@ -92,15 +102,60 @@ static void gemv(gx_t *x, const nn_wt_t *t, size_t xo, size_t yo, int cap) {
     if (t->fmt == NNQ_BF16) {
         const nn_gemv_args a = {(int32_t)t->rows, (int32_t)t->cols, 0, x->m->softcap};
         arg_w(x, t, NN_GEMV_BUF_W);
-        [x->e setBytes:&a length:sizeof a atIndex:NN_GEMV_BUF_ARGS];
+        sbytes(x, &a, sizeof a, NN_GEMV_BUF_ARGS);
         run(x, x->p->gemv[0][cap], cdiv(t->rows, NN_GEMV_ROWS_PER_TG), 1, NN_GEMV_TG);
         return;
     }
     const nn_gemvq_args a = {(int32_t)t->rows, (int32_t)t->cols, 0, x->m->softcap, t->factor};
     arg_w(x, t, NN_GEMVQ_BUF_W);
-    [x->e setBuffer:t->sbuf offset:t->soff atIndex:NN_GEMVQ_BUF_S];
-    [x->e setBytes:&a length:sizeof a atIndex:NN_GEMVQ_BUF_ARGS];
+    sbuf(x, t->sbuf, t->soff, NN_GEMVQ_BUF_S);
+    sbytes(x, &a, sizeof a, NN_GEMVQ_BUF_ARGS);
     run(x, x->p->gemv[t->fmt == NNQ_NVFP4 ? 1 : 2][cap], cdiv(t->rows, NN_GEMVQ_ROWS_PER_TG), 1, NN_GEMVQ_TG);
+}
+
+/* One gemv_seg launch per weight format among the n projections: t[i] reads the arena at xo[i] and
+ * writes at yo[i] (bytes). epi 0: no epilogue; 1, 2: one projection with the conv epilogue, whose
+ * bindings the caller set, without (block boundary) or with the residual base. */
+typedef struct {
+    const nn_wt_t *t;
+    size_t xo, yo;
+} seg_in_t;
+
+static void segs(gx_t *x, const seg_in_t *in, int n, int epi) {
+    for (int f = 0; f < 2; f++) {
+        const int fmt = f ? NNQ_NVFP4 : NNQ_BF16, rpt = f ? NN_SEG_NVFP4_ROWS_PER_TG : NN_SEG_BF16_ROWS_PER_TG;
+        nn_seg_args a = {0};
+        const nn_wt_t *first = NULL;
+        int tiles = 0;
+        for (int i = 0; i < n; i++) {
+            const nn_wt_t *t = in[i].t;
+            if (t->fmt != fmt) continue;
+            if (!first) first = t;
+            tiles += (int)cdiv(t->rows, rpt);
+            a.K = (int32_t)t->cols;
+            a.s[a.nseg] = (nn_seg){tiles, (int32_t)t->rows, (int32_t)(in[i].xo / 4), (int32_t)(in[i].yo / 4),
+                                   f ? t->factor : 1.0f, {0}};
+            arg_w(x, t, NN_SEG_BUF_W + (NSUInteger)a.nseg);
+            if (f) sbuf(x, t->sbuf, t->soff, NN_SEG_BUF_S + (NSUInteger)a.nseg);
+            a.nseg++;
+        }
+        if (!first) continue;
+        /* the kernel declares every slot; unused ones get a valid binding */
+        for (int i = a.nseg; i < NN_SEG_MAX; i++) {
+            arg_w(x, first, NN_SEG_BUF_W + (NSUInteger)i);
+            if (f) sbuf(x, first->sbuf, first->soff, NN_SEG_BUF_S + (NSUInteger)i);
+        }
+        if (!epi) {
+            arg_a(x, 0, NN_SEG_BUF_CW);
+            arg_a(x, 0, NN_SEG_BUF_CSTATE);
+            arg_a(x, 0, NN_SEG_BUF_CBASE);
+        }
+        arg_a(x, 0, NN_SEG_BUF_X);
+        arg_a(x, 0, NN_SEG_BUF_Y);
+        a.has_base = epi > 1;
+        sbytes(x, &a, sizeof a, NN_SEG_BUF_ARGS);
+        run(x, x->p->seg[f][epi != 0], (NSUInteger)tiles, 1, NN_SEG_TG);
+    }
 }
 
 /* n rows of D at xo, one shared gamma */
@@ -109,19 +164,25 @@ static void rmsw(gx_t *x, size_t xo, const nn_wt_t *gamma, size_t out, int n) {
     arg_a(x, xo, NN_RMSW_BUF_X);
     arg_w(x, gamma, NN_RMSW_BUF_GAMMA);
     arg_a(x, out, NN_RMSW_BUF_OUT);
-    [x->e setBytes:&a length:sizeof a atIndex:NN_RMSW_BUF_ARGS];
+    sbytes(x, &a, sizeof a, NN_RMSW_BUF_ARGS);
     run(x, x->p->rmsw, (NSUInteger)n, 1, NN_RMSW_TG);
 }
 
-/* P6 over the n sources at S[first..first+n) */
-static void attn_res(gx_t *x, int first, int n, id<MTLBuffer> qb, uint64_t qo, int nq, size_t out) {
+/* P6 over the n sources at S[first..first+n); with gamma, output j is also rmsw'd by gamma[j] */
+static void attn_res(gx_t *x, int first, int n, id<MTLBuffer> qb, uint64_t qo, int nq, size_t out,
+                     const nn_wt_t *gamma) {
     /* ambiguity 25: the class-default eps, not rms_norm_eps */
     const nn_attn_res_args a = {(int32_t)x->m->D, n, 1e-6f};
     arg_a(x, S(x, first), NN_ATTN_RES_BUF_SRC);
-    [x->e setBuffer:qb offset:qo atIndex:NN_ATTN_RES_BUF_Q];
+    sbuf(x, qb, qo, NN_ATTN_RES_BUF_Q);
     arg_a(x, out, NN_ATTN_RES_BUF_OUT);
-    [x->e setBytes:&a length:sizeof a atIndex:NN_ATTN_RES_BUF_ARGS];
-    run(x, x->p->attn_res, (NSUInteger)nq, 1, NN_ATTN_RES_TG);
+    sbytes(x, &a, sizeof a, NN_ATTN_RES_BUF_ARGS);
+    if (gamma) {
+        const nn_attn_res_norm_args na = {x->m->eps};
+        sbytes(x, &na, sizeof na, NN_ATTN_RES_BUF_NORM);
+        for (int j = 0; j < 3; j++) arg_w(x, &gamma[j < nq ? j : 0], NN_ATTN_RES_BUF_GAMMA + (NSUInteger)j);
+    }
+    run(x, gamma ? x->p->attn_res_norm : x->p->attn_res, (NSUInteger)nq, 1, NN_ATTN_RES_TG);
 }
 
 /* P9 for controllers c0..c0+ng-1 of L: gate g reads x + g * x_stride (elements) and the message at
@@ -141,7 +202,7 @@ static void msg_gate(gx_t *x, size_t xo, int32_t x_stride, size_t mo, const nn_l
         arg_a(x, mo, NN_MSG_BUF_M);
         arg_w(x, dn, NN_MSG_BUF_DOWN);
         arg_a(x, x->ar->z, NN_MSG_BUF_Z);
-        [x->e setBytes:&a length:sizeof a atIndex:NN_MSG_BUF_ARGS];
+        sbytes(x, &a, sizeof a, NN_MSG_BUF_ARGS);
         run(x, x->p->msg_down, down_tg, (NSUInteger)ng, NN_MSG_TG);
         arg_w(x, fg, NN_MSG_BUF_F);
         arg_w(x, gn, NN_MSG_BUF_GN);
@@ -154,9 +215,9 @@ static void msg_gate(gx_t *x, size_t xo, int32_t x_stride, size_t mo, const nn_l
     arg_a(x, xo, NN_MSGQ_BUF_X);
     arg_a(x, mo, NN_MSGQ_BUF_M);
     arg_w(x, dn, NN_MSGQ_BUF_W);
-    [x->e setBuffer:dn->sbuf offset:dn->soff atIndex:NN_MSGQ_BUF_S];
+    sbuf(x, dn->sbuf, dn->soff, NN_MSGQ_BUF_S);
     arg_a(x, x->ar->z, NN_MSGQ_BUF_Z);
-    [x->e setBytes:&a length:sizeof a atIndex:NN_MSGQ_BUF_ARGS];
+    sbytes(x, &a, sizeof a, NN_MSGQ_BUF_ARGS);
     run(x, x->p->msg_down_q, down_tg, (NSUInteger)ng, NN_MSG_TG);
     a.w_stride = fd;
     a.s_stride = fs;
@@ -165,39 +226,62 @@ static void msg_gate(gx_t *x, size_t xo, int32_t x_stride, size_t mo, const nn_l
         a.f2[g] = gn[g].factor;
     }
     arg_w(x, fg, NN_MSGQ_BUF_W);
-    [x->e setBuffer:fg->sbuf offset:fg->soff atIndex:NN_MSGQ_BUF_S];
+    sbuf(x, fg->sbuf, fg->soff, NN_MSGQ_BUF_S);
     arg_w(x, gn, NN_MSGQ_BUF_W2);
-    [x->e setBuffer:gn->sbuf offset:gn->soff atIndex:NN_MSGQ_BUF_S2];
+    sbuf(x, gn->sbuf, gn->soff, NN_MSGQ_BUF_S2);
     arg_a(x, out, NN_MSGQ_BUF_OUT);
-    [x->e setBytes:&a length:sizeof a atIndex:NN_MSGQ_BUF_ARGS];
+    sbytes(x, &a, sizeof a, NN_MSGQ_BUF_ARGS);
     run(x, x->p->msg_out_q, out_tg, (NSUInteger)ng, NN_MSG_TG);
 }
 
-/* P7 with the residual: out = [base +] SConv(x), bf16-rounded when round */
-static void sconv(gx_t *x, size_t xo, const nn_wt_t *w, uint64_t state, int has_base, size_t base, size_t out,
-                  int round) {
-    const nn_sconv_args a = {(int32_t)x->m->D, has_base, round};
-    arg_a(x, xo, NN_SCONV_BUF_X);
-    arg_w(x, w, NN_SCONV_BUF_W);
-    [x->e setBuffer:x->c->conv offset:state atIndex:NN_SCONV_BUF_STATE];
-    arg_a(x, base, NN_SCONV_BUF_BASE);
-    arg_a(x, out, NN_SCONV_BUF_OUT);
-    [x->e setBytes:&a length:sizeof a atIndex:NN_SCONV_BUF_ARGS];
-    run(x, x->p->sconv, cdiv(x->m->D, NN_SCONV_TG), 1, NN_SCONV_TG);
-}
-
-/* §3.3 A1-A8 for visit v: a = wo . (o * sigmoid(gate)) at ar->a */
-static void attention(gx_t *x, const nn_layer_wt_t *L, int v, size_t uq, size_t uk, size_t uv) {
+/* A1-A8 for visit v from qg, k0, v0 (and dk, dv) up to o = bf16(attn * sigmoid(gate)) at ar->o:
+ * attn_fused while the keys fit its threadgroup, the five-launch split path beyond */
+static void attention_core(gx_t *x, const nn_layer_wt_t *L, int v) {
     const nn_dims_t *m = x->m;
     const nn_arena_t *ar = x->ar;
     const size_t Dq = (size_t)(m->H * m->d);
     const size_t o_gate = ar->qg + Dq * 4, o_r = ar->qg + 2 * Dq * 4, o_sink = o_r + (size_t)(m->H * m->R) * 4;
-    gemv(x, &L->uq, uq, ar->qg, 0);
-    gemv(x, &L->wk, uk, ar->k0, 0);
-    gemv(x, &L->wv, uv, ar->v0, 0);
-    if (L->global) {
-        gemv(x, &L->k_dyn, uk, ar->dk, 0);
-        gemv(x, &L->v_dyn, uv, ar->dv, 0);
+    const int32_t window = L->global ? 0 : (int32_t)m->W;
+    const int64_t rows = nn_visit_kv_rows(m, v, x->c->ctx);
+    const size_t kv = x->c->kv_off[v], half = nn_kv_half_bytes((int32_t)m->G, (int32_t)m->d, rows);
+    const int32_t n = x->t - nn_attn_first_key(x->t, window) + 1;
+    const float scale = (float)(1.0 / sqrt((double)m->d));
+
+    if (n <= NN_AF_MAX_KEYS) {
+        const nn_af_args a = {(int32_t)m->H,
+                              (int32_t)m->G,
+                              (int32_t)m->d,
+                              (int32_t)m->R,
+                              (int32_t)m->X,
+                              x->t,
+                              window,
+                              (int32_t)rows,
+                              (int32_t)nn_kv_row(x->t, window),
+                              L->global,
+                              m->th_qk,
+                              m->th_rel,
+                              m->alpha,
+                              (float)m->n0,
+                              m->eps,
+                              scale};
+        arg_a(x, ar->qg, NN_AF_BUF_QIN);
+        arg_w(x, &L->q_scale, NN_AF_BUF_QSCALE);
+        arg_w(x, &L->rel_scale, NN_AF_BUF_RSCALE);
+        arg_w(x, &L->rel_proj, NN_AF_BUF_PROJ);
+        arg_a(x, ar->k0, NN_AF_BUF_XK);
+        arg_a(x, ar->v0, NN_AF_BUF_XV);
+        arg_w(x, &L->k_conv, NN_AF_BUF_WK);
+        arg_w(x, &L->v_conv, NN_AF_BUF_WV);
+        arg_a(x, ar->dk, NN_AF_BUF_DK);
+        arg_a(x, ar->dv, NN_AF_BUF_DV);
+        sbuf(x, x->c->conv, x->c->conv_off[v][NN_CONV_K], NN_AF_BUF_SK);
+        sbuf(x, x->c->conv, x->c->conv_off[v][NN_CONV_V], NN_AF_BUF_SV);
+        sbuf(x, x->c->kv, kv, NN_AF_BUF_K);
+        sbuf(x, x->c->kv, kv + half, NN_AF_BUF_V);
+        arg_a(x, ar->o, NN_AF_BUF_OUT);
+        sbytes(x, &a, sizeof a, NN_AF_BUF_ARGS);
+        run(x, x->p->attn_fused, (NSUInteger)m->G, 1, NN_AF_TG);
+        return;
     }
 
     const nn_qr_args qa = {(int32_t)m->d, (int32_t)m->R, (int32_t)m->X, x->t,        L->global,
@@ -209,12 +293,9 @@ static void attention(gx_t *x, const nn_layer_wt_t *L, int v, size_t uq, size_t 
     arg_w(x, &L->rel_proj, NN_QR_BUF_PROJ);
     arg_a(x, ar->q, NN_QR_BUF_Q);
     arg_a(x, ar->lrel, NN_QR_BUF_LREL);
-    [x->e setBytes:&qa length:sizeof qa atIndex:NN_QR_BUF_ARGS];
+    sbytes(x, &qa, sizeof qa, NN_QR_BUF_ARGS);
     run(x, x->p->qr, (NSUInteger)m->H, 1, NN_QR_TG);
 
-    const int32_t window = L->global ? 0 : (int32_t)m->W;
-    const int64_t rows = nn_visit_kv_rows(m, v, x->c->ctx);
-    const size_t kv = x->c->kv_off[v], half = nn_kv_half_bytes((int32_t)m->G, (int32_t)m->d, rows);
     const nn_kv_args ka = {(int32_t)m->G, (int32_t)m->d, (int32_t)rows, (int32_t)nn_kv_row(x->t, window),
                            L->global,     m->th_qk,      m->eps};
     arg_a(x, ar->k0, NN_KV_BUF_XK);
@@ -223,26 +304,18 @@ static void attention(gx_t *x, const nn_layer_wt_t *L, int v, size_t uq, size_t 
     arg_w(x, &L->v_conv, NN_KV_BUF_WV);
     arg_a(x, ar->dk, NN_KV_BUF_DK);
     arg_a(x, ar->dv, NN_KV_BUF_DV);
-    [x->e setBuffer:x->c->conv offset:x->c->conv_off[v][NN_CONV_K] atIndex:NN_KV_BUF_SK];
-    [x->e setBuffer:x->c->conv offset:x->c->conv_off[v][NN_CONV_V] atIndex:NN_KV_BUF_SV];
-    [x->e setBuffer:x->c->kv offset:kv atIndex:NN_KV_BUF_K];
-    [x->e setBuffer:x->c->kv offset:kv + half atIndex:NN_KV_BUF_V];
-    [x->e setBytes:&ka length:sizeof ka atIndex:NN_KV_BUF_ARGS];
+    sbuf(x, x->c->conv, x->c->conv_off[v][NN_CONV_K], NN_KV_BUF_SK);
+    sbuf(x, x->c->conv, x->c->conv_off[v][NN_CONV_V], NN_KV_BUF_SV);
+    sbuf(x, x->c->kv, kv, NN_KV_BUF_K);
+    sbuf(x, x->c->kv, kv + half, NN_KV_BUF_V);
+    sbytes(x, &ka, sizeof ka, NN_KV_BUF_ARGS);
     run(x, x->p->kv, (NSUInteger)m->G, 2, (NSUInteger)m->d);
 
-    nn_attn_args aa = {(int32_t)m->H,
-                       (int32_t)m->d,
-                       (int32_t)m->X,
-                       x->t,
-                       window,
-                       (int32_t)rows,
-                       0,
-                       0,
-                       (float)(1.0 / sqrt((double)m->d))};
-    nn_attn_split(x->t - nn_attn_first_key(x->t, window) + 1, &aa.chunk, &aa.nsplit);
+    nn_attn_args aa = {(int32_t)m->H, (int32_t)m->d, (int32_t)m->X, x->t, window, (int32_t)rows, 0, 0, scale};
+    nn_attn_split(n, &aa.chunk, &aa.nsplit);
     arg_a(x, ar->q, NN_ATTN_BUF_Q);
-    [x->e setBuffer:x->c->kv offset:kv atIndex:NN_ATTN_BUF_K];
-    [x->e setBuffer:x->c->kv offset:kv + half atIndex:NN_ATTN_BUF_V];
+    sbuf(x, x->c->kv, kv, NN_ATTN_BUF_K);
+    sbuf(x, x->c->kv, kv + half, NN_ATTN_BUF_V);
     arg_a(x, ar->lrel, NN_ATTN_BUF_LREL);
     arg_a(x, o_sink, NN_ATTN_BUF_SINK);
     arg_a(x, o_gate, NN_ATTN_BUF_GATE);
@@ -250,16 +323,34 @@ static void attention(gx_t *x, const nn_layer_wt_t *L, int v, size_t uq, size_t 
     arg_a(x, ar->att_stats, NN_ATTN_BUF_STATS);
     arg_a(x, ar->att_part, NN_ATTN_BUF_PART);
     arg_a(x, ar->o, NN_ATTN_BUF_OUT);
-    [x->e setBytes:&aa length:sizeof aa atIndex:NN_ATTN_BUF_ARGS];
+    sbytes(x, &aa, sizeof aa, NN_ATTN_BUF_ARGS);
     run(x, x->p->qk, (NSUInteger)aa.nsplit, (NSUInteger)m->G, NN_ATTN_TG);
     run(x, x->p->pv, (NSUInteger)aa.nsplit, (NSUInteger)m->G, NN_ATTN_TG);
     run(x, x->p->out, (NSUInteger)m->H, 1, (NSUInteger)m->d);
-
-    gemv(x, &L->wo, ar->o, ar->a, 0);
 }
 
-/* §3.4: router, then the selected experts; the ids stay in the route buffer on the GPU */
-static void moe(gx_t *x, const nn_layer_wt_t *L) {
+/* §3.3 A1-A8 and L5-L6 for visit v: the projections of u_q, u_k, u_v, attention, then wo with the
+ * attention conv writing r to S[nb] (nb already advanced at a block boundary) */
+static void attention(gx_t *x, const nn_layer_wt_t *L, int v, const size_t u[3], int bd) {
+    const nn_arena_t *ar = x->ar;
+    const seg_in_t in[5] = {{&L->uq, u[0], ar->qg},
+                            {&L->wk, u[1], ar->k0},
+                            {&L->wv, u[2], ar->v0},
+                            {&L->k_dyn, u[1], ar->dk},
+                            {&L->v_dyn, u[2], ar->dv}};
+    segs(x, in, L->global ? 5 : 3, 0);
+    attention_core(x, L, v);
+
+    const seg_in_t wo = {&L->wo, ar->o, S(x, x->nb)};
+    arg_w(x, &L->attn_sconv, NN_SEG_BUF_CW);
+    sbuf(x, x->c->conv, x->c->conv_off[v][NN_CONV_ATTN], NN_SEG_BUF_CSTATE);
+    arg_a(x, S(x, x->nb), NN_SEG_BUF_CBASE);
+    segs(x, &wo, 1, bd ? 1 : 2);
+}
+
+/* §3.4 and L10-L11: router, then the selected experts; the ids stay in the route buffer on the
+ * GPU. moe_w2_acc's epilogue runs the MLP conv and writes h_out = bf16(r + m') over r at S[nb]. */
+static void moe(gx_t *x, const nn_layer_wt_t *L, int v) {
     const nn_dims_t *m = x->m;
     const nn_arena_t *ar = x->ar;
     const nn_router_args ra = {(int32_t)m->E, (int32_t)m->D, (int32_t)m->k, m->route_scale};
@@ -267,24 +358,27 @@ static void moe(gx_t *x, const nn_layer_wt_t *L) {
     arg_w(x, &L->router_b, NN_ROUTER_BUF_BIAS);
     arg_a(x, ar->y, NN_ROUTER_BUF_Y);
     arg_a(x, ar->route, NN_ROUTER_BUF_ROUTE);
-    [x->e setBytes:&ra length:sizeof ra atIndex:NN_ROUTER_BUF_ARGS];
+    sbytes(x, &ra, sizeof ra, NN_ROUTER_BUF_ARGS);
     run(x, x->p->router, cdiv(m->E, NN_ROUTER_ROWS_PER_TG), 1, NN_ROUTER_TG);
 
     const nn_moe_args ma = {(int32_t)m->D, (int32_t)m->I, (int32_t)m->k, L->stride,
                             L->w13_off,    L->w13_soff,   L->w2_off,     L->w2_soff};
     const int nv = L->xfmt == NN_QFMT_NVFP4;
-    [x->e setBuffer:L->xbuf offset:L->xoff atIndex:NN_MOE_BUF_W];
+    sbuf(x, L->xbuf, L->xoff, NN_MOE_BUF_W);
     /* MXFP8 reads no factor; any buffer satisfies the binding */
     if (nv) arg_w(x, &L->factors, NN_MOE_BUF_FACTOR);
     else arg_a(x, ar->route, NN_MOE_BUF_FACTOR);
     arg_a(x, ar->route, NN_MOE_BUF_ROUTE);
     arg_a(x, ar->y, NN_MOE_BUF_X);
     arg_a(x, ar->act, NN_MOE_BUF_OUT);
-    [x->e setBytes:&ma length:sizeof ma atIndex:NN_MOE_BUF_ARGS];
+    sbytes(x, &ma, sizeof ma, NN_MOE_BUF_ARGS);
     run(x, x->p->w13[L->xfmt], cdiv(2 * m->I, NN_MOE_W13_ROWS_PER_TG), (NSUInteger)m->k, NN_MOE_TG);
-    if (nv) [x->e setBuffer:L->factors.buf offset:L->factors.off + (uint64_t)m->E * 4 atIndex:NN_MOE_BUF_FACTOR];
+    if (nv) sbuf(x, L->factors.buf, L->factors.off + (uint64_t)m->E * 4, NN_MOE_BUF_FACTOR);
     arg_a(x, ar->act, NN_MOE_BUF_X);
-    arg_a(x, ar->m, NN_MOE_BUF_OUT);
+    arg_a(x, S(x, x->nb), NN_MOE_BUF_OUT);
+    arg_w(x, &L->mlp_sconv, NN_MOE_BUF_CW);
+    sbuf(x, x->c->conv, x->c->conv_off[v][NN_CONV_MLP], NN_MOE_BUF_CSTATE);
+    arg_a(x, S(x, x->nb), NN_MOE_BUF_CBASE);
     run(x, x->p->w2[L->xfmt], cdiv(m->D, NN_MOE_W2_ROWS_PER_TG), 1, NN_MOE_TG);
 }
 
@@ -293,45 +387,40 @@ static void layer(gx_t *x, int l, int v, int j) {
     const nn_layer_wt_t *L = &x->w->layer[l];
     const nn_arena_t *ar = x->ar;
     const size_t row = (size_t)x->m->D * 4;
-    size_t xi[3], u[3];
-    if (l == 0) {
-        xi[0] = xi[1] = xi[2] = S(x, x->nb);
-    } else {
-        attn_res(x, 0, x->nb + 1, L->attn_query.buf, L->attn_query.off, L->global ? 3 : 1, ar->xa);
-        for (int i = 0; i < 3; i++) xi[i] = ar->xa + (L->global ? (size_t)i * row : 0);
-    }
+    const int nq = L->global ? 3 : 1;
+    size_t u[3];
+    for (int i = 0; i < 3; i++) u[i] = ar->u + (L->global ? (size_t)i * row : 0);
     const size_t mo = j >= 0 ? ar->msgs + (size_t)j * 4 * row : 0;
-    if (j >= 0) {
-        /* L2: controllers attn, k, v gate q, k, v (ambiguity 12); local inputs share one x */
-        msg_gate(x, xi[0], L->global ? (int32_t)x->m->D : 0, mo, L, 0, 3, ar->xg);
-        for (int i = 0; i < 3; i++) xi[i] = ar->xg + (size_t)i * row;
-    }
-    if (L->global) {
-        for (int i = 0; i < 3; i++) rmsw(x, xi[i], &L->in_norm[i], u[i] = ar->u + (size_t)i * row, 1);
-    } else if (j >= 0) {
-        /* ambiguity 16: one attn_norm over three differently gated inputs */
-        rmsw(x, xi[0], &L->in_norm[0], ar->u, 3);
-        for (int i = 0; i < 3; i++) u[i] = ar->u + (size_t)i * row;
+    if (l == 0) {
+        rmsw(x, S(x, x->nb), &L->in_norm[0], ar->u, 1);
+    } else if (j < 0) {
+        attn_res(x, 0, x->nb + 1, L->attn_query.buf, L->attn_query.off, nq, ar->u, L->in_norm);
     } else {
-        rmsw(x, xi[0], &L->in_norm[0], ar->u, 1);
-        u[0] = u[1] = u[2] = ar->u;
+        attn_res(x, 0, x->nb + 1, L->attn_query.buf, L->attn_query.off, nq, ar->xa, NULL);
+        /* L2: controllers attn, k, v gate q, k, v (ambiguity 12); local inputs share one x */
+        msg_gate(x, ar->xa, L->global ? (int32_t)x->m->D : 0, mo, L, 0, 3, ar->xg);
+        if (L->global) {
+            for (int i = 0; i < 3; i++) rmsw(x, ar->xg + (size_t)i * row, &L->in_norm[i], u[i], 1);
+        } else {
+            /* ambiguity 16: one attn_norm over three differently gated inputs */
+            rmsw(x, ar->xg, &L->in_norm[0], ar->u, 3);
+            for (int i = 0; i < 3; i++) u[i] = ar->u + (size_t)i * row;
+        }
     }
-    attention(x, L, v, u[0], u[1], u[2]);
 
     /* L6, ambiguity 14: at a block boundary h joins B and the residual restarts at a' */
     const int bd = l % NN_BLOCK == 0;
     if (bd) x->nb++;
-    sconv(x, ar->a, &L->attn_sconv, x->c->conv_off[v][NN_CONV_ATTN], !bd, S(x, x->nb), S(x, x->nb), 0);
+    attention(x, L, v, u, bd);
 
-    attn_res(x, 0, x->nb + 1, L->mlp_query.buf, L->mlp_query.off, 1, ar->x2);
-    size_t x2 = ar->x2;
-    if (j >= 0) {
+    if (j < 0) {
+        attn_res(x, 0, x->nb + 1, L->mlp_query.buf, L->mlp_query.off, 1, ar->y, &L->mlp_norm);
+    } else {
+        attn_res(x, 0, x->nb + 1, L->mlp_query.buf, L->mlp_query.off, 1, ar->x2, NULL);
         msg_gate(x, ar->x2, 0, mo + 3 * row, L, 3, 1, ar->x2g);
-        x2 = ar->x2g;
+        rmsw(x, ar->x2g, &L->mlp_norm, ar->y, 1);
     }
-    rmsw(x, x2, &L->mlp_norm, ar->y, 1);
-    moe(x, L);
-    sconv(x, ar->m, &L->mlp_sconv, x->c->conv_off[v][NN_CONV_MLP], 1, S(x, x->nb), S(x, x->nb), 1);
+    moe(x, L, v);
 }
 
 static void trace(gx_t *x, int v) {
@@ -349,19 +438,21 @@ static void trace(gx_t *x, int v) {
 }
 
 void nn_graph_encode(id<MTLCommandBuffer> cb, const nn_pipes_t *p, const nn_weights_t *w, nn_ctx_bufs_t *c, int32_t id,
-                     int want_logits) {
+                     int flags) {
     gx_t x = {.cb = cb, .p = p, .w = w, .c = c, .m = &w->dm, .ar = &c->ar, .A = c->arena, .t = (int32_t)c->pos};
     const nn_arena_t *ar = &c->ar;
+    const size_t slot = (size_t)(c->pos % 2), prev = 1 - slot;
     x.e = [cb computeCommandEncoder];
 
     /* T1 */
-    const nn_embed_args ea = {(int32_t)w->dm.D, id, w->embed.factor};
+    const nn_embed_args ea = {(int32_t)w->dm.D, id < 0 ? 0 : id, w->embed.factor};
     arg_w(&x, &w->embed, NN_EMBED_BUF_W);
-    [x.e setBuffer:w->embed.sbuf offset:w->embed.soff atIndex:NN_EMBED_BUF_S];
+    sbuf(&x, w->embed.sbuf, w->embed.soff, NN_EMBED_BUF_S);
     arg_a(&x, ar->emb, NN_EMBED_BUF_OUT);
-    [x.e setBytes:&ea length:sizeof ea atIndex:NN_EMBED_BUF_ARGS];
-    run(&x, p->embed[w->embed.fmt == NNQ_NVFP4 ? NN_EMBED_NVFP4 : NN_EMBED_BF16], cdiv(w->dm.D, NN_EMBED_TG), 1,
-        NN_EMBED_TG);
+    sbytes(&x, &ea, sizeof ea, NN_EMBED_BUF_ARGS);
+    if (id < 0) arg_a(&x, ar->ids + prev * 4, NN_EMBED_BUF_ID);
+    run(&x, p->embed[w->embed.fmt == NNQ_NVFP4 ? NN_EMBED_NVFP4 : NN_EMBED_BF16][id < 0], cdiv(w->dm.D, NN_EMBED_TG),
+        1, NN_EMBED_TG);
     rmsw(&x, ar->emb, &w->embed_norm, S(&x, 0), 1);
 
     for (int v = 0; v < NN_VISITS; v++) {
@@ -372,7 +463,7 @@ void nn_graph_encode(id<MTLCommandBuffer> cb, const nn_pipes_t *p, const nn_weig
                 /* T5: the 4 messages of every loop layer attend over S_prev = B[2:] ++ [h] = [P2, P3] of
                  * the previous pass (ambiguity 13), computed before (h, B) restart from (h_pre, B_pre),
                  * which still sit untouched in S[0..1] */
-                attn_res(&x, 2, x.nb - 1, w->msgq, 0, 4 * NN_LOOP_LAYERS, ar->msgs);
+                attn_res(&x, 2, x.nb - 1, w->msgq, 0, 4 * NN_LOOP_LAYERS, ar->msgs, NULL);
                 x.nb = 1;
             }
         }
@@ -380,11 +471,19 @@ void nn_graph_encode(id<MTLCommandBuffer> cb, const nn_pipes_t *p, const nn_weig
         if (c->trace) trace(&x, v);
     }
 
-    if (want_logits) {
+    if (flags & (NN_GRAPH_LOGITS | NN_GRAPH_PICK)) {
         /* T7, T8 */
-        attn_res(&x, 0, x.nb + 1, w->out_query.buf, w->out_query.off, 1, ar->xf);
-        rmsw(&x, ar->xf, &w->norm, ar->yf, 1);
-        gemv(&x, &w->unembed, ar->yf, ar->logits, 1);
+        const size_t logits = ar->logits + slot * (size_t)w->dm.Vu * 4;
+        attn_res(&x, 0, x.nb + 1, w->out_query.buf, w->out_query.off, 1, ar->yf, &w->norm);
+        gemv(&x, &w->unembed, ar->yf, logits, 1);
+        if (flags & NN_GRAPH_PICK) {
+            const nn_argmax_args aa = {(int32_t)w->dm.Vu, (int32_t)slot, 0};
+            arg_a(&x, logits, NN_ARGMAX_BUF_LOGITS);
+            arg_a(&x, ar->ids, NN_ARGMAX_BUF_RING);
+            arg_a(&x, ar->ids + 2 * 4, NN_ARGMAX_BUF_SEQ);
+            sbytes(&x, &aa, sizeof aa, NN_ARGMAX_BUF_ARGS);
+            run(&x, p->argmax, 1, 1, NN_ARGMAX_TG);
+        }
     }
     [x.e endEncoding];
     c->pos++;

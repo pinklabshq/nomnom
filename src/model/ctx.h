@@ -13,9 +13,11 @@
 enum { NN_CONV_K, NN_CONV_V, NN_CONV_ATTN, NN_CONV_MLP };
 
 /* Byte offsets into the arena (shared f32 activations, 256-byte aligned). S holds the block list
- * B followed by the running h as consecutive D-vectors, the source layout of attn_res. */
+ * B followed by the running h as consecutive D-vectors, the source layout of attn_res. logits has two
+ * f32 [Vu] slots and ids two int32 slots, slot pos % 2 for the token at pos: a decode step can run
+ * while the previous step's logits and picked token are still being read. */
 typedef struct {
-    size_t S, emb, xa, xg, u, qg, k0, v0, dk, dv, q, lrel, o, a, x2, x2g, y, act, m, msgs, z, xf, yf, logits;
+    size_t S, emb, xa, xg, u, qg, k0, v0, dk, dv, q, lrel, o, x2, x2g, y, act, msgs, z, yf, logits, ids;
     size_t att_logits, att_stats, att_part, route;
     size_t total;
 } nn_arena_t;

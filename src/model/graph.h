@@ -13,20 +13,27 @@
 
 typedef struct {
     id<MTLComputePipelineState> gemv[3][2]; /* [bf16, nvfp4, mxfp8][softcap], all bf16-rounding */
-    id<MTLComputePipelineState> embed[2];   /* NN_EMBED_* */
-    id<MTLComputePipelineState> rmsw, attn_res, msg_down, msg_out, msg_down_q, msg_out_q, qr, kv, qk, pv, out, sconv,
-        router;
-    id<MTLComputePipelineState> w13[2], w2[2]; /* NN_QFMT_* */
+    id<MTLComputePipelineState> seg[2][2];  /* gemv_seg_[bf16, nvfp4][sconv epilogue] */
+    id<MTLComputePipelineState> embed[2][2]; /* [NN_EMBED_*][row from the ids slot] */
+    id<MTLComputePipelineState> rmsw, attn_res, attn_res_norm, msg_down, msg_out, msg_down_q, msg_out_q, qr, kv, qk,
+        pv, out, attn_fused, router, argmax;
+    id<MTLComputePipelineState> w13[2], w2[2]; /* NN_QFMT_*; w2 with the MLP conv epilogue */
 } nn_pipes_t;
 
 /* NN_OK, or NN_E_GPU naming the kernel that failed to build */
 int nn_pipes_init(nn_pipes_t *p, nn_gpu_t *g, char *err, size_t errlen);
 void nn_pipes_free(nn_pipes_t *p);
 
-/* Encodes token `id` at position c->pos and advances it. The final AttnRes, norm and unembedding
- * (T7, T8) run only with want_logits, writing f32 [Vu] at c->ar.logits. One serial compute
- * encoder (with blits in between when c->trace) covers the whole token. */
+enum { NN_GRAPH_LOGITS = 1, NN_GRAPH_PICK = 2 };
+
+/* Encodes one token at position c->pos and advances it. The token is id, or with id < 0 the one the
+ * step at c->pos - 1 picked. NN_GRAPH_LOGITS runs the final AttnRes, norm and unembedding (T7, T8),
+ * writing f32 [Vu] to logits slot c->pos % 2; NN_GRAPH_PICK also writes their argmax (the greedy next
+ * token) to ids slot c->pos % 2. One serial compute encoder (with blits in between when c->trace)
+ * covers the whole token. Every visit is the chain AttnRes + norm, the q/k/v projections in one
+ * launch, attention, wo + the attention conv, AttnRes + norm, router, w13, w2 + the MLP conv; loop
+ * passes 2 and 3 add the message gates. */
 void nn_graph_encode(id<MTLCommandBuffer> cb, const nn_pipes_t *p, const nn_weights_t *w, nn_ctx_bufs_t *c, int32_t id,
-                     int want_logits);
+                     int flags);
 
 #endif /* NN_GRAPH_H */

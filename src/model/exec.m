@@ -24,6 +24,10 @@ struct nn_exec_ctx {
     nn_exec_model_t *m;
     nn_ctx_bufs_t b;
     int failed;
+    int lslot; /* logits slot of the last token run */
+    id<MTLCommandBuffer> fly[2]; /* greedy steps in flight, oldest first */
+    int nfly, undoable;          /* undoable: the newest step in flight has its conv states in snap */
+    id<MTLBuffer> snap;
 };
 
 int nn_exec_model_open(nn_exec_model_t **out, const char *path, int64_t ctx, int n_slots, size_t max_chunk, char *err,
@@ -93,13 +97,25 @@ int nn_exec_ctx_new(nn_exec_ctx_t **out, nn_exec_model_t *m, char *err, size_t e
     return NN_OK;
 }
 
+static void drain(nn_exec_ctx_t *c) {
+    for (int i = 0; i < c->nfly; i++) {
+        [c->fly[i] waitUntilCompleted];
+        if (c->fly[i].status != MTLCommandBufferStatusCompleted) c->failed = 1;
+        c->fly[i] = nil;
+    }
+    c->nfly = 0;
+}
+
 void nn_exec_ctx_free(nn_exec_ctx_t *c) {
     if (!c) return;
+    drain(c);
     nn_ctx_bufs_free(&c->b);
+    c->snap = nil;
     free(c);
 }
 
 void nn_exec_ctx_reset(nn_exec_ctx_t *c) {
+    drain(c);
     nn_ctx_bufs_reset(&c->b);
     c->failed = 0;
 }
@@ -120,6 +136,7 @@ static int check_cb(nn_exec_ctx_t *c, id<MTLCommandBuffer> cb, char *err, size_t
 
 int nn_exec_run(nn_exec_ctx_t *c, const int32_t *ids, size_t n, float *rows, char *err, size_t errlen) {
     const nn_exec_model_t *m = c->m;
+    drain(c);
     if (c->failed) {
         snprintf(err, errlen, "an earlier GPU failure left this context invalid; reset it");
         return NN_E_GPU;
@@ -141,7 +158,8 @@ int nn_exec_run(nn_exec_ctx_t *c, const int32_t *ids, size_t n, float *rows, cha
         @autoreleasepool {
             /* every buffer the graph binds is owned by the model or the context and outlives the wait */
             id<MTLCommandBuffer> cb = [m->gpu->queue commandBufferWithUnretainedReferences];
-            nn_graph_encode(cb, &m->pipes, m->w, &c->b, ids[i], rows || i + 1 == n);
+            c->lslot = (int)(c->b.pos % 2);
+            nn_graph_encode(cb, &m->pipes, m->w, &c->b, ids[i], rows || i + 1 == n ? NN_GRAPH_LOGITS : 0);
             [cb commit];
             if (rows) {
                 if ((rc = check_cb(c, cb, err, errlen)) == NN_OK)
@@ -163,7 +181,76 @@ int nn_exec_run(nn_exec_ctx_t *c, const int32_t *ids, size_t n, float *rows, cha
 }
 
 const float *nn_exec_logits(const nn_exec_ctx_t *c) {
-    return (const float *)((const uint8_t *)c->b.arena.contents + c->b.ar.logits);
+    return (const float *)((const uint8_t *)c->b.arena.contents + c->b.ar.logits) + (size_t)c->lslot * c->m->info.vocab;
+}
+
+int nn_exec_greedy_submit(nn_exec_ctx_t *c, int32_t tok, char *err, size_t errlen) {
+    const nn_exec_model_t *m = c->m;
+    if (c->failed) {
+        snprintf(err, errlen, "an earlier GPU failure left this context invalid; reset it");
+        return NN_E_GPU;
+    }
+    if (c->b.pos >= c->b.ctx) {
+        snprintf(err, errlen, "position %lld is past the %lld-position context", (long long)c->b.pos,
+                 (long long)c->b.ctx);
+        return NN_E_CTX;
+    }
+    if (tok >= m->info.n_embed || c->nfly == 2) {
+        snprintf(err, errlen, c->nfly == 2 ? "two greedy steps are already in flight"
+                                           : "token id %d is outside [0, %lld)",
+                 tok, (long long)m->info.n_embed);
+        return NN_E_ARG;
+    }
+    @autoreleasepool {
+        id<MTLCommandBuffer> cb = [m->gpu->queue commandBufferWithUnretainedReferences];
+        /* a step submitted behind another may run a token the caller rejects: keep what it overwrites */
+        c->undoable = c->nfly > 0;
+        if (c->undoable) {
+            if (!c->snap) c->snap = nn_gpu_alloc(m->gpu, c->b.conv_bytes, 0);
+            if (!c->snap) {
+                snprintf(err, errlen, "conv state snapshot (%zu bytes) could not be allocated", c->b.conv_bytes);
+                return NN_E_GPU;
+            }
+            id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+            [bl copyFromBuffer:c->b.conv sourceOffset:0 toBuffer:c->snap destinationOffset:0 size:c->b.conv_bytes];
+            [bl endEncoding];
+        }
+        nn_graph_encode(cb, &m->pipes, m->w, &c->b, tok, NN_GRAPH_LOGITS | NN_GRAPH_PICK);
+        [cb commit];
+        c->fly[c->nfly++] = cb;
+    }
+    return NN_OK;
+}
+
+int nn_exec_greedy_wait(nn_exec_ctx_t *c, int32_t *next, char *err, size_t errlen) {
+    if (!c->nfly) {
+        snprintf(err, errlen, "no greedy step in flight");
+        return NN_E_ARG;
+    }
+    id<MTLCommandBuffer> cb = c->fly[0];
+    c->fly[0] = c->fly[1];
+    c->fly[1] = nil;
+    c->nfly--;
+    const int rc = check_cb(c, cb, err, errlen);
+    if (rc != NN_OK) return rc;
+    /* the waited step ran at the position before the ones still in flight */
+    c->lslot = (int)((c->b.pos - 1 - c->nfly) % 2);
+    *next = ((const int32_t *)((const uint8_t *)c->b.arena.contents + c->b.ar.ids))[c->lslot];
+    return NN_OK;
+}
+
+int nn_exec_greedy_cancel(nn_exec_ctx_t *c, char *err, size_t errlen) {
+    if (c->nfly != 1 || !c->undoable) {
+        snprintf(err, errlen, "no undoable greedy step in flight");
+        return NN_E_ARG;
+    }
+    const int rc = check_cb(c, c->fly[0], err, errlen);
+    c->fly[0] = nil;
+    c->nfly = 0;
+    if (rc != NN_OK) return rc;
+    memcpy(c->b.conv.contents, c->snap.contents, c->b.conv_bytes);
+    c->b.pos--;
+    return NN_OK;
 }
 
 int nn_exec_ctx_trace(nn_exec_ctx_t *c, int on) { return nn_ctx_bufs_trace(&c->b, c->m->gpu, &c->m->w->dm, on); }
