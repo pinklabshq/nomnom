@@ -69,11 +69,22 @@ static inline float4 q_e4m3x4(uint w) {
 /* nonzero iff a byte of w is 0x7F or 0xFF */
 static inline uint q_e4m3_nan(uint w) { return ((w & 0x7f7f7f7fu) + 0x01010101u) & 0x80808080u; }
 
+/* q_e4m3(b) * 2^14 for both scale bytes of an NVFP4 chunk, through half as q_e4m3x4 */
+static inline float2 q_nv_scales(uint sb) {
+    const uint v = (sb & 0xffu) | ((sb & 0xff00u) << 8);
+    float2 s = float2(as_type<half2>(((v & 0x007f007fu) << 7) | ((v & 0x00800080u) << 8))) * 0x1p22f;
+    s.x = (v & 0x7fu) == 0x7fu ? as_type<float>(q_nan_bits) : s.x;
+    s.y = (v & 0x7f0000u) == 0x7f0000u ? as_type<float>(q_nan_bits) : s.y;
+    return s;
+}
+
 /* One lane's share of R row dots. Lanes form groups of LPR consecutive lanes; a group owns R rows
  * (pointers in codes/scales, already at the row start) and lane `sub` of the group takes chunks
  * sub, sub + LPR, ... of 32 elements. Each chunk is one 16-byte load (NVFP4) or two (MXFP8) per
  * row, shared x loads across the R rows. acc[r] ends as the full dot of row r for every lane of
- * the group. mutate plants a nibble-order (NVFP4) or element-order (MXFP8) bug. */
+ * the group. mutate plants a nibble-order (NVFP4) or element-order (MXFP8) bug. NVFP4 holds half of
+ * x at a time: its decode costs about as much ALU time as the bytes take to arrive, so the registers
+ * saved buy the occupancy that overlaps the two. */
 template <int FMT, int LPR, int R>
 static inline void q_rows_dot(device const uchar *const thread *codes,
                               device const uchar *const thread *scales,
@@ -84,35 +95,51 @@ static inline void q_rows_dot(device const uchar *const thread *codes,
                               thread float *acc) {
     for (int r = 0; r < R; r++) acc[r] = 0;
     for (uint c = sub; c < nchunk; c += LPR) {
-        float4 xv[8];
-        for (int i = 0; i < 8; i++) xv[i] = x[8 * c + i];
-        for (int r = 0; r < R; r++) {
-            if (FMT == NN_QFMT_NVFP4) {
-                uint4 u = ((device const uint4 *)codes[r])[c];
-                const uint sb = ((device const ushort *)scales[r])[c];
-                if (mutate) u = ((u >> 4) & 0x0f0f0f0fu) | ((u << 4) & 0xf0f0f0f0u);
+        float v[R];
+        if (FMT == NN_QFMT_NVFP4) {
+            uint4 u[R];
+            uint sb[R];
+            for (int r = 0; r < R; r++) {
+                u[r] = ((device const uint4 *)codes[r])[c];
+                sb[r] = ((device const ushort *)scales[r])[c];
+                if (mutate) u[r] = ((u[r] >> 4) & 0x0f0f0f0fu) | ((u[r] << 4) & 0xf0f0f0f0u);
+            }
+            float s0[R];
+            float4 xh[4];
+            for (int i = 0; i < 4; i++) xh[i] = x[8 * c + i];
+            for (int r = 0; r < R; r++) {
                 float4 a, b, p, q;
-                q_e2m1x8(u.x, a, b);
-                q_e2m1x8(u.y, p, q);
-                const float s0 = dot(a, xv[0]) + dot(b, xv[1]) + dot(p, xv[2]) + dot(q, xv[3]);
-                q_e2m1x8(u.z, a, b);
-                q_e2m1x8(u.w, p, q);
-                const float s1 = dot(a, xv[4]) + dot(b, xv[5]) + dot(p, xv[6]) + dot(q, xv[7]);
-                acc[r] += q_e4m3(sb & 0xffu) * 0x1p14f * s0 + q_e4m3(sb >> 8) * 0x1p14f * s1;
-            } else {
+                q_e2m1x8(u[r].x, a, b);
+                q_e2m1x8(u[r].y, p, q);
+                s0[r] = dot(a, xh[0]) + dot(b, xh[1]) + dot(p, xh[2]) + dot(q, xh[3]);
+            }
+            for (int i = 0; i < 4; i++) xh[i] = x[8 * c + 4 + i];
+            for (int r = 0; r < R; r++) {
+                float4 a, b, p, q;
+                q_e2m1x8(u[r].z, a, b);
+                q_e2m1x8(u[r].w, p, q);
+                const float s1 = dot(a, xh[0]) + dot(b, xh[1]) + dot(p, xh[2]) + dot(q, xh[3]);
+                const float2 sc = q_nv_scales(sb[r]);
+                v[r] = fma(sc.y, s1, sc.x * s0[r]);
+            }
+        } else {
+            float4 xv[8];
+            for (int i = 0; i < 8; i++) xv[i] = x[8 * c + i];
+            for (int r = 0; r < R; r++) {
                 const device uint4 *p = (device const uint4 *)codes[r] + 2 * c;
                 const uint4 u0 = p[0], u1 = p[1];
-                float s = 0;
+                float d = 0;
                 for (int i = 0; i < 4; i++) {
                     const uint w = mutate ? u0[i] >> 8 | u0[i] << 24 : u0[i];
-                    s += dot(q_e4m3x4(w), xv[i]) + dot(q_e4m3x4(u1[i]), xv[4 + i]);
+                    d += dot(q_e4m3x4(w), xv[i]) + dot(q_e4m3x4(u1[i]), xv[4 + i]);
                 }
                 uint nan = 0;
                 for (int i = 0; i < 4; i++) nan |= q_e4m3_nan(u0[i]) | q_e4m3_nan(u1[i]);
-                if (nan) s = as_type<float>(q_nan_bits);
-                acc[r] += q_ue8m0_x256(scales[r][c]) * s;
+                if (nan) d = as_type<float>(q_nan_bits);
+                v[r] = q_ue8m0_x256(scales[r][c]) * d;
             }
         }
+        for (int r = 0; r < R; r++) acc[r] = acc[r] + v[r];
     }
     for (uint o = LPR / 2; o > 0; o >>= 1)
         for (int r = 0; r < R; r++) acc[r] += simd_shuffle_xor(acc[r], o);
