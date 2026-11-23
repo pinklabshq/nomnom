@@ -138,13 +138,13 @@ static inline void gm_mma_step(
     threadgroup const bfloat *xs, threadgroup const bfloat *ws, int r0, int c0, thread simdgroup_float8x8 *acc) {
 #pragma clang loop unroll(full)
     for (int kk = 0; kk < gm_bk; kk += 8) {
-        simdgroup_bfloat8x8 a[4], b[4];
+        simdgroup_bfloat8x8 a[MI], b[4];
 #pragma clang loop unroll(full)
-        for (int i = 0; i < 4; i++) simdgroup_load(a[i], xs + (r0 + 8 * i) * gm_ld + kk, gm_ld);
+        for (int i = 0; i < MI; i++) simdgroup_load(a[i], xs + (r0 + 8 * i) * gm_ld + kk, gm_ld);
 #pragma clang loop unroll(full)
         for (int j = 0; j < 4; j++) simdgroup_load(b[j], ws + (c0 + 8 * j) * gm_ld + kk, gm_ld, ulong2(0, 0), true);
 #pragma clang loop unroll(full)
-        for (int i = 0; i < 4; i++)
+        for (int i = 0; i < MI; i++)
 #pragma clang loop unroll(full)
             for (int j = 0; j < 4; j++) simdgroup_multiply_accumulate(acc[4 * i + j], a[i], b[j], acc[4 * i + j]);
     }
