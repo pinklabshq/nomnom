@@ -47,7 +47,8 @@ kernel void router(
         last = atomic_fetch_add_explicit(done, 1u, memory_order_relaxed) == ntg - 1;
         atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    /* mem_device too: the other threads of the last threadgroup read z after this barrier */
+    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
     if (!last) return;
 
     /* M2: k rounds of argmax over s + bias, ties to the lower id. Thread t owns expert t. */

@@ -3,7 +3,8 @@
 Usage:
   dump_fixtures.py CKPT OUT --ids 1,2,3            explicit token ids
   dump_fixtures.py CKPT OUT --tokens 24 --seed 0   ids drawn uniformly from [0, Vu) with torch's seeded generator
-  options: --dtype float32|float64 (default float32: HF bf16 numerics; float64: exact math, f32 amax/denominator
+  CKPT may be an HF checkpoint dir or a converted .nnq file.
+  options: --exact-dequant (engine dequantization), --dtype float32|float64 (default float32: HF bf16 numerics; float64: exact math, f32 amax/denominator
            unless --hf-bf16-scale-rounding is given), --no-visit-h, --attn, --threads N (default 1)
 
 Files in OUT (raw little-endian, C row-major, no headers):
@@ -44,13 +45,16 @@ def main():
                     help="default: on for float32, off for float64")
     ap.add_argument("--visit-h", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--attn", action="store_true")
+    ap.add_argument("--exact-dequant", action="store_true",
+                    help="unrounded expert/dense dequantization, as the engine computes it (docs/inkling2.md §5.2)")
     ap.add_argument("--threads", type=int, default=1)
     a = ap.parse_args()
     torch.set_num_threads(a.threads)
 
     f64 = a.dtype == "float64"
     scale_round = (not f64) if a.hf_bf16_scale_rounding is None else a.hf_bf16_scale_rounding
-    ref = InklingRef(a.ckpt, dtype=getattr(torch, a.dtype), hf_bf16_scale_rounding=scale_round)
+    ref = InklingRef(a.ckpt, dtype=getattr(torch, a.dtype), hf_bf16_scale_rounding=scale_round,
+                     exact_dequant=a.exact_dequant)
     c = ref.cfg
     if a.ids:
         ids = [int(x) for x in a.ids.split(",") if x.strip()]
