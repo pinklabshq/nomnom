@@ -1,0 +1,9 @@
+{
+ "reasoning_effort": 1e-05,
+ "messages": [
+  {
+   "role": "user",
+   "content": "Hello, world!"
+  }
+ ]
+}

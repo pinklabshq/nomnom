@@ -1,6 +1,0 @@
-[
-  {"role": "system", "content": "You are a helpful coding assistant."},
-  {"role": "user", "content": "Write a C function that reverses a string in place."},
-  {"role": "assistant", "content": "void rev(char *s) {\n    size_t n = strlen(s);\n    for (size_t i = 0; i < n / 2; i++) {\n        char t = s[i]; s[i] = s[n - 1 - i]; s[n - 1 - i] = t;\n    }\n}"},
-  {"role": "user", "content": "Now make it handle NULL."}
-]

@@ -1,0 +1,8 @@
+{
+ "messages": [
+  {
+   "role": "system",
+   "content": "Only a system prompt."
+  }
+ ]
+}
