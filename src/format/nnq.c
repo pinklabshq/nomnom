@@ -357,10 +357,9 @@ static int top_member(jl_cursor *c, const char *key, void *ctx, char *err, size_
     case 4: return jw_array(c, region_item, h, err, errlen);
     case 5: {
         char buf[32];
-        if (jw_string(c, buf, sizeof buf) != 0 || strcmp(buf, "native") != 0)
-            return jw_fail(err, errlen, "quant is not \"native\"");
-        h->f->quant = NNQ_QUANT_NATIVE;
-        return 0;
+        if (jw_string(c, buf, sizeof buf) != 0) return jw_fail(err, errlen, "quant is not a string");
+        h->f->quant = strcmp(buf, "native") == 0 ? NNQ_QUANT_NATIVE : strcmp(buf, "q4") == 0 ? NNQ_QUANT_Q4 : 0;
+        return h->f->quant ? 0 : jw_fail(err, errlen, "quant is not \"native\" or \"q4\"");
     }
     default:
         h->seen = 0;

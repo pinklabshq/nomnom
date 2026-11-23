@@ -1,9 +1,14 @@
-/* t_convert - `nomnom convert` on the tiny random checkpoint from tools/ref/make_tiny.py:
- * every dense tensor and expert block matches the source bytes, the fused uq rows and
- * the sliced unembed are in place, the NVFP4 factors use bf16-rounded amax/denominator
- * (docs/inkling2.md ambiguity 3), a bad checkpoint leaves no output, and an index.json
- * pointing at a shard converts to the same bytes. Skips without the generator or venv. */
+/* t_convert - `nomnom convert` on the tiny random checkpoint from tools/ref/make_tiny.py.
+ * --quant native: every dense tensor and expert block matches the source bytes, the fused uq
+ * rows and the sliced unembed are in place, the NVFP4 factors use bf16-rounded
+ * amax/denominator (docs/inkling2.md ambiguity 3).
+ * --quant q4 (the default): the GEMV weights are NVFP4 and the unembed MXFP8 within the
+ * encoders' error bounds of the source, NVFP4 experts are still byte-identical, MXFP8 experts
+ * are requantized to NVFP4 within bound, everything else is byte-identical.
+ * Both: a bad checkpoint leaves no output, and an index.json pointing at a shard converts to
+ * the same bytes (with one thread instead of four). Skips without the generator or venv. */
 #include <libgen.h>
+#include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -16,15 +21,19 @@
 #include "format/nnq.h"
 #include "format/safetensors.h"
 #include "nomnom/nomnom.h"
+#include "ref/ref_quant.h"
 
 static int g_fail = 0;
-#define CHECK(cond, msg)                                                                                               \
+#define CHECK(cond, ...)                                                                                               \
     do {                                                                                                               \
-        if (cond) printf("ok   - %s\n", msg);                                                                          \
-        else {                                                                                                         \
-            printf("FAIL - %s\n", msg);                                                                                \
+        if (cond) {                                                                                                    \
+            printf("ok   - ");                                                                                         \
+        } else {                                                                                                       \
+            printf("FAIL - ");                                                                                         \
             g_fail++;                                                                                                  \
         }                                                                                                              \
+        printf(__VA_ARGS__);                                                                                           \
+        printf("\n");                                                                                                  \
     } while (0)
 
 #define PREFIX "model.llm."
@@ -170,6 +179,192 @@ static void check_output(const nnq_file_t *f, const st_file_t *s) {
     CHECK(f->n_tensors == n_dense + n_uq + n_factor, "no tensors beyond the converted, fused and factor ones");
 }
 
+/* ---- q4 ---- */
+
+static double bf16_at(const void *p, int64_t i) {
+    uint16_t h;
+    memcpy(&h, (const uint8_t *)p + 2 * i, 2);
+    const uint32_t u = (uint32_t)h << 16;
+    float v;
+    memcpy(&v, &u, 4);
+    return v;
+}
+
+static int q4_nvfp4_name(const char *nm) {
+    static const char *const suffix[] = {".attn.wk_dv.weight", ".attn.wv_dv.weight", ".attn.wo_ud.weight",
+                                         "_sconv.weight_proj", ".down_weight",       ".forget_weight",
+                                         ".gain_weight"};
+    if (strcmp(nm, "embed.weight") == 0) return 1;
+    const size_t n = strlen(nm);
+    for (size_t k = 0; k < sizeof suffix / sizeof suffix[0]; k++)
+        if (n >= strlen(suffix[k]) && strcmp(nm + n - strlen(suffix[k]), suffix[k]) == 0) return 1;
+    return 0;
+}
+
+typedef struct {
+    double err2, ref2, worst; /* sum of squares, and the largest |err| / bound */
+    int64_t n;
+} qstat_t;
+
+static double qstat_rel_rms(const qstat_t *q) { return q->ref2 > 0 ? sqrt(q->err2 / q->ref2) : 0; }
+
+static double amax_of(const double *w, int64_t n) {
+    double a = 0;
+    for (int64_t i = 0; i < n; i++) a = fmax(a, fabs(w[i]));
+    return a;
+}
+
+/* NVFP4 [N, K] against w: f is amax / 2688 and |err| <= 17/64 bmax + 6 2^-10 f per 1x16 block. */
+static int nvfp4_close(const uint8_t *codes, const uint8_t *scales, float f, const double *w, int64_t N, int64_t K,
+                       qstat_t *q) {
+    if (f != (float)(amax_of(w, N * K) / 2688)) return 0;
+    for (int64_t b = 0; b < N * K / 16; b++) {
+        const double bound = 17.0 / 64.0 * amax_of(w + 16 * b, 16) + 6 * 0x1p-10 * f;
+        for (int i = 0; i < 16; i++) {
+            const int64_t j = 16 * b + i;
+            const uint8_t code = j & 1 ? codes[j / 2] >> 4 : codes[j / 2] & 15;
+            const double e = fabs((double)nn_ref_e2m1(code) * nn_ref_e4m3(scales[b]) * f - w[j]);
+            q->err2 += e * e, q->ref2 += w[j] * w[j], q->n++;
+            if (bound > 0) q->worst = fmax(q->worst, e / bound);
+            if (e > bound) return 0;
+        }
+    }
+    return 1;
+}
+
+/* MXFP8 [N, K] against w: |err| <= max(|w| / 16, 2^-10 2^k) and the block max stays within 448 2^k. */
+static int mxfp8_close(const uint8_t *vals, const uint8_t *scales, const double *w, int64_t n, qstat_t *q) {
+    for (int64_t j = 0; j < n; j++) {
+        const double s = nn_ref_ue8m0(scales[j / 32]), e = fabs((double)nn_ref_e4m3(vals[j]) * s - w[j]);
+        const double bound = fmax(fabs(w[j]) / 16, 0x1p-10 * s);
+        q->err2 += e * e, q->ref2 += w[j] * w[j], q->n++;
+        q->worst = fmax(q->worst, e / bound);
+        if (e > bound || fabs(w[j]) > 448 * s) return 0;
+    }
+    return 1;
+}
+
+static double *src_values(const st_tensor_t *t, const void *p, int64_t n) {
+    double *w = malloc((size_t)n * sizeof *w);
+    for (int64_t i = 0; i < n; i++) {
+        float v;
+        if (t->dtype == ST_F32) memcpy(&v, (const uint8_t *)p + 4 * i, 4);
+        w[i] = t->dtype == ST_F32 ? v : bf16_at(p, i);
+    }
+    return w;
+}
+
+static void check_q4(const nnq_file_t *f, const st_file_t *s) {
+    const nnq_config_t *c = &f->cfg;
+    const int64_t D = c->hidden_size, E = c->n_routed_experts, I = c->intermediate_size;
+    CHECK(f->quant == NNQ_QUANT_Q4, "header quant is q4");
+    qstat_t qd = {0}, qu = {0}, qx = {0};
+    int kept_ok = 1, nv_ok = 1, n_dense = 0, n_nv = 0, n_uq = 0;
+    for (int i = 0; i < s->n_tensors; i++) {
+        const st_tensor_t *t = &s->tensors[i];
+        const char *nm = t->name + strlen(PREFIX);
+        if (strncmp(t->name, PREFIX, strlen(PREFIX)) != 0 || strstr(nm, ".mlp.experts.") || uq_part(nm)) continue;
+        const nnq_tensor_t *o = nnq_find(f, nm);
+        n_dense++;
+        if (strcmp(nm, "unembed.weight") == 0) {
+            const int64_t n = c->unpadded_vocab_size * D;
+            double *w = src_values(t, st_data(s, t), n);
+            CHECK(o && o->format == NNQ_MXFP8 && o->shape[0] == c->unpadded_vocab_size && o->shape[1] == D &&
+                      mxfp8_close(nnq_data(f, o), nnq_scales(f, o), w, n, &qu),
+                  "unembed is MXFP8 over the first unpadded_vocab_size rows, within bound");
+            free(w);
+        } else if (q4_nvfp4_name(nm)) {
+            double *w = src_values(t, st_data(s, t), t->shape[0] * t->shape[1]);
+            const int ok = o && o->format == NNQ_NVFP4 && o->ndim == 2 && o->shape[0] == t->shape[0] &&
+                           o->shape[1] == t->shape[1] &&
+                           nvfp4_close(nnq_data(f, o), nnq_scales(f, o), o->factor, w, t->shape[0], t->shape[1], &qd);
+            if (!ok) printf("  nvfp4 mismatch: %s\n", nm);
+            nv_ok &= ok;
+            n_nv++;
+            free(w);
+        } else if (!o || !same_tensor_meta(o, t) || memcmp(nnq_data(f, o), st_data(s, t), t->nbytes) != 0) {
+            printf("  dense mismatch: %s\n", nm);
+            kept_ok = 0;
+        }
+    }
+    for (int l = 0; l < c->num_hidden_layers; l++) {
+        char name[128];
+        snprintf(name, sizeof name, "layers.%d.attn.uq_fused", l);
+        const nnq_tensor_t *o = nnq_find(f, name);
+        int64_t rows = 0;
+        double *w = malloc(sizeof *w);
+        for (int k = 0; k < 4; k++) {
+            snprintf(name, sizeof name, PREFIX "layers.%d.%s", l, UQ_PARTS[k]);
+            const st_tensor_t *t = st_find(s, name);
+            if (!t || t->shape[1] != D) continue;
+            w = realloc(w, (size_t)(rows + t->shape[0]) * (size_t)D * sizeof *w);
+            for (int64_t j = 0; j < t->shape[0] * D; j++) w[rows * D + j] = bf16_at(st_data(s, t), j);
+            rows += t->shape[0];
+        }
+        const int ok = o && o->format == NNQ_NVFP4 && o->shape[0] == rows && o->shape[1] == D &&
+                       nvfp4_close(nnq_data(f, o), nnq_scales(f, o), o->factor, w, rows, D, &qd);
+        if (!ok) printf("  uq_fused mismatch in layer %d\n", l);
+        nv_ok &= ok;
+        n_uq += o != NULL;
+        free(w);
+    }
+    CHECK(kept_ok, "norms, conv taps, queries, router, rel bank, clip scales and gate bias are byte-identical");
+    CHECK(nv_ok && n_nv > 0 && n_uq == c->num_hidden_layers,
+          "%d GEMV weights and %d uq_fused are NVFP4 within bound, f = amax / 2688", n_nv, n_uq);
+
+    int copied_ok = 1, requant_ok = 1, n_copied = 0, n_requant = 0;
+    for (int l = 0; l < c->num_hidden_layers; l++) {
+        const nnq_experts_t *x = nnq_experts(f, l);
+        char name[128];
+        snprintf(name, sizeof name, PREFIX "layers.%d.mlp.experts.w13_weight_amax", l);
+        const int native_nv = st_find(s, name) != NULL;
+        if (!x || x->format != NNQ_NVFP4 || !x->factors) {
+            requant_ok = copied_ok = 0;
+            continue;
+        }
+        static const char *const parts[] = {"w13_weight", "w13_weight_scale", "w2_weight", "w2_weight_scale"};
+        const nnq_span_t *sp[] = {&x->w13_codes, &x->w13_scales, &x->w2_codes, &x->w2_scales};
+        const st_tensor_t *t[4];
+        for (int k = 0; k < 4; k++) {
+            snprintf(name, sizeof name, PREFIX "layers.%d.mlp.experts.%s", l, parts[k]);
+            t[k] = st_find(s, name);
+        }
+        if (native_nv) {
+            n_copied++;
+            for (int k = 0; k < 4; k++)
+                for (int64_t e = 0; e < E; e++)
+                    copied_ok &=
+                        memcmp(nnq_expert_block(f, x, (int)e) + sp[k]->off,
+                               (const uint8_t *)st_data(s, t[k]) + (uint64_t)e * sp[k]->nbytes, sp[k]->nbytes) == 0;
+            continue;
+        }
+        n_requant++;
+        for (int m = 0; m < 2; m++) {
+            const int64_t N = m ? D : 2 * I, K = m ? I : D;
+            double *w = malloc((size_t)(N * K) * sizeof *w);
+            for (int64_t e = 0; e < E; e++) {
+                const uint8_t *v = (const uint8_t *)st_data(s, t[2 * m]) + e * N * K;
+                const uint8_t *sc = (const uint8_t *)st_data(s, t[2 * m + 1]) + e * N * K / 32;
+                for (int64_t j = 0; j < N * K; j++) w[j] = (double)nn_ref_e4m3(v[j]) * nn_ref_ue8m0(sc[j / 32]);
+                const uint8_t *blk = nnq_expert_block(f, x, (int)e);
+                float fe;
+                memcpy(&fe, (const uint8_t *)nnq_data(f, x->factors) + 4 * (m * E + e), 4);
+                requant_ok &= sp[2 * m]->nbytes == (uint64_t)(N * K / 2) &&
+                              nvfp4_close(blk + sp[2 * m]->off, blk + sp[2 * m + 1]->off, fe, w, N, K, &qx);
+            }
+            free(w);
+        }
+    }
+    CHECK(copied_ok && n_copied > 0, "%d NVFP4 expert layers are byte-identical to the checkpoint", n_copied);
+    CHECK(requant_ok && n_requant > 0, "%d MXFP8 expert layers are NVFP4 within bound, factor row = amax_e / 2688",
+          n_requant);
+    CHECK(f->n_tensors == n_dense + n_uq + c->num_hidden_layers,
+          "no tensors beyond the converted, fused and per-layer factor ones");
+    printf("  relative rms error: dense nvfp4 %.4f (worst |err|/bound %.2f), unembed mxfp8 %.4f (%.2f), "
+           "requantized experts %.4f (%.2f)\n",
+           qstat_rel_rms(&qd), qd.worst, qstat_rel_rms(&qu), qu.worst, qstat_rel_rms(&qx), qx.worst);
+}
+
 static int same_file(const char *a, const char *b) {
     const uint8_t *pa, *pb;
     size_t na, nb;
@@ -224,22 +419,27 @@ int main(int argc, char **argv) {
         printf("FAIL - make_tiny.py failed\n");
         return 1;
     }
-    CHECK(run("'%s' convert '%s/hf' -o '%s/out.nnq' --threads 4", bin, dir, dir) == 0, "convert succeeds");
-
     char path[1200], err[1024];
-    snprintf(path, sizeof path, "%s/out.nnq", dir);
-    nnq_file_t *f = NULL;
     st_file_t *s = NULL;
-    if (nnq_open(&f, path, err, sizeof err) != NN_OK) printf("  %s\n", err);
     snprintf(path, sizeof path, "%s/hf/model.safetensors", dir);
     st_open(&s, path, err, sizeof err);
-    CHECK(f && s, "output and source open");
-    if (f && s) {
-        CHECK(nnq_verify_sha256(f, 0, err, sizeof err) == NN_OK, "output passes sha256 verify");
-        CHECK(run("'%s' verify '%s/out.nnq' >/dev/null", bin, dir) == 0, "nomnom verify passes");
-        check_output(f, s);
+    static const char *const quants[] = {"native", "q4"};
+    for (int q = 0; q < 2; q++) {
+        CHECK(run("'%s' convert '%s/hf' -o '%s/%s.nnq' --threads 4%s", bin, dir, dir, quants[q],
+                  q ? "" : " --quant native") == 0,
+              "convert --quant %s succeeds", quants[q]);
+        snprintf(path, sizeof path, "%s/%s.nnq", dir, quants[q]);
+        nnq_file_t *f = NULL;
+        if (nnq_open(&f, path, err, sizeof err) != NN_OK) printf("  %s\n", err);
+        CHECK(f && s, "%s output and source open", quants[q]);
+        if (f && s) {
+            CHECK(nnq_verify_sha256(f, 0, err, sizeof err) == NN_OK, "%s output passes sha256 verify", quants[q]);
+            CHECK(run("'%s' verify '%s' >/dev/null", bin, path) == 0, "nomnom verify passes on %s", quants[q]);
+            if (q) check_q4(f, s);
+            else check_output(f, s);
+        }
+        nnq_close(f);
     }
-    nnq_close(f);
     st_close(s);
 
     run("mkdir -p '%s/bad' && cp '%s/hf/config.json' '%s/bad/'", dir, dir, dir);
@@ -276,9 +476,9 @@ int main(int argc, char **argv) {
     }
     CHECK(run("'%s' convert '%s/shard' -o '%s/shard.nnq' --threads 1 >/dev/null", bin, dir, dir) == 0,
           "convert through model.safetensors.index.json");
-    snprintf(src, sizeof src, "%s/out.nnq", dir);
+    snprintf(src, sizeof src, "%s/q4.nnq", dir);
     snprintf(dst, sizeof dst, "%s/shard.nnq", dir);
-    CHECK(same_file(src, dst), "sharded and single-file conversions are byte-identical");
+    CHECK(same_file(src, dst), "sharded one-thread and single-file four-thread q4 conversions are byte-identical");
 
     run("rm -rf '%s'", dir);
     printf("%s\n", g_fail ? "FAILED" : "all passed");

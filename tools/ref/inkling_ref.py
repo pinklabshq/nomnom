@@ -2,7 +2,9 @@
 
 Reads a checkpoint directory (config.json plus *.safetensors with the original `model.llm.*` names and the
 native NVFP4 / MXFP8 expert tensors) lazily: dense per-layer tensors are loaded on first use, embedding and
-unembedding rows are sliced, and only the experts a visit selects are read and dequantized.
+unembedding rows are sliced, and only the experts a visit selects are read and dequantized. Given a .nnq file
+instead (`nomnom convert` output, read by nnq.py), it computes on exactly the weights the engine loads; a
+native .nnq reproduces the checkpoint's results bit for bit in float32 mode.
 
 Numerics:
   float32 (default)  the HF bf16 numerics (docs §6): bf16 values wherever HF holds bf16, projections run as bf16
@@ -11,13 +13,17 @@ Numerics:
   float64            pure math, no intermediate rounding. Matches HF fp32 within fp32 noise.
   --hf-bf16-scale-rounding (default on) rounds NVFP4 amax and outer_scale_denominator to bf16 before dividing,
                      as HF's bf16 load does (docs §9 ambiguity 3). Turn it off to compare with an fp32 HF load.
+  --exact-dequant    float32 mode with NVFP4 / MXFP8 weights kept as their exact f32 dequantization instead of
+                     HF's bf16 rounding at load: those projections take bf16-rounded activations against f32
+                     weights. Every other rounding stays. This is what the engine's kernels compute (docs §5.2).
 
 Library use:
-  ref = InklingRef(ckpt_dir)                 # or dtype=torch.float64, bf16_rounding=False, ...
+  ref = InklingRef(ckpt_dir_or_nnq)          # or dtype=torch.float64, bf16_rounding=False, exact_dequant=True, ...
   logits, trace = ref.run(ids, record=True)  # logits [T, Vu] float32; trace arrays are [T, 48, ...]
 
 CLI:
-  inkling_ref.py CKPT --ids 200002,200004,34182 [--dtype float64] [--top 5] [--all-positions]
+  inkling_ref.py (CKPT_DIR | --nnq FILE) --ids 200002,200004,34182 [--dtype float64] [--exact-dequant] [--top 5]
+                 [--all-positions]
 """
 
 import argparse
@@ -38,9 +44,11 @@ P = "model.llm."
 
 
 class Config:
-    def __init__(self, path):
-        with open(path) as f:
-            raw = json.load(f)
+    def __init__(self, path_or_dict):
+        raw = path_or_dict
+        if not isinstance(raw, dict):
+            with open(path_or_dict) as f:
+                raw = json.load(f)
         c = raw.get("text_config", raw)
 
         def get(*keys, default=None):
@@ -141,11 +149,19 @@ class Visit:
 
 
 class InklingRef:
-    def __init__(self, ckpt_dir, dtype=torch.float32, bf16_rounding=None, hf_bf16_scale_rounding=True):
-        self.cfg = Config(os.path.join(ckpt_dir, "config.json"))
-        self.ck = Checkpoint(ckpt_dir)
+    def __init__(self, ckpt_dir, dtype=torch.float32, bf16_rounding=None, hf_bf16_scale_rounding=True,
+                 exact_dequant=False):
         self.dt = dtype
         self.bf = (dtype == torch.float32) if bf16_rounding is None else bf16_rounding
+        self.exact = exact_dequant
+        if os.path.isfile(ckpt_dir):
+            from nnq import NnqCheckpoint
+
+            self.ck = NnqCheckpoint(ckpt_dir, round_bf16=self.bf and not self.exact)
+            self.cfg = Config(self.ck.config())
+        else:
+            self.cfg = Config(os.path.join(ckpt_dir, "config.json"))
+            self.ck = Checkpoint(ckpt_dir)
         self.scale_round = hf_bf16_scale_rounding
         self.lut = torch.tensor(E2M1, dtype=torch.float32)
         c = self.cfg
@@ -174,6 +190,9 @@ class InklingRef:
     def lin(self, W, x):
         """Projection whose HF output is bf16. In bf16 mode it runs as a bf16 GEMM with the decode shape, so the
         fp32 accumulation order (and hence every bf16 rounding) is the one HF uses."""
+        if self.bf and self.exact and W.dtype == torch.float32:
+            # exact dequantized weights: bf16 activations, f32 weights, the caller rounds the output
+            return F.linear(x.to(torch.bfloat16).float()[None], W)[0].to(self.dt)
         if self.bf:
             return F.linear(x.to(torch.bfloat16)[None], W.to(torch.bfloat16))[0].to(self.dt)
         return F.linear(x[None], W.to(self.dt))[0]
@@ -273,10 +292,14 @@ class InklingRef:
         return R(self.lin(self.raw(a + "wo_ud.weight"), R(o * gate)))
 
     def experts(self, l, which, ids):
+        ft = torch.float32 if self.dt == torch.float32 else torch.float64
+        if hasattr(self.ck, "experts"):
+            # a .nnq carries its own factors (already bf16-rounded for native NVFP4 layers)
+            vals = self.ck.experts(l, which, ids, ft)
+            return vals.to(torch.bfloat16) if self.bf and not self.exact else vals.to(self.dt)
         base = f"{P}layers.{l}.mlp.experts.{which}_weight"
         W = torch.stack([self.ck.slice(base, e) for e in ids])
         S = torch.stack([self.ck.slice(base + "_scale", e) for e in ids])
-        ft = torch.float32 if self.dt == torch.float32 else torch.float64
         if base + "_amax" in self.ck:
             amax = self.raw(base + "_amax")[ids]
             den = self.raw(base + "_outer_scale_denominator")
@@ -292,7 +315,7 @@ class InklingRef:
         else:
             vals = W.to(ft).view(*S.shape, 32) * torch.exp2(S.to(ft) - 127)[..., None]
         vals = vals.reshape(W.shape[0], W.shape[1], -1)
-        return vals.to(torch.bfloat16) if self.bf else vals.to(self.dt)
+        return vals.to(torch.bfloat16) if self.bf and not self.exact else vals.to(self.dt)
 
     def moe(self, l, y):
         c = self.cfg
@@ -414,22 +437,27 @@ def peak_rss_bytes():
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("ckpt")
+    ap.add_argument("ckpt", nargs="?", help="checkpoint directory")
+    ap.add_argument("--nnq", help="read the weights from this nomnom convert output instead")
     ap.add_argument("--ids", required=True, help="comma-separated token ids")
     ap.add_argument("--dtype", choices=("float32", "float64"), default="float32")
     ap.add_argument("--bf16-rounding", action=argparse.BooleanOptionalAction, default=None,
                     help="emulate HF bf16 rounding points (default: on for float32, off for float64)")
     ap.add_argument("--hf-bf16-scale-rounding", action=argparse.BooleanOptionalAction, default=True)
+    ap.add_argument("--exact-dequant", action="store_true",
+                    help="keep NVFP4/MXFP8 weights as exact f32 dequantizations (the engine's numerics)")
     ap.add_argument("--top", type=int, default=5)
     ap.add_argument("--all-positions", action="store_true")
     ap.add_argument("--threads", type=int, default=0)
     a = ap.parse_args()
+    if (a.ckpt is None) == (a.nnq is None):
+        ap.error("give a checkpoint directory or --nnq, not both")
     if a.threads:
         torch.set_num_threads(a.threads)
     ids = [int(x) for x in a.ids.split(",") if x.strip()]
     t0 = time.time()
-    ref = InklingRef(a.ckpt, dtype=getattr(torch, a.dtype), bf16_rounding=a.bf16_rounding,
-                     hf_bf16_scale_rounding=a.hf_bf16_scale_rounding)
+    ref = InklingRef(a.nnq or a.ckpt, dtype=getattr(torch, a.dtype), bf16_rounding=a.bf16_rounding,
+                     hf_bf16_scale_rounding=a.hf_bf16_scale_rounding, exact_dequant=a.exact_dequant)
     ref.reset()
     for t, tok in enumerate(ids):
         lg, _ = ref.step(tok)

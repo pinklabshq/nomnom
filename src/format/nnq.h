@@ -4,7 +4,7 @@
  * padding to 16 KiB | data regions. Each region (the dense tensors, one per
  * expert layer, the tokenizer) starts 16 KiB aligned and has a sha256 in the
  * header. "quant" names how the converter treated the weights ("native" keeps
- * the checkpoint's own encodings).
+ * the checkpoint's own encodings; "q4" requantizes them, see apps/nomnom/convert.h).
  *
  * A dense tensor has a format and parts, each part 256-byte aligned:
  *   bf16, f32   any shape, one "data" part
@@ -14,8 +14,9 @@
  *
  * Expert layer l holds n_routed_experts blocks of `stride` bytes (a 16 KiB
  * multiple), block e at offset + e * stride. A block is w13 codes | w13 scales
- * | w2 codes | w2 scales, each part 256-byte aligned, copied verbatim from the
- * checkpoint (docs/inkling2.md §5). NVFP4 layers carry a dense F32 tensor
+ * | w2 codes | w2 scales, each part 256-byte aligned (docs/inkling2.md §5),
+ * copied verbatim from the checkpoint except where q4 requantizes an MXFP8
+ * layer to NVFP4. NVFP4 layers carry a dense F32 tensor
  * [2, n_routed_experts]: row 0 is the w13 factor f_e, row 1 the w2 factor.
  *
  * nnq_open maps the file and validates every offset against it; accessors
@@ -56,7 +57,7 @@ extern const int nnq_n_config_fields;
 int nnq_config_check(const nnq_config_t *c, char *err, size_t errlen);
 
 enum { NNQ_BF16 = 1, NNQ_F32, NNQ_NVFP4, NNQ_MXFP8 };
-enum { NNQ_QUANT_NATIVE = 1 };
+enum { NNQ_QUANT_NATIVE = 1, NNQ_QUANT_Q4 };
 
 /* 0 for an unknown name. */
 int nnq_format_parse(const char *name);

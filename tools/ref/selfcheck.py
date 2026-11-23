@@ -10,7 +10,8 @@ uses) and one full prefill. Two numeric modes:
 
 Against decode it compares logits, the hidden state after each of the 48 visits and the router selections per
 visit. Against prefill it compares logits with HF's own prefill-vs-decode difference as the noise floor. Exit
-status is nonzero when a limit is exceeded.
+status is nonzero when a limit is exceeded. It also prints, for information, how far the reference's
+--exact-dequant mode (the engine's weight numerics, docs §5.2) moves the bf16-mode logits.
 
 Usage: selfcheck.py CKPT [--tokens 24] [--seed 0] [--threads 1]
 """
@@ -109,6 +110,10 @@ def compare(name, ckpt, ids, hf_dtype, ref_kwargs, tmp):
     if mism.any():
         t, v = np.argwhere(mism)[0]
         print(f"[{name}]   first router mismatch at token {t} visit {v}: ref {tr['router_ids'][t, v]} hf {router[t, v]}")
+    if name == "bf16":
+        exact, _ = InklingRef(ckpt, **ref_kwargs, exact_dequant=True).run(ids)
+        print(f"[{name}] exact-dequant vs default reference: max|dlogit| {np.abs(exact - logits).max():.3e} "
+              f"(information only)")
     print(f"[{name}] {'PASS' if ok else 'FAIL'}")
     return ok
 

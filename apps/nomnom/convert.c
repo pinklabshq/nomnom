@@ -2,6 +2,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <math.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdatomic.h>
@@ -12,6 +13,8 @@
 #include <unistd.h>
 
 #include "cli.h"
+#include "convert_tok.h"
+#include "quant.h"
 #include "format/json_walk.h"
 #include "format/nnq.h"
 #include "format/safetensors.h"
@@ -454,6 +457,7 @@ typedef struct {
     piece_t part[2]; /* data, scales */
     float factor;
     float *owned;
+    uint8_t *qbuf;
 } dense_t;
 
 typedef struct {
@@ -462,17 +466,37 @@ typedef struct {
     nnq_span_t span[4];
     const uint8_t *src[4];
     char factors[NAME_MAX_LEN];
+    uint8_t *owned;
 } xlayer_t;
 
 typedef struct {
     uint64_t offset, nbytes;
-    int xl; /* -1: the dense region */
+    int xl; /* -1: the dense region, -2: the tokenizer */
     uint8_t sha[32];
     char err[256];
 } region_t;
 
+/* One matrix for the q4 quantizer: source rows in m, output parts at codes and scales. */
+typedef struct {
+    char name[NAME_MAX_LEN];
+    nn_qmat_t m;
+    int format;
+    uint8_t *codes, *scales;
+    float *factor; /* NVFP4 only */
+    double amax;
+} qtask_t;
+
+typedef struct {
+    int task;
+    int64_t r0, r1;
+    double amax;
+} qchunk_t;
+
 typedef struct {
     nnq_config_t cfg;
+    int q4;
+    qtask_t *qt;
+    int n_qt;
     dense_t *dense;
     int n_dense;
     xlayer_t *xl;
@@ -480,6 +504,8 @@ typedef struct {
     region_t *regions;
     int n_regions;
     uint64_t data_start, file_size;
+    const uint8_t *tok;
+    uint64_t tok_off, tok_len;
     int fd;
     _Atomic int next;
 } plan_t;
@@ -523,34 +549,145 @@ static const want_t *find_want(const wants_t *w, int from, const char *suffix) {
     return NULL;
 }
 
+static int quantizable(const want_t *x, int64_t block) {
+    return x->ndim == 2 && x->shape[1] % block == 0 && x->shape[1] <= NN_QROW_MAX;
+}
+
+/* q4 keeps the router, norms, conv taps, queries, clip scales and rel bank at full precision: router
+ * selection is discontinuous and the rest is too small to matter (docs/inkling2.md §6, §8). */
+static int q4_nvfp4(const want_t *x) {
+    static const char *const suffix[] = {".attn.wk_dv.weight", ".attn.wv_dv.weight", ".attn.wo_ud.weight",
+                                         "_sconv.weight_proj", ".down_weight",       ".forget_weight",
+                                         ".gain_weight"};
+    if (!quantizable(x, 16)) return 0;
+    if (strcmp(x->name, PREFIX "embed.weight") == 0) return 1;
+    const size_t n = strlen(x->name);
+    for (size_t k = 0; k < sizeof suffix / sizeof suffix[0]; k++) {
+        const size_t m = strlen(suffix[k]);
+        if (n >= m && strcmp(x->name + n - m, suffix[k]) == 0) return 1;
+    }
+    return 0;
+}
+
+static qtask_t *add_qtask(plan_t *pl, const char *name, int format, int64_t N, int64_t K, uint8_t *codes,
+                          uint8_t *scales, float *factor) {
+    qtask_t *t = &pl->qt[pl->n_qt++];
+    memset(t, 0, sizeof *t);
+    snprintf(t->name, sizeof t->name, "%s", name);
+    t->format = format;
+    t->m.N = N;
+    t->m.K = K;
+    t->codes = codes;
+    t->scales = scales;
+    t->factor = factor;
+    return t;
+}
+
+static void add_qsrc(qtask_t *t, int fmt, const void *data, const uint8_t *scales, int64_t rows) {
+    t->m.piece[t->m.n_pieces++] = (nn_qsrc_t){fmt, data, scales, rows};
+}
+
+/* Makes d an NVFP4 or MXFP8 tensor whose parts the quantizer fills; the caller adds the source rows. */
+static qtask_t *quant_dense(plan_t *pl, dense_t *d, int format) {
+    const uint64_t N = (uint64_t)d->shape[0], K = (uint64_t)d->shape[1];
+    const uint64_t nd = format == NNQ_NVFP4 ? N * K / 2 : N * K, ns = N * K / (format == NNQ_NVFP4 ? 16 : 32);
+    if (!(d->qbuf = malloc(nd + ns))) return NULL;
+    d->format = format;
+    add_data(d, d->qbuf, nd);
+    d->part[1].src[d->part[1].n_src++] = (part_t){d->qbuf + nd, ns};
+    d->part[1].out.nbytes = ns;
+    return add_qtask(pl, d->name, format, (int64_t)N, (int64_t)K, d->qbuf, d->qbuf + nd,
+                     format == NNQ_NVFP4 ? &d->factor : NULL);
+}
+
+static int qsrc_fmt(st_dtype_t dt) { return dt == ST_F32 ? NN_QSRC_F32 : NN_QSRC_BF16; }
+
+/* An MXFP8 expert layer rewritten as NVFP4: per expert and matrix one quantizer task with its own factor. */
+static int requant_experts(plan_t *pl, xlayer_t *xl) {
+    const nnq_config_t *c = &pl->cfg;
+    const int64_t E = c->n_routed_experts, D = c->hidden_size, I = c->intermediate_size;
+    const int64_t rows[2] = {2 * I, D}, cols[2] = {D, I};
+    const uint8_t *msrc[4];
+    uint64_t mbytes[4], n[4], total = 0;
+    for (int k = 0; k < 4; k++) {
+        msrc[k] = xl->src[k];
+        mbytes[k] = xl->span[k].nbytes;
+        const uint64_t el = (uint64_t)rows[k / 2] * (uint64_t)cols[k / 2];
+        n[k] = k % 2 ? el / 16 : el / 2;
+        total += n[k] * (uint64_t)E;
+    }
+    if (!(xl->owned = malloc(total))) return -1;
+    uint8_t *dst[4];
+    for (int k = 0; k < 4; k++) {
+        xl->src[k] = dst[k] = k ? dst[k - 1] + n[k - 1] * (uint64_t)E : xl->owned;
+        xl->span[k] =
+            (nnq_span_t){k ? align_up(xl->span[k - 1].off + xl->span[k - 1].nbytes, NNQ_TENSOR_ALIGN) : 0, n[k]};
+    }
+    xl->format = NNQ_NVFP4;
+    snprintf(xl->factors, sizeof xl->factors, "layers.%d.mlp.experts.factor", xl->layer);
+    want_t fw = {.dt = ST_F32, .ndim = 2, .shape = {2, E}};
+    dense_t *d = add_dense(pl, &fw, xl->factors);
+    if (!(d->owned = malloc((size_t)E * 2 * sizeof(float)))) return -1;
+    add_data(d, d->owned, (uint64_t)E * 2 * sizeof(float));
+    for (int64_t e = 0; e < E; e++)
+        for (int k = 0; k < 2; k++) {
+            char name[NAME_MAX_LEN];
+            snprintf(name, sizeof name, "layers.%d.mlp.experts.%s[%lld]", xl->layer, k ? "w2" : "w13", (long long)e);
+            qtask_t *t = add_qtask(pl, name, NNQ_NVFP4, rows[k], cols[k], dst[2 * k] + (uint64_t)e * n[2 * k],
+                                   dst[2 * k + 1] + (uint64_t)e * n[2 * k + 1], &d->owned[k * E + e]);
+            add_qsrc(t, NN_QSRC_MXFP8, msrc[2 * k] + (uint64_t)e * mbytes[2 * k],
+                     msrc[2 * k + 1] + (uint64_t)e * mbytes[2 * k + 1], rows[k]);
+        }
+    return 0;
+}
+
 static int build_plan(plan_t *pl, const wants_t *w, const src_t *s) {
     const nnq_config_t *c = &pl->cfg;
     const int64_t E = c->n_routed_experts;
     pl->dense = calloc((size_t)w->n + (size_t)c->num_hidden_layers, sizeof *pl->dense);
     pl->xl = calloc((size_t)c->num_hidden_layers, sizeof *pl->xl);
-    pl->regions = calloc((size_t)c->num_hidden_layers + 1, sizeof *pl->regions);
-    if (!pl->dense || !pl->xl || !pl->regions) return -1;
+    pl->regions = calloc((size_t)c->num_hidden_layers + 2, sizeof *pl->regions);
+    pl->qt = calloc((size_t)w->n + (size_t)c->num_hidden_layers * 2 * (size_t)E, sizeof *pl->qt);
+    if (!pl->dense || !pl->xl || !pl->regions || !pl->qt) return -1;
     for (int i = 0; i < w->n; i++) {
         const want_t *x = &w->v[i];
         if (x->kind == K_DENSE) {
-            add_data(add_dense(pl, x, NULL), src_data(s, x->src), x->src->nbytes);
+            dense_t *d = add_dense(pl, x, NULL);
+            if (!pl->q4 || !q4_nvfp4(x)) {
+                add_data(d, src_data(s, x->src), x->src->nbytes);
+                continue;
+            }
+            qtask_t *t = quant_dense(pl, d, NNQ_NVFP4);
+            if (!t) return -1;
+            add_qsrc(t, qsrc_fmt(x->dt), src_data(s, x->src), NULL, x->shape[0]);
         } else if (x->kind == K_UNEMBED) {
             /* only the first unpadded_vocab_size rows reach the logits (ambiguity 22) */
             dense_t *d = add_dense(pl, x, NULL);
             d->shape[0] = c->unpadded_vocab_size;
-            add_data(d, src_data(s, x->src), (uint64_t)c->unpadded_vocab_size * (uint64_t)c->hidden_size * 2);
+            if (!pl->q4 || !quantizable(x, 32)) {
+                add_data(d, src_data(s, x->src), (uint64_t)c->unpadded_vocab_size * (uint64_t)c->hidden_size * 2);
+                continue;
+            }
+            qtask_t *t = quant_dense(pl, d, NNQ_MXFP8);
+            if (!t) return -1;
+            add_qsrc(t, NN_QSRC_BF16, src_data(s, x->src), NULL, c->unpadded_vocab_size);
         } else if (x->kind == K_UQ) {
             char name[NAME_MAX_LEN];
             snprintf(name, sizeof name, "layers.%d.attn.uq_fused", x->layer);
             dense_t *d = add_dense(pl, x, name);
             static const char *const parts[] = {"attn.wq_du.weight", "attn.gate_attn.weight", "attn.wr_du.weight",
                                                 "attn.attn_sink_proj.weight"};
+            const want_t *p[4];
             d->shape[0] = 0;
             for (int k = 0; k < 4; k++) {
-                const want_t *p = find_want(w, i, parts[k]);
-                d->shape[0] += p->shape[0];
-                add_data(d, src_data(s, p->src), p->src->nbytes);
+                p[k] = find_want(w, i, parts[k]);
+                d->shape[0] += p[k]->shape[0];
             }
+            qtask_t *t = NULL;
+            if (pl->q4 && quantizable(x, 16) && !(t = quant_dense(pl, d, NNQ_NVFP4))) return -1;
+            for (int k = 0; k < 4; k++)
+                if (t) add_qsrc(t, qsrc_fmt(p[k]->dt), src_data(s, p[k]->src), NULL, p[k]->shape[0]);
+                else add_data(d, src_data(s, p[k]->src), p[k]->src->nbytes);
         }
     }
     for (int l = 0; l < c->num_hidden_layers; l++) {
@@ -566,6 +703,12 @@ static int build_plan(plan_t *pl, const wants_t *w, const src_t *s) {
             xl->src[k] = src_data(s, t);
             xl->span[k] = (nnq_span_t){align_up(off, NNQ_TENSOR_ALIGN), t->nbytes / (uint64_t)E};
             off = xl->span[k].off + xl->span[k].nbytes;
+        }
+        if (pl->q4 && xl->format == NNQ_MXFP8) {
+            if (requant_experts(pl, xl) != 0) return -1;
+            off = xl->span[3].off + xl->span[3].nbytes;
+            xl->stride = align_up(off, NNQ_REGION_ALIGN);
+            continue;
         }
         xl->stride = align_up(off, NNQ_REGION_ALIGN);
         if (xl->format != NNQ_NVFP4) continue;
@@ -585,6 +728,74 @@ static int build_plan(plan_t *pl, const wants_t *w, const src_t *s) {
         add_data(d, d->owned, (uint64_t)E * 2 * sizeof(float));
     }
     return 0;
+}
+
+/* ---- q4 quantization ---- */
+
+typedef struct {
+    plan_t *pl;
+    qchunk_t *ch;
+    int n_ch, phase;
+    _Atomic int next;
+} qpool_t;
+
+static void *quant_worker(void *arg) {
+    qpool_t *q = arg;
+    for (int i; (i = atomic_fetch_add(&q->next, 1)) < q->n_ch;) {
+        qchunk_t *c = &q->ch[i];
+        const qtask_t *t = &q->pl->qt[c->task];
+        if (q->phase == 0) c->amax = nn_qmat_amax(&t->m, c->r0, c->r1);
+        else if (t->format == NNQ_NVFP4) nn_nvfp4_rows(&t->m, *t->factor, c->r0, c->r1, t->codes, t->scales);
+        else nn_mxfp8_rows(&t->m, c->r0, c->r1, t->codes, t->scales);
+    }
+    return NULL;
+}
+
+static void run_pool(qpool_t *q, int phase, int n_threads) {
+    pthread_t th[256];
+    int started = 0;
+    q->phase = phase;
+    atomic_store(&q->next, 0);
+    for (; started < n_threads - 1 && started < 256; started++)
+        if (pthread_create(&th[started], NULL, quant_worker, q) != 0) break;
+    quant_worker(q);
+    for (int i = 0; i < started; i++) pthread_join(th[i], NULL);
+}
+
+/* Two passes over row chunks of about 1M weights: amax per matrix (it sets the NVFP4 factor), then the codes. */
+static int quantize_all(plan_t *pl, int n_threads) {
+    if (pl->n_qt == 0) return 0;
+    int64_t n_ch = 0;
+    for (int i = 0; i < pl->n_qt; i++) {
+        const nn_qmat_t *m = &pl->qt[i].m;
+        const int64_t per = m->K >= (1 << 20) ? 1 : (1 << 20) / m->K;
+        n_ch += (m->N + per - 1) / per;
+    }
+    qpool_t q = {.pl = pl, .ch = calloc((size_t)n_ch + 1, sizeof *q.ch)};
+    if (!q.ch) return -1;
+    for (int i = 0; i < pl->n_qt; i++) {
+        const nn_qmat_t *m = &pl->qt[i].m;
+        const int64_t per = m->K >= (1 << 20) ? 1 : (1 << 20) / m->K;
+        for (int64_t r = 0; r < m->N; r += per) q.ch[q.n_ch++] = (qchunk_t){i, r, r + per < m->N ? r + per : m->N, 0};
+    }
+    run_pool(&q, 0, n_threads);
+    for (int i = 0; i < q.n_ch; i++) {
+        qtask_t *t = &pl->qt[q.ch[i].task];
+        t->amax = q.ch[i].amax < 0 || t->amax < 0 ? -1 : fmax(t->amax, q.ch[i].amax);
+    }
+    int rc = 0;
+    for (int i = 0; i < pl->n_qt; i++) {
+        qtask_t *t = &pl->qt[i];
+        if (t->amax < 0) {
+            fprintf(stderr, "convert: %s holds a value that is not finite\n", t->name);
+            rc = -1;
+        } else if (t->factor) {
+            *t->factor = nn_nvfp4_factor(t->amax);
+        }
+    }
+    if (rc == 0) run_pool(&q, 1, n_threads);
+    free(q.ch);
+    return rc;
 }
 
 static void layout(plan_t *pl, uint64_t data_start) {
@@ -608,12 +819,17 @@ static void layout(plan_t *pl, uint64_t data_start) {
         pl->regions[pl->n_regions++] = (region_t){.offset = off, .nbytes = n, .xl = i};
         off += n;
     }
+    if (pl->tok_len) {
+        pl->tok_off = off = align_up(off, NNQ_REGION_ALIGN);
+        pl->regions[pl->n_regions++] = (region_t){.offset = off, .nbytes = pl->tok_len, .xl = -2};
+        off += pl->tok_len;
+    }
     pl->file_size = off;
 }
 
 static void render_header(const plan_t *pl, sb_t *s) {
     s->n = 0;
-    sb_printf(s, "{\"model\":\"%s\",\"quant\":\"native\",\n\"config\":{", NNQ_MODEL);
+    sb_printf(s, "{\"model\":\"%s\",\"quant\":\"%s\",\n\"config\":{", NNQ_MODEL, pl->q4 ? "q4" : "native");
     for (int i = 0; i < nnq_n_config_fields; i++) {
         const nnq_config_field_t *fd = &nnq_config_fields[i];
         const char *p = (const char *)&pl->cfg + fd->off;
@@ -655,7 +871,11 @@ static void render_header(const plan_t *pl, sb_t *s) {
         if (x->factors[0]) sb_printf(s, ",\"factors\":\"%s\"", x->factors);
         sb_printf(s, "}");
     }
-    sb_printf(s, "]},\n\"sha256\":[");
+    sb_printf(s, "]},\n");
+    if (pl->tok_len)
+        sb_printf(s, "\"tokenizer\":{\"offset\":%llu,\"nbytes\":%llu},\n", (unsigned long long)pl->tok_off,
+                  (unsigned long long)pl->tok_len);
+    sb_printf(s, "\"sha256\":[");
     for (int i = 0; i < pl->n_regions; i++) {
         const region_t *r = &pl->regions[i];
         sb_printf(s, "%s\n{\"offset\":%llu,\"nbytes\":%llu,\"hex\":\"", i ? "," : "", (unsigned long long)r->offset,
@@ -728,7 +948,9 @@ static int write_expert_block(writer_t *w, const xlayer_t *x, int64_t e) {
 static int write_region(const plan_t *pl, region_t *r) {
     writer_t w = {.fd = pl->fd, .pos = r->offset, .r = r};
     nn_sha256_init(&w.sha);
-    if (r->xl < 0) {
+    if (r->xl == -2) {
+        if (put(&w, pl->tok, pl->tok_len) != 0) return -1;
+    } else if (r->xl < 0) {
         for (int i = 0; i < pl->n_dense; i++)
             if (write_dense(&w, &pl->dense[i]) != 0) return -1;
     } else {
@@ -801,31 +1023,39 @@ static int write_all(plan_t *pl, sb_t *hdr, const char *tmp, int n_threads) {
 }
 
 static void free_plan(plan_t *pl) {
-    for (int i = 0; pl->dense && i < pl->n_dense; i++) free(pl->dense[i].owned);
+    for (int i = 0; pl->dense && i < pl->n_dense; i++) {
+        free(pl->dense[i].owned);
+        free(pl->dense[i].qbuf);
+    }
+    for (int i = 0; pl->xl && i < pl->n_xl; i++) free(pl->xl[i].owned);
     free(pl->dense);
     free(pl->xl);
+    free(pl->qt);
     free(pl->regions);
 }
 
 int cmd_convert(int argc, char **argv) {
-    const char *dir = NULL, *out = NULL;
+    const char *dir = NULL, *out = NULL, *quant = "q4";
     int n_threads = (int)sysconf(_SC_NPROCESSORS_ONLN), bad = 0;
     for (int i = 0; i < argc && !bad; i++) {
         if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) out = argv[++i];
+        else if (strcmp(argv[i], "--quant") == 0 && i + 1 < argc) quant = argv[++i];
         else if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc) n_threads = atoi(argv[++i]);
         else if (argv[i][0] != '-' && !dir) dir = argv[i];
         else bad = 1;
     }
-    if (bad || !dir || !out || n_threads < 1) {
-        fprintf(stderr, "usage: nomnom convert <hf_dir> -o <out.nnq> [--threads N]\n");
+    if (bad || !dir || !out || n_threads < 1 || (strcmp(quant, "q4") != 0 && strcmp(quant, "native") != 0)) {
+        fprintf(stderr, "usage: nomnom convert <hf_dir> -o <out.nnq> [--quant q4|native] [--threads N]\n");
         return 2;
     }
     const double t0 = now_s();
-    plan_t pl = {0};
+    plan_t pl = {.q4 = strcmp(quant, "q4") == 0};
     src_t src;
     wants_t w = {0};
     sb_t hdr = {0};
     char tmp[4096];
+    uint8_t *tok = NULL;
+    size_t tok_len = 0;
     int rc = -1;
     if (load_config(dir, &pl.cfg) != 0) return 1;
     if (open_sources(dir, &src) != 0) return 1;
@@ -835,6 +1065,12 @@ int cmd_convert(int argc, char **argv) {
         fprintf(stderr, "convert: out of memory\n");
         goto done;
     }
+    if (convert_tok(dir, &tok, &tok_len) < 0) goto done;
+    pl.tok = tok;
+    pl.tok_len = tok_len;
+    const double tq = now_s();
+    if (quantize_all(&pl, n_threads) != 0) goto done;
+    if (pl.n_qt) printf("quantized %d matrices in %.2f s\n", pl.n_qt, now_s() - tq);
     uint64_t data_start = NNQ_REGION_ALIGN;
     for (int iter = 0;; iter++) {
         layout(&pl, data_start);
@@ -859,10 +1095,11 @@ int cmd_convert(int argc, char **argv) {
     }
     int nv = 0;
     for (int i = 0; i < pl.n_xl; i++) nv += pl.xl[i].format == NNQ_NVFP4;
-    printf("wrote %s: %d dense tensors, %d expert layers (%d nvfp4, %d mxfp8), %.2f GB in %.1f s\n", out, pl.n_dense,
-           pl.n_xl, nv, pl.n_xl - nv, pl.file_size / 1e9, now_s() - t0);
+    printf("wrote %s (%s): %d dense tensors, %d expert layers (%d nvfp4, %d mxfp8), %.2f GB in %.1f s\n", out, quant,
+           pl.n_dense, pl.n_xl, nv, pl.n_xl - nv, pl.file_size / 1e9, now_s() - t0);
     rc = 0;
 done:
+    free(tok);
     free(hdr.p);
     free_plan(&pl);
     free(w.v);
