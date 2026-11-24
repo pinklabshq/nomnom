@@ -157,9 +157,9 @@ static int suite(int mut) {
     const int32_t lt[] = {0, 1, 500, 1022, 1023, 1024, 2000, 5000};
     for (size_t i = 0; i < sizeof lt / sizeof lt[0]; i++)
         case_attn("real local", 24, 8, 128, 1024, 1024, 8192, lt[i], mut);
-    const int32_t gtt[] = {0, 1, 1023, 1024, 1500, 5000, 9000};
+    const int32_t gtt[] = {0, 1, 1023, 1024, 1500, 3000, 5000, 9000, 16383};
     for (size_t i = 0; i < sizeof gtt / sizeof gtt[0]; i++)
-        case_attn("real global", 24, 8, 128, 1024, 0, 9001, gtt[i], mut);
+        case_attn("real global", 24, 8, 128, 1024, 0, 16384, gtt[i], mut);
     /* tiny: H 6, G 2, d 32, W = X = 8 */
     for (int32_t t = 0; t <= 20; t += t < 10 ? 1 : 10) case_attn("tiny local", 6, 2, 32, 8, 8, 64, t, mut);
     for (int32_t t = 0; t <= 300; t += t < 10 ? 1 : 290) case_attn("tiny global", 6, 2, 32, 8, 0, 301, t, mut);
