@@ -531,3 +531,89 @@ Standalone, on the captured routes unless noted; ms per visit for w13 + w2 again
 
 - The expert GEMMs reach 75% of the register rate and about 85% of their own MMA-only floor (padding tiles to blocks of 8 entries and the small tiles' 1 x 4 shape cost the rest). What is left is the staging between the two barriers of each K step, which this GPU does not overlap with the MMAs of the same threadgroup; double buffering, the usual cure, is slower here.
 - The next targets by size are attention (42 ms at 24% of the rate) and the message gates' norm, whose `[T, 2D]` f32 output could be folded into the down GEMM's staging.
+
+## 2026-11-24: batched serving
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, 20-core GPU, macOS 27.2 |
+| Power | AC Power, `powermode 2` (high power), no thermal or performance warning (`pmset -g therm`) before or after each session |
+| Commits | before `a829290` (`perf`); after `perf-serve-batch` |
+| Model | `~/models/inkling-2-mini-q4.nnq` (q4, NVFP4 unembedding, 14.71 GB) |
+| Method | Library API: `nomnom bench <model> --streams 1,2,4,8,16 --reps 3 --text bench/data/origin-of-species.txt --text bench/data/tour-du-monde-fr.txt --text bench/data/sampler-c.txt` (`docs/benchmarking.md` §1.1): N 32-token text prompts prefilled one after another, then 128 `nn_step_batch` steps of all N with the GPU's greedy pick; median of 3 after a warm-up. Server: `nomnom serve <model> --ctx 2048` and N concurrent streaming chat requests from a Python client (`reasoning_effort: none`, `max_tokens: 128`, distinct 22-26-token prompts). |
+
+### Concurrent streams, library API
+
+| N | aggregate tok/s | per-stream tok/s | step ms | TTFT mean ms | TTFT max ms |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 64.3 | 64.35 | 15.5 | 149 | 149 |
+| 2 | 78.6 | 39.29 | 25.4 | 222 | 294 |
+| 4 | 103.5 | 25.88 | 38.6 | 368 | 587 |
+| 8 | 132.5 | 16.56 | 60.4 | 680 | 1195 |
+| 16 | 153.8 | 9.61 | 104.1 | 1247 | 2339 |
+
+N = 8 and 16 come from a run started after 90 s idle. In the first run, 4 minutes into the sweep, N = 16 fell from 152.0 tok/s (warm-up) to 145.8, 138.6 and 135.3 over its three reps while its TTFT rose 1.24 -> 1.47 s: the GPU slows under minutes of full load with no `pmset` warning. N = 8 measured 131.4 there, the same as from cold.
+
+The step times match the GPU times of the multi-row profile (2026-11-24, multi-row decode: 60.35 and 104.68 ms for 8 and 16 independent rows); the per-row argmax and the encode and wait of a synchronous step are lost in the difference that other routes make. N = 1 runs one synchronous decode step per call (15.5 ms against the pipelined loop's 14.9 ms), so it sits 3-4% under `tg128`. TTFT is the prefill queue: a 32-token prompt takes about 150 ms on its own (the prefill kernels are built for 512-token chunks), and stream i waits for the i prompts ahead of it.
+
+### Concurrent streams, through the server
+
+| N | wall s | aggregate tok/s | TTFT mean s | TTFT max s |
+|---:|---:|---:|---:|---:|
+| 1 | 2.09 | 61.2 | 0.18 | 0.18 |
+| 2 | 3.47 | 73.8 | 0.40 | 0.41 |
+| 4 | 5.38 | 95.2 | 0.79 | 0.80 |
+| 8 | 7.86 | 130.3 | 1.52 | 1.53 |
+| 16 | 15.00 | 136.5 | 3.06 | 3.17 |
+
+The requests arrive together, so the scheduler prefills all of them before the first step and their first tokens come out together. Aggregate counts 128 tokens per request (every request ran to `max_tokens`) over the wall time from sending the first request to the last response, prefill included; TTFT is to the first streamed text, which comes a few tokens after the first token (the model opens its reply with special tokens the server does not stream).
+
+### Contexts that fit
+
+`nn_ctx_new` until it fails, with the q4 model resident (19.07 GB working set, of which 14.71 GB weights, 213 MB prefill scratch, 25 MB multi-row scratch):
+
+| Positions per context | GB per context | Contexts |
+|---:|---:|---:|
+| 512 | 0.109 | 38 |
+| 1,024 | 0.209 | 19 |
+| 2,048 | 0.243 | 17 |
+| 4,096 | 0.310 | 13 |
+| 8,192 | 0.444 | 9 |
+| 16,384 | 0.713 | 5 |
+| 32,768 | 1.251 | 3 |
+
+`nomnom serve` defaults to 16,384 positions (5 contexts); a full batch of 16 needs `--ctx 2048` or less.
+
+### Prompt cache
+
+Two chat turns over a 37.8 KB system prompt (8,686 tokens; `reasoning_effort: none`), default `nomnom serve`. The second turn repeats the first turn's prompt, adds an assistant answer and a new question (8,713 tokens).
+
+| Second turn | cached tokens | TTFT | total |
+|---|---:|---:|---:|
+| after the first turn | 8,686 | 0.52 s | 3.30 s |
+| on a fresh server | 0 | 18.96 s | 22.65 s |
+
+The first turn's TTFT was 18.69 s (8,686 tokens at 465 tok/s). With the cache the second turn prefills its 27 new tokens after a 0.7 GB context copy. The two second turns answered differently: the copy continues from a prefix prefilled in other chunks than the cold run's, so logits differ in f32 summation order and greedy decoding went another way after a near tie. On the tiny model, where prefill runs token by token in `t_generate`, the cached and uncached paths give the same tokens.
+
+### Single-context decode
+
+`nomnom bench --reps 3`, the builds alternating; tg128 tok/s:
+
+| Session | before (`a829290`) | after |
+|---|---|---|
+| 1, before first | 68.64, 67.71 | 67.00, 66.16 |
+| 2, after first | 66.83, 66.71, 67.04 | 66.99, 66.33, 67.55 |
+| 3, ABBA twice | 67.84, 68.17, 61.30, 64.57 | 67.39, 67.91, 64.44, 62.55 |
+
+Means of the 9 runs each: 66.53 before, 66.26 after (-0.4%); within each ABBA block the order effect is larger than the difference (block one -0.5%, block two +0.9%). The decode graph is unchanged apart from `argmax`, now sharing its slice and reduction code with `argmax_rows`; pp512 moves with the same drift (550-595 tok/s in both builds). No regression is measurable.
+
+### Quality
+
+`t_exec_tiny`: 24 greedy streams through `nn_step_batch`, admitted and retired at different steps into 16 contexts, against each stream alone: 210 rows, 150 bit-identical to the decode steps, worst 16.25 logit steps against the bound of 27.83, no decided top-1 missed, 207 of 210 batched tokens follow the alone run (the other 3 at undecided positions); the GPU picks equal the CPU argmax of the logits at every row. `t_exec_real` passes unchanged; its one top-1 miss among three-context multi-row steps (fixture lead 0.81) also appears at `a829290`.
+
+### Limits
+
+- Prefill runs one prompt at a time; concurrent arrivals queue for TTFT (2.3 s for the 16th 32-token prompt). Batching short prompts of several contexts into one prefill pass would cut it.
+- Steps are synchronous: the CPU encodes the next step while the GPU idles (about 0.5 ms), and N = 1 gives up decode's two-step pipelining.
+- At the server's default 16,384 positions only 5 requests decode together; throughput serving wants `--ctx 2048` (16 contexts).
+- The prompt cache reuses a whole earlier prompt only, never a shorter part of one, and costs a context per cached prompt.
