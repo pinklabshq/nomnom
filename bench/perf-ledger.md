@@ -798,3 +798,22 @@ The decode kernels did not change: the differences are noise, and the attention 
 
 - Decode at 10-12k positions is unchanged at 55.5 tok/s. Of its 3.0 ms over short context, 1.5 ms is the global KV bytes and 0.3 ms what the split-K kernels leave of the floor; the other 1.2 ms is `attn_fused` on full local windows, a latency chain on 8 cores. Spreading a local visit over more threadgroups needs the two-pass softmax's global max and denominator before any probability is rounded, so either a second launch (the split path, measured even) or a cross-threadgroup wait. The next attempt there is `q . k` on simdgroup matrices inside `attn_fused`, its largest phase.
 - Long-prompt prefill: local-window attention costs 30% less and the global part 3% less. Late chunks still pay about 235 ms of attention against 35 ms at position 0; the global visits are two thirds of it and run at the kernel's two-pass ceiling (`Q K^T` twice).
+
+## 2026-11-25: experimental knobs
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, 20-core GPU, macOS 27.2 |
+| Power | not timed |
+| Commits | before `99b0ca2` (`perf`); after `34875ce` (`perf-exp-knobs`) |
+| Method | object checksums of `make all profile` before and after; `make check` |
+
+Lossy experiments need a way to run without forking the code. `NOMNOM_EXP_<NAME>=<value>` environment variables are read once in `nn_exec_model_open` (`src/model/exp.h`) into the model, and `build/profile` reads them the same way. The knob table is empty: each experiment adds its own entry. An unknown name, a malformed or out-of-range value, or a repeated name fails the open, so a typo cannot measure the baseline under the experiment's name. `nomnom bench`, `ppl` and `run` print the active knobs on stderr and their `--json` lines carry a `"knobs"` field; the profiler prints them under its header.
+
+### Byte identity
+
+With no knob set, the decode and prefill code is unchanged: of the 77 objects `make all profile` builds, `graph.o`, `prefill.o`, `rows.o` (library and profiling builds), `device.o`, `weights.o`, `ctx.o` and `kernels_src.o` are byte-identical. The objects that host the parser or print the knobs changed (`exec.o`, `nomnom.o`, `profile.o`, `cli.o`, `cmd_bench.o`, `cmd_ppl.o`, `cmd_run.o`), and `exp.o` is new. There is no offline metallib on this machine (`xcrun metal` is absent); the kernels compile at runtime from the unchanged `kernels_src.o` text.
+
+### Quality
+
+`make check` passes: 66 tests, none skipped (`t_exec_tiny` and `t_exec_real` included), 20 of 20 mutants killed, the ASan suite clean. `t_exp` covers the parser.
