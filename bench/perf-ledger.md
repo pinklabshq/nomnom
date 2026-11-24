@@ -367,3 +367,94 @@ Budget: mean NLL up at most 0.5% on every text, and fixture top-1 agreement at l
 ## 2026-11-23: attention and the NVFP4 option together
 
 `perf` with the attention specialization and `--unembed nvfp4` merged, AC power, `nomnom bench --reps 3`. q4 (MXFP8 unembedding, the default): pp512 547.9 tok/s, tg128 63.45 tok/s, TTFT 934.5 ms. q4u (NVFP4 unembedding): pp512 548.6 tok/s, tg128 66.96 tok/s, TTFT 933.4 ms.
+
+## 2026-11-24: prefill GEMMs
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, 20-core GPU, macOS 27.2 |
+| Power | AC Power for every timing, no thermal or performance warning (`pmset -g therm`); the perplexity runs were on battery, which does not change them |
+| Commits | before `af4dc9a` (`perf`); after `da50bdb` (`perf-prefill-gemm`) |
+| Model | `~/models/inkling-2-mini-q4.nnq`, now with the NVFP4 unembedding (14.71 GB) |
+| Method | `make probes` for the ceiling; `build/profile <model> --pos 64 --tokens 8 --warmup 2 --reps 6 --bw 260` for the chunk, both builds in one session; `nomnom bench --reps 3`, the builds alternating twice; expert kernels alone on 12 visits of routes captured from a 2048-token prefill of `origin-of-species.txt` |
+
+### The ceiling
+
+`bench/probes/mmaprobe.m` (`docs/benchmarking.md` §4):
+
+| Kernel | TFLOP/s |
+|---|---:|
+| MMA from registers, half or bfloat inputs, f32 accumulators | 7.66 |
+| MMA from registers, half accumulators | 1.5-1.7 |
+| MMA from registers, float inputs | 1.4-1.5 |
+| MMA fed from threadgroup memory, per simdgroup 1 x 4 / 2 x 4 / 4 x 4 fragments | 6.51 / 6.74 / 7.27 |
+| the same with 4 x 8 or 8 x 4 fragments (32 accumulators spill) | 0.35-0.38 |
+| tiled GEMM 512 x 6592 x 2304, 64 x 64 tiles, bfloat or half weights | 6.78 |
+| the same, loads served from cache | 6.91 |
+| the same, NVFP4 weights decoded to half / bfloat on staging | 6.70 / 6.63 |
+| the same, double-buffered threadgroup tiles | 6.34 (bfloat), 6.41 (NVFP4) |
+
+A 512-token chunk at position 0 is 4.60 TFLOP of matmuls (experts 3.13, attention matrices 1.32, attention 0.08, controllers 0.06, router 0.01): 601 ms at 7.66 TFLOP/s, a ceiling of 852 tok/s. NVFP4 decode costs the tiled GEMM 2% when 64 tokens share each decoded weight; the decode and staging alone (no MMA, cached loads) take 11% of the GEMM's time, so they overlap the math only partly. bf16 and f16 inputs run at the same rate, and an f16 accumulator, which the numerics contract rules out anyway, is five times slower.
+
+### Prefill, one 512-token chunk at position 0
+
+| Group | Before ms | TFLOP/s | After ms | TFLOP/s | % of 7.66 after |
+|---|---:|---:|---:|---:|---:|
+| moe w13 + act | 401.85 | 5.19 | 363.51 | 5.74 | 75% |
+| moe w2 + acc (+ moe_sum, MLP conv) | 200.60 | 5.20 | 181.78 | 5.74 | 75% |
+| q/k/v projections | 160.73 | 6.07 | 159.10 | 6.13 | 80% |
+| wo + conv | 59.29 | 5.87 | 60.06 | 5.79 | 76% |
+| attention | 41.94 | 1.85 | 41.93 | 1.85 | 24% |
+| message gates | 37.65 | 1.54 | 24.80 | 2.34 | 31% |
+| attn_res (+norm) | 18.37 | | 18.15 | | |
+| router (GEMM + route_T) | 5.96 | 2.43 | 4.85 | 2.99 | |
+| moe_group | 4.75 | | 0.67 | | |
+| unembed + softcap, embed | 1.09 | | 1.09 | | |
+| **Sum of groups** | **932.24** | | **856.02** | | |
+| **GPU time as shipped** | **931.22** | | **855.64** | | |
+
+The chunk is 70% of the way to the ceiling's 601 ms (it was 65%).
+
+Experts alone on the captured routes, ms per visit (w13 + w2): 12.80 before; 11.68 with 32-entry tiles. Where the w13 time goes with 32-entry tiles: 7.95 as is, 7.39 with the NVFP4 decode stubbed out, 7.90 with the weights served from cache, 6.64 with only the MMAs (staged once, barriers kept). The expert GEMMs are bound by the MMA; staging adds 19%, of which the decode is 7% and memory nothing. The real routes are skewed: 23% of the experts get no token of a chunk, the median gets 9, the largest 512, and the experts with 64 or more tokens hold 67% of the entries.
+
+### What changed
+
+- **Expert tiles of up to 32 entries** (`NN_MOET_BM` 16 -> 32), with MI from the tile's fill (1 to 4 blocks of 8). An expert's weights are decoded once per tile, so fuller tiles stage less per MMA: 311 -> 190 tiles per visit. Experts -11%.
+- **`gm_mma_step` honours MI.** It always ran four A fragments, so tiles with MI 1 or 2 read past their staged rows and wrote accumulators past the array. The compiler had dropped the dead work, so this fix alone changes no time.
+- **Split K** for GEMM launches with too few tiles for 20 cores (the router, `wk` and `wv`, the message-gate down projections): up to 8 splits; the last threadgroup of a tile, found with a device-scope counter, adds the partials in split order. Router GEMM 116 -> 86 us, message-gate down 234 -> 104 us, `wk`/`wv` 445 -> 415 us each.
+- **`moe_group`** takes one part of the entries per simdgroup and ranks entries by shuffle instead of having each thread scan its part for one expert: 94 -> 9 us per visit.
+- **Message gates**: `msg_gate_out_T` / `msg_gate_out_q_T` run the F and Gn projections as one GEMM with interleaved rows and the mix as its epilogue, so `fz` and `gz` never go through memory. Outputs are bit-identical to the GEMMs plus `msg_mix`.
+
+### Quality
+
+`nomnom ppl <model> bench/data/origin-of-species.txt` (the prefill path, `--ctx 2048 --chunk 512`), both on the NVFP4-unembedding file: mean NLL 1.976006 before, 1.975394 after (-0.031%, within the ±0.05% budget); perplexity 7.2139 -> 7.2095; top-1 52.98% -> 52.96%. The change comes from f32 summation order (split K in the router moves near-tied expert choices). `make check` passes, with `t_exec_tiny` and `t_exec_real`.
+
+### Speed
+
+`nomnom bench --reps 3`, medians of 3, builds alternating:
+
+| Build | pp512 (tok/s) | TTFT (ms) | tg128 (tok/s) |
+|---|---:|---:|---:|
+| before (`af4dc9a`) | 544.8, 545.4 | 939.8, 938.7 | 66.66, 66.83 |
+| after (`da50bdb`) | 592.7, 591.6 | 863.9, 865.4 | 66.64, 65.71 |
+
+pp512 +8.6% (545.1 -> 592.2 averaged over the two runs), TTFT -8.0% (939.3 -> 864.7 ms); decode does not use these kernels and moves by noise. nomnom now prefills 1.35x as fast as MLX (438.5) and 2.27x as fast as llama.cpp (261.2) on the README's numbers.
+
+### What did not help
+
+Standalone, on the captured routes unless noted; ms per visit for w13 + w2 against 11.68 for the kept 32-entry tiles.
+
+- **Double-buffered threadgroup tiles** (one barrier per K step, the next tile staged during the MMAs): 13.31, and 6.34 against 6.78 TFLOP/s in the probe GEMM. Not occupancy: with 64-row tiles of 64 threads, which use as much threadgroup memory per simdgroup as the kept kernel, it was 14.40 against 11.65 single-buffered.
+- **K steps of 64:** 14.28; dense GEMMs 3-5% slower too.
+- **Larger tiles for the heavy experts**, 256 threads: 64 entries x 128 rows ran as fast as two 32-entry tiles (10.14 against 10.19 at full fill), 128 x 64 slower. Halving the decoded weights per token gains nothing, which agrees with the decode being 7%.
+- **Weights in registers**: each simdgroup decodes its own 32 rows straight into A fragments (W as the A operand, K permuted within a 64-wide step so a lane's elements are contiguous), only X through threadgroup memory. 11.65, the same: staging overhead fell (1.3 against 1.8 ms) but fragments built from registers cost more than `simdgroup_load` (MMA-only floor 10.36 against 9.91). Prefetching the weights two steps ahead: 12.25.
+- **256-thread tiles over 256 weight rows:** 12.38. 64-row tiles of 64 threads: 11.65.
+- **bf16 activations instead of f32** for the expert and dense GEMM inputs: -1.4% on w13, nothing on the dense GEMMs; not worth the ABI change.
+- **Bit-packed bfloat conversion** of the decoded weights instead of `bfloat4(float4)`: 3% slower; the conversion is native.
+- **Dense GEMM tiles** 64 x 128, 128 x 64 (256 threads) and 32 x 128: all slower than 64 x 64 on every projection shape.
+- **Row padding** of the staged tiles (32, 36, 48 bfloat instead of 40): no change. Threadgroup memory is not the limit at 12.8 KB; 20.8 KB starts to cost occupancy.
+
+### Reading the result
+
+- The expert GEMMs reach 75% of the register rate and about 85% of their own MMA-only floor (padding tiles to blocks of 8 entries and the small tiles' 1 x 4 shape cost the rest). What is left is the staging between the two barriers of each K step, which this GPU does not overlap with the MMAs of the same threadgroup; double buffering, the usual cure, is slower here.
+- The next targets by size are attention (42 ms at 24% of the rate) and the message gates' norm, whose `[T, 2D]` f32 output could be folded into the down GEMM's staging.
