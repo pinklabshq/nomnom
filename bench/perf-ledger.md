@@ -701,3 +701,100 @@ On synthetic weights, `gemv_q`'s tile (4 rows per lane) and the expert tile (2 r
 - Multi-row steps are 2-5% faster, almost all of it the dense matmuls (`gemv_rows` 26-30% faster at R = 16) and the large w2 tiles. Their weight decode was never the cost: the simdgroup-matrix kernels were bound by their f32 activation fragments. Decode itself is about 6% of `gemv_rows` at R = 8 and 1% at R = 16.
 - At R = 16 independent rows, 70% of the step is expert tiles of 1-4 entries on the decode lanes, at 195-213 GB/s; that and the w13 tiles' f32 inputs are what is left in the experts.
 - Single-stream decode stays at 15.1 ms: a free NVFP4 decode would save at most 0.3 ms there.
+
+## 2026-11-24: long contexts
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, 20-core GPU, macOS 27.2 |
+| Power | AC Power, `powermode 2`, no thermal or performance warning (`pmset -g therm`) for every timing below; the machine ran on battery (`powermode 1`) for hours in between, and timings taken then are left out |
+| Commits | before `76e9ee7` (`perf`); after `ec3bae0` (`perf-longctx`) |
+| Model | `~/models/inkling-2-mini-q4.nnq` (q4, NVFP4 unembedding) |
+| Method | `build/profile <model> --pos 64,4000,8000,12000 --pf-pos 0,9728 --tokens 16 --warmup 4 --reps 3 --bw 260` and `nomnom bench <model> --prompt-tokens 10000 --decode 8 --reps 1`, the two builds alternating three times, each run under the GPU lock; best of 3 with the three values. Kernels alone with each test's `--bench`. |
+
+Agent clients send a system prompt of about 10k tokens, so real use decodes at 10-12k positions and every new session first prefills 10k tokens. `--pf-pos` (new) profiles a prefill chunk at any position.
+
+### Where long contexts cost
+
+Decode at 12k positions, before (positions 12004-12035, ms per token):
+
+| Group | ms | MB read | GB/s | floor ms |
+|---|---:|---:|---:|---:|
+| attention, 40 local visits (`attn_fused`) | 2.041 | 169.5 | 83 | 0.652 |
+| attention, 8 global visits (split-K) | 1.841 | 394.4 | 214 | 1.517 |
+| everything else (split encoders) | 14.548 | 2,772 | | 10.661 |
+| GPU as shipped | 18.054 | | | |
+
+From position 64 to 12000 decode grows by 3.0 ms: 1.2 ms of it is the local visits, which reach their 1,024-key window at position 1023 and cost the same from there on, and 1.8 ms the global visits' split-K attention, which grows with the keys. The split-K kernels already stream at 214 GB/s (82% of the 260 GB/s floor, 1.52 ms of KV at 12k); alone, on KV rotated out of the cache, `attn_dec_qk + pv + out` reach 210, 227 and 230 GB/s at 8000, 12000 and 16000 keys. The local visits are not memory-bound: `attn_fused` takes the same time on cold and cached KV (`t_attn_fused --bench` on 64 rotating copies against one), because 8 threadgroups, one per kv head, run a chain of dependent phases on 8 of the 20 cores.
+
+A prefill chunk at position 9728, before: local attention 104.5 ms and global attention 167.3 ms of 1,077 ms, against 41.9 ms of attention at position 0. Everything else in the chunk costs the same at every position. `attn_prefill` ran at 3.0 TFLOP/s (4 H d FLOPs per query and key) on a full local window and 3.2 at 8k keys, about 60% of the 7.66 TFLOP/s register rate after its 1.5x redundant work (pass 2 recomputes the logits, below).
+
+### What changed
+
+- **`lrel_T`**: the relative bias `bf16(r_h . proj[:, t - s])` per token, head and distance, once per visit into a bf16 `[T][H][X]` table (25 MB at 512 tokens, in scratch the message gates' norm leaves free during attention; distances below `min(X, t0 + T)` only). `attn_prefill` loads one bf16 per logit instead of staging `proj` and running 16 FMAs and 16 threadgroup loads per logit in both passes. Bit-identical outputs.
+- **Local visits keep their logits between the passes** (`NN_FC_APF_STORE`): a query of a local visit attends at most 1,024 keys, so pass 1 stores its rounded logits (26 MB at 512 tokens, in the expert scratch that is free during attention) and pass 2 reads them back instead of staging K and recomputing `Q K^T`. Bit-identical outputs. Global visits keep recomputing: their logits would take 252 MB per visit at 10k positions.
+
+Kernels alone (`t_attn_prefill --bench`, T = 512, us per visit, AC):
+
+| Case | before | bias table | + stored logits |
+|---|---:|---:|---:|
+| local, t0 = 1024 (attention) | 2,442 | 2,040 | 1,617 * |
+| global, t0 = 8192 (attention) | 17,494 | 16,358 | 16,358 |
+| global, t0 = 32256 (attention) | 66,429 | 62,859 | 62,859 |
+| `lrel_T` (full window) | | 134 | 134 |
+
+\* measured on battery against 2,079 for the bias table alone in the same run; the AC chunk profile below agrees (local attention -30%).
+
+### Prefill
+
+Chunk of 512 at position 9728 (best of 3, ms):
+
+| Group | before | after | change |
+|---|---:|---:|---:|
+| attention, local visits | 104.5 [104.5, 105.8, 104.9] | 72.9 [78.2, 72.9, 79.5] | -30% |
+| attention, global visits | 167.3 [167.3, 168.7, 168.5] | 162.2 [175.4, 162.2, 180.2] | -3% |
+| sum of groups | 1,077.1 [1,077.1, 1,085.9, 1,087.2] | 1,057.2 [1,142.1, 1,057.2, 1,165.5] | -1.8% |
+
+The after runs' unchanged groups ran slower (expert GEMMs 362.7-402.6 ms against 354.7-358.5 before), so the chunk totals carry more noise than the attention change. At position 0: attention 41.9 -> 35.0 ms, chunk 855.1 -> 856.1 ms as shipped (the table costs about 3.5 ms there).
+
+A 10,000-token prompt (`nomnom bench --prompt-tokens 10000`, one rep after a warm-up, 3 runs each):
+
+| | before | after |
+|---|---|---|
+| time to first token, s | 19.78, 19.99, 19.38 | 20.44, 18.98, 20.89 |
+| tok/s | 505.6, 500.3, 515.9 | 489.3, 527.0, 478.6 |
+
+Best 19.38 -> 18.98 s; the spread of the after runs (1.9 s) is larger than the change. From the chunk profiles the saving is about 31 ms per chunk past position 1024 plus a few ms of global attention, about 0.6 s of the 20 chunks, 3%.
+
+### Decode
+
+GPU time per token as shipped, best of 3 (the three values):
+
+| Position | before ms | tok/s | after ms | tok/s |
+|---|---:|---:|---:|---:|
+| 64 | 15.03 [15.03, 15.06, 15.18] | 66.5 | 14.86 [16.44, 15.11, 14.86] | 67.3 |
+| 4000 | 17.05 [17.05, 17.22, 17.18] | 58.6 | 16.92 [17.09, 17.22, 16.92] | 59.1 |
+| 8000 | 17.69 [17.69, 17.89, 17.73] | 56.5 | 17.56 [17.63, 18.36, 17.56] | 56.9 |
+| 12000 | 18.05 [18.05, 18.34, 18.36] | 55.4 | 17.98 [18.84, 18.02, 17.98] | 55.6 |
+
+The decode kernels did not change: the differences are noise, and the attention groups agree to 0.01 ms (local 2.041 / 2.043, global 1.841 / 1.838 at 12k).
+
+### Quality
+
+- `nomnom ppl <model> bench/data/origin-of-species.txt --ctx 8192` (5 windows of 8,192, the long-context prefill path): mean NLL 1.89696 before and after, perplexity 6.6656, top-1 54.46%. Identical, as the kernels' outputs are bit-identical.
+- `nomnom ppl <model> bench/data/tour-du-monde-fr.txt --chunk 1` (decode path): mean NLL 1.90365 before and after, perplexity 6.7103, top-1 56.44%.
+- New test cases: `t_attn_prefill` at full local windows from position 4000 and global chunks ending at 3,072 and 9,216 keys (past several split sizes, with log scaling); `t_attn_dec` global at 3,000 and 16,383 keys. 512-query chunks at those positions trip the existing tolerances on probability rounding flips and on cancelling dynamic-conv sums in both the old and the new build (identical outputs), so the long cases run 100 queries; they sit at the end of the suite so earlier cases keep their random inputs. `make check` passes.
+
+### What did not help
+
+- **`attn_prefill` shapes.** 32 queries per threadgroup (12 simdgroups): local 2,040 -> 2,189 us, global 8k 16,358 -> 17,441. 8 queries (3 simdgroups): 2,930 and 25,002. Two 8-row query fragments per simdgroup, so each K and V fragment feeds two MMAs (32 queries, 6 simdgroups): 2,435 and 19,116; the extra accumulators cost more than the shared loads save.
+- **Storing global visits' logits.** Pass 2's recompute is about 28% of `attn_prefill` (pass 2 without it: local 2,040 -> 1,462 us, global 16,362 -> 11,820), but the store would grow with the context (252 MB per visit at 10k, 403 MB at 16k) and cost server contexts.
+- **Split-K chunk size for decode.** `NN_ATTN_MIN_CHUNK` 64, 128, 256, 512: within 3% of each other from 4k to 32k keys (12000 keys: 211, 211, 217, 211 us batched).
+- **Coalesced `p . V` in `attn_fused`** (lanes across a value row, 16-byte loads that cover whole rows, sums meeting in threadgroup memory): 34 -> 35 us at 1,024 cached keys; on battery in the real decode within noise. Phase timings by early return (battery): launch and prep 5 us, bias 3, `q . k` 22, softmax 7, `p . v` 3-7 of 46.
+- **The split-K path for full local windows** (`attention_split` from 768 keys instead of `attn_fused`): total attention within noise on battery (5.1-6.7 against 5.1-6.8 ms at 12k).
+- **Prefetching local KV ahead of `attn_fused`**: ruled out by the cold/cached measurement above; the kernel is latency-bound, not waiting on DRAM.
+
+### Reading the result
+
+- Decode at 10-12k positions is unchanged at 55.5 tok/s. Of its 3.0 ms over short context, 1.5 ms is the global KV bytes and 0.3 ms what the split-K kernels leave of the floor; the other 1.2 ms is `attn_fused` on full local windows, a latency chain on 8 cores. Spreading a local visit over more threadgroups needs the two-pass softmax's global max and denominator before any probability is rounded, so either a second launch (the split path, measured even) or a cross-threadgroup wait. The next attempt there is `q . k` on simdgroup matrices inside `attn_fused`, its largest phase.
+- Long-prompt prefill: local-window attention costs 30% less and the global part 3% less. Late chunks still pay about 235 ms of attention against 35 ms at position 0; the global visits are two thirds of it and run at the kernel's two-pass ceiling (`Q K^T` twice).
