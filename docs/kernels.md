@@ -126,7 +126,7 @@ Design:
 - **`attn_fused` at short context.** With 1024 or fewer keys, which covers every local visit and global visits up to position 1023, the five launches are each only a few threadgroups deep, so their cost is launch latency. `attn_fused` does the whole visit per KV head: appends its head's K and V row, then attends with all logits in threadgroup memory. It keeps the same two-pass rounding. The newest key is read from the threadgroup's own copy, so the cache write needs no device-memory barrier. Beyond 1024 keys the graph uses the split path.
 - **Head dim and relative rank are compile-time.** The decode attention kernels take `d` and `R` as function constants (`NN_FC_HEAD_D`, `NN_FC_REL_R`), so the loops over a cache row's lanes and over the relative bias unroll; with `R` at run time the bias was a chain of dependent `proj` loads per key. `attn_fused` runs about a quarter faster at every key count.
 - **The sink is an extra logit with a zero value vector.** It joins the max and the denominator and is dropped from the weighted sum.
-- **The relative bias is tabulated once per head** by `qr_post` (`X * R` MACs) rather than per key and head. `attn_fused` and `attn_prefill` compute it per key instead, which gives the same bf16 values.
+- **The relative bias is tabulated once per head** by `qr_post` (`X * R` MACs) rather than per key and head. `attn_fused` computes it per key instead, and `lrel_T` tabulates it per token of a prefill chunk; both give the same bf16 values.
 - **KV layout.** Each visit has a K half and a V half, bf16 `[G][rows][d]`. Local visits are rings of `min(W, ctx)` rows (`s mod W`, `nn_kv_rows` in `src/gpu/kv_layout.h`), global visits linear (`docs/architecture.md` §3).
 
 ### 2.4 Attention, prefill
@@ -134,11 +134,12 @@ Design:
 | Kernel | File | Computes |
 |---|---|---|
 | `qr_post_T` | `attn_prefill.metal` | `qr_post` per token, without the bias table, with `tau(t0 + t)` |
+| `lrel_T` | `attn_prefill.metal` | `qr_post`'s bias table for each token of the chunk, bf16 `[T][H][X]`, distances below `min(X, t0 + T)` |
 | `kv_post_T` | `attn_prefill.metal` | `kv_post` over a chunk, writing to a chunk buffer; the conv state seeds the first three tokens and ends holding the last three inputs |
 | `attn_prefill` | `attn_prefill.metal` | causal, windowed attention for T queries; keys before the chunk from the cache, the rest from the chunk buffer |
 | `kv_commit` | `attn_prefill.metal` | copies the chunk's rows into the visit's cache (a local ring keeps only the last W) |
 
-Design: the chunk's own K and V go to a separate buffer first, because a local ring of W rows cannot take T new rows while the chunk's earlier queries still need the rows they would replace. `attn_prefill` runs `S = Q K^T` and `O += P V` on simdgroup matrices with bf16 inputs (exact products, f32 sums). It keeps the post-normalization rounding with two passes over the keys: pass 1 computes each row's final max and denominator on the rounded logits, pass 2 recomputes the logits and accumulates `bf16(exp(l - M) / Z) V`.
+Design: the chunk's own K and V go to a separate buffer first, because a local ring of W rows cannot take T new rows while the chunk's earlier queries still need the rows they would replace. `attn_prefill` runs `S = Q K^T` and `O += P V` on simdgroup matrices with bf16 inputs (exact products, f32 sums). It keeps the post-normalization rounding with two passes over the keys: pass 1 computes each row's final max and denominator on the rounded logits, pass 2 recomputes the logits and accumulates `bf16(exp(l - M) / Z) V`. Each logit's relative bias is one bf16 load from `lrel_T`'s table: computing `r_h . proj[:, t - s]` per key in both passes took about 16% of `attn_prefill`'s time on a full local window. The table (25 MB at 512 tokens) shares the prefill scratch of the message gates' norm, which is dead during attention.
 
 ### 2.5 Short convolutions and AttnRes
 
