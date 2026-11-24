@@ -17,3 +17,4 @@ t_moe_prefill
 t_attn_prefill
 t_prefill_misc
 t_rows
+t_argmax

@@ -44,7 +44,7 @@ The parity target is the HF reference in bf16 (`docs/inkling2.md` §6). The engi
   - never rely on infinities: max and sum-exp reductions start from `-1.0e30f`, which is safe because attention logits are bounded by the clip (`docs/inkling2.md` §3.3 notes);
   - call `precise::exp`, `precise::tanh`, `precise::divide`, `precise::sqrt`, `precise::rsqrt` and `precise::log` wherever the result feeds a bf16 rounding point or a comparison;
   - pin evaluation order where reassociation would change a rounding, as `embed_gather` does with an `fma(ws, factor, -0.0f)`.
-- **Mutation constants.** Every kernel except `argmax` has a `*_MUTATE` function constant (or shares its block's, such as `NN_FC_Q_MUTATE` and `NN_FC_PF_MUTATE`) that plants a known bug: a swapped nibble order, a wrong window, a dropped sink. Tests run with `--mutate` must fail (`docs/testing.md`).
+- **Mutation constants.** Every kernel except `argmax` has a `*_MUTATE` function constant (or shares its block's, such as `NN_FC_Q_MUTATE`, `NN_FC_PF_MUTATE` and `NN_FC_ROWS_MUTATE`, which `argmax_rows` reads too) that plants a known bug: a swapped nibble order, a wrong window, a dropped sink. Tests run with `--mutate` must fail (`docs/testing.md`).
 
 Naming: a `_T` suffix marks the T-token (prefill) form of a decode kernel or decode MoE stage; prefill kernels with no decode counterpart have plain names (`src/gpu/abi.h`).
 
@@ -194,6 +194,7 @@ One step over R <= 16 rows, each a token of a context at its next position. The 
 | `kv_rows` | `attn_rows.metal` | `attn_fused`'s K and V rows for each run's rows in order, into the cache (global) or staging rows (local) |
 | `attn_rows` | `attn_rows.metal` | `attn_fused`'s attention for one row against its context's cache and its run's staged rows |
 | `kv_commit_rows` | `attn_rows.metal` | the staged rows into each context's ring |
+| `argmax_rows` | `argmax.metal` | `argmax` for each row's logits, one grid row per row; the greedy picks of `nn_step_batch` |
 
 Design:
 - **Per-row state through GPU addresses.** Each context keeps its own KV and conv buffers. The rows reach them through an `nn_row` table of `gpuAddress` values bound with `setBytes`; the encoder declares the buffers with `useResource`.

@@ -32,6 +32,45 @@ static void case_argmax(int64_t V, void (*tweak)(float *, int64_t), const char *
     free(l);
 }
 
+/* R rows of V logits; row r peaks at its own index, ties in every third row; --mutate plants
+ * argmax_rows' bug */
+static void case_argmax_rows(int64_t V, int R) {
+    float *l = gt_fill(V * R);
+    for (int r = 0; r < R; r++) {
+        float *row = l + (size_t)r * (size_t)V;
+        const int64_t at = ((int64_t)r * 7919 + 13) % V;
+        row[at] = 3.0f + (float)r;
+        if (r % 3 == 2) row[(at + V / 2) % V] = 3.0f + (float)r;
+    }
+    const int slot = 3, slots = NN_ROWS_MAX + 6;
+    int32_t ring[NN_ROWS_MAX + 6];
+    for (int i = 0; i < slots; i++) ring[i] = -7;
+    id<MTLBuffer> lb = gt_buf(l, (size_t)(V * R) * 4), rb = gt_buf(ring, sizeof ring);
+    id<MTLBuffer> pb = gt_buf(NULL, (size_t)R * sizeof(nn_argmax_part));
+    const nn_argmax_args args = {(int32_t)V, slot};
+    const nn_fc_t fc = {NN_FC_ROWS_MUTATE, 1, gt_mutate};
+    for (int rep = 0; rep < 2; rep++) {
+        gt_dispatch_t d = gt_begin(gt_pipeline("argmax_rows", &fc, 1));
+        [d.enc setBuffer:lb offset:0 atIndex:NN_ARGMAX_BUF_LOGITS];
+        [d.enc setBuffer:rb offset:0 atIndex:NN_ARGMAX_BUF_RING];
+        [d.enc setBuffer:pb offset:0 atIndex:NN_ARGMAX_BUF_PART];
+        [d.enc setBytes:&args length:sizeof args atIndex:NN_ARGMAX_BUF_ARGS];
+        gt_run(d, NN_ARGMAX_TGS, (NSUInteger)R, NN_ARGMAX_TG);
+    }
+    const int32_t *r = rb.contents;
+    int ok = 1, others = 1, zero = 1;
+    for (int i = 0; i < R; i++) ok &= r[slot + i] == nn_ref_argmax(l + (size_t)i * (size_t)V, V);
+    for (int i = 0; i < slots; i++)
+        if ((i < slot || i >= slot + R) && r[i] != -7) others = 0;
+    for (int i = 0; i < R; i++) zero &= ((const nn_argmax_part *)pb.contents)[i].done == 0;
+    char nm[96];
+    snprintf(nm, sizeof nm, "argmax_rows R=%d V=%lld ids", R, (long long)V);
+    gt_expect(nm, ok);
+    gt_expect("argmax_rows other ring slots untouched", others);
+    gt_expect("argmax_rows counters back to zero", zero);
+    free(l);
+}
+
 static void ties(float *l, int64_t V) {
     (void)V;
     l[151000] = 5.0f;
@@ -64,5 +103,10 @@ int main(int argc, char **argv) {
     case_argmax(1, NULL, "V=1");
     /* fewer logits than slices: most threadgroups scan nothing */
     case_argmax(100, last_wins, "V=100 last index");
+    case_argmax_rows(200058, 1);
+    case_argmax_rows(200058, 3);
+    case_argmax_rows(200058, NN_ROWS_MAX);
+    case_argmax_rows(1000, 7);
+    case_argmax_rows(100, NN_ROWS_MAX);
     return gt_finish("t_argmax");
 }

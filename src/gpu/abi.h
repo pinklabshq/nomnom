@@ -101,7 +101,10 @@ NN_ABI_SIZE(nn_msg_args, 24);
  * ring[ring_slot] = the first index of the largest of logits f32 [V]; ring int32.
  * Grid: NN_ARGMAX_TGS threadgroups of NN_ARGMAX_TG threads. Threadgroup b leaves the best of its
  * contiguous slice of V in part, and the threadgroup that finishes last (part->done, a device-scope
- * counter as the router's) reduces the slices: zero done once at allocation, argmax leaves it zero. */
+ * counter as the router's) reduces the slices: zero done once at allocation, argmax leaves it zero.
+ * argmax_rows does the same for each row r of logits f32 [R][V], writing ring[ring_slot + r] with
+ * part[r] as that row's slices. Grid: (NN_ARGMAX_TGS, R) threadgroups of NN_ARGMAX_TG threads. Its
+ * mutation is NN_FC_ROWS_MUTATE. */
 enum { NN_ARGMAX_BUF_LOGITS = 0, NN_ARGMAX_BUF_RING = 1, NN_ARGMAX_BUF_ARGS = 2, NN_ARGMAX_BUF_PART = 3 };
 typedef struct {
     int32_t V, ring_slot;
