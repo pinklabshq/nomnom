@@ -35,9 +35,9 @@
 #define MAX_RUNS 256
 
 static const char *const group_name[NN_PG_COUNT] = {
-    "embed + norm",        "attn_res (+norm)",  "message gates", "q/k/v projections", "attention",
-    "attention (split-K)", "wo + conv",         "router",        "moe_group",         "moe w13 + act",
-    "moe w2 + acc",        "unembed + softcap", "argmax",
+    "embed + norm",       "attn_res (+norm)",  "message gates", "q/k/v projections", "attention",
+    "attention (> 1024)", "wo + conv",         "router",        "moe_group",         "moe w13 + act",
+    "moe w2 + acc",       "unembed + softcap", "argmax",
 };
 
 static struct {
@@ -217,6 +217,7 @@ static void count(const nn_weights_t *w,
         const double key_bytes = (double)(m->G * m->d) * 2 * 2;
         double keys = 0;
         int ag = NN_PG_ATTN;
+        if (chunk && ts[T - 1] + 1 > NN_AF_MAX_KEYS && !window) ag = NN_PG_ATTN_SPLIT;
         for (int i = 0; i < T; i++) {
             const double n = ts[i] - nn_attn_first_key(ts[i], window) + 1;
             keys += n;
@@ -461,13 +462,15 @@ static void power_source(char *out, size_t n) {
 }
 
 static void usage(void) {
-    fprintf(stderr,
-            "usage: profile <model.nnq> [--pos P[,P...] (64,2000)] [--tokens N (32)] [--warmup N (8)]\n"
-            "               [--chunk T (512)] [--reps R (8)] [--bw GB/s (242)] [--rows R[,R...]] [--text F[,F...]]\n"
-            "Per kernel group GPU time of decode steps from each position P (medians over N tokens) and of "
-            "one T-token prefill chunk at position 0 (medians over R runs); with --rows, R tokens at the first P\n"
-            "through the prefill path with every row's logits, and as multi-row steps of one and of R sequences. With\n"
-            "--text, sequences are the files' tokens (sequence i: file i mod n from its own offset).\n");
+    fprintf(
+        stderr,
+        "usage: profile <model.nnq> [--pos P[,P...] (64,2000)] [--tokens N (32)] [--warmup N (8)]\n"
+        "               [--chunk T (512)] [--reps R (8)] [--bw GB/s (242)] [--rows R[,R...]] [--text F[,F...]]\n"
+        "               [--pf-pos P[,P...] (0)]\n"
+        "Per kernel group GPU time of decode steps from each position P (medians over N tokens) and of one\n"
+        "T-token prefill chunk at each --pf-pos position (medians over R runs); with --rows, R tokens at the first P\n"
+        "through the prefill path with every row's logits, and as multi-row steps of one and of R sequences. With\n"
+        "--text, sequences are the files' tokens (sequence i: file i mod n from its own offset).\n");
 }
 
 static int parse_int(const char *s, int lo, int hi, int *out) {
@@ -482,7 +485,7 @@ int main(int argc, char **argv) {
     @autoreleasepool {
         const char *path = NULL;
         int pos[MAX_POS] = {64, 2000}, npos = 2, ntok = 32, warm = 8, chunk = 512, reps = 8, bad = 0;
-        int rows[MAX_POS], nrows = 0;
+        int rows[MAX_POS], nrows = 0, pfpos[MAX_POS] = {0}, npf = 1;
         double bw = 242;
         for (int i = 1; i < argc && !bad; i++) {
             const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
@@ -492,6 +495,12 @@ int main(int argc, char **argv) {
                 snprintf(buf, sizeof buf, "%s", argv[++i]);
                 for (char *s = strtok(buf, ","); s && !bad; s = strtok(NULL, ","))
                     bad = npos == MAX_POS || parse_int(s, 0, 30000, &pos[npos++]);
+            } else if (!strcmp(a, "--pf-pos") && v) {
+                npf = 0;
+                char buf[256];
+                snprintf(buf, sizeof buf, "%s", argv[++i]);
+                for (char *s = strtok(buf, ","); s && !bad; s = strtok(NULL, ","))
+                    bad = npf == MAX_POS || parse_int(s, 0, 30000, &pfpos[npf++]);
             } else if (!strcmp(a, "--rows") && v) {
                 char buf[256];
                 snprintf(buf, sizeof buf, "%s", argv[++i]);
@@ -520,6 +529,8 @@ int main(int argc, char **argv) {
         int64_t ctx = chunk;
         for (int i = 0; i < npos; i++)
             if (pos[i] + warm + 2 * ntok + 1 > ctx) ctx = pos[i] + warm + 2 * ntok + 1;
+        for (int i = 0; i < npf; i++)
+            if (pfpos[i] + chunk > ctx) ctx = pfpos[i] + chunk;
         if (nn_gpu_init(&p.g, err, sizeof err) || nn_weights_open(&p.w, p.g, path, 0, err, sizeof err) ||
             nn_pipes_init(&p.pipes, p.g, &p.w->dm, err, sizeof err) ||
             nn_ctx_bufs_init(&p.c, p.g, &p.w->dm, ctx, err, sizeof err)) {
@@ -726,25 +737,32 @@ int main(int argc, char **argv) {
         head = nil;
         p.rows_scratch = nil;
 
-        int32_t ids[NN_CHUNK_MAX];
-        synth_ids(ids, chunk, 0);
-        for (int i = 0; i < 1 + 2 * reps; i++) {
-            nn_ctx_bufs_reset(&p.c);
-            step_t s;
-            const int m = i - 1;
-            if (prefill_chunk(&p, &p.c, ids, chunk, NN_PF_LOGITS, m >= 0 && (m & 1), &s)) return 1;
-            if (m < 0) continue;
-            if (m & 1) split[m / 2] = s;
-            else plain[m / 2] = s;
+        int32_t ids[NN_CHUNK_MAX], tchunk[NN_CHUNK_MAX];
+        rows_t one = {.c = {&p.c}, .snap = {malloc(p.c.conv_bytes)}};
+        if (!one.snap[0]) return 1;
+        for (int k = 0; k < npf; k++) {
+            if (prefill_to(&p, &p.c, pfpos[k], chunk, 0)) return 1;
+            seq_ids(ids, chunk, pfpos[k], 0);
+            rows_save(&one, 1);
+            for (int i = 0; i < 1 + 2 * reps; i++) {
+                rows_restore(&one, 1);
+                step_t s;
+                const int m = i - 1;
+                if (prefill_chunk(&p, &p.c, ids, chunk, NN_PF_LOGITS, m >= 0 && (m & 1), &s)) return 1;
+                if (m < 0) continue;
+                if (m & 1) split[m / 2] = s;
+                else plain[m / 2] = s;
+            }
+            rows_restore(&one, 1);
+            reduce(plain, split, reps, &t);
+            for (int i = 0; i < chunk; i++) tchunk[i] = pfpos[k] + i;
+            count(p.w, tchunk, chunk, 1, (double)p.w->dm.E, 1, bsum, fsum);
+            printf("## Prefill, one %d-token chunk at position %d with the last row's logits (median of %d runs)\n\n",
+                   chunk, pfpos[k], reps);
+            print_table(&t, bsum, fsum, bw, 0);
+            printf("Prefill: %.1f tok/s on the shipped GPU time of one chunk.\n\n", chunk / (t.gpu / 1e3));
         }
-        reduce(plain, split, reps, &t);
-        int32_t tchunk[NN_CHUNK_MAX];
-        for (int i = 0; i < chunk; i++) tchunk[i] = i;
-        count(p.w, tchunk, chunk, 1, (double)p.w->dm.E, 1, bsum, fsum);
-        printf("## Prefill, one %d-token chunk at position 0 with the last row's logits (median of %d runs)\n\n", chunk,
-               reps);
-        print_table(&t, bsum, fsum, bw, 0);
-        printf("Prefill: %.1f tok/s on the shipped GPU time of one chunk.\n", chunk / (t.gpu / 1e3));
+        free(one.snap[0]);
 
         P.sb = nil;
         p.scratch = nil;

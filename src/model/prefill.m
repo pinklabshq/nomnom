@@ -232,7 +232,7 @@ static void attention(px_t *x, const nn_layer_wt_t *L, int v, const size_t u[3],
     }
 
     const nn_qrt_args qa = {d, R, x->t0, L->global, Nq, Nq, Dq, H * R, m->th_qk, m->th_rel, m->alpha, (float)m->n0};
-    PROF(x, NN_PG_ATTN);
+    PROF(x, L->global && x->t0 + T > NN_AF_MAX_KEYS ? NN_PG_ATTN_SPLIT : NN_PG_ATTN);
     sx(x, P->qg, NN_QR_BUF_QIN);
     sx(x, P->qg + (size_t)(2 * Dq) * 4, NN_QR_BUF_RIN);
     sw(x, &L->q_scale, NN_QR_BUF_QSCALE);

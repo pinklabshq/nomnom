@@ -10,7 +10,7 @@ enum {
     NN_PG_MSG,        /* message gates */
     NN_PG_PROJ,       /* q/k/v (+ dynamic conv) projections */
     NN_PG_ATTN,       /* attn_fused; prefill: qr_post_T, kv_post_T, attn_prefill, kv_commit */
-    NN_PG_ATTN_SPLIT, /* qr_post, kv_post, attn_dec_qk/pv/out */
+    NN_PG_ATTN_SPLIT, /* qr_post, kv_post, attn_dec_qk/pv/out; prefill: global visits past 1024 keys */
     NN_PG_WO,         /* wo + attention conv */
     NN_PG_ROUTER,     /* router; prefill: router GEMM + route_T */
     NN_PG_MOE_GROUP,  /* prefill: moe_group */
