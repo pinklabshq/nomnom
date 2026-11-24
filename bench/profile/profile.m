@@ -40,12 +40,34 @@ static const char *const group_name[NN_PG_COUNT] = {
     "moe w2 + acc",       "unembed + softcap", "argmax",
 };
 
+#define MAX_KERNELS 128
+
 static struct {
     int on, n, overflow, cur;
     id<MTLCounterSampleBuffer> sb;
     const void *enc;
     unsigned char grp[MAX_ENC];
+    int census, nk, kgrp[MAX_KERNELS], kn[MAX_KERNELS], gn[NN_PG_COUNT];
+    const void *kps[MAX_KERNELS];
 } P;
+
+void nn_prof_dispatch(id<MTLComputePipelineState> ps) {
+    if (!P.census || P.cur < 0) return;
+    const void *k = (__bridge const void *)ps;
+    int i = 0;
+    while (i < P.nk && (P.kps[i] != k || P.kgrp[i] != P.cur)) i++;
+    if (i == MAX_KERNELS) return;
+    if (i == P.nk) P.kps[P.nk] = k, P.kgrp[P.nk] = P.cur, P.kn[P.nk++] = 0;
+    P.kn[i]++;
+    P.gn[P.cur]++;
+}
+
+/* the kernel name and function-constant values of a pipeline, from the device's pipeline cache */
+static NSString *pipe_name(nn_gpu_t *g, const void *ps) {
+    for (NSString *key in g->pipes)
+        if ((__bridge const void *)g->pipes[key] == ps) return key;
+    return @"?";
+}
 
 id<MTLComputeCommandEncoder> nn_prof_group(id<MTLCommandBuffer> cb, id<MTLComputeCommandEncoder> e, int g) {
     if (!P.on || ((__bridge const void *)e == P.enc && g == P.cur)) return e;
@@ -445,6 +467,21 @@ static void print_table(const table_t *t, const double *b, const double *f, doub
            t->gpu, t->gpu_split, t->sum, t->cpu);
 }
 
+static void print_census(nn_gpu_t *g, const table_t *t) {
+    int total = 0;
+    for (int c = 0; c < NN_PG_COUNT; c++) total += P.gn[c];
+    printf("Dispatches per token: %d.\n\n| group | dispatches | ms/token | us per dispatch |\n|---|---:|---:|---:|\n",
+           total);
+    for (int c = 0; c < NN_PG_COUNT; c++)
+        if (P.gn[c]) printf("| %s | %d | %.3f | %.1f |\n", group_name[c], P.gn[c], t->ms[c], 1e3 * t->ms[c] / P.gn[c]);
+    printf("\n| kernel (function constants) | group | dispatches |\n|---|---|---:|\n");
+    for (int c = 0; c < NN_PG_COUNT; c++)
+        for (int i = 0; i < P.nk; i++)
+            if (P.kgrp[i] == c)
+                printf("| `%s` | %s | %d |\n", pipe_name(g, P.kps[i]).UTF8String, group_name[c], P.kn[i]);
+    printf("\n");
+}
+
 static void sysctl_str(const char *name, char *out, size_t n) {
     size_t len = n;
     if (sysctlbyname(name, out, &len, NULL, 0) != 0) snprintf(out, n, "unknown");
@@ -606,7 +643,10 @@ int main(int argc, char **argv) {
                 const int m = i - warm;
                 step_t s;
                 const int64_t at = p.c.pos;
+                P.census = m == 1;
+                if (m == 1) P.nk = 0, memset(P.gn, 0, sizeof P.gn);
                 if (decode_step(&p, i ? -1 : first, m >= 0 && (m & 1), &s)) return 1;
+                P.census = 0;
                 if (m < 0) continue;
                 if (m & 1) split[m / 2] = s;
                 else plain[m / 2] = s;
@@ -620,6 +660,7 @@ int main(int argc, char **argv) {
             printf("## Decode, positions %d-%d (median of %d tokens, greedy)\n\n", pos[k] + warm,
                    pos[k] + warm + 2 * ntok - 1, ntok);
             print_table(&t, bsum, f, bw, 1);
+            print_census(p.g, &t);
             if (k == 0) dec_ms = t.gpu;
         }
 

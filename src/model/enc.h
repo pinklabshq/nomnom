@@ -8,6 +8,7 @@
 
 #include "gpu/abi.h"
 #include "model/graph.h"
+#include "model/prof.h"
 
 /* offset of an n-byte block at *top, which advances to the next 256-byte boundary past it */
 static inline size_t nn_take(size_t *top, size_t n) {
@@ -34,6 +35,9 @@ static inline void nn_dispatch(id<MTLComputeCommandEncoder> e,
                                NSUInteger tg) {
     [e setComputePipelineState:ps];
     [e dispatchThreadgroups:MTLSizeMake(gx, gy, gz) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+#ifdef NN_PROFILE
+    nn_prof_dispatch(ps);
+#endif
 }
 
 /* y = bf16(W x) of one token, softcapped by softcap when cap; x and y are f32 at xo and yo in b */

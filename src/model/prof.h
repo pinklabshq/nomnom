@@ -29,6 +29,8 @@ enum {
  * do not carry over to the new encoder. */
 id<MTLComputeCommandEncoder> nn_prof_group(id<MTLCommandBuffer> cb, id<MTLComputeCommandEncoder> e, int g);
 #define NN_PROF(cb, e, g) ((e) = nn_prof_group((cb), (e), (g)))
+/* counts one dispatch of ps for the profiler's dispatch census */
+void nn_prof_dispatch(id<MTLComputePipelineState> ps);
 #else
 #define NN_PROF(cb, e, g) ((void)0)
 #endif
