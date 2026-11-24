@@ -11,7 +11,7 @@ Performance numbers are deliberately absent. They change with every kernel revis
 The parity target is the HF reference in bf16 (`docs/inkling2.md` §6). The engine reproduces every bf16 rounding point of that reference and does everything else in f32.
 
 - **Activations are f32 in device memory.** Where the reference rounds a value to bf16, the kernel stores `bf16_round(v)` (round to nearest, ties to even; `src/gpu/kernels/common.h`) in that f32. Where the reference keeps f32 (the residual `r = h + a'`, AttnRes outputs, message-gate outputs, router logits), the kernel keeps f32.
-- **Weights are decoded exactly.** bf16 widens to f32 exactly. An NVFP4 weight `e2m1 * e4m3` has at most 6 significant bits and an MXFP8 weight `e4m3 * 2^e` at most 4, so both are exact in f32 (and in bfloat, which the prefill matmuls rely on).
+- **Weights are decoded exactly.** bf16 widens to f32 exactly. An NVFP4 weight `e2m1 * e4m3` has at most 6 significant bits and an MXFP8 weight `e4m3 * 2^e` at most 4, so both are exact in f32 (and in bfloat, which the prefill matmuls rely on). The simdgroup-matrix kernels form an NVFP4 weight in half, as `(e2m1 * 2^-14) * e4m3` (`q_e2m1h8`, `q_e4m3h` in `quant.h`): every such product is a multiple of 2^-24 below 0.17 with at most 6 significant bits, so half holds it exactly, and the accumulators are scaled back by 2^14 after the K loop.
 - **Reductions accumulate in f32.** The tests compare against references that accumulate in f64 (`tests/ref/`). The only difference left is f32 summation order, which occasionally moves a bf16 rounding by one step.
 - **The NVFP4 factor is applied per output row**, after the f32 dot product: `y = bf16(f * sum(e4m3(scale) * sum(e2m1 * x)))`. HF rounds every dequantized weight `e2m1 * scale * f` to bf16 at load instead. Applying the exact product is the deliberate deviation of `docs/inkling2.md` §5.2: it costs nothing in the kernel and keeps tiny products out of the subnormal range. Parity fixtures for the engine come from `tools/ref` in `--exact-dequant` mode.
 - **The reference's rounding order is kept even where it costs work.** Two examples: attention logits are rounded three times (after `q.k`, after the scale, after the bias), and attention probabilities are rounded to bf16 after normalization (section 3.4).
@@ -54,7 +54,7 @@ Naming: a `_T` suffix marks the T-token (prefill) form of a decode kernel or dec
 |---|---|
 | `src/gpu/kernels/common.h` | `bf16_round`, 8-wide bf16 unpack |
 | `src/gpu/kernels/gemv.h` | bf16 row-dot core shared by `gemv_bf16` and `gemv_seg_bf16` |
-| `src/gpu/kernels/quant.h` | e4m3, ue8m0 and e2m1 decoders, the e2m1 table, the embedding element decode and the quantized row-dot core `q_rows_dot` |
+| `src/gpu/kernels/quant.h` | e4m3, ue8m0 and e2m1 decoders (f32 and half), the e2m1 table, the embedding element decode and the quantized row-dot core `q_rows_dot` |
 | `src/gpu/kernels/sconv.h` | the static (P7) and dynamic (P8) short convs |
 | `src/gpu/kernels/attn.h` | attention helpers shared by decode, fused and prefill attention: clip (P3), tau (P5), first key, cache row, gated output, the finite softmax seed |
 | `src/gpu/kernels/attn_res.h` | the shared AttnRes body (P6) |
@@ -86,7 +86,7 @@ Design:
 - `gemv_bf16` splits K over 4 simdgroups per row group. That shortens each simdgroup's chain of dependent loads, which bounds latency for the small matrices.
 - `gemv_q` gives a row 8 lanes and each lane 4 rows, so one load of `x` serves 4 rows.
 - `gemv_seg_*` exists because at batch 1 the per-visit projections (`uq_fused`, `wk`, `wv` and on global layers the two `weight_proj`) are each too small to fill the GPU. One launch over all of them does. Each segment keeps the per-row summation order (lanes per row, split of K) of the single-matrix kernel, so its output is bit-identical to running that kernel on it alone; the tile shape may differ. With `NN_FC_SEG_SCONV`, a one-segment launch also applies the attention short conv and the residual add (`r = [h +] SConv(a)`, unrounded) as an epilogue, which is how the output projection `wo` runs.
-- `gemm_*` stage X (bf16 values) and decoded W as bfloat in threadgroup memory and multiply on simdgroup matrices. Products are exact and sums f32, so a GEMM row equals the GEMV's result up to summation order. `half` would not work: small bf16 activations and MXFP8 weights fall into its subnormal range (`src/gpu/kernels/gemm.h`).
+- `gemm_*` stage X (bf16 values) and decoded W as bfloat in threadgroup memory and multiply on simdgroup matrices. Products are exact and sums f32, so a GEMM row equals the GEMV's result up to summation order. `half` would not work as the MMA operand: small bf16 activations and MXFP8 weights fall into its subnormal range (`src/gpu/kernels/gemm.h`). It does serve to form an NVFP4 weight before the bfloat conversion (section 1.1).
 - **Split K.** A launch with too few tiles to fill the GPU (the router, `wk` and `wv`, the message-gate down projections; `ksplit` in `src/model/prefill.m`) splits K over up to 8 threadgroups per tile. Each writes its partial tile in f32; the last of a tile's threadgroups, found with a device-scope counter as in the router, adds the partials in split order and applies the epilogue. The order is fixed, so results are deterministic; they differ from the unsplit GEMM only in f32 summation order.
 
 ### 2.2 Router and MoE (`docs/inkling2.md` §3.4)
@@ -186,6 +186,7 @@ One step over R <= 16 rows, each a token of a context at its next position. The 
 
 | Kernel | File | Computes |
 |---|---|---|
+| `rows_pack` | `gemv_rows.metal` | `[R, K]` f32 operands as bf16 row pairs, `gemv_rows`' input |
 | `gemv_rows` | `gemv_rows.metal` | up to 5 NVFP4 or MXFP8 GEMVs of one K over R rows on simdgroup matrices; the attention conv epilogue per run, or the softcap |
 | `router_rows` | `moe_rows.metal` | the router's logits for every row from one pass over W, in the router's order |
 | `moe_group_rows` | `moe_rows.metal` | each selected expert's (row, slot) entries in row order, one tile per expert in the size class of its entry count, the classes' indirect grids |
@@ -200,6 +201,7 @@ Design:
 - **Runs.** A context's rows are consecutive. A thread that owns a conv channel walks a run's rows in order, so the history passes from row to row in registers and the state is read once and written once.
 - **Staged local rows.** A local ring cannot take a run's rows before attention (the later rows would overwrite keys the earlier ones read), so `kv_rows` stages them and `kv_commit_rows` writes them back after `attn_rows`.
 - **Matmuls on simdgroup matrices.** At R rows the decode GEMV form costs about 0.6 of a decode step's weight-streaming time per row, growing linearly in R. `gemv_rows` and large expert tiles run 8 x 8 bfloat MMAs whose weight fragment each lane decodes straight into registers, K permuted within 128-element blocks so a lane's weights are one load. Their cost is that of 8 (or 16) rows whatever R is. Small expert tiles keep the decode lanes, where the cost grows with the entries but starts at decode's efficiency.
+- **Inputs as bf16 row pairs.** A lane's x fragment holds the same elements of two inputs. Read from f32 rows it took twice the loads and registers of the weights it multiplies and two conversions per MMA, which cost more than the NVFP4 decode. `gemv_rows` reads `rows_pack`'s bf16 pairs, one 4-byte word per element pair, and large expert tiles of `moe_w13_rows` write their activations in that layout for `moe_w2_rows`.
 - **Numerics.** Attention, AttnRes, message gates, the router and small expert tiles keep the decode kernels' summation orders; the simdgroup-matrix sums differ from decode in f32 order only.
 
 ## 3. Adding or changing a kernel
