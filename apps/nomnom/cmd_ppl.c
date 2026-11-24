@@ -176,6 +176,7 @@ int cmd_ppl(int argc, char **argv) {
         free(buf);
         return 1;
     }
+    cli_print_knobs(m);
     const int64_t V = nn_model_vocab(m);
     nn_ctx_t *c = nn_ctx_new(m);
     int32_t *ids = NULL;
@@ -197,7 +198,8 @@ int cmd_ppl(int argc, char **argv) {
     if (!ret) {
         const double mean = p.n ? p.nll / (double)p.n : 0, acc = p.n ? (double)p.top1 / (double)p.n : 0;
         if (json) {
-            printf("{\"model\":\"%s\",\"ctx\":%d,\"chunk\":%d", nn_model_family(m), ctx, chunk);
+            printf("{\"model\":\"%s\",\"knobs\":\"%s\",\"ctx\":%d,\"chunk\":%d", nn_model_family(m), nn_model_knobs(m),
+                   ctx, chunk);
             if (buf)
                 printf(",\"text\":\"%s\",\"tokens\":%lld,\"windows\":%lld,\"evaluated\":%lld,\"mean_nll\":%.6f,"
                        "\"ppl\":%.6f,\"top1\":%.6f,\"seconds\":%.2f",

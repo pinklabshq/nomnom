@@ -87,6 +87,10 @@ char *cli_read_file(const char *path, size_t *len) {
     return buf;
 }
 
+void cli_print_knobs(const nn_model_t *m) {
+    if (*nn_model_knobs(m)) fprintf(stderr, "experimental knobs: %s\n", nn_model_knobs(m));
+}
+
 void cli_bad_arg(const char *a) {
     if (a[0] == '-') fprintf(stderr, "unknown option or missing value: %s\n", a);
     else fprintf(stderr, "unexpected argument %s\n", a);

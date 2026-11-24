@@ -100,6 +100,7 @@ typedef struct {
     nn_pipes_t pipes;
     nn_ctx_bufs_t c;
     id<MTLBuffer> scratch, rows_scratch;
+    nn_exp_t exp;
     double tick;
 } prof_t;
 
@@ -531,7 +532,8 @@ int main(int argc, char **argv) {
             if (pos[i] + warm + 2 * ntok + 1 > ctx) ctx = pos[i] + warm + 2 * ntok + 1;
         for (int i = 0; i < npf; i++)
             if (pfpos[i] + chunk > ctx) ctx = pfpos[i] + chunk;
-        if (nn_gpu_init(&p.g, err, sizeof err) || nn_weights_open(&p.w, p.g, path, 0, err, sizeof err) ||
+        if (nn_exp_load(&p.exp, err, sizeof err) || nn_gpu_init(&p.g, err, sizeof err) ||
+            nn_weights_open(&p.w, p.g, path, 0, err, sizeof err) ||
             nn_pipes_init(&p.pipes, p.g, &p.w->dm, err, sizeof err) ||
             nn_ctx_bufs_init(&p.c, p.g, &p.w->dm, ctx, err, sizeof err)) {
             fprintf(stderr, "profile: %s\n", err[0] ? err : "GPU init failed");
@@ -587,8 +589,9 @@ int main(int argc, char **argv) {
         power_source(power, sizeof power);
         const time_t now = time(NULL);
         strftime(date, sizeof date, "%Y-%m-%d %H:%M", localtime(&now));
-        printf("%s | %s | macOS %s | %s | %s | GPU tick %.4f ns | floor bandwidth %.0f GB/s\n\n", date, chip, os, power,
+        printf("%s | %s | macOS %s | %s | %s | GPU tick %.4f ns | floor bandwidth %.0f GB/s\n", date, chip, os, power,
                path, p.tick, bw);
+        printf("experimental knobs: %s\n\n", p.exp.desc[0] ? p.exp.desc : "none");
 
         static step_t plain[MAX_RUNS], split[MAX_RUNS];
         double b[NN_PG_COUNT], f[NN_PG_COUNT], bsum[NN_PG_COUNT], fsum[NN_PG_COUNT];
