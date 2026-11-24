@@ -25,17 +25,23 @@ static inline float q_ue8m0_x256(uint s) {
     return s == 255u ? as_type<float>(q_nan_bits) : as_type<float>(min(s + 8u, 255u) << 23);
 }
 
-/* 8 e2m1 codes of one word (element 2j in the low nibble of byte j) -> elements 0-3 and 4-7, each
- * times 2^-14. Code bits s.ee.m placed at half bits 15 and 11..9 make a half whose value is the
+/* 8 e2m1 codes of one word (element 2j in the low nibble of byte j) -> h[k] = elements k and 4 + k,
+ * each times 2^-14. Code bits s.ee.m placed at half bits 15 and 11..9 make a half whose value is the
  * e2m1 value times 2^-14 (code 1 lands on the half subnormal 2^-15). Each half2 takes its two
  * nibbles (bits 4k and 16 + 4k) with one shift for the magnitudes and one for the signs. */
+static inline void q_e2m1h8(uint w, thread half2 *h) {
+    h[0] = as_type<half2>(((w << 9) & 0x0e000e00u) | ((w << 12) & 0x80008000u));
+    h[1] = as_type<half2>(((w << 5) & 0x0e000e00u) | ((w << 8) & 0x80008000u));
+    h[2] = as_type<half2>(((w << 1) & 0x0e000e00u) | ((w << 4) & 0x80008000u));
+    h[3] = as_type<half2>(((w >> 3) & 0x0e000e00u) | (w & 0x80008000u));
+}
+
+/* q_e2m1h8 as elements 0-3 and 4-7 */
 static inline void q_e2m1x8(uint w, thread float4 &lo, thread float4 &hi) {
-    const half2 h0 = as_type<half2>(((w << 9) & 0x0e000e00u) | ((w << 12) & 0x80008000u));
-    const half2 h1 = as_type<half2>(((w << 5) & 0x0e000e00u) | ((w << 8) & 0x80008000u));
-    const half2 h2 = as_type<half2>(((w << 1) & 0x0e000e00u) | ((w << 4) & 0x80008000u));
-    const half2 h3 = as_type<half2>(((w >> 3) & 0x0e000e00u) | (w & 0x80008000u));
-    lo = float4(h0.x, h1.x, h2.x, h3.x);
-    hi = float4(h0.y, h1.y, h2.y, h3.y);
+    half2 h[4];
+    q_e2m1h8(w, h);
+    lo = float4(h[0].x, h[1].x, h[2].x, h[3].x);
+    hi = float4(h[0].y, h[1].y, h[2].y, h[3].y);
 }
 
 /* e2m1 code -> value */
@@ -64,6 +70,13 @@ static inline float4 q_e4m3x4(uint w) {
     w >>= 8;
     const half2 b = as_type<half2>(((w & 0x007f007fu) << 7) | ((w & 0x00800080u) << 8));
     return float4(a.x, b.x, a.y, b.y);
+}
+
+/* e4m3fn -> half, exact: e4m3's normals and subnormals land in half's (q_e4m3x4's 2^-8, undone);
+ * 0x7F/0xFF NaN */
+static inline half q_e4m3h(uint b) {
+    const half v = as_type<half>((ushort)(((b & 0x7fu) << 7) | ((b & 0x80u) << 8))) * 256.0h;
+    return (b & 0x7fu) == 0x7fu ? as_type<half>((ushort)0x7e00) : v;
 }
 
 /* nonzero iff a byte of w is 0x7F or 0xFF */
