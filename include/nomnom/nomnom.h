@@ -94,6 +94,9 @@ void nn_model_close(nn_model_t *m);
 const char *nn_model_family(const nn_model_t *m);  /* a static string; NULL for a NULL model */
 int64_t nn_model_vocab(const nn_model_t *m);       /* logits per row: the unpadded vocabulary */
 int nn_model_eos(const nn_model_t *m, int32_t id); /* nonzero if id ends generation */
+/* The experimental knobs (NOMNOM_EXP_* environment variables) the model was opened with, as
+ * "NAME=value" pairs separated by spaces; "" when none. An unknown or malformed one fails the open. */
+const char *nn_model_knobs(const nn_model_t *m);
 
 /* NULL on error. A model holds as many live contexts as fit in the GPU's
  * working set: the first always fits (nn_model_open checked it); each further

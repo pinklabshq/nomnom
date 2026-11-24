@@ -8,6 +8,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "model/exp.h"
 #include "nomnom/nomnom.h"
 
 typedef struct nn_exec_model nn_exec_model_t;
@@ -26,11 +27,14 @@ typedef struct {
 
 /* ctx positions for each context of the model; max_chunk bounds each weight buffer (0 = the device
  * limit). Fails with NN_E_UNSUPPORTED when the weights plus a context exceed the device's
- * recommended working set. NN_OK, or NN_E_* with err set. */
+ * recommended working set, NN_E_ARG for a malformed NOMNOM_EXP_* variable. NN_OK, or NN_E_* with err
+ * set. */
 int nn_exec_model_open(
     nn_exec_model_t **out, const char *path, int64_t ctx, size_t max_chunk, char *err, size_t errlen);
 void nn_exec_model_close(nn_exec_model_t *m);
 const nn_exec_info_t *nn_exec_model_info(const nn_exec_model_t *m);
+/* the experimental knobs read at open (model/exp.h) */
+const nn_exp_t *nn_exec_model_exp(const nn_exec_model_t *m);
 /* the file's tokenizer region (src/tok/tokenizer.h), mapped as long as the model is open; NULL when it has none */
 const void *nn_exec_model_tok_blob(const nn_exec_model_t *m, size_t *len);
 

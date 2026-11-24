@@ -99,6 +99,7 @@ void nn_model_close(nn_model_t *m) {
 }
 
 const char *nn_model_family(const nn_model_t *m) { return m ? "inkling-2-mini" : NULL; }
+const char *nn_model_knobs(const nn_model_t *m) { return m ? nn_exec_model_exp(m->x)->desc : ""; }
 int64_t nn_model_vocab(const nn_model_t *m) { return m ? nn_exec_model_info(m->x)->vocab : 0; }
 int nn_model_eos(const nn_model_t *m, int32_t id) {
     return m && (id == nn_exec_model_info(m->x)->eos || (m->tok && nn_tok_is_eos(m->tok, id)));

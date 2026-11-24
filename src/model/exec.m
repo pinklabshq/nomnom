@@ -6,6 +6,7 @@
 
 #include "gpu/device.h"
 #include "model/ctx.h"
+#include "model/exp.h"
 #include "model/graph.h"
 #include "model/prefill.h"
 #include "model/rows.h"
@@ -19,6 +20,7 @@ struct nn_exec_model {
     nn_weights_t *w;
     nn_pipes_t pipes;
     nn_exec_info_t info;
+    nn_exp_t exp;
     int64_t ctx;
     int live;                              /* contexts not yet freed */
     nn_rows_pipes_t rows[NN_ROWS_MAX + 1]; /* built on a step's first use of R rows */
@@ -47,6 +49,10 @@ int nn_exec_model_open(
         return NN_E_IO;
     }
     m->ctx = ctx;
+    if (nn_exp_load(&m->exp, err, errlen) != 0) {
+        free(m);
+        return NN_E_ARG;
+    }
     int rc = nn_gpu_init(&m->gpu, err, errlen) == 0 ? NN_OK : NN_E_GPU;
     if (rc == NN_OK) rc = nn_weights_open(&m->w, m->gpu, path, max_chunk, err, errlen);
     if (rc == NN_OK) rc = nn_pipes_init(&m->pipes, m->gpu, &m->w->dm, err, errlen);
@@ -85,6 +91,8 @@ void nn_exec_model_close(nn_exec_model_t *m) {
 }
 
 const nn_exec_info_t *nn_exec_model_info(const nn_exec_model_t *m) { return &m->info; }
+
+const nn_exp_t *nn_exec_model_exp(const nn_exec_model_t *m) { return &m->exp; }
 
 const void *nn_exec_model_tok_blob(const nn_exec_model_t *m, size_t *len) {
     const nnq_file_t *f = m->w->f;
