@@ -57,6 +57,10 @@ For each count N, through the library API (no HTTP): N contexts are reset, their
 
 Prompts are windows of the `--text` files, stream i from file `i mod count` at its own offset; without `--text` they are synthetic ids. Text prompts lead to realistic continuations; synthetic ones select fewer distinct experts per step and overstate throughput (`docs/multirow.md` §1). The model opens with contexts of `prompt + decode + 16` positions. N = 1 runs the decode graph synchronously, one step per call, so it is a little slower than the pipelined `tg` number.
 
+### 1.2 Experimental knobs
+
+Lossy or unproven variants run as runtime switches, environment variables `NOMNOM_EXP_<NAME>=<value>` read once when the model opens (`src/model/exp.h`). Every knob is off by default, and with none set the engine runs as built. An unknown name or a malformed or out-of-range value fails the open, so a typo cannot silently measure the baseline. `nomnom bench`, `ppl` and `run` print the active knobs on stderr, `--json` records them as `"knobs"`, and `build/profile` prints them under its header. A knob that wins becomes a real option and its variable goes away.
+
 ## 2. Conditions
 
 Apple Silicon throughput depends on power state and temperature. Control these, and record them:
