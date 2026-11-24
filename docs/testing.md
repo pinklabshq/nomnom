@@ -122,11 +122,11 @@ To create its fixtures (the reference runs on the CPU, with the engine's dequant
 
 ### 2.7 Tokenizer and generation
 
-`t_tok_model` (section 2.1) checks tokenizer parity with HF on a deterministic corpus that `tests/ref/gen_tok_ref.py` builds. `t_generate` runs the public generation API on the tiny model converted with the real tokenizer: greedy `nn_generate` equals prefill plus argmax decode steps, `max_tokens`, callback stop, stop strings (including one split across tokens), the context end, sampling determinism, and that no callback text ends inside a UTF-8 sequence. It also runs `nomnom ppl` on a digit text the tiny vocabulary covers and requires the perplexity and top-1 accuracy of the same windows scored through the public API.
+`t_tok_model` (section 2.1) checks tokenizer parity with HF on a deterministic corpus that `tests/ref/gen_tok_ref.py` builds. `t_generate` runs the public generation API on the tiny model converted with the real tokenizer: greedy `nn_generate` equals prefill plus argmax decode steps, `max_tokens`, callback stop, stop strings (including one split across tokens), the context end, sampling determinism, and that no callback text ends inside a UTF-8 sequence. It also runs `nomnom ppl` on a digit text the tiny vocabulary covers and requires the perplexity and top-1 accuracy of the same windows scored through the public API. `nn_ctx_copy`: a prompt prefilled in one context and continued in a copy gives the whole prompt's logits bit for bit and the same greedy tokens, and leaves the source unchanged. Last it starts `nomnom serve` on the tiny model and sends a prompt B, then A, a prefix of B, then B again: the second B must reuse A's cached context (`cached_tokens` equal to A's prompt tokens) and answer with the same text as the first; a stream with `stream_options.include_usage` must end with the usage chunk before `[DONE]`.
 
 ### 2.8 Server
 
-`t_http` tests request framing and parsing without a model. There is no end-to-end server test; check `nomnom serve` by hand with `curl` after changing `apps/nomnom/serve.c`.
+`t_http` tests request framing, parsing and the usage chunk without a model. `t_generate` runs `nomnom serve` end to end for the prompt cache and the usage chunk (section 2.7). Concurrency, streaming of reasoning and shutdown are still checked by hand with `curl` after changing `apps/nomnom/serve.c`.
 
 ## 3. Fixtures
 

@@ -173,6 +173,28 @@ static int check_cb(nn_exec_ctx_t *c, id<MTLCommandBuffer> cb, char *err, size_t
     return NN_E_GPU;
 }
 
+int nn_exec_ctx_copy(nn_exec_ctx_t *dst, nn_exec_ctx_t *src, char *err, size_t errlen) {
+    drain(src);
+    drain(dst);
+    if (src->failed) {
+        snprintf(err, errlen, "an earlier GPU failure left the source context invalid; reset it");
+        return NN_E_GPU;
+    }
+    int rc;
+    @autoreleasepool {
+        id<MTLCommandBuffer> cb = [dst->m->gpu->queue commandBufferWithUnretainedReferences];
+        id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+        [bl copyFromBuffer:src->b.kv sourceOffset:0 toBuffer:dst->b.kv destinationOffset:0 size:src->b.kv_bytes];
+        [bl copyFromBuffer:src->b.conv sourceOffset:0 toBuffer:dst->b.conv destinationOffset:0 size:src->b.conv_bytes];
+        [bl endEncoding];
+        [cb commit];
+        dst->failed = 0;
+        rc = check_cb(dst, cb, err, errlen);
+    }
+    dst->b.pos = src->b.pos;
+    return rc;
+}
+
 /* waits for any greedy step in flight, then checks that n ids fit and are in range */
 static int run_check(nn_exec_ctx_t *c, const int32_t *ids, size_t n, char *err, size_t errlen) {
     const nn_exec_model_t *m = c->m;

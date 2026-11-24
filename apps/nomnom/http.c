@@ -235,12 +235,14 @@ void http_put_usage_event(http_buf_t *b,
                           long long created,
                           const char *model,
                           int64_t prompt_tokens,
+                          int64_t cached_tokens,
                           int64_t completion_tokens) {
     http_printf(b,
                 "data: {\"id\":\"%s\",\"object\":\"%s\",\"created\":%lld,\"model\":\"%s\",\"choices\":[],"
-                "\"usage\":{\"prompt_tokens\":%lld,\"completion_tokens\":%lld,\"total_tokens\":%lld}}\n\n",
+                "\"usage\":{\"prompt_tokens\":%lld,\"completion_tokens\":%lld,\"total_tokens\":%lld,"
+                "\"prompt_tokens_details\":{\"cached_tokens\":%lld}}}\n\n",
                 id, object, created, model, (long long)prompt_tokens, (long long)completion_tokens,
-                (long long)(prompt_tokens + completion_tokens));
+                (long long)(prompt_tokens + completion_tokens), (long long)cached_tokens);
 }
 
 typedef struct {

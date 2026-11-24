@@ -6,7 +6,7 @@
 #include "http.h"
 
 int cmd_serve(int argc, char **argv) {
-    nn_serve_opts_t so = {.host = "127.0.0.1", .port = 8080, .ctx = 4096, .parallel = NN_BATCH_MAX};
+    nn_serve_opts_t so = {.host = "127.0.0.1", .port = 8080, .ctx = 16384, .parallel = NN_BATCH_MAX};
     int bad = 0;
     for (int i = 0; i < argc && !bad; i++) {
         const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
@@ -23,10 +23,10 @@ int cmd_serve(int argc, char **argv) {
     if (!bad && !so.artifact) fprintf(stderr, "missing <model.nnq>\n");
     if (bad || !so.artifact) {
         fprintf(stderr,
-                "usage: nomnom serve <model.nnq> [--host 127.0.0.1] [--port 8080] [--ctx 4096] "
+                "usage: nomnom serve <model.nnq> [--host 127.0.0.1] [--port 8080] [--ctx 16384] "
                 "[--parallel %d]\n"
-                "--parallel: requests decoded together, each in a context of --ctx positions; fewer when they "
-                "do not fit in the GPU's working set\n",
+                "--parallel: contexts of --ctx positions, fewer when they do not fit in the GPU's working set; "
+                "one per request decoded at once, the others cache recent prompts\n",
                 NN_BATCH_MAX);
         return 2;
     }

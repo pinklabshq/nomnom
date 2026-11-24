@@ -106,9 +106,9 @@ The reply's `choices[0].message` holds the answer in `content` and the model's r
 | `nomnom chat <model.nnq>` | Interactive chat, one user turn per input line; `/quit` leaves | `--system`, `--effort`, sampling options as for `run` |
 | `nomnom bench <model.nnq>` | Prefill throughput, time to first token and decode throughput; with `--streams`, aggregate throughput of concurrent greedy streams | `--prompt-tokens N` (512, or 32 with `--streams`), `--decode N` (128), `--reps R` (3, at most 50), `--json`, `--streams 1,2,4,8,16`, `--text FILE` (prompts for `--streams`) |
 | `nomnom ppl <model.nnq> [<text-file>]` | Perplexity, mean NLL and top-1 next-token accuracy over a text; with `--ref-fixtures DIR`, top-1 agreement and logit error against `tools/ref` fixtures | `--ctx N` (window, 2048), `--chunk N` (512), `--ref-fixtures DIR`, `--json` |
-| `nomnom serve <model.nnq>` | OpenAI-compatible HTTP server: `/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health` | `--host` (127.0.0.1), `--port` (8080), `--ctx` (4096), `--parallel` (16: requests decoded together, fewer if their contexts do not fit) |
+| `nomnom serve <model.nnq>` | OpenAI-compatible HTTP server: `/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health` | `--host` (127.0.0.1), `--port` (8080), `--ctx` (16384), `--parallel` (16: contexts for requests decoded together and cached prompts, fewer if they do not fit) |
 
-Each command prints its options when run without arguments; `nomnom --help` lists the commands. Generation is greedy unless `--temp` is set. The context defaults to 4096 tokens and can be raised to 32768 with `--ctx`.
+Each command prints its options when run without arguments; `nomnom --help` lists the commands. `serve` keeps a pool of contexts, one per request it decodes at once, the rest caching recent prompts so a request that extends one (the next turn of a chat) prefills only its new tokens: on a 24 GB Mac 5 fit at the default 16384 positions, 13 at `--ctx 4096`, 16 at `--ctx 2048`. Generation is greedy unless `--temp` is set. The context defaults to 4096 tokens and can be raised to 32768 with `--ctx`.
 
 **Reasoning.** Inkling-2-Mini's chat template carries a thinking-effort level, and the model usually answers with a reasoning part followed by the answer. `--effort` (and `reasoning_effort` in the server) sets the level: `none`, `minimal`, `low`, `medium`, `high` (the default), `xhigh`, `max`, or a number in [0, 0.99]. `run --chat` and `chat` print only the answer to a pipe; on a terminal the reasoning is shown dimmed before it. The server returns the two parts separately as `reasoning_content` and `content`.
 
@@ -184,7 +184,7 @@ To generate for several sequences at once, give each its own context, prefill ea
 
 - Text only. The converter skips the vision tower, and the server rejects image and audio inputs and tool calls.
 - Contexts of up to 32,768 tokens.
-- Up to 16 sequences per decode step. The server decodes up to 16 requests together, each from an empty context, and queues the rest.
+- Up to 16 sequences per decode step. The server decodes up to 16 requests together and queues the rest; a prompt reuses a cached context only when a whole earlier prompt is its prefix.
 - A context cannot drop positions, so `chat` re-runs the whole conversation as a prompt on every turn.
 - No speculative decoding with the MTP drafter.
 - Apple Silicon and macOS 15 or later only.

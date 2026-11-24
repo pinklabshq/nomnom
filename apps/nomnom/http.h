@@ -79,13 +79,15 @@ void http_put(http_buf_t *b, const char *s, size_t n);
 void http_printf(http_buf_t *b, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 /* s[0..n) as a quoted JSON string; invalid UTF-8 becomes U+FFFD */
 void http_put_json_str(http_buf_t *b, const char *s, size_t n);
-/* The stream's usage event, "data: {...}\n\n" with no choices, for stream_options.include_usage. */
+/* The stream's usage event, "data: {...}\n\n" with no choices, for stream_options.include_usage;
+ * cached_tokens of the prompt came from the server's prompt cache. */
 void http_put_usage_event(http_buf_t *b,
                           const char *id,
                           const char *object,
                           long long created,
                           const char *model,
                           int64_t prompt_tokens,
+                          int64_t cached_tokens,
                           int64_t completion_tokens);
 
 #endif

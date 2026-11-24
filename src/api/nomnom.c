@@ -145,6 +145,13 @@ void nn_ctx_reset(nn_ctx_t *c) {
     drop_logits(c);
 }
 
+int nn_ctx_copy(nn_ctx_t *dst, nn_ctx_t *src) {
+    if (!dst || !src || dst == src || dst->m != src->m)
+        return fail(NN_E_ARG, "nn_ctx_copy: two different contexts of one model are needed");
+    drop_logits(dst);
+    return nn_exec_ctx_copy(dst->x, src->x, g_err, sizeof g_err);
+}
+
 static int need_tok(const nn_model_t *m, const char *fn) {
     if (!m) return fail(NN_E_ARG, "model is NULL");
     if (m->tok) return NN_OK;

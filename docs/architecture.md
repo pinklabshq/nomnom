@@ -134,14 +134,18 @@ Design points:
 
 **Several sequences.** A caller with several contexts runs each prompt with `nn_prefill`, then steps all of them together with `nn_step_batch` (up to `NN_BATCH_MAX` = 16 contexts a call). Steps are synchronous: the call waits for the GPU, so a context can join or leave between any two steps. `src/api/gen.h` gives such a caller what `nn_generate` does per token.
 
-**Serving** (`apps/nomnom/serve.c`). A thread per connection reads and parses its request, queues it and writes the response. One scheduler thread owns the model and a pool of contexts (`--parallel`, default 16; fewer when they do not fit). It loops:
+**Serving** (`apps/nomnom/serve.c`). A thread per connection reads and parses its request, queues it and writes the response. One scheduler thread owns the model and a pool of contexts (`--parallel`, default 16; fewer when they do not fit at `--ctx` positions, default 16,384). It loops:
 
-1. Admit queued requests into free contexts, in arrival order; render and tokenize their prompts.
-2. Prefill up to 256 prompt tokens, earliest admitted prompts first; a longer prompt takes several rounds. A prompt's last slice gives its first token.
+1. Admit queued requests while a context has no request, in arrival order; render and tokenize their prompts and place each in a context (the prompt cache, below).
+2. Prefill prompt tokens, earliest admitted prompts first: all of them while no request is generating, otherwise up to 256, so a long prompt takes several rounds. A prompt's last slice gives its first token.
 3. Run one `nn_step_batch` over every request that is generating. Greedy requests take the GPU's pick; sampled ones read their own logits.
 4. Retire the requests whose generation ended (EOS, `max_tokens`, a stop string, the context end, a client that stopped reading) and free their contexts.
 
-The 256-token budget bounds how long new prompts hold up the running requests between two steps. The token side runs through `src/api/gen.h`, so a request gets what `nn_generate` would give it with the same parameters, up to the multi-row step's f32 summation order. Output goes to the connection thread through a buffer, so a slow client never stalls the batch. A stream that asks for `stream_options.include_usage` gets a final chunk with no choices and the token counts before `[DONE]`, as OpenAI-compatible clients such as the AI SDK expect. On SIGINT or SIGTERM, queued requests get 503 and running ones end at their next token. A file the batched kernels cannot read (native) is served one request per step.
+The 256-token budget bounds how long new prompts hold up the running requests between two steps.
+
+**Prompt cache.** A context without a request may hold a copy of a recent prompt as it stood after prefill, before generation. When a prompt is fully prefilled, the scheduler copies its context (`nn_ctx_copy`: the KV caches, conv states and position, a GPU blit of about 0.7 GB at 16,384 positions) into a context without a request, an empty one first, else the least recently used cached one. A new request whose token sequence starts with a cached prompt, strictly shorter than its own, starts from a copy of that context (or takes the context over when no other is free) and prefills only the rest; the longest such prompt wins. Requests always take precedence: a cached prompt is evicted, least recently used first, when a request needs its context.
+
+Only whole cached prompts are reused, never a shorter part of one. A context cannot go back to an earlier position: the short-conv states keep only the last three inputs, and the local visits' 1024-row rings have overwritten older keys. Snapshotting at the end of the prompt, rather than reusing the context after generation, is what makes multi-turn chat hit: the next turn's prompt repeats the conversation, but the template renders the previous answer without the reasoning the model generated, so the finished context's tokens are not a prefix of it, while the previous prompt is. Responses report the reused tokens as `usage.prompt_tokens_details.cached_tokens`. The token side runs through `src/api/gen.h`, so a request gets what `nn_generate` would give it with the same parameters, up to the multi-row step's f32 summation order. Output goes to the connection thread through a buffer, so a slow client never stalls the batch. A stream that asks for `stream_options.include_usage` gets a final chunk with no choices and the token counts before `[DONE]`, as OpenAI-compatible clients such as the AI SDK expect. On SIGINT or SIGTERM, queued requests get 503 and running ones end at their next token. A file the batched kernels cannot read (native) is served one request per step.
 
 `nn_stats` accumulates prompt and generated token counts, prefill and decode time, TTFT of the last call, load time, mapped weight bytes and reserved KV bytes. With the sampler, decode time sums the `nn_decode_step` calls. In greedy mode it is the wall time from the first submitted step to the end of the loop, including detokenization and the callback.
 
@@ -167,7 +171,19 @@ For the real model converted with the default `--quant q4`:
 
 `nn_ctx_bytes` in `src/model/ctx.m` computes the context total. At the default 4096 positions a context takes about 0.31 GB; at the 32,768 maximum, about 1.25 GB, of which the global KV is exactly 1 GiB.
 
-At model open the engine requires weights plus one context to fit in Metal's `recommendedMaxWorkingSetSize`. On a 24 GB M4 Pro that limit is 19.07 GB. The q4 model with a full 32k context needs about 16.2 GB, so it fits. Each further `nn_ctx_new` must fit beside the weights and the other contexts together with a full chunk's prefill scratch and the multi-row scratch, which all contexts share; otherwise it fails and `nn_last_error` says how many contexts fit. A native (bf16 dense) build is larger; check `nomnom verify`'s file size against your machine's limit.
+At model open the engine requires weights plus one context to fit in Metal's `recommendedMaxWorkingSetSize`. On a 24 GB M4 Pro that limit is 19.07 GB. The q4 model with a full 32k context needs about 16.2 GB, so it fits. Each further `nn_ctx_new` must fit beside the weights and the other contexts together with a full chunk's prefill scratch and the multi-row scratch, which all contexts share; otherwise it fails and `nn_last_error` says how many contexts fit. On a 24 GB M4 Pro with the q4 model (14.71 GB), measured with `nn_ctx_new` until it fails:
+
+| Positions per context | Bytes per context | Contexts that fit |
+|---:|---:|---:|
+| 512 | 0.109 GB | 38 |
+| 1,024 | 0.209 GB | 19 |
+| 2,048 | 0.243 GB | 17 |
+| 4,096 | 0.310 GB | 13 |
+| 8,192 | 0.444 GB | 9 |
+| 16,384 | 0.713 GB | 5 |
+| 32,768 | 1.251 GB | 3 |
+
+Up to 1,024 positions the local rings grow with the context; past it only the global visits' 32 KB per position does. A full batch of 16 needs contexts of at most about 2,500 positions. A native (bf16 dense) build is larger; check `nomnom verify`'s file size against your machine's limit.
 
 ## 8. Not supported
 

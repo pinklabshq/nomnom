@@ -107,6 +107,12 @@ int64_t nn_ctx_pos(const nn_ctx_t *c); /* tokens held in the KV cache */
 /* Drops every position. A context cannot drop only some: inkling-2-mini's
  * short-conv states hold just the latest inputs and cannot be rewound. */
 void nn_ctx_reset(nn_ctx_t *c);
+/* Makes dst, a context of the same model, hold what src holds: its KV caches,
+ * conv states and position, copied on the GPU, so dst can continue from src's
+ * tokens without running them again (a prompt-prefix cache). dst has no
+ * logits afterwards. NN_E_ARG for NULL, equal or foreign contexts; NN_E_GPU
+ * when src needs a reset or the copy fails, which leaves dst to be reset. */
+int nn_ctx_copy(nn_ctx_t *dst, nn_ctx_t *src);
 
 /* Text functions need the model file's tokenizer region and return
  * NN_E_UNSUPPORTED (NULL for nn_chat_render) without one. ids/text are

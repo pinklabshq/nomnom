@@ -240,11 +240,15 @@ static void test_body(void) {
 
 static void test_usage_event(void) {
     http_buf_t b = {0};
-    http_put_usage_event(&b, "chatcmpl-7", "chat.completion.chunk", 1700000000, "m", 27, 67);
-    CHECK(!b.oom && !strcmp(b.p, "data: {\"id\":\"chatcmpl-7\",\"object\":\"chat.completion.chunk\",\"created\":"
-                                 "1700000000,\"model\":\"m\",\"choices\":[],\"usage\":{\"prompt_tokens\":27,"
-                                 "\"completion_tokens\":67,\"total_tokens\":94}}\n\n"),
-          "usage event: no choices, the three counts");
+    http_put_usage_event(&b, "chatcmpl-7", "chat.completion.chunk", 1700000000, "m", 27, 20, 67);
+    CHECK(
+        !b.oom &&
+            !strcmp(
+                b.p,
+                "data: {\"id\":\"chatcmpl-7\",\"object\":\"chat.completion.chunk\",\"created\":"
+                "1700000000,\"model\":\"m\",\"choices\":[],\"usage\":{\"prompt_tokens\":27,"
+                "\"completion_tokens\":67,\"total_tokens\":94,\"prompt_tokens_details\":{\"cached_tokens\":20}}}\n\n"),
+        "usage event: no choices, the counts");
     free(b.p);
 }
 

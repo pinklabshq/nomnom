@@ -3,11 +3,13 @@
  * POST /v1/chat/completions and /v1/completions (stream or not), GET
  * /v1/models and /health. A thread per connection reads the request and
  * writes the response. One scheduler thread owns the model and a pool of
- * contexts: it admits queued requests into free contexts, prefills their
- * prompts up to PF_SLICE tokens at a time between decode steps, and steps every generating
- * request in one nn_step_batch call. Every request starts from an empty context
- * and every response closes the connection. Chat replies carry the model's
- * reasoning in reasoning_content, apart from content. */
+ * contexts: it admits queued requests into contexts, prefills their prompts
+ * up to PF_SLICE tokens at a time between decode steps, and steps every
+ * generating request in one nn_step_batch call. Contexts without a request
+ * keep copies of recent prompts as they stood before generation; a request
+ * whose prompt extends one starts from a copy of it. Every response closes
+ * the connection. Chat replies carry the model's reasoning in
+ * reasoning_content, apart from content. */
 #include <arpa/inet.h>
 #include <errno.h>
 #include <netinet/in.h>
@@ -55,13 +57,14 @@ typedef struct job {
     long long created;
     double t0;
     uint64_t seq; /* admission order */
+    int at;       /* its context in the pool, -1 before it has one */
     /* the scheduler's, until the job is done */
     nn_gen_params_t gp;
     nn_gen_t *g;
     char *rendered;
     int32_t *ids;
-    size_t n_ids, fed; /* prompt tokens, those prefilled */
-    int32_t tok;       /* runs at the next step */
+    size_t n_ids, fed, cached; /* prompt tokens, those prefilled, those a cached prompt gave */
+    int32_t tok;               /* runs at the next step */
     reply_parts_t parts;
     int64_t n_tokens; /* sampled, EOS excluded */
     int32_t last;
@@ -84,6 +87,11 @@ struct server {
     reply_parts_t parts;
     nn_ctx_t *pool[NN_BATCH_MAX];
     job_t *slot[NN_BATCH_MAX];
+    /* a context without a request may hold the prompt cached[i] (n_cached[i] tokens), used at clock
+     * used[i] */
+    int32_t *cached[NN_BATCH_MAX];
+    size_t n_cached[NN_BATCH_MAX];
+    uint64_t used[NN_BATCH_MAX], clock;
     int n_pool, batch; /* contexts per step: n_pool, or 1 when the file has no batched kernels */
     uint64_t n_req, n_admitted;
     pthread_mutex_t mu;
@@ -170,10 +178,10 @@ static int on_token(void *user, int32_t id, const char *text, size_t len) {
     return stop || g_quit || j->content.oom || j->reasoning.oom;
 }
 
-/* hands job i over to its connection thread; the scheduler does not touch it afterwards */
-static void finish(server_t *s, int i, int code, int rc, const char *msg) {
-    job_t *j = s->slot[i];
-    s->slot[i] = NULL;
+/* hands job j over to its connection thread and frees its context; the scheduler does not touch j
+ * afterwards */
+static void finish(server_t *s, job_t *j, int code, int rc, const char *msg) {
+    if (j->at >= 0) s->slot[j->at] = NULL;
     if (j->g) rc = nn_gen_end(j->g, rc);
     if (rc != NN_OK && rc != NN_E_CTX && !code && !msg) msg = nn_last_error();
     nn_gen_free(j->g);
@@ -190,16 +198,72 @@ static void finish(server_t *s, int i, int code, int rc, const char *msg) {
     pthread_mutex_unlock(&s->mu);
 }
 
-/* renders and tokenizes job i's prompt into its context; a request error finishes it */
-static void start(server_t *s, int i) {
-    job_t *j = s->slot[i];
+static void uncache(server_t *s, int i) {
+    free(s->cached[i]);
+    s->cached[i] = NULL;
+    s->n_cached[i] = 0;
+}
+
+/* a context without a request: an empty one, else the least recently used cached prompt but avoid's */
+static int spare(const server_t *s, int avoid) {
+    int lru = -1;
+    for (int i = 0; i < s->n_pool; i++) {
+        if (s->slot[i] || i == avoid) continue;
+        if (!s->n_cached[i]) return i;
+        if (lru < 0 || s->used[i] < s->used[lru]) lru = i;
+    }
+    return lru;
+}
+
+/* Gives job j a context. A context that holds a cached prompt which is a proper prefix of j's lends
+ * it its state: copied into a spare context, or taken over when there is none, so only the rest of
+ * the prompt is prefilled. */
+static void place(server_t *s, job_t *j) {
+    int hit = -1;
+    for (int i = 0; i < s->n_pool; i++)
+        if (!s->slot[i] && s->n_cached[i] < j->n_ids && s->n_cached[i] > (hit < 0 ? 0 : s->n_cached[hit]) &&
+            !memcmp(s->cached[i], j->ids, s->n_cached[i] * sizeof *j->ids))
+            hit = i;
+    int i = spare(s, hit);
+    if (i < 0) i = hit;
+    if (hit >= 0) s->used[hit] = ++s->clock;
+    if (hit >= 0 && (i == hit || nn_ctx_copy(s->pool[i], s->pool[hit]) == NN_OK)) j->fed = s->n_cached[hit];
+    else nn_ctx_reset(s->pool[i]);
+    j->cached = j->fed;
+    uncache(s, i);
+    s->slot[i] = j;
+    j->at = i;
+}
+
+/* keeps a copy of j's context at the end of its prompt, for later requests that extend it */
+static void cache(server_t *s, job_t *j) {
+    for (int i = 0; i < s->n_pool; i++)
+        if (!s->slot[i] && s->n_cached[i] == j->n_ids && !memcmp(s->cached[i], j->ids, j->n_ids * sizeof *j->ids)) {
+            s->used[i] = ++s->clock;
+            return;
+        }
+    const int i = spare(s, -1);
+    if (i < 0) return;
+    uncache(s, i);
+    if (!(s->cached[i] = malloc(j->n_ids * sizeof *j->ids))) return;
+    if (nn_ctx_copy(s->pool[i], s->pool[j->at]) != NN_OK) {
+        uncache(s, i);
+        return;
+    }
+    memcpy(s->cached[i], j->ids, j->n_ids * sizeof *j->ids);
+    s->n_cached[i] = j->n_ids;
+    s->used[i] = ++s->clock;
+}
+
+/* renders and tokenizes job j's prompt and places it in a context; a request error finishes it */
+static void start(server_t *s, job_t *j) {
     const http_gen_req_t *r = &j->r;
     char err[512];
     const char *text = r->prompt;
     if (j->chat) {
         nn_chat_msg_t *msgs = malloc(r->n_msgs * sizeof *msgs);
         if (!msgs) {
-            finish(s, i, 500, NN_E_IO, "out of memory");
+            finish(s, j, 500, NN_E_IO, "out of memory");
             return;
         }
         for (size_t k = 0; k < r->n_msgs; k++) {
@@ -209,7 +273,7 @@ static void start(server_t *s, int i) {
         text = j->rendered = nn_chat_render(s->m, msgs, r->n_msgs, r->effort);
         free(msgs);
         if (!text) {
-            finish(s, i, 400, NN_E_ARG, nn_last_error());
+            finish(s, j, 400, NN_E_ARG, nn_last_error());
             return;
         }
     }
@@ -219,7 +283,7 @@ static void start(server_t *s, int i) {
         else if (!j->n_ids) snprintf(err, sizeof err, "the prompt is empty");
         else
             snprintf(err, sizeof err, "the prompt has %zu tokens; the context holds %lld", j->n_ids, (long long)s->ctx);
-        finish(s, i, trc == NN_E_TOK || trc == NN_OK ? 400 : 500, trc, err);
+        finish(s, j, trc == NN_E_TOK || trc == NN_OK ? 400 : 500, trc, err);
         return;
     }
     const int penalized = r->freq_penalty != 0 || r->presence_penalty != 0;
@@ -238,62 +302,70 @@ static void start(server_t *s, int i) {
     };
     const int grc = nn_gen_new(&j->g, s->m, &j->gp, on_token, j);
     if (grc != NN_OK) {
-        finish(s, i, grc == NN_E_IO ? 500 : 400, grc, nn_last_error());
+        finish(s, j, grc == NN_E_IO ? 500 : 400, grc, nn_last_error());
         return;
     }
     j->parts = s->parts;
-    nn_ctx_reset(s->pool[i]);
+    place(s, j);
     pthread_mutex_lock(&s->mu);
     j->state = JOB_RUNNING;
     pthread_cond_signal(&j->cv);
     pthread_mutex_unlock(&s->mu);
 }
 
-/* takes id as job i's next token; the job finishes when generation ends at it or its context is full */
-static void take(server_t *s, int i, int32_t id) {
-    job_t *j = s->slot[i];
+/* takes id as job j's next token; the job finishes when generation ends at it or its context is full */
+static void take(server_t *s, job_t *j, int32_t id) {
     int done = 0;
     const int rc = nn_gen_push(j->g, id, &done);
     if (rc != NN_OK || done) {
-        finish(s, i, 0, rc, NULL);
+        finish(s, j, 0, rc, NULL);
         return;
     }
-    if (nn_ctx_pos(s->pool[i]) >= s->ctx) {
-        finish(s, i, 0, NN_E_CTX, NULL);
+    if (nn_ctx_pos(s->pool[j->at]) >= s->ctx) {
+        finish(s, j, 0, NN_E_CTX, NULL);
         return;
     }
     j->tok = id;
 }
 
-/* up to PF_SLICE prompt tokens, earliest admitted prompts first */
+/* Prompt tokens, earliest admitted prompts first: all of them while nothing is generating, else up
+ * to PF_SLICE. A finished prompt is cached and gives its first token. */
 static void prefill(server_t *s) {
-    for (size_t budget = PF_SLICE; budget;) {
-        int i = -1;
+    size_t budget = SIZE_MAX;
+    for (int k = 0; k < s->n_pool; k++)
+        if (s->slot[k] && s->slot[k]->fed == s->slot[k]->n_ids) budget = PF_SLICE;
+    while (budget) {
+        job_t *j = NULL;
         for (int k = 0; k < s->n_pool; k++) {
-            const job_t *j = s->slot[k];
-            if (j && j->g && j->fed < j->n_ids && (i < 0 || j->seq < s->slot[i]->seq)) i = k;
+            job_t *x = s->slot[k];
+            if (x && x->fed < x->n_ids && (!j || x->seq < j->seq)) j = x;
         }
-        if (i < 0) return;
-        job_t *j = s->slot[i];
+        if (!j) return;
         const size_t n = j->n_ids - j->fed < budget ? j->n_ids - j->fed : budget;
-        const int rc = nn_prefill(s->pool[i], j->ids + j->fed, n, 0);
+        nn_ctx_t *c = s->pool[j->at];
+        const int rc = nn_prefill(c, j->ids + j->fed, n, 0);
         budget -= n;
         if (rc != NN_OK) {
-            finish(s, i, 0, rc, NULL);
+            finish(s, j, 0, rc, NULL);
             continue;
         }
         j->fed += n;
-        if (j->fed == j->n_ids) take(s, i, nn_gen_pick(j->g, nn_logits(s->pool[i])));
+        if (j->fed < j->n_ids) continue;
+        const int32_t first = nn_gen_pick(j->g, nn_logits(c));
+        cache(s, j);
+        take(s, j, first);
     }
 }
 
 /* one decode step for the n jobs in slots at[] */
 static void step_some(server_t *s, const int *at, int n) {
     nn_ctx_t *ctxs[NN_BATCH_MAX];
+    job_t *jobs[NN_BATCH_MAX];
     int32_t ids[NN_BATCH_MAX], next[NN_BATCH_MAX];
     for (int r = 0; r < n; r++) {
         ctxs[r] = s->pool[at[r]];
-        ids[r] = s->slot[at[r]]->tok;
+        jobs[r] = s->slot[at[r]];
+        ids[r] = jobs[r]->tok;
     }
     const int rc = nn_step_batch(s->m, ctxs, ids, n, next);
     if (rc == NN_E_UNSUPPORTED && n > 1) {
@@ -303,9 +375,9 @@ static void step_some(server_t *s, const int *at, int n) {
         return;
     }
     for (int r = 0; r < n; r++) {
-        job_t *j = s->slot[at[r]];
-        if (rc != NN_OK) finish(s, at[r], 0, rc, NULL);
-        else take(s, at[r], nn_gen_sampled(j->g) ? nn_gen_pick(j->g, nn_logits(ctxs[r])) : next[r]);
+        job_t *j = jobs[r];
+        if (rc != NN_OK) finish(s, j, 0, rc, NULL);
+        else take(s, j, nn_gen_sampled(j->g) ? nn_gen_pick(j->g, nn_logits(ctxs[r])) : next[r]);
     }
 }
 
@@ -313,7 +385,7 @@ static void step(server_t *s) {
     int at[NN_BATCH_MAX], n = 0;
     for (int i = 0; i < s->n_pool; i++) {
         const job_t *j = s->slot[i];
-        if (j && j->g && j->fed == j->n_ids) at[n++] = i;
+        if (j && j->fed == j->n_ids) at[n++] = i;
     }
     for (int k = 0; k < n; k += s->batch) step_some(s, at + k, n - k < s->batch ? n - k : s->batch);
 }
@@ -321,10 +393,12 @@ static void step(server_t *s) {
 static void *scheduler(void *arg) {
     server_t *s = arg;
     for (;;) {
-        int fresh[NN_BATCH_MAX], n_fresh = 0, busy = 0;
+        job_t *fresh[NN_BATCH_MAX];
+        int n_fresh = 0, busy = 0;
         pthread_mutex_lock(&s->mu);
         for (;;) {
-            for (int i = 0; i < s->n_pool; i++) busy |= s->slot[i] != NULL;
+            busy = 0;
+            for (int i = 0; i < s->n_pool; i++) busy += s->slot[i] != NULL;
             if (busy || s->head || s->closing) break;
             pthread_cond_wait(&s->work, &s->mu);
         }
@@ -335,22 +409,19 @@ static void *scheduler(void *arg) {
             j->state = JOB_DONE;
             pthread_cond_signal(&j->cv);
         }
-        for (int i = 0; i < s->n_pool && s->head; i++) {
-            if (s->slot[i]) continue;
+        while (busy + n_fresh < s->n_pool && s->head) {
             job_t *j = s->head;
             s->head = j->next;
             j->seq = s->n_admitted++;
-            s->slot[i] = j;
-            fresh[n_fresh++] = i;
-            busy = 1;
+            fresh[n_fresh++] = j;
         }
         const int closing = s->closing;
         pthread_mutex_unlock(&s->mu);
         if (closing && !busy) break;
         for (int k = 0; k < n_fresh; k++) start(s, fresh[k]);
         for (int i = 0; closing && i < s->n_pool; i++) {
-            const job_t *j = s->slot[i];
-            if (j && j->fed < j->n_ids) finish(s, i, 0, NN_OK, NULL);
+            job_t *j = s->slot[i];
+            if (j && j->fed < j->n_ids) finish(s, j, 0, NN_OK, NULL);
         }
         prefill(s);
         step(s);
@@ -365,7 +436,7 @@ static void handle_gen(server_t *s, int fd, const http_req_t *rq, int chat) {
         return;
     }
     char err[512];
-    *j = (job_t){.s = s, .chat = chat, .last = -1, .t0 = now_s(), .created = (long long)time(NULL)};
+    *j = (job_t){.s = s, .chat = chat, .at = -1, .last = -1, .t0 = now_s(), .created = (long long)time(NULL)};
     pthread_cond_init(&j->cv, NULL);
     if (http_parse_gen(rq->body, rq->body_len, chat, &j->r, err, sizeof err) != 0) {
         respond_error(fd, 400, err);
@@ -411,8 +482,9 @@ static void handle_gen(server_t *s, int fd, const http_req_t *rq, int chat) {
         free(out.p);
     }
     const int rc = j->rc;
-    fprintf(stderr, "%s %s: %zu prompt + %lld generated tokens in %.0f ms (%s)\n", rq->method, rq->path, j->n_ids,
-            (long long)j->n_tokens, (now_s() - j->t0) * 1e3, rc == NN_OK || rc == NN_E_CTX ? j->finish : j->err);
+    fprintf(stderr, "%s %s: %zu prompt (%zu cached) + %lld generated tokens in %.0f ms (%s)\n", rq->method, rq->path,
+            j->n_ids, j->cached, (long long)j->n_tokens, (now_s() - j->t0) * 1e3,
+            rc == NN_OK || rc == NN_E_CTX ? j->finish : j->err);
     if (gone) goto done;
     if (j->content.oom || j->reasoning.oom || j->out.oom || (rc != NN_OK && rc != NN_E_CTX)) {
         const char *msg = rc != NN_OK && rc != NN_E_CTX ? j->err : "out of memory";
@@ -433,7 +505,7 @@ static void handle_gen(server_t *s, int fd, const http_req_t *rq, int chat) {
         put_event(&b, j, chat ? "\"delta\":{}" : "\"text\":\"\"", NULL, 0, j->finish);
         if (j->r.include_usage)
             http_put_usage_event(&b, j->id, chat ? "chat.completion.chunk" : "text_completion", j->created, s->family,
-                                 (int64_t)j->n_ids, j->n_tokens);
+                                 (int64_t)j->n_ids, (int64_t)j->cached, j->n_tokens);
         PUT(&b, "data: [DONE]\n\n");
         if (!b.oom) send_all(fd, b.p, b.len);
         free(b.p);
@@ -456,8 +528,8 @@ static void handle_gen(server_t *s, int fd, const http_req_t *rq, int chat) {
     }
     http_printf(&b,
                 ",\"finish_reason\":\"%s\"}],\"usage\":{\"prompt_tokens\":%zu,\"completion_tokens\":%lld,"
-                "\"total_tokens\":%lld}}",
-                j->finish, j->n_ids, (long long)j->n_tokens, (long long)j->n_ids + j->n_tokens);
+                "\"total_tokens\":%lld,\"prompt_tokens_details\":{\"cached_tokens\":%zu}}}",
+                j->finish, j->n_ids, (long long)j->n_tokens, (long long)j->n_ids + j->n_tokens, j->cached);
     if (b.oom) respond_error(fd, 500, "out of memory");
     else respond(fd, 200, "application/json", b.p, b.len);
     free(b.p);
@@ -625,7 +697,10 @@ done:
     while (s.conns > 0) wait_ms(&s.idle, &s.mu, 250);
     pthread_mutex_unlock(&s.mu);
     free(probe);
-    for (int i = 0; i < s.n_pool; i++) nn_ctx_free(s.pool[i]);
+    for (int i = 0; i < s.n_pool; i++) {
+        free(s.cached[i]);
+        nn_ctx_free(s.pool[i]);
+    }
     nn_model_close(s.m);
     pthread_cond_destroy(&s.idle);
     pthread_cond_destroy(&s.work);

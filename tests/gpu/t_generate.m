@@ -8,11 +8,21 @@
  * continuation from the logits left behind, stop strings (including one split across tokens and one held
  * back to the end), the context end, sampling determinism, and that no callback text ends inside an
  * incomplete UTF-8 sequence. `nomnom ppl` must report the perplexity and top-1 accuracy of the same windows
- * scored through the public API. Exits 77 without the Python reference or the tokenizer files. */
+ * scored through the public API. nn_ctx_copy must let a context continue another's prompt bit for bit, and
+ * `nomnom serve` must answer a request that extends a cached prompt as it does without the cache, prefilling
+ * only the new tokens, and end a stream that asks for usage with the usage chunk. Exits 77 without the
+ * Python reference or the tokenizer files. */
+#include <arpa/inet.h>
+#include <fcntl.h>
 #include <math.h>
+#include <netinet/in.h>
+#include <signal.h>
+#include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include "nomnom/nomnom.h"
@@ -286,6 +296,135 @@ static void test_ctx_end(const char *nnq) {
     nn_model_close(m);
 }
 
+/* a prompt prefilled in one context and continued in a copy equals the whole prompt in a third, bit for bit
+ * (chunk 1 runs prompts token by token), and the source context is untouched by the copy's generation */
+static void test_copy(const char *nnq) {
+    const nn_open_opts_t o = {.ctx = 128, .chunk = 1};
+    nn_model_t *m = NULL, *other = NULL;
+    if (nn_model_open(nnq, &o, &m) != NN_OK || nn_model_open(nnq, &o, &other) != NN_OK) {
+        CHECK(0, "open for nn_ctx_copy: %s", nn_last_error());
+        nn_model_close(m);
+        return;
+    }
+    nn_ctx_t *a = nn_ctx_new(m), *b = nn_ctx_new(m), *full = nn_ctx_new(m), *foreign = nn_ctx_new(other);
+    int32_t ids[48];
+    for (int i = 0; i < 48; i++) ids[i] = (int32_t)((i * 37 + 5) % 400);
+    const size_t V = (size_t)nn_model_vocab(m);
+    const nn_gen_params_t gp = {.max_tokens = 16, .ignore_eos = 1};
+    rec_t ra, rb;
+    int rc = a && b && full && foreign ? nn_prefill(a, ids, 40, 0) : NN_E_GPU;
+    if (rc == NN_OK) rc = nn_ctx_copy(b, a);
+    CHECK(rc == NN_OK && nn_ctx_pos(b) == 40 && !nn_logits(b), "copy: position, no logits");
+    if (rc == NN_OK) rc = nn_prefill(b, ids + 40, 8, 0);
+    if (rc == NN_OK) rc = nn_prefill(full, ids, 48, 0);
+    CHECK(rc == NN_OK && !memcmp(nn_logits(b), nn_logits(full), V * 4), "copy + suffix == whole prompt, bit for bit");
+    if (rc == NN_OK) rc = gen(b, NULL, 0, &gp, &rb, 0);
+    if (rc == NN_OK) rc = gen(full, NULL, 0, &gp, &ra, 0);
+    CHECK(rc == NN_OK && rb.n_ids == 16 && !memcmp(ra.ids, rb.ids, sizeof ra.ids[0] * 16),
+          "copy: the same greedy tokens");
+    nn_ctx_reset(full);
+    if (rc == NN_OK) rc = nn_prefill(full, ids, 48, 0);
+    if (rc == NN_OK) rc = nn_prefill(a, ids + 40, 8, 0);
+    CHECK(rc == NN_OK && !memcmp(nn_logits(a), nn_logits(full), V * 4), "copy: the source is unchanged");
+    CHECK(nn_ctx_copy(a, a) == NN_E_ARG && nn_ctx_copy(NULL, a) == NN_E_ARG && nn_ctx_copy(foreign, a) == NN_E_ARG,
+          "copy: same, NULL and foreign contexts rejected");
+    nn_ctx_free(foreign);
+    nn_ctx_free(full);
+    nn_ctx_free(b);
+    nn_ctx_free(a);
+    nn_model_close(other);
+    nn_model_close(m);
+}
+
+/* one HTTP exchange with the server at port: the response, NUL-terminated, in out */
+static int http_post(int port, const char *path, const char *body, char *out, size_t cap) {
+    const int fd = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons((uint16_t)port)};
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (fd < 0 || connect(fd, (struct sockaddr *)&a, sizeof a) != 0) {
+        if (fd >= 0) close(fd);
+        return -1;
+    }
+    char head[256];
+    const int hl = snprintf(head, sizeof head, "%s %s HTTP/1.1\r\nContent-Length: %zu\r\n\r\n", body ? "POST" : "GET",
+                            path, body ? strlen(body) : 0);
+    int rc = send(fd, head, (size_t)hl, 0) == hl && (!body || send(fd, body, strlen(body), 0) == (ssize_t)strlen(body))
+                 ? 0
+                 : -1;
+    size_t n = 0;
+    for (ssize_t k; rc == 0 && n + 1 < cap && (k = recv(fd, out + n, cap - 1 - n, 0)) > 0;) n += (size_t)k;
+    out[n] = 0;
+    close(fd);
+    return rc;
+}
+
+/* the integer after key in s, -1 when absent */
+static long json_int(const char *s, const char *key) {
+    const char *p = strstr(s, key);
+    return p ? strtol(p + strlen(key), NULL, 10) : -1;
+}
+
+/* the raw (escaped) string after "text":" in s, into out */
+static void json_text(const char *s, char *out, size_t cap) {
+    const char *p = strstr(s, "\"text\":\""), *e = p ? strstr(p, "\",\"finish_reason\"") : NULL;
+    const size_t n = p && e ? (size_t)(e - p) : 0;
+    snprintf(out, cap, "%.*s", (int)(n < cap ? n : cap - 1), p ? p : "");
+}
+
+/* nomnom serve with its prompt cache: B, then A (a prefix of B), then B again, which must start from A's
+ * cached context and answer as the first time */
+static void test_serve_cache(const char *cli, const char *nnq, const char *dir) {
+    char port_s[16], log[1200], a[1024], b[1100], body[2048], r1[16384], r2[16384], r3[16384], t1[8192], t3[8192];
+    const int port = 20000 + (int)(getpid() % 20000);
+    snprintf(port_s, sizeof port_s, "%d", port);
+    snprintf(log, sizeof log, "%s/t_generate_serve.log", dir);
+    char *const argv[] = {(char *)cli, "serve", (char *)nnq,  "--port", port_s,
+                          "--ctx",     "1024",  "--parallel", "3",      NULL};
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_addopen(&fa, 2, log, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    pid_t pid;
+    if (posix_spawn(&pid, cli, &fa, NULL, argv, NULL) != 0) {
+        CHECK(0, "serve: could not start %s", cli);
+        return;
+    }
+    posix_spawn_file_actions_destroy(&fa);
+    int up = 0;
+    for (int i = 0; i < 200 && !up; i++) {
+        up = http_post(port, "/health", NULL, r1, sizeof r1) == 0 && strstr(r1, "\"ok\"");
+        if (!up) usleep(50000);
+    }
+    size_t n = 0;
+    for (int i = 0; i < 150; i++) n += (size_t)snprintf(a + n, sizeof a - n, "%s%c", i ? "," : "", "abcdefgh"[i % 8]);
+    snprintf(b, sizeof b, "%s,z,y", a);
+    snprintf(body, sizeof body, "{\"prompt\":\"%s\",\"max_tokens\":20}", b);
+    int ok = up && http_post(port, "/v1/completions", body, r1, sizeof r1) == 0;
+    snprintf(body, sizeof body, "{\"prompt\":\"%s\",\"max_tokens\":20}", a);
+    ok = ok && http_post(port, "/v1/completions", body, r2, sizeof r2) == 0;
+    snprintf(body, sizeof body, "{\"prompt\":\"%s\",\"max_tokens\":20}", b);
+    ok = ok && http_post(port, "/v1/completions", body, r3, sizeof r3) == 0;
+    json_text(r1, t1, sizeof t1);
+    json_text(r3, t3, sizeof t3);
+    const long pa = json_int(r2, "\"prompt_tokens\":"), c1 = json_int(r1, "\"cached_tokens\":");
+    const long c3 = json_int(r3, "\"cached_tokens\":");
+    CHECK(ok && t1[0] && !strcmp(t1, t3) && json_int(r1, "\"completion_tokens\":") == 20,
+          "serve: a request after a cached prefix answers as without it");
+    CHECK(ok && c1 == 0 && pa > 100 && c3 == pa && json_int(r3, "\"prompt_tokens\":") > pa,
+          "serve: only the new tokens are prefilled (cached %ld of the first request, %ld of the last, prefix %ld)", c1,
+          c3, pa);
+    snprintf(body, sizeof body,
+             "{\"prompt\":\"a,b\",\"max_tokens\":4,\"stream\":true,\"stream_options\":{\"include_usage\":true},"
+             "\"tools\":[]}");
+    ok = up && http_post(port, "/v1/completions", body, r1, sizeof r1) == 0;
+    const char *usage = strstr(r1, "\"choices\":[],\"usage\":"), *done = strstr(r1, "data: [DONE]");
+    CHECK(ok && usage && done && usage < done && json_int(usage, "\"completion_tokens\":") == 4,
+          "serve: a stream with include_usage ends with the usage chunk before [DONE]");
+    kill(pid, SIGINT);
+    int st = 0;
+    waitpid(pid, &st, 0);
+    CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0, "serve: exits cleanly on SIGINT");
+}
+
 /* `nomnom ppl` on digits, which the tiny vocabulary covers byte by byte, against the same windows scored here */
 static void test_ppl(const char *cli, const char *nnq, const char *dir) {
     enum { CTX = 16, CHUNK = 8, LINES = 40 };
@@ -422,8 +561,10 @@ int main(int argc, char **argv) {
         nn_model_close(m);
     }
     test_ctx_end(nnq);
+    test_copy(nnq);
     snprintf(def, sizeof def, "%s/tests", build);
     test_ppl(cli, nnq, def);
+    test_serve_cache(cli, nnq, def);
     printf("t_generate: %s\n", fails ? "FAILED" : "all passed");
     return fails ? 1 : 0;
 }
