@@ -19,8 +19,8 @@
  * amax, argmax_rows' per-row slices, comes first at the same offset for every R: its counters must
  * stay zero between steps. */
 typedef struct {
-    size_t amax, S, msgs, xa, xg, u, qg, k0, v0, dk, dv, kst, o, x2, x2g, y, z, zr, rids, rw;
-    size_t hdr, list, tiles, act, dout, yf, logits, pick;
+    size_t amax, S, msgs, xa, xg, u, up, qg, k0, v0, dk, dv, kst, o, op, x2, x2g, y, z, zr, rids, rw;
+    size_t hdr, list, tiles, act, dout, yf, yfp, logits, pick;
     size_t total;
 } nn_rows_layout_t;
 
@@ -28,7 +28,7 @@ nn_rows_layout_t nn_rows_layout(const nn_dims_t *m, int R);
 
 /* the kernels of the step specialized for one R */
 typedef struct {
-    id<MTLComputePipelineState> proj, wo, head, router, group, sum, kv, attn, commit;
+    id<MTLComputePipelineState> pack, proj, wo, head, router, group, sum, kv, attn, commit;
     id<MTLComputePipelineState> w13[2][NN_MOE_CLASSES], w2[2][NN_MOE_CLASSES]; /* [NN_QFMT_*][tile class] */
     id<MTLComputePipelineState> attn_res_norm, msg_down, msg_out, argmax;
 } nn_rows_pipes_t;

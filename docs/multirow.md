@@ -36,7 +36,7 @@ Distinct experts per visit decide the expert bytes. On the 3,419 generated token
 | embedding, norms | `embed_gather_T`, `rmsnorm_w` | unchanged, R rows |
 | AttnRes (+ norm) | `attn_res_T` | gains `NN_FC_ATTN_RES_NORM`, the fused norm `attn_res` has |
 | message gates | `msg_gate_down_q`, `msg_gate_out_q` | `NN_FC_MSG_ROWS`: one row per grid z |
-| q/k/v, `wo`, unembedding | `gemv_rows` | simdgroup matrices; `wo` with the attention conv epilogue per run |
+| q/k/v, `wo`, unembedding | `rows_pack`, `gemv_rows` | the input as bf16 row pairs, then simdgroup matrices; `wo` with the attention conv epilogue per run |
 | K, V rows | `kv_rows` | per run, rows in order: conv, clip, RMS |
 | attention | `attn_rows` | per (kv head, row): `attn_fused`'s phases (shared code, `attn_fused.h`) |
 | ring update | `kv_commit_rows` | staged rows into each context's ring |
@@ -46,15 +46,15 @@ Distinct experts per visit decide the expert bytes. On the 3,419 generated token
 | weighted sum | `moe_sum_rows` | slot order, MLP conv per run, residual |
 | global visits past 1024 keys | `qr_post`, `kv_post`, `attn_dec_*` | the decode split path, one launch set per row |
 
-**Dense matmuls (`gemv_rows`, `mmr.h`).** The decode GEMVs give each row 8 lanes that sum 32-element chunks. With R inputs that form costs about 0.6 of a decode step's weight-streaming time per input: every lane reloads each input's x chunk for every pair of weight rows and runs one FMA per weight per input, so its time grows linearly in R (measured: 1.9 ms per input at R = 2, 1.4 at R = 8, for the 536 MB of q/k/v projections that decode reads in 2.4 ms). `gemv_rows` runs the dot on 8 x 8 simdgroup matrices instead. A simdgroup owns 8 weight rows; each lane decodes exactly the two weights it holds in the weight fragment, so the weights are read and decoded once for all inputs, with no threadgroup memory and no barriers. Within a 128-element K block the MMA's K index is permuted so that a lane's 32 weights are one 16-byte load with their two NVFP4 block scales (or 32 MXFP8 bytes with one scale), and its x fragment is 16 consecutive floats per input. Blocks of 64 and 32 finish a K that is not a multiple of 128. Cost: a matrix pass for up to 8 inputs takes about 3.6-4.0 ms for the q/k/v projections (135-148 GB/s), 6.6 ms for 9-16.
+**Dense matmuls (`gemv_rows`, `mmr.h`).** The decode GEMVs give each row 8 lanes that sum 32-element chunks. With R inputs that form costs about 0.6 of a decode step's weight-streaming time per input: every lane reloads each input's x chunk for every pair of weight rows and runs one FMA per weight per input, so its time grows linearly in R (measured: 1.9 ms per input at R = 2, 1.4 at R = 8, for the 536 MB of q/k/v projections that decode reads in 2.4 ms). `gemv_rows` runs the dot on 8 x 8 simdgroup matrices instead. A simdgroup owns 8 weight rows; each lane decodes exactly the two weights it holds in the weight fragment, so the weights are read and decoded once for all inputs, with no threadgroup memory and no barriers. Within a 128-element K block the MMA's K index is permuted so that a lane's 32 weights are one 16-byte load with their two NVFP4 block scales (or 32 MXFP8 bytes with one scale). Blocks of 64 and 32 finish a K that is not a multiple of 128. A lane's x fragment is the same 16 elements of two inputs, so `rows_pack` first writes the input as bf16 row pairs (rows 2p and 2p + 1 of element k in one 4-byte word): the fragment is then four 16-byte loads that need no conversion, where the f32 rows took eight loads and two conversions per MMA. That and the half-precision weight scaling (section 3) take the q/k/v projections from 7.0 to 5.3 ms at R = 16 and the unembedding from 3.2 to 2.1 ms (`bench/perf-ledger.md`, 2026-11-24, NVFP4 decode).
 
-**Experts.** `route_T` writes each row's ids; `moe_group_rows` lists every selected expert's (row, slot) entries in row order and puts the expert in a size class by its entry count n: n <= 2, <= 4, <= 8, <= 16. Each class gets its own indirect grid and its own pipeline. Up to 4 entries the decode expert kernels' lanes run per entry (`q_rows_dot_n` in `quant.h`, decoding half a chunk at a time for registers, as `q_rows_dot` does): its cost grows with n but starts at decode's efficiency. Beyond 4 entries the tile runs on the simdgroup-matrix core, whose cost is that of 8 or 16 entries whatever n is. Each threadgroup reads 32 rows of one expert once for all entries of its tile.
+**Experts.** `route_T` writes each row's ids; `moe_group_rows` lists every selected expert's (row, slot) entries in row order and puts the expert in a size class by its entry count n: n <= 2, <= 4, <= 8, <= 16. Each class gets its own indirect grid and its own pipeline. Up to 4 entries the decode expert kernels' lanes run per entry (`q_rows_dot_n` in `quant.h`, decoding half a chunk at a time for registers, as `q_rows_dot` does): its cost grows with n but starts at decode's efficiency. Beyond 4 entries the tile runs on the simdgroup-matrix core, whose cost is that of 8 or 16 entries whatever n is. Each threadgroup reads 32 rows of one expert once for all entries of its tile. `act` is indexed by list position, so a tile's activations are contiguous: a large tile's `moe_w13_rows` writes them as bf16 row pairs, the layout its `moe_w2_rows` reads as its x fragments.
 
 **Attention.** `kv_rows` computes each row's K and V as `attn_fused` does (static or dynamic conv, clip, RMS with the same reduction), one threadgroup per (kv head, k|v, run) walking the run's rows in order. `attn_rows` prepares q and r per row with that row's tau and runs `attn_fused`'s attention phases, which now live in `attn_fused.h` and serve both kernels. A row whose global visit has more than 1024 keys runs the decode split path for itself.
 
 ## 3. Numerics
 
-Attention, AttnRes, the message gates, the router logits and selection, and expert tiles of up to 4 rows keep the decode kernels' per-row summation order and give their bits. `gemv_rows` and expert tiles of 5 or more rows sum on simdgroup matrices: weights decode exactly to bfloat, inputs hold bf16 values, products are exact and sums f32 (as in the prefill GEMMs, `gemm.h`), so a row equals decode up to f32 summation order. Rounding points are the decode graph's.
+Attention, AttnRes, the message gates, the router logits and selection, and expert tiles of up to 4 rows keep the decode kernels' per-row summation order and give their bits. `gemv_rows` and expert tiles of 5 or more rows sum on simdgroup matrices: weights decode exactly to bfloat, inputs hold bf16 values, products are exact and sums f32 (as in the prefill GEMMs, `gemm.h`), so a row equals decode up to f32 summation order. An NVFP4 weight is formed in half as `(e2m1 * 2^-14) * e4m3`: the product has at most 6 significant bits on a grid of 2^-24 below 0.17, so it is exact, and the accumulators are scaled back by 2^14 after the K loop; outputs are bit-identical to forming `e2m1 * e4m3` in f32. Rounding points are the decode graph's.
 
 Measured (`tests/gpu/t_exec_tiny.m`, `tests/gpu/t_exec_real.m`):
 
@@ -72,6 +72,7 @@ One scratch buffer, owned by the model and sized for 16 rows (about 23 MB, mostl
 | `S` | f32 [5][R][D] | the block list B ++ [h] per row: source i of row r at `S + (i R + r) D` |
 | `msgs` | f32 [48][R][D] | the loop messages of the current pass |
 | `xa`, `xg`, `u` | f32 [3][R][D] | AttnRes outputs, gated inputs, normed projection inputs |
+| `up`, `op`, `yfp` | bf16 pairs [3][R/2][D], [R/2][H d], [R/2][D] | `rows_pack`'s copies of `u`, `o` and `yf` for `gemv_rows` |
 | `qg`, `k0`, `v0`, `dk`, `dv` | f32 [R][n] | projection outputs |
 | `kst` | bf16 [2][R][G][d] | the step's new K and V rows of a local visit |
 | `o` | f32 [R][H d] | attention output |
@@ -79,7 +80,7 @@ One scratch buffer, owned by the model and sized for 16 rows (about 23 MB, mostl
 | `z` | f32 [R][4][rank] | message-gate down projections |
 | `zr`, `rids`, `rw` | [R][E], [R][k], [R][k] | router logits, ids, weights |
 | `hdr`, `list`, `tiles` | | the grouping: indirect grids per class, entry lists, tiles per class |
-| `act`, `dout` | f32 [R k][I], [R k][D] | per (row, slot) expert activations and down outputs |
+| `act`, `dout` | [R k][I], f32 [R k][D] | expert activations by list position (f32, or bf16 row pairs in large tiles); down outputs per (row, slot) |
 | `yf`, `logits` | f32 [R][D], [R][Vu] | final norm, logits |
 | `pick`, `amax` | int32 [R], [16] slices | each row's argmax (`argmax_rows`) and its slices; `amax` sits first, at the same offset for every R, because its counters must stay zero between steps |
 

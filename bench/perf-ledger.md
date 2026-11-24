@@ -617,3 +617,87 @@ Means of the 9 runs each: 66.53 before, 66.26 after (-0.4%); within each ABBA bl
 - Steps are synchronous: the CPU encodes the next step while the GPU idles (about 0.5 ms), and N = 1 gives up decode's two-step pipelining.
 - At the server's default 16,384 positions only 5 requests decode together; throughput serving wants `--ctx 2048` (16 contexts).
 - The prompt cache reuses a whole earlier prompt only, never a shorter part of one, and costs a context per cached prompt.
+
+## 2026-11-24: NVFP4 decode
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, 20-core GPU, macOS 27.2 |
+| Power | AC Power, `powermode 2`, no thermal or performance warning (`pmset -g therm`) |
+| Commits | before `a829290` (`perf`); after `3c2f160` (`perf-nvfp4-decode`) |
+| Model | `~/models/inkling-2-mini-q4.nnq` (q4, NVFP4 unembedding) |
+| Method | `build/profile <model> --bw 260`, `build/profile <model> --pos 64 --tokens 16 --warmup 4 --reps 8 --bw 260 --rows 1,4,8,16 --text bench/data/origin-of-species.txt,bench/data/tour-du-monde-fr.txt,bench/data/sampler-c.txt` and `nomnom bench --reps 3`, the two builds alternating three times; each run waited until no other GPU test was running. The GPU was shared with a desktop session and another agent's tests: single runs varied by up to 25%, so the tables give the best of the three rounds. Variants were priced first on synthetic weights at the real shapes (a scratch harness compiling the kernels' own headers), weights streamed from DRAM (512 MB of rotating copies) or served from cache. |
+
+### Where the NVFP4 decode costs time
+
+- **Decode GEMVs: it does not.** With the e2m1 and scale decode of `q_rows_dot` replaced by a one-operation stub (inexact), the real decode step at positions 72-135 drops by 0.2-0.3 ms of 15.0 (projections 2.53 -> 2.44, `wo` 1.12 -> 1.05, w13 4.85 -> 4.77, w2 2.68 -> 2.61, unembedding unchanged). That is the ceiling for any cheaper exact decode there, and no exact variant came near it (below).
+- **Prefill GEMMs: 4%.** The same stub takes a 512-token chunk from 858 to 823 ms.
+- **Multi-row matmuls: the activations, not the weights.** On `gemv_rows`' core at R = 16, the stubbed decode saves 1%; reading x as bf16 row pairs instead of f32 rows saves 21%. A lane's x fragment holds the same 16 elements of two inputs, which from f32 rows is twice the loads and registers of the weights it multiplies plus two f32 -> bfloat conversions per MMA.
+
+### What changed
+
+- **NVFP4 weights formed in half** (`q_e2m1h8`, `q_e4m3h` in `quant.h`; `mmr.h`, `gemm.h`): `(e2m1 * 2^-14) * e4m3` in one half multiply, then bfloat. Every such product is a multiple of 2^-24 below 0.17 with at most 6 significant bits, so half holds it exactly (also tested exhaustively, all 16 x 256 pairs, through `gemv_rows` and `gemm_nvfp4`); the accumulators are scaled back by 2^14 after the K loop. It replaces an f32 multiply per weight by a half one and drops the f32 scale.
+- **`rows_pack`** writes `gemv_rows`' inputs (`u`, `o`, `yf`) as bf16 row pairs, one 4-byte word per element pair, and `gemv_rows` loads its x fragments from them with no conversion. One extra launch before each `gemv_rows`.
+- **Expert tiles of more than 4 entries**: `act` is indexed by list position, so a tile's rows are contiguous, and `moe_w13_rows` writes them as bf16 row pairs, which `moe_w2_rows` reads as `gemv_rows` does.
+
+### Bit identity
+
+Every output is bit-identical to `a829290`: each GPU test's checked outputs hashed under both builds, same seeds (`t_gemv_q`, `t_gemv_seg`, `t_moe`, `t_msg_gate_q`, `t_gemm`, `t_moe_prefill`, `t_prefill_misc`, `t_rows`: 0 of 1,498 differ). The decode GEMVs (`gemv_nvfp4`, `gemv_seg_nvfp4`, `moe_w13_act`, `moe_w2_acc`, `msg_gate_*_q`) run the same instructions; `gemm_nvfp4`, `moe_w13_T`, `moe_w2_T`, `msg_gate_out_q_T` (half-formed weights) and `gemv_rows`, `moe_w13_rows`, `moe_w2_rows` (half-formed weights, bf16 pairs) form the same bfloat operands and the same f32 sums.
+
+### Quality
+
+`nomnom ppl <model> bench/data/tour-du-monde-fr.txt --chunk 1`: mean NLL 1.90365 before and after, perplexity 6.7103, top-1 56.44%. `t_exec_real`: decode steps 0 of 19 misses, max |dlogit| 3.630; multi-row consecutive rows 0 of 19, max 4.145; three contexts max 2.645; across 1024 keys max 0.283, as before. `t_exec_tiny` passes.
+
+### Multi-row decode
+
+GPU time per step as shipped, best of 3:
+
+| R | consecutive before ms | after ms | tok/s before -> after | independent before ms | after ms | tok/s before -> after |
+|---:|---:|---:|---:|---:|---:|---:|
+| 4 | 35.73 | 34.11 | 112.0 -> 117.3 | 39.13 | 37.13 | 102.2 -> 107.7 |
+| 8 | 51.22 | 50.03 | 156.2 -> 159.9 | 59.91 | 58.83 | 133.5 -> 136.0 |
+| 16 | 82.03 | 78.61 | 195.1 -> 203.5 | 103.90 | 100.61 | 154.0 -> 159.0 |
+
+By group, one round (split encoders, ms per step):
+
+| Group | R 4 cons | R 8 cons | R 8 ind | R 16 cons | R 16 ind |
+|---|---:|---:|---:|---:|---:|
+| q/k/v projections | 4.27 -> 3.29 | 3.79 -> 3.35 | 3.83 -> 3.40 | 6.97 -> 5.31 | 7.00 -> 5.33 |
+| wo + conv | 1.92 -> 1.75 | 1.95 -> 1.84 | 2.05 -> 1.94 | 3.15 -> 2.85 | 3.43 -> 3.14 |
+| unembed + softcap | 1.71 -> 1.23 | 1.53 -> 1.24 | 1.53 -> 1.24 | 3.15 -> 2.15 | 3.15 -> 2.15 |
+| moe w13 + act | 14.74 -> 14.46 | 23.68 -> 23.63 | 28.93 -> 28.90 | 37.52 -> 37.22 | 48.83 -> 49.07 |
+| moe w2 + acc | 9.05 -> 8.98 | 14.47 -> 14.20 | 16.88 -> 16.83 | 22.21 -> 21.34 | 28.62 -> 28.42 |
+
+The `gemv_rows` groups include `rows_pack`. The experts gain only in their simdgroup-matrix tiles: with those tiles timed apart (a profiling build), they are 3.8 (w13) and 2.9 ms (w2) of the step at R = 8 consecutive, 11.2 and 7.3 ms at R = 16 consecutive, 4.9 and 4.1 ms at R = 16 independent; the rest of the expert time is tiles of up to 4 entries on the decode lanes.
+
+### Decode, prefill, end to end
+
+Decode at positions 72-135: 15.14 -> 15.11 ms as shipped (groups equal within 0.01 ms); 2008-2071: 16.77 -> 16.77 ms. Prefill chunk of 512: 858.6 -> 853.8 ms (w13 363.9 -> 361.2, w2 182.2 -> 181.0). Standalone (`t_moe_prefill --bench`, 3 alternating runs, T = 512) the NVFP4 expert GEMMs go from 8.29-8.56 to 8.03-8.09 ms (w13) and 3.93-3.99 to 3.86-3.89 ms (w2, one outlier at 4.47) per visit; the dense GEMMs move by 0.3%.
+
+`nomnom bench --reps 3`, best of 3: pp512 594.9 -> 597.8 tok/s, TTFT 860.7 -> 856.5 ms, tg128 66.43 -> 66.53 tok/s (decode is unchanged; within noise).
+
+### What did not help
+
+On synthetic weights, `gemv_q`'s tile (4 rows per lane) and the expert tile (2 rows per lane), us per dispatch, DRAM / cached:
+
+| `q_rows_dot` variant | projections 6552 x 2304 | w13 2304 x 2304 | w2 2304 x 1152 | unembedding 200058 x 2304 |
+|---|---:|---:|---:|---:|
+| as is | 38.2 / 23.6 | 13.8-14.9 / 11.2 | 8.2 / 7.1 | 1010-1014 / 1010-1012 |
+| e2m1 from a 16-entry `constant` table | 42.7 / 39.3 | 16.7 / 14.5 | 9.7 / 8.4 | 1036 / 1031 |
+| byte -> half2 from a 256-entry device table | 41.5 / 35.1 | 15.6 / 13.2 | 9.5 / 8.0 | 1012 / 999 |
+| sign and magnitude in one bit select | 39.3 / 23.8 | 13.8 / 11.3 | 8.2 / 7.2 | 1013 / 1010 |
+| codes pre-masked into magnitudes and signs | 38.0 / 23.7 | 13.8 / 11.2 | 8.2 / 7.1 | 1013 / 1011 |
+| scale NaN test as one branch per chunk | 38.4 / 24.2 | 14.9 / 13.7 | 8.4 / 7.4 | 1019 / 1014 |
+| x as bf16 (one shift per element) | 38.5 / 23.7 | 13.8 / 9.5 | 8.3 / 6.2 | 1032 / 1040 |
+| one-operation stub (inexact) | 37.6 / 24.2 | 13.5 / 11.0 | 7.9 / 7.0 | 1031 / 1066 |
+
+- **Cheaper e2m1 decode in the GEMVs.** Nothing beats the shift-and-mask half trick: the tables cost 10-70%, the integer reformulations are equal, and even the stub is within 2% from DRAM. The decode overlaps the loads; scale folding was already there (`q_rows_dot` applies the e4m3 scale to each 16-term partial sum).
+- **bf16 activations for the decode lanes.** Up to 15% from cache at 2 rows per lane, nothing from DRAM; with 2 or 4 inputs per weight load (small expert tiles) +-10% in single-expert runs that underfill the GPU, not separable from noise. Not pursued: it needs a bf16 copy of `y` and `act` from their producers.
+- **f32 -> bfloat by bit truncation** for the MMA x fragments (exact, the values are bf16): -4% at R = 8, +15% at R = 16. For the weights: +2%. The conversion is native; what costs is the f32 registers.
+- **bf16 rows instead of row pairs** (two 2-byte loads combined per element pair, which a gather of arbitrary rows needs, as for `moe_w13_rows`' input): half the gain of pairs (R = 16 projections 108.8 -> 93.8 us against 84.3). The large w13 tiles keep f32 `y`; a per-tile pack launch would save at most about 1.5 ms at R = 16 consecutive.
+
+### Reading the result
+
+- Multi-row steps are 2-5% faster, almost all of it the dense matmuls (`gemv_rows` 26-30% faster at R = 16) and the large w2 tiles. Their weight decode was never the cost: the simdgroup-matrix kernels were bound by their f32 activation fragments. Decode itself is about 6% of `gemv_rows` at R = 8 and 1% at R = 16.
+- At R = 16 independent rows, 70% of the step is expert tiles of 1-4 entries on the decode lanes, at 195-213 GB/s; that and the w13 tiles' f32 inputs are what is left in the experts.
+- Single-stream decode stays at 15.1 ms: a free NVFP4 decode would save at most 0.3 ms there.

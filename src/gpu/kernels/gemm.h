@@ -86,15 +86,15 @@ template <int FMT> static inline void gm_put_w16(gm_raw r, threadgroup bfloat *d
     } else if (FMT == NN_QFMT_NVFP4) {
         uint2 u = r.a.xy;
         if (mutate) u = ((u >> 4) & 0x0f0f0f0fu) | ((u << 4) & 0xf0f0f0f0u);
-        /* e2m1 * 2^-14 from q_e2m1x8, times the block scale * 2^14: exact (§5.2) */
-        const float sc = q_e4m3(r.s) * 0x1p14f;
-        float4 a, b;
-        q_e2m1x8(u.x, a, b);
-        d4[0] = bfloat4(a * sc);
-        d4[1] = bfloat4(b * sc);
-        q_e2m1x8(u.y, a, b);
-        d4[2] = bfloat4(a * sc);
-        d4[3] = bfloat4(b * sc);
+        /* (e2m1 * 2^-14) * e4m3 is exact in half (docs/kernels.md §1.1); gm_block undoes the 2^-14 */
+        const half hs = q_e4m3h(r.s);
+        half2 h[4];
+        q_e2m1h8(u.x, h);
+        d4[0] = bfloat4(half4(h[0].x, h[1].x, h[2].x, h[3].x) * hs);
+        d4[1] = bfloat4(half4(h[0].y, h[1].y, h[2].y, h[3].y) * hs);
+        q_e2m1h8(u.y, h);
+        d4[2] = bfloat4(half4(h[0].x, h[1].x, h[2].x, h[3].x) * hs);
+        d4[3] = bfloat4(half4(h[0].y, h[1].y, h[2].y, h[3].y) * hs);
     } else {
         uint4 u = r.a;
         if (mutate) u = (u >> 8) | (u << 24);
@@ -212,6 +212,11 @@ static inline void gm_block(device const XT *const thread *xrow,
         gm_mma_step<MI>(xs, ws, r0, c0, acc);
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
+    if (FMT == NN_QFMT_NVFP4)
+#pragma clang loop unroll(full)
+        for (int i = 0; i < 4 * MI; i++)
+#pragma clang loop unroll(full)
+            for (int e = 0; e < 2; e++) acc[i].thread_elements()[e] *= 0x1p14f;
 }
 
 /* Lane l of an 8 x 8 matrix holds elements (gm_frag_row, gm_frag_col) and (.., gm_frag_col + 1). */

@@ -827,8 +827,23 @@ typedef struct {
 } nn_row;
 NN_ABI_SIZE(nn_row, 32);
 
+/* ---- rows_pack: [R, K] f32 operands holding bf16 values -> bf16 row pairs (gemv_rows' input) ---------
+ * Block b < nb, pair p < ceil(R / 2), k < K: XP[b ps + p K + k] (4-byte words) = the bf16 bits of
+ * X[b xs + 2 p K + k] in the low half and of row 2 p + 1 in the high half, zero past row R - 1 (exact:
+ * X holds bf16 values). K % 4 == 0; xs, ps in 4-byte units, multiples of 4.
+ * Grid: (ceil(K / 4 / NN_PACKR_TG), ceil(R / 2), nb) threadgroups of NN_PACKR_TG threads. */
+enum { NN_PACKR_BUF_X = 0, NN_PACKR_BUF_XP = 1, NN_PACKR_BUF_ARGS = 2 };
+typedef struct {
+    int32_t K, R;
+    uint32_t xs, ps;
+} nn_packr_args;
+NN_ABI_SIZE(nn_packr_args, 16);
+
+#define NN_PACKR_TG 64
+
 /* ---- gemv_rows: up to NN_SEG_MAX NVFP4 or MXFP8 (NN_FC_ROWS_FMT) GEMVs of one K over R rows --------
- * Segment s, row r, i < N_s: Y[y_s + r N_s + i] = epilogue(W_s[i, :] . X[x_s + r K ..]), epilogue: times
+ * Segment s, row r, i < N_s: Y[y_s + r N_s + i] = epilogue(W_s[i, :] . x_r), x_r row r of the bf16 row
+ * pairs at X + x_s (4-byte words, rows_pack's layout); epilogue: times
  * f_s (NVFP4), bf16, softcap * tanh(y / softcap) with NN_FC_ROWS_SOFTCAP; the dot runs on simdgroup
  * matrices (mmr.h). W_s and its scales bind as for gemv_seg. With NN_FC_ROWS_SCONV (one segment, N = C)
  * the epilogue is gemv_seg's conv epilogue per row, the conv state of row r at rows[r].conv + conv_off,
@@ -875,9 +890,12 @@ NN_ABI_SIZE(nn_routerr_args, 8);
  * moe_w13_rows, moe_w2_rows run one class: NN_FC_ROWS is its bound 2^(c+1). Experts as for moe_w13_act.
  *   Up to 4 entries a tile runs the decode kernels' lanes and order per entry (q_rows_dot), beyond it
  *   the simdgroup-matrix core (mmr.h).
- * moe_w13_rows: act[p, i] as moe_w13_act for slot j of row r, y f32 [R, D]; act f32 [R k, I].
+ * moe_w13_rows: the activation as moe_w13_act of entry p = r k + j, the tile's entry t (at list
+ *   position q = off_e + t), y f32 [R, D]. act is [R k, I] by list position: f32 at act[q I + i] in tiles
+ *   of up to 4 entries; beyond, bf16 row pairs, entries 2 m and 2 m + 1 of the tile in the low and high
+ *   half of the 4-byte word (off_e + m) I + i.
  *   Grid: indirect, (tiles, 2I / NN_MOE_W13_ROWS_PER_TG) threadgroups of NN_MOE_TG threads.
- * moe_w2_rows: dout[p, c] = bf16(f_e W2[c, :] . act[p]) for c < D; f32 [R k, D].
+ * moe_w2_rows: dout[p, c] = bf16(f_e W2[c, :] . act of p) for c < D; f32 [R k, D].
  *   Grid: indirect, (tiles, D / NN_MOEW2R_ROWS_PER_TG) threadgroups of NN_MOE_TG threads.
  * moe_sum_rows: m = bf16(sum_j w[r, j] dout[r k + j]) in slot order, then the MLP conv per row (state at
  *   rows[r].conv + conv_off) and h = bf16(base + SConv(m)) to OUT[r D ..] (may alias BASE).

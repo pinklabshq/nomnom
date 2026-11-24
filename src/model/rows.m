@@ -14,7 +14,7 @@ static size_t nq_cols(const nn_dims_t *m) { return (size_t)(2 * m->H * m->d + m-
 
 nn_rows_layout_t nn_rows_layout(const nn_dims_t *m, int R) {
     const size_t r = (size_t)R, D = (size_t)m->D, Dq = (size_t)(m->H * m->d), Dkv = (size_t)(m->G * m->d);
-    const size_t rk = r * (size_t)m->k;
+    const size_t rk = r * (size_t)m->k, pr = (r + 1) / 2;
     nn_rows_layout_t a = {0};
     size_t top = 0;
     a.amax = nn_take(&top, NN_ROWS_MAX * sizeof(nn_argmax_part));
@@ -23,6 +23,7 @@ nn_rows_layout_t nn_rows_layout(const nn_dims_t *m, int R) {
     a.xa = nn_take(&top, 3 * r * D * 4);
     a.xg = nn_take(&top, 3 * r * D * 4);
     a.u = nn_take(&top, 3 * r * D * 4);
+    a.up = nn_take(&top, 3 * pr * D * 4);
     a.qg = nn_take(&top, r * nq_cols(m) * 4);
     a.k0 = nn_take(&top, r * Dkv * 4);
     a.v0 = nn_take(&top, r * Dkv * 4);
@@ -30,6 +31,7 @@ nn_rows_layout_t nn_rows_layout(const nn_dims_t *m, int R) {
     a.dv = nn_take(&top, r * (size_t)m->G * 4 * 4);
     a.kst = nn_take(&top, 2 * r * Dkv * 2);
     a.o = nn_take(&top, r * Dq * 4);
+    a.op = nn_take(&top, pr * Dq * 4);
     a.x2 = nn_take(&top, r * D * 4);
     a.x2g = nn_take(&top, r * D * 4);
     a.y = nn_take(&top, r * D * 4);
@@ -43,6 +45,7 @@ nn_rows_layout_t nn_rows_layout(const nn_dims_t *m, int R) {
     a.act = nn_take(&top, rk * (size_t)m->I * 4);
     a.dout = nn_take(&top, rk * D * 4);
     a.yf = nn_take(&top, r * D * 4);
+    a.yfp = nn_take(&top, pr * D * 4);
     a.logits = nn_take(&top, r * (size_t)m->Vu * 4);
     a.pick = nn_take(&top, r * 4);
     a.total = top;
@@ -61,6 +64,7 @@ int nn_rows_pipes_init(nn_rows_pipes_t *p, nn_gpu_t *g, const nn_weights_t *w, i
     const nn_fc_t head_fmt = {NN_FC_ROWS_FMT, 0, w->unembed.fmt == NNQ_NVFP4 ? NN_QFMT_NVFP4 : NN_QFMT_MXFP8};
     const nn_fc_t fproj[2] = {rows, nv}, fwo[3] = {rows, nv, {NN_FC_ROWS_SCONV, 1, 1}};
     const nn_fc_t fhead[3] = {rows, head_fmt, {NN_FC_ROWS_SOFTCAP, 1, 1}};
+    PIPE(p->pack, "rows_pack", NULL, 0);
     PIPE(p->proj, "gemv_rows", fproj, 2);
     PIPE(p->wo, "gemv_rows", fwo, 3);
     PIPE(p->head, "gemv_rows", fhead, 3);
@@ -149,7 +153,20 @@ static void mark(rx_t *x, int g) {
 #endif
 }
 
-/* gemv_rows over up to NN_SEG_MAX matrices of one K: t[i] reads the scratch rows at xo[i] and writes
+/* bytes of one [R, K] operand as bf16 row pairs */
+static size_t pairs_bytes(const rx_t *x, int64_t K) { return (size_t)(x->R + 1) / 2 * (size_t)K * 4; }
+
+/* the nb [R, K] operands at xo (xs bytes apart) as bf16 row pairs at po, pairs_bytes apart */
+static void pack(rx_t *x, size_t xo, size_t xs, size_t po, int64_t K, int nb) {
+    const nn_packr_args a = {(int32_t)K, x->R, (uint32_t)(xs / 4), (uint32_t)(pairs_bytes(x, K) / 4)};
+    sx(x, xo, NN_PACKR_BUF_X);
+    sx(x, po, NN_PACKR_BUF_XP);
+    nn_set_bytes(x->e, &a, sizeof a, NN_PACKR_BUF_ARGS);
+    nn_dispatch(x->e, x->rp->pack, nn_cdiv(K / 4, NN_PACKR_TG), (NSUInteger)(x->R + 1) / 2, (NSUInteger)nb,
+                NN_PACKR_TG);
+}
+
+/* gemv_rows over up to NN_SEG_MAX matrices of one K: t[i] reads the bf16 row pairs at xo[i] and writes
  * rows at yo[i]; the conv epilogue's bindings are the caller's */
 typedef struct {
     const nn_wt_t *t;
@@ -303,12 +320,16 @@ static void attention(rx_t *x, const nn_layer_wt_t *L, int v, const size_t u[3],
     const nn_dims_t *m = x->m;
     const nn_rows_layout_t *P = &x->L;
     const nn_ctx_bufs_t *c0 = x->c[0];
-    const gr_in_t in[5] = {{&L->uq, u[0], P->qg},
-                           {&L->wk, u[1], P->k0},
-                           {&L->wv, u[2], P->v0},
-                           {&L->k_dyn, u[1], P->dk},
-                           {&L->v_dyn, u[2], P->dv}};
+    const size_t ps = pairs_bytes(x, m->D), sl = slot(x);
+    size_t up[3];
+    for (int i = 0; i < 3; i++) up[i] = P->up + (u[i] - u[0]) / sl * ps;
+    const gr_in_t in[5] = {{&L->uq, up[0], P->qg},
+                           {&L->wk, up[1], P->k0},
+                           {&L->wv, up[2], P->v0},
+                           {&L->k_dyn, up[1], P->dk},
+                           {&L->v_dyn, up[2], P->dv}};
     mark(x, NN_PG_PROJ);
+    pack(x, u[0], sl, P->up, m->D, u[1] == u[0] ? 1 : 3);
     gemv_rows(x, x->rp->proj, in, L->global ? 5 : 3, m->D, 0, 0, 0);
 
     const int32_t G = (int32_t)m->G, d = (int32_t)m->d, crows = (int32_t)nn_visit_kv_rows(m, v, c0->ctx);
@@ -365,8 +386,9 @@ static void attention(rx_t *x, const nn_layer_wt_t *L, int v, const size_t u[3],
         nn_dispatch(x->e, x->rp->commit, nn_cdiv(G * d / 8, NN_KVCR_TG), 2, (NSUInteger)x->R, NN_KVCR_TG);
     }
 
-    const gr_in_t wo = {&L->wo, P->o, S(x, x->nb)};
+    const gr_in_t wo = {&L->wo, P->op, S(x, x->nb)};
     mark(x, NN_PG_WO);
+    pack(x, P->o, 0, P->op, m->H * m->d, 1);
     sw(x, &L->attn_sconv, NN_GEMVR_BUF_CW);
     set_rows(x, NN_GEMVR_BUF_ROWS);
     sx(x, S(x, x->nb), NN_GEMVR_BUF_BASE);
@@ -539,8 +561,9 @@ void nn_rows_encode(id<MTLCommandBuffer> cb,
     /* T7, T8 */
     mark(&x, NN_PG_ATTN_RES);
     attn_res(&x, 0, x.nb + 1, w->out_query.buf, w->out_query.off, 1, P->yf, &w->norm);
-    const gr_in_t head = {&w->unembed, P->yf, P->logits};
+    const gr_in_t head = {&w->unembed, P->yfp, P->logits};
     mark(&x, NN_PG_UNEMBED);
+    pack(&x, P->yf, 0, P->yfp, w->dm.D, 1);
     gemv_rows(&x, rp->head, &head, 1, w->dm.D, w->dm.softcap, 0, 0);
     if (pick) {
         const nn_argmax_args aa = {(int32_t)w->dm.Vu, 0};
