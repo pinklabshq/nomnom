@@ -846,3 +846,51 @@ Plain `ppl` output is unchanged: `sampler-c.txt` gives mean NLL 0.530564, top-1 
 ### Quality
 
 `make check` passes: 68 tests, none skipped, 20 of 20 mutants killed, ASan clean. `t_kl` checks the log-sum-exp and the KL bound with its tail term against numpy values, top-K ties against brute force, and the exact zero of a row against itself.
+
+## 2026-11-25: evaluation corpus and q4 references
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, 20-core GPU, macOS 27.2 |
+| Power | AC Power, `powermode 2` (quality runs; wall times below are for planning, not speed claims) |
+| Commits | `36f2aa2` (`perf-eval-corpus`), engine numerics as at `99b0ca2` |
+| Model | `~/models/inkling-2-mini-q4.nnq` (q4, NVFP4 unembedding) |
+| Method | `tools/eval/make_chat_corpus.py` against `nomnom serve <model> --ctx 8192 --parallel 2`; `tools/eval/kl.sh save <model> prefill decode long` |
+
+Every lossy change from here on is judged by KL against q4 on a fixed corpus (`docs/benchmarking.md` §7.1), kept outside git in `~/models/evals/`.
+
+### Corpus
+
+| Part | Source | Bytes |
+|---|---|---:|
+| English | first 18 KB of `origin-of-species.txt` | 17,872 |
+| French | `tour-du-monde-fr.txt` | 18,253 |
+| C | `sampler-c.txt` | 16,199 |
+| Our code | first 8 KB of `src/model/graph.m` and of `apps/nomnom/serve.c` at `99b0ca2` | 15,194 |
+| Chat | 20 conversations, 42 assistant turns sampled from q4 at temperature 1, seeds `1000 (i + 1) + t`, `max_tokens` 300, `reasoning_effort` none (36 of 42 turns stopped at the limit) | 21,312 |
+| `short.txt` | the five joined | 88,838 B, 27,918 tokens |
+| `long-origin.txt` | all of `origin-of-species.txt` | 145,357 B, 33,258 tokens |
+
+### References (`~/models/evals/ref-q4-99b0ca2/`, top 1024 logits per row)
+
+| Path | Command | Mean NLL | ppl | top-1 | wall s | size |
+|---|---|---:|---:|---:|---:|---:|
+| decode | `short.txt --ctx 2048 --chunk 1` | 1.39137 | 4.0203 | 71.42% | 499.6 | 219 MB |
+| prefill | `short.txt --ctx 2048 --chunk 512` | 1.39143 | 4.0206 | 71.40% | 71.0 | 219 MB |
+| long | `long-origin.txt --ctx 16384 --chunk 512` | 1.86487 | 6.4551 | 54.91% | 79.2 | 260 MB |
+
+A decode-path KL pass over the corpus takes 8.3 minutes, a prefill-path pass 1.2 minutes.
+
+### Noise between two correct paths
+
+The prefill path scored against the decode reference: the same model and the same arithmetic up to f32 summation order.
+
+| | mean KL | median | p90 | p99 | p99.9 | max | same top-1 | ΔNLL |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| prefill vs decode reference | 0.0112 | 0.00073 | 0.0137 | 0.122 | 1.62 | 9.44 | 97.41% | +0.005% |
+
+The mean NLL agrees to 0.005%, but the KL is heavy-tailed: a reordered sum flips a bf16 rounding now and then, a router with near-tied 8th and 9th experts then picks another expert, and the KV and conv states carry the difference through the rest of the window (`docs/testing.md` §2.5). A KL bound of 0.002 for an "exact" change would be below what two correct implementations show; the tiers have to be set against this floor.
+
+### Not done
+
+The `toolcall` eval suite is blocked: `nomnom serve` refuses requests that define tools (`--ignore-tools` only drops them), so there is no tool-call output to score. Adding tool calling is server work, out of scope until after the demo.
