@@ -156,4 +156,99 @@ static inline void q_rows_dot(device const uchar *const thread *codes,
         for (int r = 0; r < R; r++) acc[r] += simd_shuffle_xor(acc[r], o);
 }
 
+/* q_rows_dot over NT inputs at once: acc[r NT + t] ends as the dot of row r with input t (t < nt, nt
+ * uniform over the simdgroup), summed exactly as q_rows_dot<FMT, LPR, R, P> sums it for that input
+ * alone. xrow(t) gives input t's start. Each chunk's weights are loaded and decoded once for every
+ * input; NVFP4 decodes half a chunk at a time, as q_rows_dot does, to keep registers for occupancy. */
+template <int FMT, int LPR, int R, int P, int NT, typename XR>
+static inline void q_rows_dot_n(device const uchar *const thread *codes,
+                                device const uchar *const thread *scales,
+                                XR xrow,
+                                int nt,
+                                uint nchunk,
+                                uint sub,
+                                bool mutate,
+                                thread float *acc) {
+    static_assert(P == 1 || P == 2, "pair");
+#pragma clang loop unroll(full)
+    for (int i = 0; i < R * NT; i++) acc[i] = 0;
+    const uint s = sub % LPR;
+    for (uint c0 = s; c0 < nchunk; c0 += P * LPR) {
+        const uint c = sub < LPR || c0 + LPR >= nchunk ? c0 : c0 + LPR;
+        float v[R][NT];
+        if (FMT == NN_QFMT_NVFP4) {
+            uint4 u[R];
+            float2 sc[R];
+            for (int r = 0; r < R; r++) {
+                u[r] = ((device const uint4 *)codes[r])[c];
+                sc[r] = q_nv_scales(((device const ushort *)scales[r])[c]);
+                if (mutate) u[r] = ((u[r] >> 4) & 0x0f0f0f0fu) | ((u[r] << 4) & 0xf0f0f0f0u);
+            }
+            float s0[R][NT];
+            for (int h = 0; h < 2; h++) {
+                float4 wv[R][4];
+                for (int r = 0; r < R; r++) {
+                    q_e2m1x8(u[r][2 * h], wv[r][0], wv[r][1]);
+                    q_e2m1x8(u[r][2 * h + 1], wv[r][2], wv[r][3]);
+                }
+#pragma clang loop unroll(full)
+                for (int t = 0; t < NT; t++) {
+                    if (t >= nt) continue;
+                    device const float4 *xt = xrow(t) + 8 * c + 4 * h;
+                    float4 xh[4];
+                    for (int i = 0; i < 4; i++) xh[i] = xt[i];
+                    for (int r = 0; r < R; r++) {
+                        const float d =
+                            dot(wv[r][0], xh[0]) + dot(wv[r][1], xh[1]) + dot(wv[r][2], xh[2]) + dot(wv[r][3], xh[3]);
+                        if (h) v[r][t] = fma(sc[r].y, d, sc[r].x * s0[r][t]);
+                        else s0[r][t] = d;
+                    }
+                }
+            }
+        } else {
+            float4 wv[R][8];
+            float sc[R];
+            uint nan[R];
+            for (int r = 0; r < R; r++) {
+                const device uint4 *p = (device const uint4 *)codes[r] + 2 * c;
+                const uint4 u0 = p[0], u1 = p[1];
+                nan[r] = 0;
+                for (int i = 0; i < 4; i++) {
+                    wv[r][i] = q_e4m3x4(mutate ? u0[i] >> 8 | u0[i] << 24 : u0[i]);
+                    wv[r][4 + i] = q_e4m3x4(u1[i]);
+                    nan[r] |= q_e4m3_nan(u0[i]) | q_e4m3_nan(u1[i]);
+                }
+                sc[r] = q_ue8m0_x256(scales[r][c]);
+            }
+#pragma clang loop unroll(full)
+            for (int t = 0; t < NT; t++) {
+                if (t >= nt) continue;
+                device const float4 *xt = xrow(t) + 8 * c;
+                float4 xv[8];
+                for (int i = 0; i < 8; i++) xv[i] = xt[i];
+                for (int r = 0; r < R; r++) {
+                    float d = 0;
+                    for (int i = 0; i < 4; i++) d += dot(wv[r][i], xv[i]) + dot(wv[r][4 + i], xv[4 + i]);
+                    if (nan[r]) d = as_type<float>(q_nan_bits);
+                    v[r][t] = sc[r] * d;
+                }
+            }
+        }
+#pragma clang loop unroll(full)
+        for (int t = 0; t < NT; t++) {
+            if (t >= nt) continue;
+            for (int r = 0; r < R; r++) {
+                acc[r * NT + t] = acc[r * NT + t] + v[r][t];
+                if (P == 2) {
+                    const float o = simd_shuffle_xor(v[r][t], (ushort)LPR);
+                    if (c0 + LPR < nchunk) acc[r * NT + t] = acc[r * NT + t] + o;
+                }
+            }
+        }
+    }
+    for (uint o = LPR / 2; o > 0; o >>= 1)
+#pragma clang loop unroll(full)
+        for (int i = 0; i < R * NT; i++) acc[i] += simd_shuffle_xor(acc[i], o);
+}
+
 #endif

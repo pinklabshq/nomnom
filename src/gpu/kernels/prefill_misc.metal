@@ -49,14 +49,22 @@ kernel void attn_res_T(device const float4 *src [[buffer(NN_ATTN_RES_BUF_SRC)]],
                        device const float4 *q [[buffer(NN_ATTN_RES_BUF_Q)]],
                        device float4 *out [[buffer(NN_ATTN_RES_BUF_OUT)]],
                        constant nn_attn_rest_args &a [[buffer(NN_ATTN_RES_BUF_ARGS)]],
+                       constant nn_attn_res_norm_args &na
+                       [[buffer(NN_ATTN_RES_BUF_NORM), function_constant(attn_res_norm)]],
+                       device const bfloat4 *g0 [[buffer(NN_ATTN_RES_BUF_GAMMA), function_constant(attn_res_norm)]],
+                       device const bfloat4 *g1 [[buffer(NN_ATTN_RES_BUF_GAMMA + 1), function_constant(attn_res_norm)]],
+                       device const bfloat4 *g2 [[buffer(NN_ATTN_RES_BUF_GAMMA + 2), function_constant(attn_res_norm)]],
                        uint2 tg [[threadgroup_position_in_grid]],
                        uint2 tid [[thread_position_in_threadgroup]],
                        uint sg [[simdgroup_index_in_threadgroup]],
                        uint lane [[thread_index_in_simdgroup]]) {
     const uint n4 = (uint)a.D / 4, j = tg.x, t = tg.y;
+    device float4 *o = out + j * ((uint)a.out_stride / 4) + t * n4;
     threadgroup float part[NN_ATTN_RES_TG / 32][2 * attn_res_ns];
-    attn_res_query(src + t * n4, (uint)a.src_stride / 4, q + j * n4, out + j * ((uint)a.out_stride / 4) + t * n4, n4,
-                   a.n, a.D, a.eps, pf_mutate == NN_PFM_ATTN_RES, part, tid.x, sg, lane);
+    const float sq = attn_res_query(src + t * n4, (uint)a.src_stride / 4, q + j * n4, o, n4, a.n, a.D, a.eps,
+                                    pf_mutate == NN_PFM_ATTN_RES, part, tid.x, sg, lane);
+    threadgroup float nrm[NN_ATTN_RES_TG / 32];
+    if (attn_res_norm) attn_res_rmsw(o, n4, a.D, sq, na.eps, j == 0 ? g0 : j == 1 ? g1 : g2, nrm, tid.x, sg, lane);
 }
 
 /* embed_gather for token t */

@@ -403,6 +403,15 @@ typedef struct {
 } nn_msgq_args;
 NN_ABI_SIZE(nn_msgq_args, 56);
 
+/* ---- msg_gate_down_q, msg_gate_out_q with NN_FC_MSG_ROWS: row grid.z of R rows ----------------------
+ * Gate g of row r reads x + g x_stride + r rs and m + g gs + r rs, and writes z + r zrs + g R_rank and
+ * out + g gs + r rs (elements); the values are the one-row launch's. */
+enum { NN_MSGQ_BUF_ROWS = 9 };
+typedef struct {
+    int32_t gs, rs, zrs, pad;
+} nn_msgr_args;
+NN_ABI_SIZE(nn_msgr_args, 16);
+
 /* ==== fused decode (docs/inkling2.md §3.2-§3.4): fewer dependent launches per visit ===============
  * Function-constant indices 160.. belong here. */
 enum nn_fc_fused {
@@ -453,7 +462,7 @@ NN_ABI_SIZE(nn_seg_args, 16 + 32 * NN_SEG_MAX);
 #define NN_SEG_BF16_ROWS_PER_TG 4
 #define NN_SEG_NVFP4_ROWS_PER_TG 32
 
-/* ---- attn_res with NN_FC_ATTN_RES_NORM ------------------------------------------------------------
+/* ---- attn_res, attn_res_T with NN_FC_ATTN_RES_NORM -------------------------------------------------
  * out_j = bf16(gamma_j * rms(AttnRes_j)) with rmsnorm_w's eps from nn_attn_res_norm_args; gamma_j
  * binds at NN_ATTN_RES_BUF_GAMMA + j (j < 3). */
 enum { NN_ATTN_RES_BUF_NORM = 4, NN_ATTN_RES_BUF_GAMMA = 5 };
@@ -761,5 +770,172 @@ typedef struct {
     float eps;
 } nn_msgt_args;
 NN_ABI_SIZE(nn_msgt_args, 36);
+
+/* ==== multi-row decode (docs/multirow.md): R <= NN_ROWS_MAX rows, each a token of a context at that
+ * context's next position, through one visit per launch. A context's rows form a run: consecutive in
+ * the row list and in position. Row activations are token-major: row r of an [R, n] operand at
+ * base + r n (elements). Attention, the router logits and expert tiles of up to 4 rows keep the decode
+ * kernels' per-row summation order and give their bits; gemv_rows and larger expert tiles sum on
+ * simdgroup matrices, equal to the decode GEMVs up to f32 summation order.
+ * nn_row describes row r: its context's KV and conv buffers (GPU addresses; every context of a model
+ * has the same layout, so per-visit byte offsets come as arguments), its position t and the index of
+ * the first row of its run. The rows bind as an nn_row [R] array at the kernels' *_BUF_ROWS; the
+ * encoder declares the context buffers with useResource.
+ * Conv histories: row i of a run reads the inputs of rows i-3 .. i-1 of its run, the context's state
+ * before the step for positions before the run; the run's last three inputs become the new state.
+ * Function-constant indices 192.. belong here. */
+enum nn_fc_rows {
+    NN_FC_ROWS = 192,         /* int: R (a tile class bound for the experts), required by gemv_rows,
+                                 router_rows, moe_w13_rows, moe_w2_rows */
+    NN_FC_ROWS_MUTATE = 193,  /* bool, read by every kernel of this block */
+    NN_FC_ROWS_FMT = 194,     /* int, required: NN_QFMT_* of gemv_rows, moe_w13_rows, moe_w2_rows */
+    NN_FC_ROWS_SCONV = 195,   /* bool: gemv_rows applies the attention conv (one segment) */
+    NN_FC_ROWS_SOFTCAP = 196, /* bool: gemv_rows softcaps (after the bf16 rounding) */
+    NN_FC_MSG_ROWS = 197,     /* bool: msg_gate_down_q, msg_gate_out_q take row grid.z (nn_msgr_args) */
+};
+#define NN_ROWS_MAX 16
+
+typedef struct {
+#ifdef __METAL_VERSION__
+    device uchar *kv;
+    device uchar *conv;
+#else
+    uint64_t kv, conv;
+#endif
+    int32_t t, run;
+    int32_t pad[2];
+} nn_row;
+NN_ABI_SIZE(nn_row, 32);
+
+/* ---- gemv_rows: up to NN_SEG_MAX NVFP4 or MXFP8 (NN_FC_ROWS_FMT) GEMVs of one K over R rows --------
+ * Segment s, row r, i < N_s: Y[y_s + r N_s + i] = epilogue(W_s[i, :] . X[x_s + r K ..]), epilogue: times
+ * f_s (NVFP4), bf16, softcap * tanh(y / softcap) with NN_FC_ROWS_SOFTCAP; the dot runs on simdgroup
+ * matrices (mmr.h). W_s and its scales bind as for gemv_seg. With NN_FC_ROWS_SCONV (one segment, N = C)
+ * the epilogue is gemv_seg's conv epilogue per row, the conv state of row r at rows[r].conv + conv_off,
+ * and out = [BASE[r C + i] +] SConv(y) to Y[y_0 + r C + i] unrounded (r = h + a', L5-L6). K % 32 == 0.
+ * Segment s owns threadgroups [tiles_{s-1}, tiles_s) of NN_GEMVR_ROWS_PER_TG rows.
+ * Grid: tiles_{nseg-1} threadgroups of NN_GEMVR_TG threads. */
+enum {
+    NN_GEMVR_BUF_W = 0,
+    NN_GEMVR_BUF_S = NN_GEMVR_BUF_W + NN_SEG_MAX,
+    NN_GEMVR_BUF_X = NN_GEMVR_BUF_S + NN_SEG_MAX,
+    NN_GEMVR_BUF_Y,
+    NN_GEMVR_BUF_ARGS,
+    NN_GEMVR_BUF_CW,
+    NN_GEMVR_BUF_ROWS,
+    NN_GEMVR_BUF_BASE,
+};
+typedef struct {
+    int32_t K, nseg, has_base;
+    uint32_t conv_off;
+    float softcap;
+    int32_t pad[3];
+    nn_seg s[NN_SEG_MAX];
+} nn_gemvr_args;
+NN_ABI_SIZE(nn_gemvr_args, 32 + 32 * NN_SEG_MAX);
+
+#define NN_GEMVR_TG 128
+#define NN_GEMVR_ROWS_PER_TG 32
+
+/* ---- router_rows: the router's logits for R rows ---------------------------------------------------
+ * z[r E + e] = W[e, :] . y[r D ..], W bf16 [E, D], in the router's summation order; route_T selects.
+ * D % 8 == 0. Grid: ceil(E / NN_ROUTER_ROWS_PER_TG) threadgroups of NN_ROUTER_TG threads. */
+enum { NN_ROUTERR_BUF_W = 0, NN_ROUTERR_BUF_Y = 1, NN_ROUTERR_BUF_Z = 2, NN_ROUTERR_BUF_ARGS = 3 };
+typedef struct {
+    int32_t E, D;
+} nn_routerr_args;
+NN_ABI_SIZE(nn_routerr_args, 8);
+
+/* ---- moe_group_rows, moe_w13_rows, moe_w2_rows, moe_sum_rows (M4-M5 and L10-L11 over R rows) -----
+ * moe_group_rows: from ids [R, k] (route_T's), expert e's entries p = r k + j in row order at
+ *   list[off_e ..] (off_e = entries of experts < e), and one tile {e, off_e, n, 0} per selected expert
+ *   in the class of its entry count n: class c holds 2^c < n <= 2^(c+1) (class 0 also n = 1), tiles at
+ *   tiles + c NN_ROUTER_MAX_E. The header gets each class's indirect grids, (tiles, ncol13, 1) and
+ *   (tiles, ncol2, 1). Grid: one threadgroup of NN_ROUTER_MAX_E threads.
+ * moe_w13_rows, moe_w2_rows run one class: NN_FC_ROWS is its bound 2^(c+1). Experts as for moe_w13_act.
+ *   Up to 4 entries a tile runs the decode kernels' lanes and order per entry (q_rows_dot), beyond it
+ *   the simdgroup-matrix core (mmr.h).
+ * moe_w13_rows: act[p, i] as moe_w13_act for slot j of row r, y f32 [R, D]; act f32 [R k, I].
+ *   Grid: indirect, (tiles, 2I / NN_MOE_W13_ROWS_PER_TG) threadgroups of NN_MOE_TG threads.
+ * moe_w2_rows: dout[p, c] = bf16(f_e W2[c, :] . act[p]) for c < D; f32 [R k, D].
+ *   Grid: indirect, (tiles, D / NN_MOEW2R_ROWS_PER_TG) threadgroups of NN_MOE_TG threads.
+ * moe_sum_rows: m = bf16(sum_j w[r, j] dout[r k + j]) in slot order, then the MLP conv per row (state at
+ *   rows[r].conv + conv_off) and h = bf16(base + SConv(m)) to OUT[r D ..] (may alias BASE).
+ *   Grid: ceil(D / NN_MOESR_TG) threadgroups of NN_MOESR_TG threads.
+ * D % 32 == 0, I % 32 == 0. */
+#define NN_MOE_CLASSES 4
+typedef struct {
+    uint32_t grid13[NN_MOE_CLASSES][4]; /* MTLDispatchThreadgroupsIndirectArguments + pad */
+    uint32_t grid2[NN_MOE_CLASSES][4];
+} nn_moer_hdr;
+NN_ABI_SIZE(nn_moer_hdr, 32 * NN_MOE_CLASSES);
+enum {
+    NN_MOER_BUF_W = 0,
+    NN_MOER_BUF_FACTOR = 1,
+    NN_MOER_BUF_LIST = 2,
+    NN_MOER_BUF_TILES = 3,
+    NN_MOER_BUF_X = 4,
+    NN_MOER_BUF_OUT = 5,
+    NN_MOER_BUF_ARGS = 6,
+    NN_MOER_BUF_RW = 7,
+    NN_MOER_BUF_CW = 8,
+    NN_MOER_BUF_ROWS = 9,
+    NN_MOER_BUF_IDS = 10,
+    NN_MOER_BUF_HDR = 11,
+};
+typedef struct {
+    int32_t D, I, k;
+    uint32_t expert_stride, w13_off, w13_scale_off, w2_off, w2_scale_off, conv_off;
+    int32_t R, E, ncol13, ncol2, pad[3];
+} nn_moer_args;
+NN_ABI_SIZE(nn_moer_args, 64);
+
+#define NN_MOEW2R_ROWS_PER_TG 32
+#define NN_MOESR_TG 256
+
+/* ---- kv_rows, attn_rows, kv_commit_rows (§3.3 A1-A8 for R rows) ------------------------------------
+ * The visit's region of row r's KV cache starts at rows[r].kv + kv_off: [K | V] halves of `v_off` bytes,
+ * bf16 [G][crows][d], position s in row s mod window (local) or s (global, window 0). qg rows are the
+ * fused u_q projection [q (H d) | gate (H d) | r (H R) | sink (H)] at ld nq.
+ * kv_rows: for each run, threadgroup (g, k|v) runs rows run .. in order up to the first with t >= tmax:
+ *   attn_fused's conv (static or dynamic), clip and RMS, writing the bf16 row to the cache
+ *   (staged == 0) or to the staging rows ST[r] (bf16 [R][G][d], K then V at + R G d). Conv states of
+ *   k and v at rows[r].conv + conv_off[0 or 1]. x f32 [R, G d]; delta f32 [R, G 4] (dynamic).
+ *   Grid: (G, 2, R) threadgroups of d threads; only a run's first row's threadgroups work.
+ * attn_rows: attn_fused's attention for row r with t < tmax: q and r prepared from qg (tau of t), keys
+ *   s0 .. t, a key at s >= rows[run].t from the staging rows when staged, else from the cache.
+ *   out f32 [R, H d]. Grid: (G, R) threadgroups of NN_AF_TG threads.
+ * kv_commit_rows: staged rows into each row's cache ring, skipping a row a later row of its run
+ *   replaces. Grid: (ceil(G d / 8 / NN_KVCR_TG), 2, R) threadgroups of NN_KVCR_TG threads.
+ * d / 8 is a power of two, NN_ATTN_GROUP <= d / 8, d <= 256, R <= 32. */
+enum {
+    NN_KVR_BUF_XK = 0,
+    NN_KVR_BUF_XV = 1,
+    NN_KVR_BUF_WK = 2,
+    NN_KVR_BUF_WV = 3,
+    NN_KVR_BUF_DK = 4,
+    NN_KVR_BUF_DV = 5,
+    NN_KVR_BUF_ST = 6,
+    NN_KVR_BUF_ARGS = 7,
+    NN_KVR_BUF_ROWS = 8,
+};
+enum {
+    NN_AR_BUF_QIN = 0,
+    NN_AR_BUF_QSCALE = 1,
+    NN_AR_BUF_RSCALE = 2,
+    NN_AR_BUF_PROJ = 3,
+    NN_AR_BUF_ST = 4,
+    NN_AR_BUF_OUT = 5,
+    NN_AR_BUF_ARGS = 6,
+    NN_AR_BUF_ROWS = 7,
+};
+typedef struct {
+    int32_t R, H, G, X, window, crows, global, staged, tmax, nq;
+    uint32_t kv_off, v_off, conv_off[2];
+    float theta_qk, theta_rel, alpha, n_floor, eps, scale;
+} nn_attnr_args;
+NN_ABI_SIZE(nn_attnr_args, 80);
+
+#define NN_KVCR_TG 64
 
 #endif /* NN_ABI_H */

@@ -3,6 +3,8 @@
 
 constant bool fc_msgq_mutate [[function_constant(NN_FC_MSGQ_MUTATE)]];
 constant bool msgq_mutate = is_function_constant_defined(fc_msgq_mutate) && fc_msgq_mutate;
+constant bool fc_msg_rows [[function_constant(NN_FC_MSG_ROWS)]];
+constant bool msg_rows = is_function_constant_defined(fc_msg_rows) && fc_msg_rows;
 
 /* 8 NVFP4 weights (one code word) dotted with 8 inputs; the word's 16-element block scale is sc */
 static inline float msgq_dot8(uint w, float sc, float4 u0, float4 u1) {
@@ -20,13 +22,15 @@ kernel void msg_gate_down_q(device const float4 *x [[buffer(NN_MSGQ_BUF_X)]],
                             device const uchar *ws [[buffer(NN_MSGQ_BUF_S)]],
                             device float *z [[buffer(NN_MSGQ_BUF_Z)]],
                             constant nn_msgq_args &a [[buffer(NN_MSGQ_BUF_ARGS)]],
-                            uint2 tg [[threadgroup_position_in_grid]],
-                            uint2 tid [[thread_position_in_threadgroup]],
+                            constant nn_msgr_args &ra [[buffer(NN_MSGQ_BUF_ROWS), function_constant(msg_rows)]],
+                            uint3 tg [[threadgroup_position_in_grid]],
+                            uint3 tid [[thread_position_in_threadgroup]],
                             uint sg [[simdgroup_index_in_threadgroup]],
                             uint lane [[thread_index_in_simdgroup]]) {
     const uint g = tg.y, n4 = (uint)a.D / 4, ti = tid.x;
-    device const float4 *xg = x + g * (uint)a.x_stride / 4;
-    device const float4 *mg = m + g * n4;
+    device const float4 *xg = x + (g * (uint)a.x_stride + (msg_rows ? tg.z * (uint)ra.rs : 0)) / 4;
+    device const float4 *mg = m + (msg_rows ? g * (uint)ra.gs + tg.z * (uint)ra.rs : g * (uint)a.D) / 4;
+    if (msg_rows) z += tg.z * (uint)ra.zrs;
 
     threadgroup float2 part[NN_MSG_DOWN_TG / 32];
     const float2 nrm = msg_inv_rms<NN_MSG_DOWN_TG>(xg, mg, n4, a.D, a.eps, part, ti, sg, lane);
@@ -73,14 +77,17 @@ kernel void msg_gate_out_q(device const float *x [[buffer(NN_MSGQ_BUF_X)]],
                            device const float4 *z [[buffer(NN_MSGQ_BUF_Z)]],
                            device float *out [[buffer(NN_MSGQ_BUF_OUT)]],
                            constant nn_msgq_args &a [[buffer(NN_MSGQ_BUF_ARGS)]],
-                           uint2 tg [[threadgroup_position_in_grid]],
+                           constant nn_msgr_args &ra [[buffer(NN_MSGQ_BUF_ROWS), function_constant(msg_rows)]],
+                           uint3 tg [[threadgroup_position_in_grid]],
                            uint sg [[simdgroup_index_in_threadgroup]],
                            uint lane [[thread_index_in_simdgroup]]) {
     const uint g = tg.y, R = (uint)a.R, L = R / 8, part = lane % L;
     const uint rows_per_sg = 32 / L, rows_per_pass = rows_per_sg * (NN_MSG_TG / 32);
-    device const float *xg = x + g * (uint)a.x_stride;
-    device const float *mg = m + g * (uint)a.D;
-    device float *og = out + g * (uint)a.D;
+    const uint rs = msg_rows ? tg.z * (uint)ra.rs : 0, gstride = msg_rows ? (uint)ra.gs : (uint)a.D;
+    device const float *xg = x + g * (uint)a.x_stride + rs;
+    device const float *mg = m + g * gstride + rs;
+    device float *og = out + g * gstride + rs;
+    if (msg_rows) z += tg.z * (uint)ra.zrs / 4;
     device const uint *fw = (device const uint *)(fc + (ulong)g * a.w_stride);
     device const uint *gw = (device const uint *)(gc + (ulong)g * a.w_stride);
     device const uchar *fsc = fs + (ulong)g * a.s_stride, *gsc = gs + (ulong)g * a.s_stride;

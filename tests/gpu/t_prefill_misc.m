@@ -90,6 +90,66 @@ static void case_attn_res(const char *what, int64_t D, int n, int nq, int64_t T,
     free(want);
 }
 
+/* attn_res_T with NN_FC_ATTN_RES_NORM: each token and query as the decode attn_res with the norm, bit
+ * for bit, and the references (nn_ref_attn_res, then nn_ref_rmsnorm_w with query j's gamma) */
+static void case_attn_res_norm(int64_t D, int n, int nq, int64_t T) {
+    const float eps = 1e-6f;
+    float *src = gt_fill_act(n * T * D, 2.0f), *q = gt_fill(nq * D);
+    uint16_t *gm = malloc((size_t)(3 * D) * 2);
+    gt_fill_bf16(gm, 3 * D, 1.5f);
+    id<MTLBuffer> sb = gt_buf(src, (size_t)(n * T * D) * 4), qb = gt_buf(q, (size_t)(nq * D) * 4);
+    id<MTLBuffer> gb = gt_buf(gm, (size_t)(3 * D) * 2), ob = gt_buf(NULL, (size_t)(nq * T * D) * 4);
+    id<MTLBuffer> s1 = gt_buf(NULL, (size_t)(n * D) * 4), o1 = gt_buf(NULL, (size_t)(nq * D) * 4);
+    const nn_attn_rest_args a = {(int32_t)D, n, (int32_t)(T * D), (int32_t)(T * D), eps};
+    const nn_attn_res_norm_args na = {1e-5f};
+    nn_fc_t fc[2] = {{NN_FC_PF_MUTATE, 0, pf_mut}, {NN_FC_ATTN_RES_NORM, 1, 1}};
+    gt_dispatch_t d = gt_begin(gt_pipeline("attn_res_T", fc, 2));
+    [d.enc setBuffer:sb offset:0 atIndex:NN_ATTN_RES_BUF_SRC];
+    [d.enc setBuffer:qb offset:0 atIndex:NN_ATTN_RES_BUF_Q];
+    [d.enc setBuffer:ob offset:0 atIndex:NN_ATTN_RES_BUF_OUT];
+    [d.enc setBytes:&a length:sizeof a atIndex:NN_ATTN_RES_BUF_ARGS];
+    [d.enc setBytes:&na length:sizeof na atIndex:NN_ATTN_RES_BUF_NORM];
+    for (int j = 0; j < 3; j++) [d.enc setBuffer:gb offset:(NSUInteger)(j * D) * 2 atIndex:NN_ATTN_RES_BUF_GAMMA + j];
+    gt_run(d, (NSUInteger)nq, (NSUInteger)T, NN_ATTN_RES_TG);
+
+    nn_fc_t fd[1] = {{NN_FC_ATTN_RES_NORM, 1, 1}};
+    float *w1 = malloc((size_t)(nq * D) * 4), *want = malloc((size_t)D * 4), *sh = malloc((size_t)(n * D) * 4);
+    int same = 1;
+    for (int64_t t = 0; t < T; t++) {
+        for (int i = 0; i < n; i++) memcpy((float *)s1.contents + i * D, src + i * T * D + t * D, (size_t)D * 4);
+        const nn_attn_res_args a1 = {(int32_t)D, n, eps};
+        d = gt_begin(gt_pipeline("attn_res", fd, 1));
+        [d.enc setBuffer:s1 offset:0 atIndex:NN_ATTN_RES_BUF_SRC];
+        [d.enc setBuffer:qb offset:0 atIndex:NN_ATTN_RES_BUF_Q];
+        [d.enc setBuffer:o1 offset:0 atIndex:NN_ATTN_RES_BUF_OUT];
+        [d.enc setBytes:&a1 length:sizeof a1 atIndex:NN_ATTN_RES_BUF_ARGS];
+        [d.enc setBytes:&na length:sizeof na atIndex:NN_ATTN_RES_BUF_NORM];
+        for (int j = 0; j < 3; j++)
+            [d.enc setBuffer:gb offset:(NSUInteger)(j * D) * 2 atIndex:NN_ATTN_RES_BUF_GAMMA + j];
+        gt_run(d, (NSUInteger)nq, 1, NN_ATTN_RES_TG);
+        memcpy(sh, s1.contents, (size_t)(n * D) * 4);
+        nn_ref_attn_res(sh, n, q, nq, D, eps, w1);
+        for (int j = 0; j < nq; j++) {
+            const float *got = (float *)ob.contents + j * T * D + t * D;
+            same &= !memcmp(got, (float *)o1.contents + j * D, (size_t)D * 4);
+            nn_ref_rmsnorm_w(w1 + j * D, gm + j * D, D, na.eps, want);
+            char nm[128];
+            snprintf(nm, sizeof nm, "attn_res_T norm D=%lld n=%d token %lld query %d", (long long)D, n, (long long)t,
+                     j);
+            gt_check_bf16(nm, got, want, D, 0.01);
+        }
+    }
+    char nm[128];
+    snprintf(nm, sizeof nm, "attn_res_T norm D=%lld n=%d nq=%d: as attn_res norm per token", (long long)D, n, nq);
+    gt_expect(nm, same);
+    free(src);
+    free(q);
+    free(gm);
+    free(w1);
+    free(want);
+    free(sh);
+}
+
 /* rows of a random [V, D] table for T ids (repeats, the first and last row); bit-exact */
 static void case_embed(int nvfp4, int64_t V, int64_t D, int64_t T) {
     const float factor = 3.1e-4f;
@@ -329,6 +389,9 @@ static int suite(int mut) {
         case_attn_res("real one source", 2304, 1, 2, ta[i], 1.0f);
         case_attn_res("tiny global", 256, 3, 3, ta[i], 4.0f);
     }
+    case_attn_res_norm(2304, 5, 1, 4);
+    case_attn_res_norm(2304, 4, 3, 7);
+    case_attn_res_norm(256, 3, 3, 16);
     for (int nv = 0; nv < 2; nv++) {
         case_embed(nv, 64, 2304, 7);
         case_embed(nv, 512, 256, 512);

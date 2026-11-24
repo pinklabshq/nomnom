@@ -1,0 +1,709 @@
+/* t_rows - the multi-row decode kernels (docs/multirow.md) against the C references, and the attention
+ * ones bit for bit against attn_fused run row by row:
+ *   gemv_rows        nn_ref_gemv_q per row (GEMM tolerance); the conv epilogue against nn_ref_sconv_res
+ *                    over each run of rows, from the kernel's own projections
+ *   router_rows      nn_ref_gemv_bf16 per row, and the router kernel's logits bit for bit
+ *   moe_group_rows   the entry lists and size-class tiles computed in C
+ *   moe_w13_rows     the expert dots and activation (gq_act_ok) for every tile class
+ *   moe_w2_rows      nn_ref_q_dot of the kernel's activations
+ *   moe_sum_rows     the weighted sum, MLP conv and residual over each run, in f64
+ *   kv_rows, attn_rows, kv_commit_rows
+ *                    attn_fused on each row in order (outputs, cache, conv states bit for bit), and the
+ *                    outputs against nn_ref_kv_post, nn_ref_qr_post and the attention references
+ * Rows form runs (consecutive positions of one context, conv history passing from row to row) over
+ * several contexts, each with its own buffers. --mutate plants each kernel's bug in turn. */
+#include "gpu/kv_layout.h"
+#include "gpu/quant_test.h"
+#include "ref/ref_attn.h"
+
+enum { M_NONE, M_GEMV, M_ROUTER, M_GROUP, M_W13, M_W2, M_SUM, M_KV, M_ATTN, M_COMMIT, M_COUNT };
+
+static int mut;
+
+/* fn with constants fcs and the rows mutation switch, on when fn is the kernel under mutation */
+static id<MTLComputePipelineState> rows_pipe(const char *fn, int which, const nn_fc_t *fcs, int n) {
+    nn_fc_t fc[8];
+    memcpy(fc, fcs, (size_t)n * sizeof *fc);
+    fc[n] = (nn_fc_t){NN_FC_ROWS_MUTATE, 1, mut == which};
+    return gt_pipeline(fn, fc, n + 1);
+}
+
+/* R rows in runs of the given lengths; run i is context i at position t0[i] */
+typedef struct {
+    int R, nrun, run_of[NN_ROWS_MAX];
+    nn_row rows[NN_ROWS_MAX];
+} runs_t;
+
+static runs_t runs_new(const int *len, int nrun, const int32_t *t0) {
+    runs_t s = {0};
+    s.nrun = nrun;
+    for (int i = 0; i < nrun; i++)
+        for (int j = 0; j < len[i]; j++, s.R++) {
+            s.run_of[s.R] = i;
+            s.rows[s.R] = (nn_row){0, 0, t0[i] + j, s.R - j, {0}};
+        }
+    return s;
+}
+
+/* ---- gemv_rows ---------------------------------------------------------------------------------- */
+
+typedef struct {
+    int64_t N;
+    id<MTLBuffer> codes, scales;
+    float f;
+} gmat_t;
+
+static gmat_t gmat_new(int fmt, int64_t N, int64_t K) {
+    gmat_t m = {N, gt_buf(NULL, (size_t)gq_code_bytes(fmt, N, K)), gt_buf(NULL, (size_t)gq_scale_bytes(fmt, N, K)),
+                fmt == NN_QFMT_NVFP4 ? (3.0f + gt_frand()) / 2688.0f : 1.0f};
+    gq_fill_codes(fmt, m.codes.contents, gq_code_bytes(fmt, N, K));
+    gq_fill_scales(fmt, m.scales.contents, gq_scale_bytes(fmt, N, K));
+    return m;
+}
+
+static nn_ref_qmat gmat_ref(const gmat_t *m, int fmt, int64_t K) {
+    return (nn_ref_qmat){fmt, m->N, K, m->codes.contents, m->scales.contents, m->f};
+}
+
+/* one gemv_rows launch; with cw, the conv epilogue's bindings */
+static void gemv_launch(id<MTLComputePipelineState> p,
+                        const gmat_t *m,
+                        int nseg,
+                        id<MTLBuffer> xb,
+                        id<MTLBuffer> out,
+                        const nn_gemvr_args *a,
+                        int64_t tiles,
+                        id<MTLBuffer> cw,
+                        const runs_t *rs,
+                        id<MTLBuffer> base,
+                        const id<MTLBuffer> *st,
+                        int nst) {
+    gt_dispatch_t d = gt_begin(p);
+    for (int i = 0; i < NN_SEG_MAX; i++) {
+        [d.enc setBuffer:m[i < nseg ? i : 0].codes offset:0 atIndex:NN_GEMVR_BUF_W + (NSUInteger)i];
+        [d.enc setBuffer:m[i < nseg ? i : 0].scales offset:0 atIndex:NN_GEMVR_BUF_S + (NSUInteger)i];
+    }
+    [d.enc setBuffer:xb offset:0 atIndex:NN_GEMVR_BUF_X];
+    [d.enc setBuffer:out offset:0 atIndex:NN_GEMVR_BUF_Y];
+    [d.enc setBytes:a length:sizeof *a atIndex:NN_GEMVR_BUF_ARGS];
+    if (cw) {
+        [d.enc setBuffer:cw offset:0 atIndex:NN_GEMVR_BUF_CW];
+        [d.enc setBytes:rs->rows length:(NSUInteger)rs->R * sizeof(nn_row) atIndex:NN_GEMVR_BUF_ROWS];
+        [d.enc setBuffer:base offset:0 atIndex:NN_GEMVR_BUF_BASE];
+        for (int i = 0; i < nst; i++) [d.enc useResource:st[i] usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+    }
+    gt_run(d, (NSUInteger)tiles, 1, NN_GEMVR_TG);
+}
+
+/* gemv_rows over nseg matrices of K columns for R rows: each segment's own rows of x, its rows of y.
+ * With conv (one segment), also the attention conv epilogue over runs. */
+static void case_gemv(int fmt, int R, int64_t K, const int64_t *Ns, int nseg, float softcap, int conv) {
+    gmat_t m[NN_SEG_MAX];
+    nn_gemvr_args a = {.K = (int32_t)K, .nseg = nseg, .softcap = softcap};
+    int64_t xo = 0, yo = 0, tiles = 0;
+    for (int s = 0; s < nseg; s++) {
+        m[s] = gmat_new(fmt, Ns[s], K);
+        tiles += (Ns[s] + NN_GEMVR_ROWS_PER_TG - 1) / NN_GEMVR_ROWS_PER_TG;
+        a.s[s] = (nn_seg){(int32_t)tiles, (int32_t)Ns[s], (int32_t)xo, (int32_t)yo, m[s].f, {0}};
+        xo += R * K;
+        yo += R * Ns[s] + 4;
+    }
+    float *x = gt_fill_act(xo, 2.0f);
+    id<MTLBuffer> xb = gt_buf(x, (size_t)xo * 4), yb = gt_buf(NULL, (size_t)yo * 4);
+    for (int64_t i = 0; i < yo; i++) ((float *)yb.contents)[i] = 12345.0f;
+    nn_fc_t fc[4] = {
+        {NN_FC_ROWS, 0, R}, {NN_FC_ROWS_FMT, 0, fmt}, {NN_FC_ROWS_SOFTCAP, 1, softcap > 0}, {NN_FC_ROWS_SCONV, 1, 0}};
+    gemv_launch(rows_pipe("gemv_rows", M_GEMV, fc, 4), m, nseg, xb, yb, &a, tiles, nil, NULL, nil, NULL, 0);
+
+    float *v = malloc((size_t)Ns[0] * 4), *vabs = malloc((size_t)Ns[0] * 4);
+    for (int s = 0; s < nseg; s++) {
+        const nn_ref_qmat q = gmat_ref(&m[s], fmt, K);
+        float *vs = realloc(v, (size_t)Ns[s] * 4), *va = realloc(vabs, (size_t)Ns[s] * 4);
+        v = vs;
+        vabs = va;
+        for (int t = 0; t < R; t++) {
+            nn_ref_gemv_q(&q, x + a.s[s].x + t * K, v, vabs);
+            char nm[128];
+            snprintf(nm, sizeof nm, "gemv_rows %s R=%d K=%lld seg %d row %d%s", fmt ? "mxfp8" : "nvfp4", R,
+                     (long long)K, s, t, softcap > 0 ? " softcap" : "");
+            gt_check_dot(nm, (float *)yb.contents + a.s[s].y + t * Ns[s], v, vabs, Ns[s], 1, softcap, GT_GEMM_TOL);
+        }
+        gt_expect("gemv_rows sentinel after segment", ((float *)yb.contents)[a.s[s].y + R * Ns[s]] == 12345.0f);
+    }
+    free(v);
+    free(vabs);
+    if (!conv) return;
+
+    /* the conv epilogue from the kernel's own projections: runs of 1, R - 3 and 2 rows */
+    const int64_t C = Ns[0];
+    const int len[3] = {1, R - 3, 2};
+    const int32_t t0[3] = {0, 9, 40};
+    runs_t rs = runs_new(len, 3, t0);
+    id<MTLBuffer> st[3], base = gt_buf(NULL, (size_t)(R * C) * 4), rb = gt_buf(NULL, (size_t)(R * C) * 4);
+    uint16_t *cw = malloc((size_t)C * 8);
+    gt_fill_bf16(cw, C * 4, 0.7f);
+    id<MTLBuffer> cwb = gt_buf(cw, (size_t)C * 8);
+    float *state[3], *bv = base.contents;
+    for (int i = 0; i < R * C; i++) bv[i] = gt_frand() * 3.0f;
+    for (int i = 0; i < 3; i++) {
+        st[i] = gt_buf(NULL, 64 + (size_t)C * 12);
+        float *sp = (float *)((uint8_t *)st[i].contents + 64);
+        for (int j = 0; j < 3 * C; j++) sp[j] = t0[i] ? nn_ref_bf16_round(gt_frand() * 2.0f) : 0.0f;
+        state[i] = malloc((size_t)C * 12);
+        memcpy(state[i], sp, (size_t)C * 12);
+    }
+    for (int r = 0; r < R; r++) rs.rows[r].conv = st[rs.run_of[r]].gpuAddress;
+    a.has_base = 1;
+    a.conv_off = 64;
+    fc[3].value = 1;
+    gemv_launch(rows_pipe("gemv_rows", M_GEMV, fc, 4), m, nseg, xb, rb, &a, tiles, cwb, &rs, base, st, 3);
+    float *want = malloc((size_t)C * 4);
+    for (int r = 0; r < R; r++) {
+        nn_ref_sconv_res((float *)yb.contents + r * C, cw, state[rs.run_of[r]], bv + r * C, C, 0, want);
+        char nm[128];
+        snprintf(nm, sizeof nm, "gemv_rows conv epilogue R=%d row %d (run %d)", R, r, rs.run_of[r]);
+        gt_check_r(nm, (float *)rb.contents + r * C, want, bv + r * C, C, 0.01);
+    }
+    int same = 1;
+    for (int i = 0; i < 3; i++) same &= !memcmp((uint8_t *)st[i].contents + 64, state[i], (size_t)C * 12);
+    gt_expect("gemv_rows conv epilogue: each run's conv state", same);
+    for (int i = 0; i < 3; i++) free(state[i]);
+    free(want);
+    free(cw);
+    free(x);
+}
+
+/* ---- router_rows -------------------------------------------------------------------------------- */
+
+static void case_router(int R, int E, int64_t D) {
+    uint16_t *w = malloc((size_t)(E * D) * 2);
+    gt_fill_bf16(w, E * D, 0.05f);
+    float *y = gt_fill_act(R * D, 2.0f);
+    id<MTLBuffer> wb = gt_buf(w, (size_t)(E * D) * 2), yb = gt_buf(y, (size_t)(R * D) * 4);
+    id<MTLBuffer> zb = gt_buf(NULL, (size_t)(R * E) * 4), route = gt_buf(NULL, sizeof(nn_route));
+    const nn_routerr_args a = {E, (int32_t)D};
+    nn_fc_t fc[1] = {{NN_FC_ROWS, 0, R}};
+    gt_dispatch_t d = gt_begin(rows_pipe("router_rows", M_ROUTER, fc, 1));
+    [d.enc setBuffer:wb offset:0 atIndex:NN_ROUTERR_BUF_W];
+    [d.enc setBuffer:yb offset:0 atIndex:NN_ROUTERR_BUF_Y];
+    [d.enc setBuffer:zb offset:0 atIndex:NN_ROUTERR_BUF_Z];
+    [d.enc setBytes:&a length:sizeof a atIndex:NN_ROUTERR_BUF_ARGS];
+    gt_run(d, (NSUInteger)(E + NN_ROUTER_ROWS_PER_TG - 1) / NN_ROUTER_ROWS_PER_TG, 1, NN_ROUTER_TG);
+
+    float *z = malloc((size_t)E * 4), *za = malloc((size_t)E * 4), bias[NN_ROUTER_MAX_E] = {0};
+    id<MTLBuffer> bb = gt_buf(bias, sizeof bias);
+    int same = 1;
+    for (int t = 0; t < R; t++) {
+        char nm[96];
+        nn_ref_gemv_bf16(w, y + t * D, E, D, z, za);
+        snprintf(nm, sizeof nm, "router_rows R=%d E=%d D=%lld row %d", R, E, (long long)D, t);
+        gt_check_dot(nm, (float *)zb.contents + t * E, z, za, E, 0, 0, GT_GEMV_TOL);
+        const nn_router_args ra = {E, (int32_t)D, 1, 1.0f};
+        d = gt_begin(gt_pipeline("router", NULL, 0));
+        [d.enc setBuffer:wb offset:0 atIndex:NN_ROUTER_BUF_W];
+        [d.enc setBuffer:bb offset:0 atIndex:NN_ROUTER_BUF_BIAS];
+        [d.enc setBuffer:yb offset:(NSUInteger)(t * D) * 4 atIndex:NN_ROUTER_BUF_Y];
+        [d.enc setBuffer:route offset:0 atIndex:NN_ROUTER_BUF_ROUTE];
+        [d.enc setBytes:&ra length:sizeof ra atIndex:NN_ROUTER_BUF_ARGS];
+        gt_run(d, (NSUInteger)(E + NN_ROUTER_ROWS_PER_TG - 1) / NN_ROUTER_ROWS_PER_TG, 1, NN_ROUTER_TG);
+        same &= !memcmp(((nn_route *)route.contents)->z, (float *)zb.contents + t * E, (size_t)E * 4);
+    }
+    char nm[96];
+    snprintf(nm, sizeof nm, "router_rows R=%d E=%d: the router's logits bit for bit", R, E);
+    gt_expect(nm, same);
+    free(w);
+    free(y);
+    free(z);
+    free(za);
+}
+
+/* ---- moe_group_rows, moe_w13_rows, moe_w2_rows, moe_sum_rows ---------------------------------------- */
+
+/* R rows' k ascending experts of E: half of each row's from a hot set of k + 2, so some experts get
+ * many rows and every tile class fills */
+static void route_rows(int R, int E, int k, int32_t *ids, float *w) {
+    for (int r = 0; r < R; r++) {
+        unsigned char pick[NN_ROUTER_MAX_E] = {0};
+        for (int j = 0; j < k;) {
+            const int e = j < k / 2 ? (int)(gq_bits() % (uint64_t)(k + 2)) : (int)(gq_bits() % (uint64_t)E);
+            if (!pick[e]) pick[e] = 1, j++;
+        }
+        float sum = 0;
+        for (int e = 0, j = 0; e < E; e++)
+            if (pick[e]) {
+                ids[r * k + j] = e;
+                w[r * k + j] = 0.2f + 0.8f * fabsf(gt_frand());
+                sum += w[r * k + j++];
+            }
+        for (int j = 0; j < k; j++) w[r * k + j] *= 2.5f / sum;
+    }
+}
+
+static int tile_class(int n) { return n <= 2 ? 0 : n <= 4 ? 1 : n <= 8 ? 2 : 3; }
+
+static int cmp_int4(const void *a, const void *b) { return ((const int32_t *)a)[0] - ((const int32_t *)b)[0]; }
+
+static void case_moe(int fmt, const char *what, int64_t D, int64_t I, int E, int k, int R) {
+    gq_layer_t L = gq_layer_new(fmt, D, I, E, k);
+    int32_t ids[NN_ROWS_MAX * NN_MOE_MAX_K];
+    float rw[NN_ROWS_MAX * NN_MOE_MAX_K];
+    route_rows(R, E, k, ids, rw);
+    const int nk = R * k;
+    float *y = gt_fill_act(R * D, 2.0f);
+    id<MTLBuffer> idb = gt_buf(ids, (size_t)nk * 4), rwb = gt_buf(rw, (size_t)nk * 4),
+                  yb = gt_buf(y, (size_t)(R * D) * 4);
+    id<MTLBuffer> hdr = gt_buf(NULL, sizeof(nn_moer_hdr)), list = gt_buf(NULL, (size_t)nk * 4);
+    id<MTLBuffer> tiles = gt_buf(NULL, (size_t)NN_MOE_CLASSES * NN_ROUTER_MAX_E * 16);
+    id<MTLBuffer> act = gt_buf(NULL, (size_t)(nk * I) * 4), dout = gt_buf(NULL, (size_t)(nk * D) * 4);
+    const nn_moer_args ma = {(int32_t)D,
+                             (int32_t)I,
+                             k,
+                             L.args.expert_stride,
+                             L.args.w13_off,
+                             L.args.w13_scale_off,
+                             L.args.w2_off,
+                             L.args.w2_scale_off,
+                             64,
+                             R,
+                             E,
+                             (int32_t)(2 * I / NN_MOE_W13_ROWS_PER_TG),
+                             (int32_t)(D / NN_MOEW2R_ROWS_PER_TG),
+                             {0}};
+    gt_dispatch_t d = gt_begin(rows_pipe("moe_group_rows", M_GROUP, NULL, 0));
+    [d.enc setBuffer:idb offset:0 atIndex:NN_MOER_BUF_IDS];
+    [d.enc setBuffer:hdr offset:0 atIndex:NN_MOER_BUF_HDR];
+    [d.enc setBuffer:list offset:0 atIndex:NN_MOER_BUF_LIST];
+    [d.enc setBuffer:tiles offset:0 atIndex:NN_MOER_BUF_TILES];
+    [d.enc setBytes:&ma length:sizeof ma atIndex:NN_MOER_BUF_ARGS];
+    gt_run(d, 1, 1, NN_ROUTER_MAX_E);
+
+    /* the lists and tiles in C */
+    int off[NN_ROUTER_MAX_E + 1] = {0}, cnt[NN_MOE_CLASSES] = {0}, want_list[NN_ROWS_MAX * NN_MOE_MAX_K];
+    int32_t want_tiles[NN_MOE_CLASSES][NN_ROUTER_MAX_E][4];
+    for (int e = 0, at = 0; e < E; e++) {
+        off[e] = at;
+        for (int p = 0; p < nk; p++)
+            if (ids[p] == e) want_list[at++] = p;
+        const int n = at - off[e];
+        if (n) {
+            int32_t *tl = want_tiles[tile_class(n)][cnt[tile_class(n)]++];
+            tl[0] = e, tl[1] = off[e], tl[2] = n, tl[3] = 0;
+        }
+    }
+    const nn_moer_hdr *h = hdr.contents;
+    int ok = !memcmp(list.contents, want_list, (size_t)nk * 4);
+    int classes = 0;
+    for (int c = 0; c < NN_MOE_CLASSES; c++) {
+        int32_t got[NN_ROUTER_MAX_E][4];
+        memcpy(got, (int32_t *)tiles.contents + c * NN_ROUTER_MAX_E * 4, (size_t)cnt[c] * 16);
+        qsort(got, (size_t)cnt[c], 16, cmp_int4);
+        ok &= (int)h->grid13[c][0] == cnt[c] && (int)h->grid2[c][0] == cnt[c] &&
+              !memcmp(got, want_tiles[c], (size_t)cnt[c] * 16);
+        ok &= h->grid13[c][1] == (uint32_t)ma.ncol13 && h->grid2[c][1] == (uint32_t)ma.ncol2 && h->grid13[c][2] == 1;
+        classes += cnt[c] > 0;
+    }
+    char nm[160];
+    snprintf(nm, sizeof nm, "moe_group_rows %s R=%d: lists, tiles of %d classes, grids", what, R, classes);
+    gt_expect(nm, ok);
+
+    /* w13 and w2, one launch per class */
+    for (int s = 0; s < 2; s++) {
+        gt_dispatch_t e = gt_begin(rows_pipe(s ? "moe_w2_rows" : "moe_w13_rows", s ? M_W2 : M_W13,
+                                             (nn_fc_t[]){{NN_FC_ROWS, 0, 2}, {NN_FC_ROWS_FMT, 0, fmt}}, 2));
+        for (int c = 0; c < NN_MOE_CLASSES; c++) {
+            const nn_fc_t fc[2] = {{NN_FC_ROWS, 0, 2 << c}, {NN_FC_ROWS_FMT, 0, fmt}};
+            [e.enc setComputePipelineState:rows_pipe(s ? "moe_w2_rows" : "moe_w13_rows", s ? M_W2 : M_W13, fc, 2)];
+            [e.enc setBuffer:L.blk offset:0 atIndex:NN_MOER_BUF_W];
+            [e.enc setBuffer:s ? L.f2 : L.f13 offset:0 atIndex:NN_MOER_BUF_FACTOR];
+            [e.enc setBuffer:list offset:0 atIndex:NN_MOER_BUF_LIST];
+            [e.enc setBuffer:tiles offset:(NSUInteger)c * NN_ROUTER_MAX_E * 16 atIndex:NN_MOER_BUF_TILES];
+            [e.enc setBuffer:s ? act : yb offset:0 atIndex:NN_MOER_BUF_X];
+            [e.enc setBuffer:s ? dout : act offset:0 atIndex:NN_MOER_BUF_OUT];
+            [e.enc setBytes:&ma length:sizeof ma atIndex:NN_MOER_BUF_ARGS];
+            [e.enc dispatchThreadgroupsWithIndirectBuffer:hdr
+                                     indirectBufferOffset:s ? offsetof(nn_moer_hdr, grid2[c])
+                                                            : offsetof(nn_moer_hdr, grid13[c])
+                                    threadsPerThreadgroup:MTLSizeMake(NN_MOE_TG, 1, 1)];
+        }
+        gt_run_encoded(e);
+    }
+    int64_t bad13 = 0, n13 = 0;
+    float *v = malloc((size_t)D * 4), *va = malloc((size_t)D * 4);
+    for (int p = 0; p < nk; p++) {
+        const nn_ref_qmat w13 = gq_expert(&L, ids[p], 0), w2 = gq_expert(&L, ids[p], 1);
+        const float *yr = y + (p / k) * D, *ap = (float *)act.contents + p * I;
+        for (int64_t i = 0; i < I; i++, n13++) {
+            double ag, au;
+            const double g = nn_ref_q_dot(&w13, 2 * i, yr, &ag), u = nn_ref_q_dot(&w13, 2 * i + 1, yr, &au);
+            bad13 += !gq_act_ok(ap[i], g, u, GT_GEMM_TOL * ag, GT_GEMM_TOL * au);
+        }
+        nn_ref_gemv_q(&w2, ap, v, va);
+        snprintf(nm, sizeof nm, "moe_w2_rows %s R=%d entry %d (expert %d)", what, R, p, ids[p]);
+        gt_check_dot(nm, (float *)dout.contents + p * D, v, va, D, 1, 0, GT_GEMM_TOL);
+    }
+    snprintf(nm, sizeof nm, "moe_w13_rows %s R=%d: %lld activations, %lld bad", what, R, (long long)n13,
+             (long long)bad13);
+    gt_expect(nm, bad13 == 0);
+
+    /* the sum and MLP conv over runs of 2, R - 3 and 1 rows */
+    const int len[3] = {2, R - 3, 1};
+    const int32_t t0[3] = {5, 0, 30};
+    runs_t rs = runs_new(len, 3, t0);
+    uint16_t *cw = malloc((size_t)D * 8);
+    gt_fill_bf16(cw, D * 4, 0.7f);
+    id<MTLBuffer> cwb = gt_buf(cw, (size_t)D * 8), hb = gt_buf(NULL, (size_t)(R * D) * 4), st[3];
+    float *base = gt_fill_act(R * D, 3.0f), *state[3];
+    memcpy(hb.contents, base, (size_t)(R * D) * 4);
+    for (int i = 0; i < 3; i++) {
+        st[i] = gt_buf(NULL, 64 + (size_t)D * 12);
+        float *sp = (float *)((uint8_t *)st[i].contents + 64);
+        for (int j = 0; j < 3 * D; j++) sp[j] = t0[i] ? nn_ref_bf16_round(gt_frand()) : 0.0f;
+        state[i] = malloc((size_t)D * 12);
+        memcpy(state[i], sp, (size_t)D * 12);
+    }
+    for (int r = 0; r < R; r++) rs.rows[r].conv = st[rs.run_of[r]].gpuAddress;
+    d = gt_begin(rows_pipe("moe_sum_rows", M_SUM, NULL, 0));
+    [d.enc setBuffer:dout offset:0 atIndex:NN_MOER_BUF_X];
+    [d.enc setBuffer:rwb offset:0 atIndex:NN_MOER_BUF_RW];
+    [d.enc setBuffer:cwb offset:0 atIndex:NN_MOER_BUF_CW];
+    [d.enc setBytes:rs.rows length:(NSUInteger)R * sizeof(nn_row) atIndex:NN_MOER_BUF_ROWS];
+    [d.enc setBuffer:hb offset:0 atIndex:NN_MOER_BUF_OUT];
+    [d.enc setBytes:&ma length:sizeof ma atIndex:NN_MOER_BUF_ARGS];
+    for (int i = 0; i < 3; i++) [d.enc useResource:st[i] usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+    gt_run(d, (NSUInteger)(D + NN_MOESR_TG - 1) / NN_MOESR_TG, 1, NN_MOESR_TG);
+    float *m = malloc((size_t)D * 4), *want = malloc((size_t)D * 4);
+    for (int r = 0; r < R; r++) {
+        for (int64_t c = 0; c < D; c++) {
+            double o = 0;
+            for (int j = 0; j < k; j++) o += (double)rw[r * k + j] * ((float *)dout.contents)[(r * k + j) * D + c];
+            m[c] = nn_ref_bf16_round((float)o);
+        }
+        nn_ref_sconv_res(m, cw, state[rs.run_of[r]], base + r * D, D, 1, want);
+        snprintf(nm, sizeof nm, "moe_sum_rows %s R=%d row %d (run %d)", what, R, r, rs.run_of[r]);
+        gt_check_bf16(nm, (float *)hb.contents + r * D, want, D, 0.01);
+    }
+    for (int i = 0; i < 3; i++) {
+        snprintf(nm, sizeof nm, "moe_sum_rows %s R=%d conv state of run %d", what, R, i);
+        gt_check_bf16(nm, (float *)((uint8_t *)st[i].contents + 64), state[i], 3 * D, 0.01);
+        free(state[i]);
+    }
+    free(m);
+    free(want);
+    free(base);
+    free(cw);
+    free(v);
+    free(va);
+    free(y);
+}
+
+/* ---- kv_rows, attn_rows, kv_commit_rows --------------------------------------------------------- */
+
+typedef struct {
+    id<MTLBuffer> kv, conv; /* [K | V] halves; k state then v state */
+} actx_t;
+
+/* One visit for rows in runs (len[i] rows of context i from position t0[i]); rows at t >= tmax are left
+ * to the split path (kv_rows stops before them, attn_rows skips them). Contexts hold positions before
+ * their run: random cache rows, NaN where the window never reached. */
+static void case_attn(const char *what,
+                      int H,
+                      int G,
+                      int d,
+                      int Rr,
+                      int X,
+                      int32_t window,
+                      int64_t ctx,
+                      const int *len,
+                      const int32_t *t0,
+                      int nrun,
+                      int32_t tmax) {
+    const int global = window == 0, C = G * d, nq = 2 * H * d + H * Rr + H;
+    const int64_t crows = nn_kv_rows(window, ctx);
+    const size_t half = nn_kv_half_bytes(G, d, crows), cbytes = (size_t)C * 12;
+    runs_t rs = runs_new(len, nrun, t0);
+    const int R = rs.R;
+    uint16_t *qs = malloc((size_t)H * d * 2), *rsc = malloc((size_t)H * Rr * 2), *proj = malloc((size_t)Rr * X * 2);
+    for (int i = 0; i < H * d; i++) qs[i] = nn_ref_f32_to_bf16(1.0f + 0.5f * gt_frand());
+    for (int i = 0; i < H * Rr; i++) rsc[i] = nn_ref_f32_to_bf16(1.0f + 0.5f * gt_frand());
+    gt_fill_bf16(proj, (int64_t)Rr * X, 1.0f);
+    uint16_t *w[2];
+    for (int y = 0; y < 2; y++) {
+        w[y] = malloc((size_t)C * 8);
+        gt_fill_bf16(w[y], (int64_t)C * 4, 0.7f);
+    }
+    float *qg = malloc((size_t)(R * nq) * 4), *xk = malloc((size_t)(R * C) * 4), *xv = malloc((size_t)(R * C) * 4);
+    float *dk = malloc((size_t)(R * G * 4) * 4), *dv = malloc((size_t)(R * G * 4) * 4);
+    for (int r = 0; r < R; r++) {
+        float *qi = qg + r * nq;
+        for (int h = 0; h < H; h++) {
+            for (int i = 0; i < d; i++) qi[h * d + i] = nn_ref_bf16_round(gt_frand() * 3.0f * gt_head_mult(h));
+            for (int i = 0; i < d; i++) qi[H * d + h * d + i] = nn_ref_bf16_round(gt_frand() * 4.0f);
+            for (int j = 0; j < Rr; j++)
+                qi[2 * H * d + h * Rr + j] = nn_ref_bf16_round(gt_frand() * 4.0f * gt_head_mult(h + 1));
+            qi[2 * H * d + H * Rr + h] = nn_ref_bf16_round(2.0f + 4.0f * gt_frand());
+        }
+        for (int c = 0; c < C; c++) {
+            xk[r * C + c] = nn_ref_bf16_round(gt_frand() * 4.0f * gt_head_mult(c / d));
+            xv[r * C + c] = nn_ref_bf16_round(gt_frand() * 4.0f * gt_head_mult(c / d + 1));
+        }
+        for (int i = 0; i < G * 4; i++) dk[r * G * 4 + i] = nn_ref_bf16_round(gt_frand() * 0.5f);
+        for (int i = 0; i < G * 4; i++) dv[r * G * 4 + i] = nn_ref_bf16_round(gt_frand() * 0.5f);
+    }
+    /* each context twice: A for attn_fused row by row, B for the rows kernels */
+    actx_t A[NN_ROWS_MAX], B[NN_ROWS_MAX];
+    for (int i = 0; i < nrun; i++) {
+        A[i] = (actx_t){gt_buf(NULL, 2 * half), gt_buf(NULL, 2 * cbytes)};
+        uint16_t *cp = A[i].kv.contents;
+        for (int y = 0; y < 2; y++)
+            for (int g = 0; g < G; g++)
+                for (int64_t r = 0; r < crows; r++) {
+                    const int live = r < t0[i] || (window && t0[i] >= window);
+                    uint16_t *row = cp + y * half / 2 + nn_kv_row_offset(g, r, d, crows) / 2;
+                    for (int c = 0; c < d; c++)
+                        row[c] = live ? nn_ref_f32_to_bf16(gt_frand() * (y ? 1.7f : 4.0f)) : 0x7fc0;
+                }
+        float *s = A[i].conv.contents;
+        for (int j = 0; j < 6 * C; j++) s[j] = t0[i] ? nn_ref_bf16_round(gt_frand() * 3.0f) : 0.0f;
+        B[i] = (actx_t){gt_buf(A[i].kv.contents, 2 * half), gt_buf(A[i].conv.contents, 2 * cbytes)};
+    }
+    void *kv0[NN_ROWS_MAX], *conv0[NN_ROWS_MAX];
+    for (int i = 0; i < nrun; i++) {
+        kv0[i] = malloc(2 * half);
+        conv0[i] = malloc(2 * cbytes);
+        memcpy(kv0[i], A[i].kv.contents, 2 * half);
+        memcpy(conv0[i], A[i].conv.contents, 2 * cbytes);
+    }
+    id<MTLBuffer> qsb = gt_buf(qs, (size_t)H * d * 2), rsb = gt_buf(rsc, (size_t)H * Rr * 2),
+                  pb = gt_buf(proj, (size_t)Rr * X * 2);
+    id<MTLBuffer> wb[2] = {gt_buf(w[0], (size_t)C * 8), gt_buf(w[1], (size_t)C * 8)};
+    id<MTLBuffer> qgb = gt_buf(qg, (size_t)(R * nq) * 4),
+                  xb[2] = {gt_buf(xk, (size_t)(R * C) * 4), gt_buf(xv, (size_t)(R * C) * 4)};
+    id<MTLBuffer> db[2] = {gt_buf(dk, (size_t)(R * G * 4) * 4), gt_buf(dv, (size_t)(R * G * 4) * 4)};
+    id<MTLBuffer> outA = gt_buf(NULL, (size_t)(R * H * d) * 4), outB = gt_buf(NULL, (size_t)(R * H * d) * 4);
+    id<MTLBuffer> stg = gt_buf(NULL, (size_t)(2 * R * C) * 2);
+    for (int i = 0; i < R * H * d; i++) ((float *)outA.contents)[i] = ((float *)outB.contents)[i] = 777.0f;
+    const float scale = (float)(1.0 / sqrt((double)d)), n_floor = X >= 1024 ? 8192.0f : 4.0f;
+
+    /* A: attn_fused on each live row in order */
+    nn_fc_t fd[2] = {{NN_FC_HEAD_D, 0, d}, {NN_FC_REL_R, 0, Rr}};
+    id<MTLComputePipelineState> af = gt_pipeline("attn_fused", fd, 2);
+    for (int r = 0; r < R; r++) {
+        const int32_t t = rs.rows[r].t;
+        const int i = rs.run_of[r];
+        if (t >= tmax) continue;
+        const nn_af_args a = {H,
+                              G,
+                              X,
+                              t,
+                              window,
+                              (int32_t)crows,
+                              (int32_t)nn_kv_row(t, window),
+                              global,
+                              GT_THETA_QK,
+                              GT_THETA_REL,
+                              GT_ALPHA,
+                              n_floor,
+                              GT_EPS,
+                              scale};
+        gt_dispatch_t dp = gt_begin(af);
+        [dp.enc setBuffer:qgb offset:(NSUInteger)(r * nq) * 4 atIndex:NN_AF_BUF_QIN];
+        [dp.enc setBuffer:qsb offset:0 atIndex:NN_AF_BUF_QSCALE];
+        [dp.enc setBuffer:rsb offset:0 atIndex:NN_AF_BUF_RSCALE];
+        [dp.enc setBuffer:pb offset:0 atIndex:NN_AF_BUF_PROJ];
+        [dp.enc setBuffer:xb[0] offset:(NSUInteger)(r * C) * 4 atIndex:NN_AF_BUF_XK];
+        [dp.enc setBuffer:xb[1] offset:(NSUInteger)(r * C) * 4 atIndex:NN_AF_BUF_XV];
+        [dp.enc setBuffer:wb[0] offset:0 atIndex:NN_AF_BUF_WK];
+        [dp.enc setBuffer:wb[1] offset:0 atIndex:NN_AF_BUF_WV];
+        [dp.enc setBuffer:db[0] offset:(NSUInteger)(r * G * 4) * 4 atIndex:NN_AF_BUF_DK];
+        [dp.enc setBuffer:db[1] offset:(NSUInteger)(r * G * 4) * 4 atIndex:NN_AF_BUF_DV];
+        [dp.enc setBuffer:A[i].conv offset:0 atIndex:NN_AF_BUF_SK];
+        [dp.enc setBuffer:A[i].conv offset:cbytes atIndex:NN_AF_BUF_SV];
+        [dp.enc setBuffer:A[i].kv offset:0 atIndex:NN_AF_BUF_K];
+        [dp.enc setBuffer:A[i].kv offset:half atIndex:NN_AF_BUF_V];
+        [dp.enc setBuffer:outA offset:(NSUInteger)(r * H * d) * 4 atIndex:NN_AF_BUF_OUT];
+        [dp.enc setBytes:&a length:sizeof a atIndex:NN_AF_BUF_ARGS];
+        gt_run(dp, (NSUInteger)G, 1, NN_AF_TG);
+    }
+
+    /* B: kv_rows, attn_rows, kv_commit_rows in one command buffer */
+    for (int r = 0; r < R; r++) {
+        rs.rows[r].kv = B[rs.run_of[r]].kv.gpuAddress;
+        rs.rows[r].conv = B[rs.run_of[r]].conv.gpuAddress;
+    }
+    const nn_attnr_args aa = {R,
+                              H,
+                              G,
+                              X,
+                              window,
+                              (int32_t)crows,
+                              global,
+                              !global,
+                              tmax,
+                              nq,
+                              0,
+                              (uint32_t)half,
+                              {0, (uint32_t)cbytes},
+                              GT_THETA_QK,
+                              GT_THETA_REL,
+                              GT_ALPHA,
+                              n_floor,
+                              GT_EPS,
+                              scale};
+    id<MTLCommandBuffer> cb = [gt_gpu->queue commandBuffer];
+    id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+    for (int i = 0; i < nrun; i++) {
+        [e useResource:B[i].kv usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+        [e useResource:B[i].conv usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+    }
+    [e setComputePipelineState:rows_pipe("kv_rows", M_KV, fd, 1)];
+    [e setBuffer:xb[0] offset:0 atIndex:NN_KVR_BUF_XK];
+    [e setBuffer:xb[1] offset:0 atIndex:NN_KVR_BUF_XV];
+    [e setBuffer:wb[0] offset:0 atIndex:NN_KVR_BUF_WK];
+    [e setBuffer:wb[1] offset:0 atIndex:NN_KVR_BUF_WV];
+    [e setBuffer:db[0] offset:0 atIndex:NN_KVR_BUF_DK];
+    [e setBuffer:db[1] offset:0 atIndex:NN_KVR_BUF_DV];
+    [e setBuffer:stg offset:0 atIndex:NN_KVR_BUF_ST];
+    [e setBytes:&aa length:sizeof aa atIndex:NN_KVR_BUF_ARGS];
+    [e setBytes:rs.rows length:(NSUInteger)R * sizeof(nn_row) atIndex:NN_KVR_BUF_ROWS];
+    [e dispatchThreadgroups:MTLSizeMake((NSUInteger)G, 2, (NSUInteger)R)
+        threadsPerThreadgroup:MTLSizeMake((NSUInteger)d, 1, 1)];
+    [e setComputePipelineState:rows_pipe("attn_rows", M_ATTN, fd, 2)];
+    [e setBuffer:qgb offset:0 atIndex:NN_AR_BUF_QIN];
+    [e setBuffer:qsb offset:0 atIndex:NN_AR_BUF_QSCALE];
+    [e setBuffer:rsb offset:0 atIndex:NN_AR_BUF_RSCALE];
+    [e setBuffer:pb offset:0 atIndex:NN_AR_BUF_PROJ];
+    [e setBuffer:stg offset:0 atIndex:NN_AR_BUF_ST];
+    [e setBuffer:outB offset:0 atIndex:NN_AR_BUF_OUT];
+    [e setBytes:&aa length:sizeof aa atIndex:NN_AR_BUF_ARGS];
+    [e setBytes:rs.rows length:(NSUInteger)R * sizeof(nn_row) atIndex:NN_AR_BUF_ROWS];
+    [e dispatchThreadgroups:MTLSizeMake((NSUInteger)G, (NSUInteger)R, 1)
+        threadsPerThreadgroup:MTLSizeMake(NN_AF_TG, 1, 1)];
+    if (!global) {
+        [e setComputePipelineState:rows_pipe("kv_commit_rows", M_COMMIT, fd, 1)];
+        [e setBuffer:stg offset:0 atIndex:NN_KVR_BUF_ST];
+        [e setBytes:&aa length:sizeof aa atIndex:NN_KVR_BUF_ARGS];
+        [e setBytes:rs.rows length:(NSUInteger)R * sizeof(nn_row) atIndex:NN_KVR_BUF_ROWS];
+        [e dispatchThreadgroups:MTLSizeMake((NSUInteger)(G * d / 8 + NN_KVCR_TG - 1) / NN_KVCR_TG, 2, (NSUInteger)R)
+            threadsPerThreadgroup:MTLSizeMake(NN_KVCR_TG, 1, 1)];
+    }
+    [e endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    gt_expect("attn rows command buffer", cb.status == MTLCommandBufferStatusCompleted);
+
+    char nm[160];
+    int same_kv = 1, same_conv = 1;
+    for (int i = 0; i < nrun; i++) {
+        same_kv &= !memcmp(A[i].kv.contents, B[i].kv.contents, 2 * half);
+        same_conv &= !memcmp(A[i].conv.contents, B[i].conv.contents, 2 * cbytes);
+    }
+    snprintf(nm, sizeof nm, "attn rows %s: outputs as attn_fused row by row", what);
+    gt_expect(nm, !memcmp(outA.contents, outB.contents, (size_t)(R * H * d) * 4));
+    snprintf(nm, sizeof nm, "attn rows %s: caches as attn_fused leaves them", what);
+    gt_expect(nm, same_kv);
+    snprintf(nm, sizeof nm, "attn rows %s: conv states as attn_fused leaves them", what);
+    gt_expect(nm, same_conv);
+
+    /* the references, row by row from each context's initial state */
+    float *q = malloc((size_t)H * d * 4), *rr = malloc((size_t)H * Rr * 4), *lrel = malloc((size_t)H * X * 4);
+    float *kvo = malloc((size_t)C * 4), *want = malloc((size_t)H * d * 4);
+    for (int r = 0; r < R; r++) {
+        const int32_t t = rs.rows[r].t, n = t - nn_attn_first_key(t, window) + 1;
+        const int i = rs.run_of[r];
+        if (t >= tmax) {
+            snprintf(nm, sizeof nm, "attn rows %s: row %d past tmax untouched", what, r);
+            gt_expect(nm, ((float *)outB.contents)[r * H * d] == 777.0f);
+            continue;
+        }
+        uint16_t *cp = kv0[i];
+        for (int y = 0; y < 2; y++) {
+            nn_ref_kv_post((y ? xv : xk) + r * C, w[y], (y ? dv : dk) + r * G * 4, (float *)conv0[i] + y * 3 * C, G, d,
+                           global, y, GT_THETA_QK, GT_EPS, kvo);
+            for (int g = 0; g < G; g++) {
+                uint16_t *row = cp + y * half / 2 + nn_kv_row_offset(g, nn_kv_row(t, window), d, crows) / 2;
+                for (int c = 0; c < d; c++) row[c] = nn_ref_f32_to_bf16(kvo[g * d + c]);
+            }
+        }
+        memcpy(q, qg + r * nq, (size_t)H * d * 4);
+        memcpy(rr, qg + r * nq + 2 * H * d, (size_t)H * Rr * 4);
+        nn_ref_qr_post(q, rr, qs, rsc, proj, H, d, Rr, X, t, global, GT_THETA_QK, GT_THETA_REL, GT_ALPHA, n_floor,
+                       lrel);
+        float *lg = malloc((size_t)H * n * 4);
+        nn_ref_attn_logits(q, cp, lrel, H, G, d, X, t, window, crows, scale, lg, NULL);
+        nn_ref_attn_out(lg, cp + half / 2, qg + r * nq + 2 * H * d + H * Rr, qg + r * nq + H * d, H, G, d, t, window,
+                        crows, want);
+        free(lg);
+        snprintf(nm, sizeof nm, "attn_rows %s row %d t=%d n=%d", what, r, t, n);
+        gt_check_out(nm, (float *)outB.contents + r * H * d, want, (int64_t)H * d, 0.05, 1.0 / 256);
+    }
+    /* the committed rows against the reference's: every row a later row of its run does not replace */
+    float *got = malloc((size_t)C * 4), *ref = malloc((size_t)C * 4);
+
+    for (int r = 0; r < R; r++) {
+        const int32_t t = rs.rows[r].t, last = rs.rows[r].run + len[rs.run_of[r]] - 1;
+        if (t >= tmax || rs.rows[last].t - t >= crows) continue;
+        for (int y = 0; y < 2; y++) {
+            const uint16_t *gp = B[rs.run_of[r]].kv.contents, *wp = kv0[rs.run_of[r]];
+            for (int g = 0; g < G; g++) {
+                const size_t o = y * half / 2 + nn_kv_row_offset(g, nn_kv_row(t, window), d, crows) / 2;
+                for (int c = 0; c < d; c++) {
+                    got[g * d + c] = nn_ref_bf16_to_f32(gp[o + c]);
+                    ref[g * d + c] = nn_ref_bf16_to_f32(wp[o + c]);
+                }
+            }
+            snprintf(nm, sizeof nm, "kv_rows / kv_commit_rows %s row %d %s against nn_ref_kv_post", what, r,
+                     y ? "v" : "k");
+            gt_check_bf16(nm, got, ref, C, 0.02);
+        }
+    }
+    free(got);
+    free(ref);
+    for (int i = 0; i < nrun; i++) {
+        free(kv0[i]);
+        free(conv0[i]);
+    }
+    for (int y = 0; y < 2; y++) free(w[y]);
+    free(q), free(rr), free(lrel), free(kvo), free(want), free(qs), free(rsc), free(proj);
+    free(qg), free(xk), free(xv), free(dk), free(dv);
+}
+
+static int suite(int m) {
+    gt_fails = 0;
+    mut = m;
+    const int64_t real3[3] = {6552, 1024, 1024}, odd[2] = {100, 37}, one[1] = {2304}, tiny[1] = {256};
+    for (int fmt = NN_QFMT_NVFP4; fmt <= NN_QFMT_MXFP8; fmt++) {
+        static const int Rs[] = {2, 3, 8, 9, 16};
+        for (int i = 0; i < 5; i++) case_gemv(fmt, Rs[i], 2304, real3, 3, 0, 0);
+        case_gemv(fmt, 5, 224, odd, 2, 0, 0);
+        case_gemv(fmt, 12, 192, tiny, 1, 0, 0);
+        case_gemv(fmt, 4, 2304, (int64_t[]){500}, 1, 30.0f, 0);
+    }
+    case_gemv(NN_QFMT_NVFP4, 7, 3072, one, 1, 0, 1);
+    case_gemv(NN_QFMT_NVFP4, 16, 192, tiny, 1, 0, 1);
+    case_router(3, 128, 2304);
+    case_router(16, 20, 288);
+    for (int fmt = NN_QFMT_NVFP4; fmt <= NN_QFMT_MXFP8; fmt++) {
+        case_moe(fmt, "real", 2304, 1152, 128, 8, 16);
+        case_moe(fmt, "real", 2304, 1152, 128, 8, 5);
+        case_moe(fmt, "tiny", 256, 64, 16, 4, 16);
+        case_moe(fmt, "tiny", 256, 64, 16, 4, 7);
+    }
+    /* Inkling-2-Mini (H 24, G 8, d 128, R 16, X = W = 1024) and the tiny model (H 6, G 2, d 32, X = W = 8):
+     * runs across the ring's wrap, a run longer than the tiny ring, global visits with a row left to the
+     * split path */
+    case_attn("real local", 24, 8, 128, 16, 1024, 1024, 8192, (int[]){1, 4, 3}, (int32_t[]){5, 1021, 3000}, 3,
+              INT32_MAX);
+    case_attn("real global", 24, 8, 128, 16, 1024, 0, 2048, (int[]){3, 2}, (int32_t[]){0, 1023}, 2, NN_AF_MAX_KEYS);
+    case_attn("tiny local", 6, 2, 32, 16, 8, 8, 64, (int[]){12, 1, 3}, (int32_t[]){3, 0, 30}, 3, INT32_MAX);
+    case_attn("tiny global", 6, 2, 32, 16, 8, 0, 64, (int[]){2, 5}, (int32_t[]){7, 40}, 2, INT32_MAX);
+    return gt_fails;
+}
+
+int main(int argc, char **argv) {
+    gt_init(argc, argv);
+    const int muts[M_COUNT - 1] = {M_GEMV, M_ROUTER, M_GROUP, M_W13, M_W2, M_SUM, M_KV, M_ATTN, M_COMMIT};
+    const char *const what[M_COUNT - 1] = {"gemv_rows",    "router_rows", "moe_group_rows",
+                                           "moe_w13_rows", "moe_w2_rows", "moe_sum_rows",
+                                           "kv_rows",      "attn_rows",   "kv_commit_rows"};
+    return gt_suites("t_rows", suite, M_NONE, M_COUNT - 1, muts, what);
+}

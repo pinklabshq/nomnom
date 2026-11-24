@@ -11,15 +11,15 @@ constant bool moe_sconv = is_function_constant_defined(fc_moe_sconv) && fc_moe_s
  * its own simdgroup over a small tile, so its narrow output still spreads over 288 threadgroups at
  * real dims; it loads with 8 lanes per row but sums in the 4-lane order, which t_exec_real's decode
  * fixtures hold it to (a reordered sum flips a near-tied token). */
-constant constexpr int moe_w13_lpr = 8, moe_w13_rows = 2;
-constant constexpr int moe_w2_lpr = 4, moe_w2_pair = 2, moe_w2_rows = 2;
+constant constexpr int moe_w13_lpr = 8, moe_w13_rl = 2;
+constant constexpr int moe_w2_lpr = 4, moe_w2_pair = 2, moe_w2_rl = 2;
 constant constexpr int moe_w2_group = moe_w2_lpr * moe_w2_pair;
-static_assert(NN_MOE_W13_ROWS_PER_TG == NN_MOE_TG / 32 * (32 / moe_w13_lpr) * moe_w13_rows, "w13 tile");
-static_assert(NN_MOE_W2_ROWS_PER_TG == 32 / moe_w2_group * moe_w2_rows, "w2 tile");
-static_assert(moe_w2_rows <= moe_w2_lpr, "rows finish on summing lanes");
+static_assert(NN_MOE_W13_ROWS_PER_TG == NN_MOE_TG / 32 * (32 / moe_w13_lpr) * moe_w13_rl, "w13 tile");
+static_assert(NN_MOE_W2_ROWS_PER_TG == 32 / moe_w2_group * moe_w2_rl, "w2 tile");
+static_assert(moe_w2_rl <= moe_w2_lpr, "rows finish on summing lanes");
 static_assert(NN_MOE_W2_TG / 32 == NN_MOE_MAX_K, "one simdgroup per slot");
 static_assert(NN_MOE_W2_TG >= NN_MOE_W2_ROWS_PER_TG, "w2 sum");
-static_assert(moe_w13_rows % 2 == 0, "a lane holds whole gate/up pairs");
+static_assert(moe_w13_rl % 2 == 0, "a lane holds whole gate/up pairs");
 
 template <int LPR, int R, int P>
 static inline void moe_dot(device const uchar *codes,
@@ -52,15 +52,15 @@ kernel void moe_w13_act(device const uchar *w [[buffer(NN_MOE_BUF_W)]],
     const int j = (int)tg.y, e = route.ids[j];
     device const uchar *base = w + (ulong)e * a.expert_stride;
     const uint sub = lane % moe_w13_lpr;
-    const int first = (int)tg.x * NN_MOE_W13_ROWS_PER_TG + (int)(sg * 32 + lane - sub) / moe_w13_lpr * moe_w13_rows;
-    float acc[moe_w13_rows];
-    moe_dot<moe_w13_lpr, moe_w13_rows, 1>(base + a.w13_off, base + a.w13_scale_off, a.D, first, y, sub, acc);
+    const int first = (int)tg.x * NN_MOE_W13_ROWS_PER_TG + (int)(sg * 32 + lane - sub) / moe_w13_lpr * moe_w13_rl;
+    float acc[moe_w13_rl];
+    moe_dot<moe_w13_lpr, moe_w13_rl, 1>(base + a.w13_off, base + a.w13_scale_off, a.D, first, y, sub, acc);
 
-    /* lane sub < moe_w13_rows / 2 finishes pair sub: rows 2i (gate) and 2i + 1 (up), ambiguity 6 */
+    /* lane sub < moe_w13_rl / 2 finishes pair sub: rows 2i (gate) and 2i + 1 (up), ambiguity 6 */
     const int i = first / 2 + (int)sub;
-    if (sub >= (uint)moe_w13_rows / 2) return;
+    if (sub >= (uint)moe_w13_rl / 2) return;
     float gv = acc[0], uv = acc[1];
-    for (int p = 1; p < moe_w13_rows / 2; p++) {
+    for (int p = 1; p < moe_w13_rl / 2; p++) {
         gv = sub == (uint)p ? acc[2 * p] : gv;
         uv = sub == (uint)p ? acc[2 * p + 1] : uv;
     }
@@ -86,18 +86,18 @@ kernel void moe_w2_acc(device const uchar *w [[buffer(NN_MOE_BUF_W)]],
                        uint tid [[thread_index_in_threadgroup]]) {
     threadgroup float part[NN_MOE_MAX_K][NN_MOE_W2_ROWS_PER_TG];
     const uint sub = lane % moe_w2_group;
-    const int local = (int)(lane - sub) / moe_w2_group * moe_w2_rows;
+    const int local = (int)(lane - sub) / moe_w2_group * moe_w2_rl;
     const int first = (int)tg * NN_MOE_W2_ROWS_PER_TG + local;
     const int j = (int)sg;
     if (j < a.k) {
         const int e = route.ids[j];
         device const uchar *base = w + (ulong)e * a.expert_stride;
-        float acc[moe_w2_rows];
-        moe_dot<moe_w2_lpr, moe_w2_rows, moe_w2_pair>(base + a.w2_off, base + a.w2_scale_off, a.I, first,
-                                                      act + (ulong)j * (uint)a.I / 4, sub, acc);
-        if (sub < (uint)moe_w2_rows) {
+        float acc[moe_w2_rl];
+        moe_dot<moe_w2_lpr, moe_w2_rl, moe_w2_pair>(base + a.w2_off, base + a.w2_scale_off, a.I, first,
+                                                    act + (ulong)j * (uint)a.I / 4, sub, acc);
+        if (sub < (uint)moe_w2_rl) {
             float v = acc[0];
-            for (int r = 1; r < moe_w2_rows; r++) v = sub == (uint)r ? acc[r] : v;
+            for (int r = 1; r < moe_w2_rl; r++) v = sub == (uint)r ? acc[r] : v;
             v *= fc_qfmt == NN_QFMT_NVFP4 ? factor[e] : 1.0f;
             /* §6: each expert's down projection is a bf16 GEMM output before the f32 weighting */
             part[j][local + (int)sub] = q_mutate ? v : bf16_round(v);

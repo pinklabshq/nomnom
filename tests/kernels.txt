@@ -40,3 +40,12 @@ attn_res_T          | nn_ref_attn_res            | gpu/t_prefill_misc.m
 embed_gather_T      | nn_ref_embed_gather        | gpu/t_prefill_misc.m
 msg_norm            | nn_ref_msg_gate_down       | gpu/t_prefill_misc.m
 msg_mix             | nn_ref_msg_gate_out        | gpu/t_prefill_misc.m
+gemv_rows           | nn_ref_gemv_q, nn_ref_sconv_res | gpu/t_rows.m
+router_rows         | nn_ref_gemv_bf16           | gpu/t_rows.m
+moe_group_rows      | (entry lists in the test)  | gpu/t_rows.m
+moe_w13_rows        | nn_ref_q_dot (gq_act_ok)   | gpu/t_rows.m
+moe_w2_rows         | nn_ref_gemv_q              | gpu/t_rows.m
+moe_sum_rows        | nn_ref_sconv_res           | gpu/t_rows.m
+kv_rows             | nn_ref_kv_post             | gpu/t_rows.m
+attn_rows           | nn_ref_attn_out            | gpu/t_rows.m
+kv_commit_rows      | nn_ref_kv_post             | gpu/t_rows.m
