@@ -431,6 +431,9 @@ static void handle_gen(server_t *s, int fd, const http_req_t *rq, int chat) {
     if (j->stream) {
         http_buf_t b = {0};
         put_event(&b, j, chat ? "\"delta\":{}" : "\"text\":\"\"", NULL, 0, j->finish);
+        if (j->r.include_usage)
+            http_put_usage_event(&b, j->id, chat ? "chat.completion.chunk" : "text_completion", j->created, s->family,
+                                 (int64_t)j->n_ids, j->n_tokens);
         PUT(&b, "data: [DONE]\n\n");
         if (!b.oom) send_all(fd, b.p, b.len);
         free(b.p);

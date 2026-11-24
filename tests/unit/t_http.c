@@ -148,6 +148,19 @@ static void test_body(void) {
     CHECK(rc == 0 && !strcmp(r.msgs[0].content, "a\nb"), "text content parts joined");
     http_gen_req_free(&r);
 
+    rc = gen("{\"messages\":[{\"role\":\"system\",\"content\":\"s\"},{\"role\":\"user\",\"content\":\"hi\"}],"
+             "\"stream\":true,\"stream_options\":{\"include_usage\":true,\"other\":1},\"tools\":[],"
+             "\"tool_choice\":\"auto\"}",
+             1, &r, err);
+    CHECK(rc == 0 && r.stream && r.include_usage && r.n_msgs == 2, "stream_options.include_usage, empty tools list");
+    http_gen_req_free(&r);
+    rc = gen("{\"prompt\":\"x\",\"stream_options\":null,\"tools\":null}", 0, &r, err);
+    CHECK(rc == 0 && !r.include_usage, "null stream_options and tools");
+    http_gen_req_free(&r);
+    rc = gen("{\"prompt\":\"x\",\"stream_options\":{\"include_usage\":false}}", 0, &r, err);
+    CHECK(rc == 0 && !r.include_usage, "include_usage false");
+    http_gen_req_free(&r);
+
     rc = gen("{\"prompt\":\"once\",\"stop\":\"\\n\",\"max_tokens\":null,\"temperature\":null}", 0, &r, err);
     CHECK(rc == 0 && !strcmp(r.prompt, "once") && r.n_stop == 1 && !strcmp(r.stop[0], "\n") && r.max_tokens == 0 &&
               r.temperature == 0 && r.top_p == 1 && r.freq_penalty == 0 && r.presence_penalty == 0,
@@ -196,6 +209,8 @@ static void test_body(void) {
         {"{\"prompt\" \"x\"}", 0, "missing colon"},
         {"{\"prompt\":\"x\",\"frequency_penalty\":nan}", 0, "nan literal"},
         {"{\"prompt\":tru}", 0, "bad literal"},
+        {"{\"prompt\":\"x\",\"stream_options\":{\"include_usage\":1}}", 0, "include_usage as a number"},
+        {"{\"prompt\":\"x\",\"stream_options\":true}", 0, "stream_options not an object"},
     };
     for (size_t i = 0; i < sizeof bad_bodies / sizeof bad_bodies[0]; i++) {
         rc = gen(bad_bodies[i].body, bad_bodies[i].chat, &r, err);
@@ -221,6 +236,16 @@ static void test_body(void) {
     rc = gen("{\"prompt\":\"x\",\"prompt\":\"y\",\"stop\":\"a\",\"stop\":\"b\"}", 0, &r, err);
     CHECK(rc == 0 && !strcmp(r.prompt, "y") && r.n_stop == 1 && !strcmp(r.stop[0], "b"), "duplicate keys: last wins");
     http_gen_req_free(&r);
+}
+
+static void test_usage_event(void) {
+    http_buf_t b = {0};
+    http_put_usage_event(&b, "chatcmpl-7", "chat.completion.chunk", 1700000000, "m", 27, 67);
+    CHECK(!b.oom && !strcmp(b.p, "data: {\"id\":\"chatcmpl-7\",\"object\":\"chat.completion.chunk\",\"created\":"
+                                 "1700000000,\"model\":\"m\",\"choices\":[],\"usage\":{\"prompt_tokens\":27,"
+                                 "\"completion_tokens\":67,\"total_tokens\":94}}\n\n"),
+          "usage event: no choices, the three counts");
+    free(b.p);
 }
 
 static void test_json_out(void) {
@@ -268,6 +293,7 @@ int main(int argc, char **argv) {
     test_read();
     test_body();
     test_json_out();
+    test_usage_event();
     printf(g_fail ? "FAILED %d\n" : "all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

@@ -53,6 +53,7 @@ typedef struct {
     int n_stop;
     char *effort; /* reasoning_effort; NULL = the template default */
     int stream;
+    int include_usage;  /* stream_options.include_usage: a usage chunk ends the stream */
     int64_t max_tokens; /* 0 = until EOS or the context end */
     double temperature, top_p, min_p, freq_penalty, presence_penalty;
     int64_t top_k;
@@ -60,7 +61,8 @@ typedef struct {
 } http_gen_req_t;
 
 /* Parses a /v1/chat/completions (chat) or /v1/completions body. Unknown
- * fields are ignored; tools, images and audio are rejected. 0, or -1 with
+ * fields are ignored; tools (unless an empty list), images and audio are
+ * rejected. 0, or -1 with
  * err set (answer 400). r is always safe to pass to http_gen_req_free. */
 int http_parse_gen(const char *body, size_t len, int chat, http_gen_req_t *r, char *err, size_t errsz);
 void http_gen_req_free(http_gen_req_t *r);
@@ -77,5 +79,13 @@ void http_put(http_buf_t *b, const char *s, size_t n);
 void http_printf(http_buf_t *b, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 /* s[0..n) as a quoted JSON string; invalid UTF-8 becomes U+FFFD */
 void http_put_json_str(http_buf_t *b, const char *s, size_t n);
+/* The stream's usage event, "data: {...}\n\n" with no choices, for stream_options.include_usage. */
+void http_put_usage_event(http_buf_t *b,
+                          const char *id,
+                          const char *object,
+                          long long created,
+                          const char *model,
+                          int64_t prompt_tokens,
+                          int64_t completion_tokens);
 
 #endif

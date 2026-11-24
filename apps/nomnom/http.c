@@ -229,6 +229,20 @@ void http_put_json_str(http_buf_t *b, const char *s, size_t n) {
     http_put(b, "\"", 1);
 }
 
+void http_put_usage_event(http_buf_t *b,
+                          const char *id,
+                          const char *object,
+                          long long created,
+                          const char *model,
+                          int64_t prompt_tokens,
+                          int64_t completion_tokens) {
+    http_printf(b,
+                "data: {\"id\":\"%s\",\"object\":\"%s\",\"created\":%lld,\"model\":\"%s\",\"choices\":[],"
+                "\"usage\":{\"prompt_tokens\":%lld,\"completion_tokens\":%lld,\"total_tokens\":%lld}}\n\n",
+                id, object, created, model, (long long)prompt_tokens, (long long)completion_tokens,
+                (long long)(prompt_tokens + completion_tokens));
+}
+
 typedef struct {
     jl_cursor c;
     char *err;
@@ -411,6 +425,12 @@ static int stop_item(jp_t *j, void *ctx) {
     return 0;
 }
 
+static int stream_opt(jp_t *j, const char *key, void *ctx) {
+    http_gen_req_t *r = ctx;
+    if (!strcmp(key, "include_usage")) return boolean(j, "stream_options.include_usage", &r->include_usage);
+    return skip(j);
+}
+
 typedef struct {
     http_gen_req_t *r;
     int chat;
@@ -441,6 +461,7 @@ static int top_field(jp_t *j, const char *key, void *ctx) {
     }
     if (!t->chat && !strcmp(key, "prompt")) return str(j, "prompt", &r->prompt);
     if (!strcmp(key, "stream")) return boolean(j, key, &r->stream);
+    if (!strcmp(key, "stream_options")) return lit(j, "null") ? 0 : object(j, key, stream_opt, r);
     if (!strcmp(key, "max_tokens") || !strcmp(key, "max_completion_tokens"))
         return integer(j, key, &r->max_tokens, 1, 1 << 30);
     if (!strcmp(key, "temperature")) return num(j, key, &r->temperature, 0, 2);

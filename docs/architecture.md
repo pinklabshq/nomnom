@@ -141,7 +141,7 @@ Design points:
 3. Run one `nn_step_batch` over every request that is generating. Greedy requests take the GPU's pick; sampled ones read their own logits.
 4. Retire the requests whose generation ended (EOS, `max_tokens`, a stop string, the context end, a client that stopped reading) and free their contexts.
 
-The 256-token budget bounds how long new prompts hold up the running requests between two steps. The token side runs through `src/api/gen.h`, so a request gets what `nn_generate` would give it with the same parameters, up to the multi-row step's f32 summation order. Output goes to the connection thread through a buffer, so a slow client never stalls the batch. On SIGINT or SIGTERM, queued requests get 503 and running ones end at their next token. A file the batched kernels cannot read (native) is served one request per step.
+The 256-token budget bounds how long new prompts hold up the running requests between two steps. The token side runs through `src/api/gen.h`, so a request gets what `nn_generate` would give it with the same parameters, up to the multi-row step's f32 summation order. Output goes to the connection thread through a buffer, so a slow client never stalls the batch. A stream that asks for `stream_options.include_usage` gets a final chunk with no choices and the token counts before `[DONE]`, as OpenAI-compatible clients such as the AI SDK expect. On SIGINT or SIGTERM, queued requests get 503 and running ones end at their next token. A file the batched kernels cannot read (native) is served one request per step.
 
 `nn_stats` accumulates prompt and generated token counts, prefill and decode time, TTFT of the last call, load time, mapped weight bytes and reserved KV bytes. With the sampler, decode time sums the `nn_decode_step` calls. In greedy mode it is the wall time from the first submitted step to the end of the loop, including detokenization and the callback.
 
@@ -175,7 +175,7 @@ Each of these is a deliberate limit of the current code, not a bug:
 
 | Feature | Where it stops |
 |---|---|
-| Vision and audio | The converter skips `model.visual.*` (`apps/nomnom/convert.c`); the chat template is text only; the server rejects image and audio parts and tool fields (`apps/nomnom/http.c`). |
+| Vision and audio | The converter skips `model.visual.*` (`apps/nomnom/convert.c`); the chat template is text only; the server rejects image and audio parts, tool messages and non-empty tool lists (`apps/nomnom/http.c`). |
 | MTP drafter (speculative decoding) | The drafter ships in a separate `mtp.safetensors` that the converter does not read (`docs/inkling2.md` §2.5), and there is no code for it. |
 | Context above 32k | `NN_CTX_MAX` is 32768 in `src/api/nomnom.c`. |
 | More than 16 sequences per step | `NN_BATCH_MAX`; the server queues requests beyond its pool. |
