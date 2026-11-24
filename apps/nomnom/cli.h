@@ -39,6 +39,8 @@ int cli_i32(const char *opt, const char *s, int32_t lo, int32_t hi, int32_t *out
 int cli_i64(const char *opt, const char *s, int64_t lo, int64_t hi, int64_t *out);
 int cli_f32(const char *opt, const char *s, float lo, float hi, float *out);
 int cli_u64(const char *opt, const char *s, uint64_t *out);
+/* The whole file, malloc'd with one spare byte past its *len bytes; NULL when it cannot be read. */
+char *cli_read_file(const char *path, size_t *len);
 /* Errors for an argument a command does not accept. */
 void cli_bad_arg(const char *a);
 /* Parses the options shared by run and chat into o; max_tokens is the default

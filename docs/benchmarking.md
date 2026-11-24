@@ -40,6 +40,23 @@ median of 3: pp512 ... tok/s | tg128 ... tok/s | ttft ... ms | load ... s
 
 With `--json`, one line with the fields listed in section 6.
 
+### 1.1 Concurrent streams (`--streams`)
+
+```
+nomnom bench <model.nnq> --streams 1,2,4,8,16 [--prompt-tokens N (32)] [--decode N (128)] [--reps R] [--text FILE]...
+```
+
+For each count N, through the library API (no HTTP): N contexts are reset, their N prompts are prefilled one after another, and then `--decode` steps of `nn_step_batch` run all N together, each stream taking the GPU's greedy pick. One warm-up repetition, then the median of R.
+
+| Metric | Definition |
+|---|---|
+| aggregate tok/s | N x decode steps / wall time of the batched steps |
+| per-stream tok/s | decode steps / that time: the rate each client sees |
+| step ms | wall time per batched step |
+| TTFT mean, max | from the start of the repetition to each stream's first token; stream i waits for the i prompts before it, as requests arriving together do |
+
+Prompts are windows of the `--text` files, stream i from file `i mod count` at its own offset; without `--text` they are synthetic ids. Text prompts lead to realistic continuations; synthetic ones select fewer distinct experts per step and overstate throughput (`docs/multirow.md` §1). The model opens with contexts of `prompt + decode + 16` positions. N = 1 runs the decode graph synchronously, one step per call, so it is a little slower than the pipelined `tg` number.
+
 ## 2. Conditions
 
 Apple Silicon throughput depends on power state and temperature. Control these, and record them:

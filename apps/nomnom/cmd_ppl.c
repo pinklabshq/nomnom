@@ -16,24 +16,6 @@ static void usage(void) {
             "engine's: top-1 agreement and |dlogit|.\n");
 }
 
-static char *read_file(const char *path, size_t *len) {
-    FILE *f = fopen(path, "rb");
-    if (!f) return NULL;
-    char *buf = NULL;
-    if (fseek(f, 0, SEEK_END) == 0) {
-        const long n = ftell(f);
-        if (n >= 0 && fseek(f, 0, SEEK_SET) == 0 && (buf = malloc((size_t)n + 1))) {
-            *len = fread(buf, 1, (size_t)n, f);
-            if (*len != (size_t)n) {
-                free(buf);
-                buf = NULL;
-            }
-        }
-    }
-    fclose(f);
-    return buf;
-}
-
 typedef struct {
     double nll;
     int top1;
@@ -106,7 +88,7 @@ static int meta_i64(const char *meta, const char *key, int64_t *out) {
 static char *read_fixture(const char *dir, const char *name, size_t *len) {
     char path[4096];
     snprintf(path, sizeof path, "%s/%s", dir, name);
-    char *b = read_file(path, len);
+    char *b = cli_read_file(path, len);
     if (!b) fprintf(stderr, "ppl: cannot read %s\n", path);
     else b[*len] = 0;
     return b;
@@ -173,7 +155,7 @@ int cmd_ppl(int argc, char **argv) {
     }
 
     size_t tlen = 0;
-    char *buf = text ? read_file(text, &tlen) : NULL;
+    char *buf = text ? cli_read_file(text, &tlen) : NULL;
     if (text && !buf) {
         fprintf(stderr, "ppl: cannot read %s\n", text);
         return 1;

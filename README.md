@@ -104,7 +104,7 @@ The reply's `choices[0].message` holds the answer in `content` and the model's r
 | `nomnom verify <file.nnq>` | Checks the file's structure and every SHA-256 hash | |
 | `nomnom run <model.nnq> --prompt <text>` | Generates text for one prompt | `--chat`, `--system`, `--effort`, `-n N` (default 256), `--temp`, `--top-k`, `--top-p`, `--min-p`, `--seed`, `--stop` (repeatable), `--ctx`, `--stats` |
 | `nomnom chat <model.nnq>` | Interactive chat, one user turn per input line; `/quit` leaves | `--system`, `--effort`, sampling options as for `run` |
-| `nomnom bench <model.nnq>` | Prefill throughput, time to first token and decode throughput | `--prompt-tokens N` (512), `--decode N` (128), `--reps R` (3, at most 50), `--json` |
+| `nomnom bench <model.nnq>` | Prefill throughput, time to first token and decode throughput; with `--streams`, aggregate throughput of concurrent greedy streams | `--prompt-tokens N` (512, or 32 with `--streams`), `--decode N` (128), `--reps R` (3, at most 50), `--json`, `--streams 1,2,4,8,16`, `--text FILE` (prompts for `--streams`) |
 | `nomnom ppl <model.nnq> [<text-file>]` | Perplexity, mean NLL and top-1 next-token accuracy over a text; with `--ref-fixtures DIR`, top-1 agreement and logit error against `tools/ref` fixtures | `--ctx N` (window, 2048), `--chunk N` (512), `--ref-fixtures DIR`, `--json` |
 | `nomnom serve <model.nnq>` | OpenAI-compatible HTTP server: `/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health` | `--host` (127.0.0.1), `--port` (8080), `--ctx` (4096), `--parallel` (16: requests decoded together, fewer if their contexts do not fit) |
 
@@ -165,6 +165,8 @@ clang -std=c11 -Iinclude example.c build/libnomnom.a -framework Metal -framework
 ```
 
 This prints the reasoning and the answer as one stream. To tell them apart, track the `<|content_thinking|>` and `<|content_text|>` token ids in the callback, as `apps/nomnom/cli.c` does.
+
+To generate for several sequences at once, give each its own context, prefill each prompt, and advance them together with `nn_step_batch`, which runs up to 16 contexts in one pass over the weights and can pick each greedy token on the GPU; `apps/nomnom/serve.c` and `bench --streams` do this.
 
 ## How it works
 

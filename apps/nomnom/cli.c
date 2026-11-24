@@ -69,6 +69,24 @@ int cli_u64(const char *opt, const char *s, uint64_t *out) {
     return 0;
 }
 
+char *cli_read_file(const char *path, size_t *len) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    char *buf = NULL;
+    if (fseek(f, 0, SEEK_END) == 0) {
+        const long n = ftell(f);
+        if (n >= 0 && fseek(f, 0, SEEK_SET) == 0 && (buf = malloc((size_t)n + 1))) {
+            *len = fread(buf, 1, (size_t)n, f);
+            if (*len != (size_t)n) {
+                free(buf);
+                buf = NULL;
+            }
+        }
+    }
+    fclose(f);
+    return buf;
+}
+
 void cli_bad_arg(const char *a) {
     if (a[0] == '-') fprintf(stderr, "unknown option or missing value: %s\n", a);
     else fprintf(stderr, "unexpected argument %s\n", a);
