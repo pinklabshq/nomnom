@@ -5,7 +5,7 @@ A decode step that runs R rows (2 to 16) through the 48 visits in one command bu
 - **Independent sequences** (a server batch): R contexts, one row each, at unrelated positions.
 - **Consecutive tokens of one sequence** (speculative verify): one context, R rows at positions p .. p + R - 1, causal among themselves.
 
-A step may mix the two: each context contributes a run of consecutive rows. The entry point is internal: `nn_exec_step_rows` in `src/model/exec.h`, encoded by `nn_rows_encode` in `src/model/rows.m`. One row runs the decode graph unchanged.
+A step may mix the two: each context contributes a run of consecutive rows. The entry point is internal: `nn_exec_step_rows` in `src/model/exec.h`, encoded by `nn_rows_encode` in `src/model/rows.m`. One row runs the decode graph unchanged. The public `nn_step_batch` (`include/nomnom/nomnom.h`) runs the first use, one row per context, and can have `argmax_rows` pick every row's greedy token on the GPU.
 
 ## 1. Why: the prefill path at small R
 
@@ -81,6 +81,7 @@ One scratch buffer, owned by the model and sized for 16 rows (about 23 MB, mostl
 | `hdr`, `list`, `tiles` | | the grouping: indirect grids per class, entry lists, tiles per class |
 | `act`, `dout` | f32 [R k][I], [R k][D] | per (row, slot) expert activations and down outputs |
 | `yf`, `logits` | f32 [R][D], [R][Vu] | final norm, logits |
+| `pick`, `amax` | int32 [R], [16] slices | each row's argmax (`argmax_rows`) and its slices; `amax` sits first, at the same offset for every R, because its counters must stay zero between steps |
 
 ## 5. Per-sequence state
 
@@ -131,4 +132,4 @@ Arithmetic sets a second floor. Decoding an NVFP4 weight takes about 5 ALU opera
 
 - q4 files only (NVFP4 dense weights and message gates; NVFP4 or MXFP8 experts and unembedding): native files keep bf16 dense weights, which `gemv_rows` does not read. `nn_exec_step_rows` refuses them with `NN_E_UNSUPPORTED`.
 - Every context of a step belongs to the model and has room for its rows; a context's rows are consecutive in the row list. All contexts of a model share one capacity.
-- Logits only: no on-GPU argmax or sampling per row, no rollback of rejected rows.
+- On the GPU, only the greedy pick per row (`argmax_rows`); sampling reads the logits on the CPU. No rollback of rejected rows.

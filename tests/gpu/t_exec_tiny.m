@@ -8,7 +8,8 @@
  * Batched prefill in chunks of 512 and 7 tokens is held to the same bounds, as the whole prompt and as half the prompt
  * continued by decode steps; chunk 1 is the token-by-token path, which must reproduce the decode steps bit for bit.
  * Multi-row steps (q4 files) are held to the bounds against the decode steps' logits: independent contexts at mixed
- * positions, consecutive tokens of one context, and runs of several contexts in one step.
+ * positions, consecutive tokens of one context, and runs of several contexts in one step. Streams generating greedily
+ * through nn_step_batch, admitted and retired at different steps, must follow what each generates alone.
  * --bench also times prefill and decode steps. Exits 77 when the Python reference is unavailable.
  *
  * Tolerances. The engine keeps every bf16 rounding point of the reference (docs/inkling2.md §6)
@@ -517,7 +518,8 @@ static void run_api(nn_model_t *m, const fixture_t *fx, const float *ref) {
         expect("nn_ctx_new", 0, "%s", nn_last_error());
         return;
     }
-    expect("a second live context fails", nn_ctx_new(m) == NULL, "%s", nn_last_error());
+    nn_ctx_t *c2 = nn_ctx_new(m);
+    expect("a second live context", c2 != NULL, "%s", nn_last_error());
     expect("logits before any token are NULL", nn_logits(c) == NULL, " ");
 
     int rc = nn_prefill(c, fx->ids, (size_t)T, 1);
@@ -552,6 +554,28 @@ static void run_api(nn_model_t *m, const fixture_t *fx, const float *ref) {
     expect("context overflow rejected", nn_prefill(c, many, 4096, 0) == NN_E_CTX, "%s", nn_last_error());
     expect("rejected calls leave pos", nn_ctx_pos(c) == T, "%lld", (long long)nn_ctx_pos(c));
     free(many);
+
+    /* a native file runs single-context batches through the decode graph and refuses larger ones */
+    nn_ctx_reset(c);
+    rc = nn_prefill(c, fx->ids, (size_t)T - 1, 0);
+    if (rc == NN_OK && c2) rc = nn_prefill(c2, fx->ids, (size_t)T - 1, 0);
+    nn_ctx_t *both[2] = {c, c2};
+    const int32_t last[2] = {fx->ids[T - 1], fx->ids[T - 1]};
+    int32_t next[2] = {-1, -1};
+    if (rc == NN_OK && c2) {
+        rc = nn_step_batch(m, both, last, 2, next);
+        expect("batch: native file refused for two contexts", rc == NN_E_UNSUPPORTED && nn_ctx_pos(c) == T - 1, "%s",
+               nn_last_error());
+        rc = nn_step_batch(m, both, last, 1, next);
+        same = rc == NN_OK && !memcmp(nn_logits(c), ref + (size_t)(T - 1) * (size_t)Vu, row) &&
+               next[0] == nn_argmax(nn_logits(c), Vu);
+        expect("batch: one context == decode step, next == argmax", same, "rc %d next %d", rc, next[0]);
+        expect("batch: stats count the step", nn_stats(c)->gen_tokens == 2, "%lld", (long long)nn_stats(c)->gen_tokens);
+        rc = nn_step_batch(m, both + 1, last, 1, NULL);
+        same = rc == NN_OK && !memcmp(nn_logits(c2), ref + (size_t)(T - 1) * (size_t)Vu, row);
+        expect("batch: without next", same, "rc %d", rc);
+    }
+    nn_ctx_free(c2);
     nn_ctx_free(c);
 }
 
@@ -661,6 +685,14 @@ static void rows_report(const char *what, const rows_score_t *s) {
  * sum in another order than decode, so they are held to the noise run's distance (NOISE_X times its
  * worst logit steps) and to the fixture's top-1 where it leads by more than NOISE_X times the noise's
  * worst |dlogit|, as batched prefill is. */
+/* empty scores with the noise run's bounds */
+static rows_score_t rows_bounds(const fixture_t *fx) {
+    static total_t nz;
+    memset(&nz, 0, sizeof nz);
+    for (int t = 0; t < fx->T; t++) add(&nz, t, trace_distance(fx, &fx->noise, t));
+    return (rows_score_t){.bound = NOISE_X * nz.l_max, .need = NOISE_X * nz.l_abs};
+}
+
 static void run_rows(const char *nnq, const fixture_t *fx, const float *ref) {
     char err[512];
     const int T = fx->T, Vu = fx->Vu;
@@ -674,10 +706,7 @@ static void run_rows(const char *nnq, const fixture_t *fx, const float *ref) {
         nn_exec_model_close(m);
         return;
     }
-    static total_t nz;
-    memset(&nz, 0, sizeof nz);
-    for (int t = 0; t < T; t++) add(&nz, t, trace_distance(fx, &fx->noise, t));
-    const rows_score_t zero = {.bound = NOISE_X * nz.l_max, .need = NOISE_X * nz.l_abs};
+    const rows_score_t zero = rows_bounds(fx);
     float *got = malloc((size_t)NN_ROWS_MAX * (size_t)Vu * 4);
     nn_exec_row_t rows[NN_ROWS_MAX];
 
@@ -693,7 +722,7 @@ static void run_rows(const char *nnq, const fixture_t *fx, const float *ref) {
         }
         for (int step = 0; rc == NN_OK && step < 3; step++) {
             for (int i = 0; i < R; i++) rows[i] = (nn_exec_row_t){c[i], fx->ids[p[i] + step]};
-            rc = nn_exec_step_rows(m, rows, R, got, err, sizeof err);
+            rc = nn_exec_step_rows(m, rows, R, got, NULL, err, sizeof err);
             for (int i = 0; rc == NN_OK && i < R; i++)
                 rows_score(&s, fx, ref, got + (size_t)i * (size_t)Vu, p[i] + step);
         }
@@ -708,7 +737,7 @@ static void run_rows(const char *nnq, const fixture_t *fx, const float *ref) {
         nn_exec_ctx_reset(c[0]);
         rc = nn_exec_run(c[0], fx->ids, (size_t)p, NULL, err, sizeof err);
         for (int i = 0; i < R; i++) rows[i] = (nn_exec_row_t){c[0], fx->ids[p + i]};
-        if (rc == NN_OK) rc = nn_exec_step_rows(m, rows, R, got, err, sizeof err);
+        if (rc == NN_OK) rc = nn_exec_step_rows(m, rows, R, got, NULL, err, sizeof err);
         for (int i = 0; rc == NN_OK && i < R; i++) rows_score(&s, fx, ref, got + (size_t)i * (size_t)Vu, p + i);
         if (rc == NN_OK) rc = nn_exec_run(c[0], fx->ids + p + R, 1, got, err, sizeof err);
         if (rc == NN_OK) rows_score(&next, fx, ref, got, p + R);
@@ -726,7 +755,7 @@ static void run_rows(const char *nnq, const fixture_t *fx, const float *ref) {
         rc = nn_exec_run(c[i], fx->ids, (size_t)run_pos[i], NULL, err, sizeof err);
         for (int j = 0; j < run_len[i]; j++) rows[n++] = (nn_exec_row_t){c[i], fx->ids[run_pos[i] + j]};
     }
-    if (rc == NN_OK) rc = nn_exec_step_rows(m, rows, n, got, err, sizeof err);
+    if (rc == NN_OK) rc = nn_exec_step_rows(m, rows, n, got, NULL, err, sizeof err);
     for (int i = 0, r = 0; rc == NN_OK && i < 3; i++)
         for (int j = 0; j < run_len[i]; j++, r++) rows_score(&s, fx, ref, got + (size_t)r * (size_t)Vu, run_pos[i] + j);
     if (rc == NN_OK) rows_report("runs of 1, 5 and 3 rows", &s);
@@ -737,21 +766,198 @@ static void run_rows(const char *nnq, const fixture_t *fx, const float *ref) {
     rows[0] = (nn_exec_row_t){c[0], 1};
     rows[1] = (nn_exec_row_t){c[1], 2};
     rows[2] = (nn_exec_row_t){c[0], 3};
-    rc = nn_exec_step_rows(m, rows, 3, NULL, err, sizeof err);
+    rc = nn_exec_step_rows(m, rows, 3, NULL, NULL, err, sizeof err);
     expect("rows: a context's rows apart rejected", rc == NN_E_ARG && nn_exec_ctx_pos(c[0]) == 0, "%s", err);
     int32_t *zeros = calloc(62, 4);
     rc = nn_exec_run(c[1], zeros, 62, NULL, err, sizeof err);
     free(zeros);
     for (int i = 0; i < 3; i++) rows[i] = (nn_exec_row_t){c[1], fx->ids[i]};
-    if (rc == NN_OK) rc = nn_exec_step_rows(m, rows, 3, NULL, err, sizeof err);
+    if (rc == NN_OK) rc = nn_exec_step_rows(m, rows, 3, NULL, NULL, err, sizeof err);
     expect("rows: context overflow rejected", rc == NN_E_CTX && nn_exec_ctx_pos(c[1]) == 62, "%s", err);
     rows[0] = (nn_exec_row_t){c[0], (int32_t)nn_exec_model_info(m)->n_embed};
     rows[1] = (nn_exec_row_t){c[2], 1};
-    rc = nn_exec_step_rows(m, rows, 2, NULL, err, sizeof err);
+    rc = nn_exec_step_rows(m, rows, 2, NULL, NULL, err, sizeof err);
     expect("rows: out-of-range id rejected", rc == NN_E_ARG, "%s", err);
     free(got);
     for (int i = 0; i < NN_ROWS_MAX; i++) nn_exec_ctx_free(c[i]);
     nn_exec_model_close(m);
+}
+
+/* nn_generate's callback: the ids it generates */
+typedef struct {
+    int32_t ids[64];
+    int n;
+} gen_ids_t;
+
+static int collect(void *user, int32_t id, const char *text, size_t len) {
+    (void)text, (void)len;
+    gen_ids_t *g = user;
+    if (id >= 0 && g->n < 64) g->ids[g->n++] = id;
+    return 0;
+}
+
+#define BATCH_STREAMS 24
+#define BATCH_GEN 16
+
+/* Streams generating greedily through nn_step_batch against each generating alone. Stream s
+ * prefills fixture ids [s % 8, s % 8 + plen) with plen 1..12, becomes ready at step s / 3, waits for
+ * one of NN_BATCH_MAX contexts (reset and reused after a retirement) and retires after 4..16 tokens,
+ * so steps run 1 to 16 contexts at mixed positions. Alone, a stream runs nn_prefill and nn_decode_step
+ * with the argmax, which must give nn_generate's greedy tokens. Batched, the first token comes from
+ * the same prefill (bit-identical logits); each step's logits must stay within the noise bounds of
+ * the multi-row steps, the GPU picks must equal the argmax of the logits, and the tokens the alone
+ * run's top-1 decides must be the same. Every fourth step passes next NULL and picks on the CPU. */
+static void run_batch(const char *nnq, const fixture_t *fx) {
+    const int Vu = fx->Vu;
+    const size_t row = (size_t)Vu * 4;
+    nn_open_opts_t o = {.ctx = 64};
+    nn_model_t *m = NULL, *other = NULL;
+    nn_ctx_t *pool[NN_BATCH_MAX] = {0}, *alone = NULL;
+    int rc = nn_model_open(nnq, &o, &m) == NN_OK && nn_model_open(nnq, &o, &other) == NN_OK ? NN_OK : NN_E_GPU;
+    for (int i = 0; rc == NN_OK && i < NN_BATCH_MAX; i++)
+        if (!(pool[i] = nn_ctx_new(m))) rc = NN_E_GPU;
+    if (rc == NN_OK && !(alone = nn_ctx_new(m))) rc = NN_E_GPU;
+    float *want = malloc((size_t)BATCH_STREAMS * BATCH_GEN * row);
+    int32_t tok[BATCH_STREAMS][BATCH_GEN];
+    int plen[BATCH_STREAMS], gen[BATCH_STREAMS], same_gen = 1;
+    for (int s = 0; rc == NN_OK && s < BATCH_STREAMS; s++) {
+        plen[s] = 1 + (7 * s) % 12;
+        gen[s] = 4 + (5 * s) % 13;
+        const int32_t *prompt = fx->ids + s % 8;
+        nn_ctx_reset(alone);
+        rc = nn_prefill(alone, prompt, (size_t)plen[s], 0);
+        for (int g = 0; rc == NN_OK && g < gen[s]; g++) {
+            memcpy(want + ((size_t)s * BATCH_GEN + (size_t)g) * (size_t)Vu, nn_logits(alone), row);
+            tok[s][g] = nn_argmax(nn_logits(alone), Vu);
+            if (g + 1 < gen[s]) rc = nn_decode_step(alone, tok[s][g]);
+        }
+        gen_ids_t got = {0};
+        const nn_gen_params_t gp = {.max_tokens = gen[s], .ignore_eos = 1};
+        nn_ctx_reset(alone);
+        if (rc == NN_OK) rc = nn_generate(alone, prompt, (size_t)plen[s], &gp, collect, &got);
+        same_gen &= rc == NN_OK && got.n == gen[s] && !memcmp(got.ids, tok[s], (size_t)gen[s] * 4);
+    }
+    if (rc != NN_OK) {
+        expect("batch: open and alone runs", 0, "%s", nn_last_error());
+    } else {
+        expect("batch: alone, decode steps with the argmax == greedy nn_generate", same_gen, " ");
+    }
+
+    rows_score_t sc = rows_bounds(fx);
+    int slot[BATCH_STREAMS], done[BATCH_STREAMS] = {0}, diverged[BATCH_STREAMS] = {0}, owner[NN_BATCH_MAX];
+    int32_t last[BATCH_STREAMS];
+    int finished = 0, steps = 0, first_same = 1, picks_bad = 0, followed = 0, compared = 0, max_n = 0;
+    for (int s = 0; s < BATCH_STREAMS; s++) slot[s] = -1;
+    for (int i = 0; i < NN_BATCH_MAX; i++) owner[i] = -1;
+    while (rc == NN_OK && finished < BATCH_STREAMS) {
+        for (int s = 0; rc == NN_OK && s < BATCH_STREAMS; s++) {
+            if (slot[s] >= 0 || done[s] || s / 3 > steps) continue;
+            int i = 0;
+            while (i < NN_BATCH_MAX && owner[i] >= 0) i++;
+            if (i == NN_BATCH_MAX) break;
+            nn_ctx_reset(pool[i]);
+            rc = nn_prefill(pool[i], fx->ids + s % 8, (size_t)plen[s], 0);
+            if (rc != NN_OK) break;
+            first_same &= !memcmp(nn_logits(pool[i]), want + (size_t)s * BATCH_GEN * (size_t)Vu, row);
+            last[s] = nn_argmax(nn_logits(pool[i]), Vu);
+            diverged[s] = last[s] != tok[s][0];
+            slot[s] = i;
+            owner[i] = s;
+            done[s] = 1;
+        }
+        nn_ctx_t *ctxs[NN_BATCH_MAX];
+        int32_t ids[NN_BATCH_MAX], next[NN_BATCH_MAX], who[NN_BATCH_MAX];
+        int n = 0;
+        for (int i = 0; i < NN_BATCH_MAX; i++) {
+            const int s = owner[i];
+            if (s < 0) continue;
+            if (done[s] == gen[s]) {
+                owner[i] = slot[s] = -1;
+                finished++;
+                continue;
+            }
+            ctxs[n] = pool[i];
+            ids[n] = last[s];
+            who[n++] = s;
+        }
+        if (!n) {
+            steps++;
+            continue;
+        }
+        max_n = n > max_n ? n : max_n;
+        const int use_next = steps % 4 != 3;
+        rc = nn_step_batch(m, ctxs, ids, n, use_next ? next : NULL);
+        for (int r = 0; rc == NN_OK && r < n; r++) {
+            const int s = who[r], g = done[s];
+            const float *lg = nn_logits(ctxs[r]);
+            const int32_t cpu = nn_argmax(lg, Vu);
+            picks_bad += use_next && next[r] != cpu;
+            last[s] = use_next ? next[r] : cpu;
+            done[s]++;
+            if (diverged[s]) continue;
+            const float *w = want + ((size_t)s * BATCH_GEN + (size_t)g) * (size_t)Vu;
+            sc.worst = fmax(sc.worst, logit_steps(lg, w, w, Vu));
+            sc.rows++;
+            sc.exact += !memcmp(lg, w, row);
+            compared++;
+            double second = -INFINITY;
+            for (int i = 0; i < Vu; i++)
+                if (i != tok[s][g]) second = fmax(second, (double)w[i]);
+            if ((double)w[tok[s][g]] - second > sc.need) sc.decided++, sc.missed += last[s] != tok[s][g];
+            followed += last[s] == tok[s][g];
+            diverged[s] = last[s] != tok[s][g];
+        }
+        steps++;
+    }
+    if (rc != NN_OK) {
+        expect("batch: streams run", 0, "%s", nn_last_error());
+    } else {
+        expect("batch: first tokens from the same prefill logits", first_same, " ");
+        expect("batch: GPU picks == argmax of the logits", picks_bad == 0, "%d differ", picks_bad);
+        expect("batch: steps reach NN_BATCH_MAX contexts", max_n == NN_BATCH_MAX, "%d", max_n);
+        rows_report("batched streams against each alone", &sc);
+        printf("batch: %d streams in %d steps; %d of %d batched tokens follow the alone run\n", BATCH_STREAMS, steps,
+               followed, compared);
+    }
+
+    /* rejected calls run nothing */
+    if (rc == NN_OK) {
+        nn_ctx_t *two[2] = {pool[0], pool[1]};
+        nn_ctx_t *dup[2] = {pool[0], pool[0]};
+        nn_ctx_t *mixed[2] = {pool[0], NULL};
+        const int32_t ok_ids[2] = {1, 2}, bad_ids[2] = {1, (int32_t)nn_model_vocab(m) + 100000};
+        int32_t next[NN_BATCH_MAX + 1];
+        nn_ctx_t *many[NN_BATCH_MAX + 1];
+        int32_t many_ids[NN_BATCH_MAX + 1] = {0};
+        for (int i = 0; i <= NN_BATCH_MAX; i++) many[i] = pool[i % NN_BATCH_MAX];
+        nn_ctx_reset(pool[0]);
+        nn_ctx_reset(pool[1]);
+        expect("batch: n = 0 rejected", nn_step_batch(m, two, ok_ids, 0, next) == NN_E_ARG, "%s", nn_last_error());
+        expect("batch: n over NN_BATCH_MAX rejected",
+               nn_step_batch(m, many, many_ids, NN_BATCH_MAX + 1, next) == NN_E_ARG, "%s", nn_last_error());
+        expect("batch: NULL contexts rejected", nn_step_batch(m, NULL, ok_ids, 1, next) == NN_E_ARG, "%s",
+               nn_last_error());
+        expect("batch: NULL context rejected", nn_step_batch(m, mixed, ok_ids, 2, next) == NN_E_ARG, "%s",
+               nn_last_error());
+        expect("batch: a context twice rejected", nn_step_batch(m, dup, ok_ids, 2, next) == NN_E_ARG, "%s",
+               nn_last_error());
+        expect("batch: another model's context rejected", nn_step_batch(other, two, ok_ids, 2, next) == NN_E_ARG, "%s",
+               nn_last_error());
+        expect("batch: out-of-range id rejected", nn_step_batch(m, two, bad_ids, 2, next) == NN_E_ARG, "%s",
+               nn_last_error());
+        int32_t *fill = calloc(64, 4);
+        rc = nn_prefill(pool[1], fill, 64, 0);
+        free(fill);
+        expect("batch: full context rejected", rc == NN_OK && nn_step_batch(m, two, ok_ids, 2, next) == NN_E_CTX, "%s",
+               nn_last_error());
+        expect("batch: rejected calls leave pos", nn_ctx_pos(pool[0]) == 0 && nn_ctx_pos(pool[1]) == 64, "%lld %lld",
+               (long long)nn_ctx_pos(pool[0]), (long long)nn_ctx_pos(pool[1]));
+    }
+    free(want);
+    nn_ctx_free(alone);
+    for (int i = 0; i < NN_BATCH_MAX; i++) nn_ctx_free(pool[i]);
+    nn_model_close(other);
+    nn_model_close(m);
 }
 
 /* a native file keeps bf16 dense weights, which the multi-row kernels do not read */
@@ -764,7 +970,7 @@ static void run_rows_native(const char *nnq) {
     if (rc == NN_OK) rc = nn_exec_ctx_new(&b, m, err, sizeof err);
     if (rc == NN_OK) {
         const nn_exec_row_t rows[2] = {{a, 1}, {b, 2}};
-        rc = nn_exec_step_rows(m, rows, 2, NULL, err, sizeof err);
+        rc = nn_exec_step_rows(m, rows, 2, NULL, NULL, err, sizeof err);
     }
     expect("rows: native file refused", rc == NN_E_UNSUPPORTED && nn_exec_ctx_pos(a) == 0, "%s", err);
     nn_exec_ctx_free(a);
@@ -801,8 +1007,12 @@ static void run_file(const char *label, const char *nnq, const char *fxdir, int 
         expect("eos", nn_model_eos(m, 200006) && !nn_model_eos(m, 0), " ");
         float *logits = calloc((size_t)fx.T * (size_t)fx.Vu, 4);
         const int dec_routes = run_parity(m, &fx, nf, logits);
-        if (full) run_rows_native(nnq);
-        else run_rows(nnq, &fx, logits);
+        if (full) {
+            run_rows_native(nnq);
+        } else {
+            run_rows(nnq, &fx, logits);
+            run_batch(nnq, &fx);
+        }
         if (full) {
             run_api(m, &fx, logits);
             run_chunked(nnq, &fx, logits);

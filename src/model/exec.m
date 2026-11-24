@@ -20,8 +20,12 @@ struct nn_exec_model {
     nn_pipes_t pipes;
     nn_exec_info_t info;
     int64_t ctx;
+    int live;                              /* contexts not yet freed */
     nn_rows_pipes_t rows[NN_ROWS_MAX + 1]; /* built on a step's first use of R rows */
     id<MTLBuffer> rows_buf;                /* multi-row step scratch for NN_ROWS_MAX rows */
+    id<MTLBuffer> pf;   /* prefill scratch for chunks of pf_T tokens, sized for a request of pf_req */
+    id<MTLBuffer> head; /* logits of NN_PF_HEAD_ROWS prompt rows */
+    int pf_req, pf_T;
 };
 
 struct nn_exec_ctx {
@@ -32,9 +36,6 @@ struct nn_exec_ctx {
     id<MTLCommandBuffer> fly[2]; /* greedy steps in flight, oldest first */
     int nfly, undoable;          /* undoable: the newest step in flight has its conv states in snap */
     id<MTLBuffer> snap;
-    id<MTLBuffer> pf;   /* prefill scratch for chunks of pf_T tokens, sized for a request of pf_req */
-    id<MTLBuffer> head; /* logits of NN_PF_HEAD_ROWS prompt rows */
-    int pf_req, pf_T;
 };
 
 int nn_exec_model_open(
@@ -75,6 +76,8 @@ void nn_exec_model_close(nn_exec_model_t *m) {
     if (!m) return;
     for (int r = 0; r <= NN_ROWS_MAX; r++) m->rows[r] = (nn_rows_pipes_t){0};
     m->rows_buf = nil;
+    m->pf = nil;
+    m->head = nil;
     nn_pipes_free(&m->pipes);
     nn_weights_free(m->w, m->gpu);
     nn_gpu_free(m->gpu);
@@ -89,8 +92,33 @@ const void *nn_exec_model_tok_blob(const nn_exec_model_t *m, size_t *len) {
     return f->tok_nbytes ? f->map + f->tok_offset : NULL;
 }
 
+/* bytes the weights and n contexts hold on the GPU, with the multi-row scratch once there are two */
+static uint64_t resident_bytes(const nn_exec_model_t *m, int n) {
+    const nn_dims_t *dm = &m->w->dm;
+    return (uint64_t)m->w->bytes + (uint64_t)n * nn_ctx_bytes(dm, m->ctx) +
+           (n > 1 ? nn_rows_layout(dm, NN_ROWS_MAX).total : 0);
+}
+
+/* a context beyond the first must also leave room for a full prefill chunk's scratch */
+static int ctx_room(const nn_exec_model_t *m, char *err, size_t errlen) {
+    if (!m->live) return NN_OK;
+    const uint64_t have = m->gpu->dev.recommendedMaxWorkingSetSize;
+    const uint64_t scratch = nn_pf_layout(&m->w->dm, NN_CHUNK_MAX).total + (m->head ? m->head.length : 0);
+    if (resident_bytes(m, m->live + 1) + scratch <= have) return NN_OK;
+    int fit = m->live;
+    while (fit > 1 && resident_bytes(m, fit) + scratch > have) fit--;
+    snprintf(err, errlen,
+             "%d contexts of %lld positions (%.3f GB each) do not fit: with the model (%.2f GB) and the prefill "
+             "and multi-row scratch they exceed the GPU's %.2f GB working set; %d fit",
+             m->live + 1, (long long)m->ctx, (double)nn_ctx_bytes(&m->w->dm, m->ctx) / 1e9, (double)m->w->bytes / 1e9,
+             (double)have / 1e9, fit);
+    return NN_E_UNSUPPORTED;
+}
+
 int nn_exec_ctx_new(nn_exec_ctx_t **out, nn_exec_model_t *m, char *err, size_t errlen) {
     *out = NULL;
+    const int room = ctx_room(m, err, errlen);
+    if (room != NN_OK) return room;
     nn_exec_ctx_t *c = calloc(1, sizeof *c);
     if (!c) {
         snprintf(err, errlen, "out of memory");
@@ -102,6 +130,7 @@ int nn_exec_ctx_new(nn_exec_ctx_t **out, nn_exec_model_t *m, char *err, size_t e
         free(c);
         return rc;
     }
+    m->live++;
     *out = c;
     return NN_OK;
 }
@@ -120,8 +149,7 @@ void nn_exec_ctx_free(nn_exec_ctx_t *c) {
     drain(c);
     nn_ctx_bufs_free(&c->b);
     c->snap = nil;
-    c->pf = nil;
-    c->head = nil;
+    c->m->live--;
     free(c);
 }
 
@@ -198,45 +226,41 @@ int nn_exec_run(nn_exec_ctx_t *c, const int32_t *ids, size_t n, float *rows, cha
     return rc;
 }
 
-/* bytes the model and its context hold on the GPU, against which prefill buffers are checked */
-static uint64_t resident_bytes(const nn_exec_model_t *m) {
-    return (uint64_t)m->w->bytes + nn_ctx_bytes(&m->w->dm, m->ctx);
-}
-
-/* The scratch for the largest chunk of at most want tokens that fits the recommended working set
- * beside the weights and contexts; pf_T 1 (no scratch) when none does. */
-static int pf_scratch(nn_exec_ctx_t *c, int want, char *err, size_t errlen) {
-    if (c->pf_req == want) return NN_OK;
-    const nn_exec_model_t *m = c->m;
-    const uint64_t base = resident_bytes(m), have = m->gpu->dev.recommendedMaxWorkingSetSize;
+/* The scratch, shared by the model's contexts, for the largest chunk of at most want tokens that
+ * fits the recommended working set beside the weights and contexts; pf_T 1 (no scratch) when none
+ * does. */
+static int pf_scratch(nn_exec_model_t *m, int want, char *err, size_t errlen) {
+    if (m->pf_req == want) return NN_OK;
+    const uint64_t base = resident_bytes(m, m->live) + (m->head ? m->head.length : 0);
+    const uint64_t have = m->gpu->dev.recommendedMaxWorkingSetSize;
     int T = want;
     while (T > 1 && base + nn_pf_layout(&m->w->dm, T).total > have) T /= 2;
-    c->pf = nil;
-    c->pf_req = c->pf_T = 0;
+    m->pf = nil;
+    m->pf_req = m->pf_T = 0;
     if (T > 1) {
         const size_t bytes = nn_pf_layout(&m->w->dm, T).total;
-        if (!(c->pf = nn_gpu_alloc(m->gpu, bytes, 1))) {
+        if (!(m->pf = nn_gpu_alloc(m->gpu, bytes, 1))) {
             snprintf(err, errlen, "prefill scratch for %d tokens (%zu bytes) could not be allocated", T, bytes);
             return NN_E_GPU;
         }
     }
-    c->pf_req = want;
-    c->pf_T = T;
+    m->pf_req = want;
+    m->pf_T = T;
     return NN_OK;
 }
 
-static int pf_head(nn_exec_ctx_t *c, char *err, size_t errlen) {
-    if (c->head) return NN_OK;
-    const nn_exec_model_t *m = c->m;
+static int pf_head(nn_exec_model_t *m, char *err, size_t errlen) {
+    if (m->head) return NN_OK;
     const size_t bytes = (size_t)NN_PF_HEAD_ROWS * (size_t)m->info.vocab * 4;
-    const uint64_t need = resident_bytes(m) + c->pf.length + bytes, have = m->gpu->dev.recommendedMaxWorkingSetSize;
+    const uint64_t need = resident_bytes(m, m->live) + m->pf.length + bytes;
+    const uint64_t have = m->gpu->dev.recommendedMaxWorkingSetSize;
     if (need > have) {
         snprintf(err, errlen,
                  "prompt logits rows (%.2f GB with the model and prefill scratch) exceed the %.2f GB working set",
                  (double)need / 1e9, (double)have / 1e9);
         return NN_E_UNSUPPORTED;
     }
-    if (!(c->head = nn_gpu_alloc(m->gpu, bytes, 0))) {
+    if (!(m->head = nn_gpu_alloc(m->gpu, bytes, 0))) {
         snprintf(err, errlen, "prompt logits buffer (%zu bytes) could not be allocated", bytes);
         return NN_E_GPU;
     }
@@ -244,26 +268,26 @@ static int pf_head(nn_exec_ctx_t *c, char *err, size_t errlen) {
 }
 
 int nn_exec_prefill(nn_exec_ctx_t *c, const int32_t *ids, size_t n, int chunk, float *rows, char *err, size_t errlen) {
-    const nn_exec_model_t *m = c->m;
+    nn_exec_model_t *m = c->m;
     if (chunk < 1 || chunk > NN_CHUNK_MAX) {
         snprintf(err, errlen, "prefill chunk %d is outside [1, %d]", chunk, NN_CHUNK_MAX);
         return NN_E_ARG;
     }
     if (chunk == 1 || n <= 1) return nn_exec_run(c, ids, n, rows, err, errlen);
     int rc = run_check(c, ids, n, err, errlen);
-    if (rc == NN_OK) rc = pf_scratch(c, chunk, err, errlen);
+    if (rc == NN_OK) rc = pf_scratch(m, chunk, err, errlen);
     if (rc != NN_OK) return rc;
-    if (c->pf_T == 1) return nn_exec_run(c, ids, n, rows, err, errlen);
-    if (rows && (rc = pf_head(c, err, errlen)) != NN_OK) return rc;
+    if (m->pf_T == 1) return nn_exec_run(c, ids, n, rows, err, errlen);
+    if (rows && (rc = pf_head(m, err, errlen)) != NN_OK) return rc;
     const size_t V = (size_t)m->info.vocab;
     /* two chunks in flight: the CPU encodes the next while the GPU runs the previous */
     id<MTLCommandBuffer> fly[2] = {nil};
     for (size_t i = 0, k = 0; i < n && rc == NN_OK; k++) {
-        const int T = n - i < (size_t)c->pf_T ? (int)(n - i) : c->pf_T;
+        const int T = n - i < (size_t)m->pf_T ? (int)(n - i) : m->pf_T;
         @autoreleasepool {
             /* every buffer the encoder binds is owned by the model or the context and outlives the wait */
             id<MTLCommandBuffer> cb = [m->gpu->queue commandBufferWithUnretainedReferences];
-            nn_pf_encode(cb, &m->pipes, m->w, &c->b, c->pf, ids + i, T,
+            nn_pf_encode(cb, &m->pipes, m->w, &c->b, m->pf, ids + i, T,
                          rows                 ? NN_PF_ROWS
                          : i + (size_t)T == n ? NN_PF_LOGITS
                                               : 0);
@@ -273,10 +297,10 @@ int nn_exec_prefill(nn_exec_ctx_t *c, const int32_t *ids, size_t n, int chunk, f
             for (int r0 = 0; rows && rc == NN_OK && r0 < T; r0 += NN_PF_HEAD_ROWS) {
                 const int nr = T - r0 < NN_PF_HEAD_ROWS ? T - r0 : NN_PF_HEAD_ROWS;
                 id<MTLCommandBuffer> hb = [m->gpu->queue commandBufferWithUnretainedReferences];
-                nn_pf_encode_rows(hb, &m->pipes, m->w, c->pf, T, r0, nr, c->head);
+                nn_pf_encode_rows(hb, &m->pipes, m->w, m->pf, T, r0, nr, m->head);
                 [hb commit];
                 if ((rc = check_cb(c, hb, err, errlen)) == NN_OK)
-                    memcpy(rows + (i + (size_t)r0) * V, c->head.contents, (size_t)nr * V * 4);
+                    memcpy(rows + (i + (size_t)r0) * V, m->head.contents, (size_t)nr * V * 4);
             }
         }
         i += (size_t)T;
@@ -399,11 +423,19 @@ rows_check(nn_exec_model_t *m, const nn_exec_row_t *rows, int n, nn_ctx_bufs_t *
     return NN_OK;
 }
 
-int nn_exec_step_rows(nn_exec_model_t *m, const nn_exec_row_t *rows, int n, float *logits, char *err, size_t errlen) {
+int nn_exec_step_rows(
+    nn_exec_model_t *m, const nn_exec_row_t *rows, int n, float *logits, int32_t *pick, char *err, size_t errlen) {
     nn_ctx_bufs_t *bufs[NN_ROWS_MAX];
     int rc = rows_check(m, rows, n, bufs, err, errlen);
     if (rc != NN_OK) return rc;
-    if (n == 1) return nn_exec_run(rows[0].c, &rows[0].tok, 1, logits, err, errlen);
+    if (n == 1 && !pick) return nn_exec_run(rows[0].c, &rows[0].tok, 1, logits, err, errlen);
+    if (n == 1) {
+        nn_exec_ctx_t *c = rows[0].c;
+        if ((rc = nn_exec_greedy_submit(c, rows[0].tok, err, errlen)) == NN_OK)
+            rc = nn_exec_greedy_wait(c, pick, err, errlen);
+        if (rc == NN_OK && logits) memcpy(logits, nn_exec_logits(c), (size_t)m->info.vocab * 4);
+        return rc;
+    }
     const char *why = nn_rows_unsupported(m->w);
     if (why) {
         snprintf(err, errlen, "multi-row step: %s", why);
@@ -422,7 +454,7 @@ int nn_exec_step_rows(nn_exec_model_t *m, const nn_exec_row_t *rows, int n, floa
     @autoreleasepool {
         /* every buffer the step binds is owned by the model or a context and outlives the wait */
         id<MTLCommandBuffer> cb = [m->gpu->queue commandBufferWithUnretainedReferences];
-        nn_rows_encode(cb, &m->pipes, &m->rows[n], m->w, bufs, ids, n, m->rows_buf);
+        nn_rows_encode(cb, &m->pipes, &m->rows[n], m->w, bufs, ids, n, pick != NULL, m->rows_buf);
         [cb commit];
         [cb waitUntilCompleted];
         for (int i = 0; i < n; i++) {
@@ -432,9 +464,10 @@ int nn_exec_step_rows(nn_exec_model_t *m, const nn_exec_row_t *rows, int n, floa
             else c->failed = 1;
         }
     }
+    const nn_rows_layout_t L = nn_rows_layout(&m->w->dm, n);
     if (rc == NN_OK && logits)
-        memcpy(logits, (const uint8_t *)m->rows_buf.contents + nn_rows_layout(&m->w->dm, n).logits,
-               (size_t)n * (size_t)m->info.vocab * 4);
+        memcpy(logits, (const uint8_t *)m->rows_buf.contents + L.logits, (size_t)n * (size_t)m->info.vocab * 4);
+    if (rc == NN_OK && pick) memcpy(pick, (const uint8_t *)m->rows_buf.contents + L.pick, (size_t)n * 4);
     return rc;
 }
 

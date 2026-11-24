@@ -113,7 +113,7 @@ static int run_rows(const char *model, const int32_t *ids, int T, const float *w
     for (int t0 = 0; rc == NN_OK && t0 < T; t0 += LONG_ROWS) {
         const int R = T - t0 < LONG_ROWS ? T - t0 : LONG_ROWS;
         for (int i = 0; i < R; i++) rows[i] = (nn_exec_row_t){c[0], ids[t0 + i]};
-        rc = nn_exec_step_rows(m, rows, R, lg, err, sizeof err);
+        rc = nn_exec_step_rows(m, rows, R, lg, NULL, err, sizeof err);
         for (int i = 0; rc == NN_OK && i < R; i++)
             score(&s, lg + (size_t)i * (size_t)Vu, want + (size_t)(t0 + i) * (size_t)Vu, Vu);
     }
@@ -127,7 +127,7 @@ static int run_rows(const char *model, const int32_t *ids, int T, const float *w
     }
     for (int step = 0; rc == NN_OK && step < 3; step++) {
         for (int i = 0; i < 3; i++) rows[i] = (nn_exec_row_t){c[i], ids[at[i] + step]};
-        rc = nn_exec_step_rows(m, rows, 3, lg, err, sizeof err);
+        rc = nn_exec_step_rows(m, rows, 3, lg, NULL, err, sizeof err);
         for (int i = 0; rc == NN_OK && i < 3; i++)
             score(&s3, lg + (size_t)i * (size_t)Vu, want + (size_t)(at[i] + step) * (size_t)Vu, Vu);
     }
@@ -142,7 +142,7 @@ static int run_rows(const char *model, const int32_t *ids, int T, const float *w
     }
     if (rc == NN_OK) rc = nn_exec_run(c[0], pre + LONG_POS, LONG_ROWS + 1, dec, err, sizeof err);
     for (int i = 0; i < LONG_ROWS; i++) rows[i] = (nn_exec_row_t){c[1], pre[LONG_POS + i]};
-    if (rc == NN_OK) rc = nn_exec_step_rows(m, rows, LONG_ROWS, lg, err, sizeof err);
+    if (rc == NN_OK) rc = nn_exec_step_rows(m, rows, LONG_ROWS, lg, NULL, err, sizeof err);
     score_t sl = {0};
     for (int i = 0; rc == NN_OK && i < LONG_ROWS; i++)
         score(&sl, lg + (size_t)i * (size_t)Vu, dec + (size_t)i * (size_t)Vu, Vu);
@@ -150,7 +150,7 @@ static int run_rows(const char *model, const int32_t *ids, int T, const float *w
     nn_exec_ctx_reset(c[2]);
     rows[0] = (nn_exec_row_t){c[2], ids[0]};
     rows[1] = (nn_exec_row_t){c[1], pre[LONG_POS + LONG_ROWS]};
-    if (rc == NN_OK) rc = nn_exec_step_rows(m, rows, 2, lg, err, sizeof err);
+    if (rc == NN_OK) rc = nn_exec_step_rows(m, rows, 2, lg, NULL, err, sizeof err);
     if (rc == NN_OK) {
         score(&sl, lg + (size_t)Vu, dec + (size_t)LONG_ROWS * (size_t)Vu, Vu);
         report("multi-row steps across 1024 keys against decode steps", &sl, 1);

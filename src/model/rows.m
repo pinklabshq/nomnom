@@ -17,6 +17,7 @@ nn_rows_layout_t nn_rows_layout(const nn_dims_t *m, int R) {
     const size_t rk = r * (size_t)m->k;
     nn_rows_layout_t a = {0};
     size_t top = 0;
+    a.amax = nn_take(&top, NN_ROWS_MAX * sizeof(nn_argmax_part));
     a.S = nn_take(&top, NN_ATTN_RES_MAX_SRC * r * D * 4);
     a.msgs = nn_take(&top, 4 * NN_LOOP_LAYERS * r * D * 4);
     a.xa = nn_take(&top, 3 * r * D * 4);
@@ -43,6 +44,7 @@ nn_rows_layout_t nn_rows_layout(const nn_dims_t *m, int R) {
     a.dout = nn_take(&top, rk * D * 4);
     a.yf = nn_take(&top, r * D * 4);
     a.logits = nn_take(&top, r * (size_t)m->Vu * 4);
+    a.pick = nn_take(&top, r * 4);
     a.total = top;
     return a;
 }
@@ -79,6 +81,7 @@ int nn_rows_pipes_init(nn_rows_pipes_t *p, nn_gpu_t *g, const nn_weights_t *w, i
     PIPE(p->attn_res_norm, "attn_res_T", &fn, 1);
     PIPE(p->msg_down, "msg_gate_down_q", &fm, 1);
     PIPE(p->msg_out, "msg_gate_out_q", &fm, 1);
+    PIPE(p->argmax, "argmax_rows", NULL, 0);
 #undef PIPE
     if (bad) {
         snprintf(err, errlen, "Metal kernel %s is missing or failed to build", bad);
@@ -498,6 +501,7 @@ void nn_rows_encode(id<MTLCommandBuffer> cb,
                     nn_ctx_bufs_t *const *c,
                     const int32_t *ids,
                     int R,
+                    int pick,
                     id<MTLBuffer> scratch) {
     rx_t x = {
         .cb = cb, .p = p, .rp = rp, .w = w, .m = &w->dm, .c = c, .L = nn_rows_layout(&w->dm, R), .X = scratch, .R = R};
@@ -538,6 +542,15 @@ void nn_rows_encode(id<MTLCommandBuffer> cb,
     const gr_in_t head = {&w->unembed, P->yf, P->logits};
     mark(&x, NN_PG_UNEMBED);
     gemv_rows(&x, rp->head, &head, 1, w->dm.D, w->dm.softcap, 0, 0);
+    if (pick) {
+        const nn_argmax_args aa = {(int32_t)w->dm.Vu, 0};
+        mark(&x, NN_PG_ARGMAX);
+        sx(&x, P->logits, NN_ARGMAX_BUF_LOGITS);
+        sx(&x, P->pick, NN_ARGMAX_BUF_RING);
+        sx(&x, P->amax, NN_ARGMAX_BUF_PART);
+        nn_set_bytes(x.e, &aa, sizeof aa, NN_ARGMAX_BUF_ARGS);
+        nn_dispatch(x.e, rp->argmax, NN_ARGMAX_TGS, (NSUInteger)R, 1, NN_ARGMAX_TG);
+    }
     [x.e endEncoding];
 
     /* each context's last row's logits where a decode step leaves them; positions advance */

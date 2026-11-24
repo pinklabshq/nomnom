@@ -15,10 +15,12 @@
 #include "model/graph.h"
 #include "model/weights.h"
 
-/* Byte offsets into the step scratch for R rows; activations token-major as in docs/multirow.md §3 */
+/* Byte offsets into the step scratch for R rows; activations token-major as in docs/multirow.md §4.
+ * amax, argmax_rows' per-row slices, comes first at the same offset for every R: its counters must
+ * stay zero between steps. */
 typedef struct {
-    size_t S, msgs, xa, xg, u, qg, k0, v0, dk, dv, kst, o, x2, x2g, y, z, zr, rids, rw;
-    size_t hdr, list, tiles, act, dout, yf, logits;
+    size_t amax, S, msgs, xa, xg, u, qg, k0, v0, dk, dv, kst, o, x2, x2g, y, z, zr, rids, rw;
+    size_t hdr, list, tiles, act, dout, yf, logits, pick;
     size_t total;
 } nn_rows_layout_t;
 
@@ -28,7 +30,7 @@ nn_rows_layout_t nn_rows_layout(const nn_dims_t *m, int R);
 typedef struct {
     id<MTLComputePipelineState> proj, wo, head, router, group, sum, kv, attn, commit;
     id<MTLComputePipelineState> w13[2][NN_MOE_CLASSES], w2[2][NN_MOE_CLASSES]; /* [NN_QFMT_*][tile class] */
-    id<MTLComputePipelineState> attn_res_norm, msg_down, msg_out;
+    id<MTLComputePipelineState> attn_res_norm, msg_down, msg_out, argmax;
 } nn_rows_pipes_t;
 
 /* NN_OK, or NN_E_GPU naming the kernel that failed to build */
@@ -40,9 +42,9 @@ const char *nn_rows_unsupported(const nn_weights_t *w);
 
 /* Encodes ids[r] at the next position of c[r]'s run for r < R (2 <= R <= NN_ROWS_MAX; a context's
  * rows consecutive) and advances each context's position by its rows. Logits f32 [R, Vu] land in
- * the scratch's logits slot; each context's last row's logits also go to its arena logits slot
- * (position % 2), as a decode step leaves them. Every context has room for its rows and all share
- * one capacity. */
+ * the scratch's logits slot, and with pick each row's argmax in its pick slot, int32 [R]; each
+ * context's last row's logits also go to its arena logits slot (position % 2), as a decode step
+ * leaves them. Every context has room for its rows and all share one capacity. */
 void nn_rows_encode(id<MTLCommandBuffer> cb,
                     const nn_pipes_t *p,
                     const nn_rows_pipes_t *rp,
@@ -50,6 +52,7 @@ void nn_rows_encode(id<MTLCommandBuffer> cb,
                     nn_ctx_bufs_t *const *c,
                     const int32_t *ids,
                     int R,
+                    int pick,
                     id<MTLBuffer> scratch);
 
 #endif /* NN_ROWS_H */

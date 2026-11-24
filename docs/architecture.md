@@ -26,7 +26,7 @@ nomnom runs one model, Inkling-2-Mini (`docs/inkling2.md`), on the GPU of an App
 
 | Directory | Contents |
 |---|---|
-| `src/api` | `src/api/nomnom.c`: the public API in `include/nomnom/nomnom.h`. Opens the model, owns contexts, runs `nn_generate` (sampling loop, UTF-8 withholding, stop strings), keeps `nn_stats_t`. `test_hooks.h` exposes the executor context behind a public one to the tests. |
+| `src/api` | `src/api/nomnom.c`: the public API in `include/nomnom/nomnom.h`. Opens the model, owns contexts, runs `nn_generate` and `nn_step_batch`, keeps `nn_stats_t`. `gen.h` is the token side of a generation (picking, penalties, UTF-8 withholding, stop strings, the callback), which `nn_generate` and the server share. `test_hooks.h` exposes the executor context behind a public one to the tests. |
 | `src/format` | `nnq.c` (the `.nnq` reader, `docs/nnq-format.md`), `safetensors.c` (used by the converter), `sha256.c` (multithreaded region hashing), `map.c` (mmap), `json_walk.c`, `fail.c` (the readers' error helper). |
 | `src/model` | `weights.m` (file to Metal buffers), `ctx.m` (per-sequence GPU state), `graph.m` (encodes one token), `prefill.m` (encodes a chunk of prompt tokens with the batched kernels), `rows.m` (encodes a multi-row decode step, `docs/multirow.md`), `exec.m` (runs tokens, owns command buffers), `enc.h` (encoder helpers shared by the graph, the prefill and the context layout), `prof.h` (kernel-group marks for `make profile`; empty unless compiled with `NN_PROFILE`). |
 | `src/gpu` | `device.m` (device, queue, library, pipeline cache, no-copy wrapping, residency sets), `abi.h` (the host/kernel contract, `docs/kernels.md`), `kv_layout.h`, `kernels/` (Metal sources). |
@@ -70,7 +70,7 @@ The file stays mapped until `nn_model_close`. Nothing is copied: the GPU reads t
 
 ## 3. Context state
 
-`nn_ctx_new(m)` allocates the state of one sequence; a model has at most one live context (`src/model/ctx.m`). It follows `docs/inkling2.md` §4.1: every one of the 48 visits has its own caches, even though loop passes share weights.
+`nn_ctx_new(m)` allocates the state of one sequence (`src/model/ctx.m`). A model holds as many contexts as fit in the GPU's working set, all of the capacity set at open (section 7). It follows `docs/inkling2.md` §4.1: every one of the 48 visits has its own caches, even though loop passes share weights.
 
 | Buffer | Storage | Contents |
 |---|---|---|
@@ -120,7 +120,7 @@ Design points:
 - **Greedy** (`nn_exec_greedy_submit`, `nn_exec_greedy_wait`, `nn_exec_greedy_cancel` in `src/model/exec.m`). The decode graph also runs `argmax` over the logits on the GPU (ties go to the lowest id) and writes the chosen id into the arena. A step submitted without a token reads its input from there, so the next step can be queued before the CPU has seen the current token. At most two steps are in flight. `nn_exec_greedy_wait` waits for the oldest and returns the token it picked. `nn_exec_greedy_cancel` rolls back a step that was queued behind another: it restores the conv states from a snapshot taken when the step was queued and moves the position back; the KV rows it wrote lie past the position, where the next step overwrites them.
 - **Sampled** (`nn_decode_step`). One `nn_exec_run` with `n = 1`, which waits for the command buffer; the CPU then reads the logits.
 
-**Multi-row steps** (`nn_exec_step_rows`, internal) run up to 16 rows, each a token of some context at its next position, in one command buffer: independent contexts, consecutive tokens of one context (causal among themselves), or both. The dense weights are read once for all rows and each selected expert once for the rows that chose it. `docs/multirow.md` describes the layout, the per-context state and the kernels; nothing in the public API uses it yet.
+**Multi-row steps** (`nn_exec_step_rows`, internal) run up to 16 rows, each a token of some context at its next position, in one command buffer: independent contexts, consecutive tokens of one context (causal among themselves), or both. The dense weights are read once for all rows and each selected expert once for the rows that chose it. `docs/multirow.md` describes the layout, the per-context state and the kernels. `nn_step_batch` is its public form: one row per context, and with `next` an `argmax_rows` launch after the unembedding picks every row's greedy token, so the CPU reads only the logits of rows it samples.
 
 ## 5. Generation
 
@@ -131,6 +131,8 @@ Design points:
 3. The streaming detokenizer withholds bytes until they form complete UTF-8. Text that could be the start of a stop string is held back too. The callback gets final text only.
 4. Generation ends at EOS (unless `ignore_eos`), `max_tokens`, a stop string, the callback's request, or the context end (`NN_E_CTX`). The token that ends generation is not run through the model: in greedy mode, a step already queued for it is rolled back with `nn_exec_greedy_cancel`.
 5. Otherwise the loop repeats. With the sampler, `nn_decode_step` first runs the token. In greedy mode that step is already in flight, and the loop queues the one after it unless that step would pass `max_tokens` or the end of the context.
+
+**Several sequences.** A caller with several contexts runs each prompt with `nn_prefill`, then steps all of them together with `nn_step_batch` (up to `NN_BATCH_MAX` = 16 contexts a call). Steps are synchronous: the call waits for the GPU, so a context can join or leave between any two steps. `src/api/gen.h` gives such a caller what `nn_generate` does per token.
 
 `nn_stats` accumulates prompt and generated token counts, prefill and decode time, TTFT of the last call, load time, mapped weight bytes and reserved KV bytes. With the sampler, decode time sums the `nn_decode_step` calls. In greedy mode it is the wall time from the first submitted step to the end of the loop, including detokenization and the callback.
 
@@ -156,7 +158,7 @@ For the real model converted with the default `--quant q4`:
 
 `nn_ctx_bytes` in `src/model/ctx.m` computes the context total. At the default 4096 positions a context takes about 0.31 GB; at the 32,768 maximum, about 1.25 GB, of which the global KV is exactly 1 GiB.
 
-At model open the engine requires weights plus one context to fit in Metal's `recommendedMaxWorkingSetSize`. On a 24 GB M4 Pro that limit is 19.07 GB. The q4 model with a full 32k context needs about 16.2 GB, so it fits. A native (bf16 dense) build is larger; check `nomnom verify`'s file size against your machine's limit.
+At model open the engine requires weights plus one context to fit in Metal's `recommendedMaxWorkingSetSize`. On a 24 GB M4 Pro that limit is 19.07 GB. The q4 model with a full 32k context needs about 16.2 GB, so it fits. Each further `nn_ctx_new` must fit beside the weights and the other contexts together with a full chunk's prefill scratch and the multi-row scratch, which all contexts share; otherwise it fails and `nn_last_error` says how many contexts fit. A native (bf16 dense) build is larger; check `nomnom verify`'s file size against your machine's limit.
 
 ## 8. Not supported
 
@@ -167,7 +169,9 @@ Each of these is a deliberate limit of the current code, not a bug:
 | Vision and audio | The converter skips `model.visual.*` (`apps/nomnom/convert.c`); the chat template is text only; the server rejects image and audio parts and tool fields (`apps/nomnom/http.c`). |
 | MTP drafter (speculative decoding) | The drafter ships in a separate `mtp.safetensors` that the converter does not read (`docs/inkling2.md` §2.5), and there is no code for it. |
 | Context above 32k | `NN_CTX_MAX` is 32768 in `src/api/nomnom.c`. |
-| More than one context per model | A second `nn_ctx_new` fails while the first context is live. The server handles one connection at a time and starts each request from an empty context. |
+| More than 16 sequences per step | `NN_BATCH_MAX`. |
+| Contexts of different capacities | Every context of a model has `nn_open_opts_t.ctx` positions: the multi-row step passes per-visit offsets once for all rows. |
+| Batched steps on native files | `nn_step_batch` with more than one context needs a q4 file (`docs/multirow.md` §8). |
 | Dropping positions | The API has only `nn_ctx_reset` (section 3). |
 | Other models | `nnq_open` requires `"model": "inkling-2-mini"`, and `check_dims` requires Inkling-2's layer layout. |
 | Weights larger than the working set | All weights stay resident; there is no expert streaming from disk. |

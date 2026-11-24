@@ -24,7 +24,7 @@ typedef struct {
 /* largest prefill chunk: embed_gather_T's ids go in through setBytes, which takes at most 4 KB */
 #define NN_CHUNK_MAX 512
 
-/* ctx positions for the model's one context; max_chunk bounds each weight buffer (0 = the device
+/* ctx positions for each context of the model; max_chunk bounds each weight buffer (0 = the device
  * limit). Fails with NN_E_UNSUPPORTED when the weights plus a context exceed the device's
  * recommended working set. NN_OK, or NN_E_* with err set. */
 int nn_exec_model_open(
@@ -34,6 +34,10 @@ const nn_exec_info_t *nn_exec_model_info(const nn_exec_model_t *m);
 /* the file's tokenizer region (src/tok/tokenizer.h), mapped as long as the model is open; NULL when it has none */
 const void *nn_exec_model_tok_blob(const nn_exec_model_t *m, size_t *len);
 
+/* A model holds any number of contexts, which share its prefill and multi-row scratch. The first
+ * always fits (nn_exec_model_open checked it); each further one must fit the recommended working set
+ * with the weights, the other contexts, a full chunk's prefill scratch and the multi-row scratch, or
+ * NN_E_UNSUPPORTED says how many fit. */
 int nn_exec_ctx_new(nn_exec_ctx_t **out, nn_exec_model_t *m, char *err, size_t errlen);
 void nn_exec_ctx_free(nn_exec_ctx_t *c);
 void nn_exec_ctx_reset(nn_exec_ctx_t *c);
@@ -73,16 +77,18 @@ int nn_exec_greedy_cancel(nn_exec_ctx_t *c, char *err, size_t errlen);
 /* One decode step over n rows (1 <= n <= NN_ROWS_MAX), each a token of a context of m at that context's
  * next position, in one pass over the weights (docs/multirow.md). A context may contribute several
  * rows, consecutive in rows[], which run at consecutive positions and attend to each other causally.
- * Each row's logits equal what nn_exec_run gives for the same context state, bit for bit; with
- * logits they are copied to logits + i * vocab, and each context's last row's are its nn_exec_logits.
- * One row runs the decode graph. Waits for the GPU. NN_E_ARG for a bad row list or id, NN_E_CTX when
- * a context cannot hold its rows (nothing runs in either case), NN_E_UNSUPPORTED for a file the
- * multi-row kernels cannot read (q4 files only), NN_E_GPU as nn_exec_run. */
+ * Each row's logits equal what nn_exec_run gives for the same context state up to f32 summation order
+ * (docs/multirow.md §3); with logits they are copied to logits + i * vocab, and each context's last
+ * row's are its nn_exec_logits. With pick, pick[i] is row i's argmax, found on the GPU (ties to the
+ * lowest id). One row runs the decode graph. Waits for the GPU. NN_E_ARG for a bad row list or id,
+ * NN_E_CTX when a context cannot hold its rows (nothing runs in either case), NN_E_UNSUPPORTED for a
+ * file the multi-row kernels cannot read (q4 files only), NN_E_GPU as nn_exec_run. */
 typedef struct {
     nn_exec_ctx_t *c;
     int32_t tok;
 } nn_exec_row_t;
-int nn_exec_step_rows(nn_exec_model_t *m, const nn_exec_row_t *rows, int n, float *logits, char *err, size_t errlen);
+int nn_exec_step_rows(
+    nn_exec_model_t *m, const nn_exec_row_t *rows, int n, float *logits, int32_t *pick, char *err, size_t errlen);
 
 /* Test hook: with trace on, every token records h after each visit, f32 [n_visits][hidden], and
  * the router output of each visit, nn_route [n_visits] (gpu/abi.h). */

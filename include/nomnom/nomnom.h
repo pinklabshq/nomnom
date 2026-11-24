@@ -2,7 +2,7 @@
  *
  * Unless noted otherwise, functions return NN_OK or a negative NN_E_* code and
  * set a thread-local message readable through nn_last_error(). A model and its
- * context must be used from one thread at a time. */
+ * contexts must be used from one thread at a time. */
 #ifndef NOMNOM_H
 #define NOMNOM_H
 
@@ -14,6 +14,8 @@ extern "C" {
 #endif
 
 #define NOMNOM_VERSION "0.2.0-dev"
+
+#define NN_BATCH_MAX 16 /* contexts one nn_step_batch call runs */
 
 enum {
     NN_OK = 0,
@@ -30,7 +32,7 @@ typedef struct nn_model nn_model_t;
 typedef struct nn_ctx nn_ctx_t;
 
 typedef struct {
-    int64_t ctx; /* positions of the model's context; 0 = 4096, at most 32768 */
+    int64_t ctx; /* positions of each of the model's contexts; 0 = 4096, at most 32768 */
     int chunk;   /* prompt tokens per batched GPU pass, 1..512; 0 = 512. 1 runs prompts token by token
                     through the decode graph (bit-identical to decode steps; batched passes match them
                     up to f32 summation order) */
@@ -60,11 +62,12 @@ typedef struct {
  * not clear them. Times are wall-clock milliseconds. */
 typedef struct {
     int64_t prompt_tokens;     /* tokens run by nn_prefill */
-    int64_t gen_tokens;        /* tokens run by nn_decode_step; nn_generate runs all it samples but the last */
+    int64_t gen_tokens;        /* tokens run by nn_decode_step and nn_step_batch; nn_generate runs all it samples
+                                  but the last */
     double load_ms;            /* nn_model_open */
     double prefill_ms;         /* time inside nn_prefill */
-    double decode_ms;          /* time inside nn_decode_step, plus for each nn_generate the time from its first
-                                  decode step to its return, callbacks and detokenization included */
+    double decode_ms;          /* time inside nn_decode_step and nn_step_batch, plus for each nn_generate the time
+                                  from its first decode step to its return, callbacks and detokenization included */
     double ttft_ms;            /* last nn_generate call: start to first token */
     int64_t weights_bytes;     /* mapped artifact size */
     int64_t kv_reserved_bytes; /* GPU memory the context holds for its KV caches and conv states */
@@ -92,8 +95,12 @@ const char *nn_model_family(const nn_model_t *m);  /* a static string; NULL for 
 int64_t nn_model_vocab(const nn_model_t *m);       /* logits per row: the unpadded vocabulary */
 int nn_model_eos(const nn_model_t *m, int32_t id); /* nonzero if id ends generation */
 
-/* NULL on error. A model has at most one live context: a second nn_ctx_new
- * fails until the first is freed. Free the context before closing the model. */
+/* NULL on error. A model holds as many live contexts as fit in the GPU's
+ * working set: the first always fits (nn_model_open checked it); each further
+ * one needs room beside the weights and the other contexts for itself, a full
+ * chunk's prefill scratch and the scratch of nn_step_batch, which the contexts
+ * share. When it does not fit, nn_last_error says how many do. Free the
+ * contexts before closing the model. */
 nn_ctx_t *nn_ctx_new(nn_model_t *m);
 void nn_ctx_free(nn_ctx_t *c);
 int64_t nn_ctx_pos(const nn_ctx_t *c); /* tokens held in the KV cache */
@@ -126,9 +133,21 @@ char *nn_chat_render(nn_model_t *m, const nn_chat_msg_t *msgs, size_t n, const c
 int nn_prefill(nn_ctx_t *c, const int32_t *ids, size_t n, int all_rows);
 /* Runs id at the next position and computes its logits. Errors as nn_prefill. */
 int nn_decode_step(nn_ctx_t *c, int32_t id);
+/* One decode step for n contexts of m at once (1 <= n <= NN_BATCH_MAX, no
+ * context twice): ids[i] runs at the next position of ctxs[i], and the model's
+ * weights are read once for all of them. Each context's logits are then its
+ * nn_logits, equal to those of nn_decode_step up to f32 summation order (bit
+ * for bit when n is 1). With next, next[i] is the argmax of ctxs[i]'s logits,
+ * picked on the GPU (ties to the smallest index), so greedy rows need not read
+ * their logits; next may be NULL. NN_E_ARG for a bad argument, a context of
+ * another model or an id the model cannot embed, NN_E_CTX when a context is
+ * full, NN_E_UNSUPPORTED for n > 1 on a file the batched kernels cannot read
+ * (q4 files only); nothing runs in these cases. NN_E_GPU leaves every context
+ * of the step to be reset. */
+int nn_step_batch(nn_model_t *m, nn_ctx_t *const *ctxs, const int32_t *ids, int n, int32_t *next);
 /* nn_model_vocab floats owned by the context, valid until its next prefill,
- * decode step, generate or reset: the logits of the last token run; NULL when
- * there are none. */
+ * decode step, batched step, generate or reset: the logits of the last token
+ * run; NULL when there are none. */
 const float *nn_logits(nn_ctx_t *c);
 /* Row `row` of the last nn_prefill call: any row in [0, n) after all_rows 1,
  * only n - 1 after all_rows 0. NULL for other rows and after a decode step. */

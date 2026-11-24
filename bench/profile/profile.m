@@ -330,7 +330,7 @@ rows_step(prof_t *p, const nn_rows_pipes_t *rp, rows_t *r, const int32_t *ids, i
     id<MTLCommandBuffer> cb = [p->g->queue commandBufferWithUnretainedReferences];
     arm(profiled);
     const double t0 = now_ms();
-    nn_rows_encode(cb, &p->pipes, rp, p->w, r->c, ids, R, p->rows_scratch);
+    nn_rows_encode(cb, &p->pipes, rp, p->w, r->c, ids, R, 0, p->rows_scratch);
     s->cpu_ms = now_ms() - t0;
     const int rc = finish(p, cb, profiled, s);
     s->wall_ms = now_ms() - t0;

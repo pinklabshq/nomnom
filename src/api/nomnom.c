@@ -6,7 +6,9 @@
 #include <string.h>
 #include <time.h>
 
+#include "api/gen.h"
 #include "api/test_hooks.h"
+#include "gpu/abi.h"
 #include "model/exec.h"
 #include "sample/sampler.h"
 #include "tok/chat_template.h"
@@ -14,6 +16,8 @@
 
 #define NN_CTX_DEFAULT 4096
 #define NN_CTX_MAX 32768
+
+_Static_assert(NN_BATCH_MAX == NN_ROWS_MAX, "a batch is one multi-row step");
 
 static _Thread_local char g_err[1024];
 
@@ -34,7 +38,6 @@ struct nn_model {
     nn_exec_model_t *x;
     nn_tok_t *tok; /* NULL when the file has no tokenizer region */
     int chunk;
-    int has_ctx;
     double load_ms;
 };
 
@@ -103,7 +106,6 @@ int nn_model_eos(const nn_model_t *m, int32_t id) {
 
 nn_ctx_t *nn_ctx_new(nn_model_t *m) {
     if (!m) return fail(NN_E_ARG, "nn_ctx_new: model is NULL"), NULL;
-    if (m->has_ctx) return fail(NN_E_ARG, "the model already has a context; free it first"), NULL;
     nn_ctx_t *c = calloc(1, sizeof *c);
     if (!c) return fail(NN_E_IO, "out of memory"), NULL;
     if (nn_exec_ctx_new(&c->x, m->x, g_err, sizeof g_err) != NN_OK) {
@@ -115,13 +117,11 @@ nn_ctx_t *nn_ctx_new(nn_model_t *m) {
     c->st.load_ms = m->load_ms;
     c->st.weights_bytes = nn_exec_model_info(m->x)->weights_bytes;
     c->st.kv_reserved_bytes = nn_exec_ctx_kv_bytes(c->x);
-    m->has_ctx = 1;
     return c;
 }
 
 void nn_ctx_free(nn_ctx_t *c) {
     if (!c) return;
-    c->m->has_ctx = 0;
     nn_exec_ctx_free(c->x);
     free(c->rows);
     free(c);
@@ -255,18 +255,58 @@ const nn_stats_t *nn_stats(nn_ctx_t *c) {
     return &c->st;
 }
 
-typedef struct {
+int nn_step_batch(nn_model_t *m, nn_ctx_t *const *ctxs, const int32_t *ids, int n, int32_t *next) {
+    if (!m || !ctxs || !ids) return fail(NN_E_ARG, "nn_step_batch: NULL model, contexts or ids");
+    if (n < 1 || n > NN_BATCH_MAX) {
+        snprintf(g_err, sizeof g_err, "nn_step_batch: %d contexts is outside [1, %d]", n, NN_BATCH_MAX);
+        return NN_E_ARG;
+    }
+    nn_exec_row_t rows[NN_BATCH_MAX];
+    for (int i = 0; i < n; i++) {
+        if (!ctxs[i] || ctxs[i]->m != m) {
+            snprintf(g_err, sizeof g_err, "nn_step_batch: context %d is NULL or of another model", i);
+            return NN_E_ARG;
+        }
+        for (int j = 0; j < i; j++)
+            if (ctxs[j] == ctxs[i]) {
+                snprintf(g_err, sizeof g_err, "nn_step_batch: contexts %d and %d are the same", j, i);
+                return NN_E_ARG;
+            }
+        rows[i] = (nn_exec_row_t){ctxs[i]->x, ids[i]};
+    }
+    const double t0 = now_ms();
+    const int rc = nn_exec_step_rows(m->x, rows, n, NULL, next, g_err, sizeof g_err);
+    if (rc != NN_OK && rc != NN_E_GPU) return rc;
+    const double dt = now_ms() - t0;
+    for (int i = 0; i < n; i++) {
+        nn_ctx_t *c = ctxs[i];
+        drop_logits(c);
+        if (rc != NN_OK) continue;
+        c->have_logits = 1;
+        c->st.gen_tokens++;
+        c->st.decode_ms += dt;
+    }
+    return rc;
+}
+
+struct nn_gen {
+    nn_model_t *m;
     const nn_gen_params_t *p;
     nn_token_cb_t cb;
     void *user;
-    const nn_tok_t *tok;
+    nn_sampler_t *smp; /* NULL for greedy */
+    float *scratch;
+    int penalized;
+    int32_t *recent; /* generated tokens, for the penalties */
+    size_t n_recent, recent_cap;
+    int32_t n;      /* tokens pushed */
     nn_detok_t *dt; /* NULL when the model has no tokenizer */
     int stopped;    /* a stop string matched */
     char *pend;     /* final text not yet passed to cb */
     size_t len, cap;
-} gen_t;
+};
 
-static int pend_add(gen_t *g, const char *s, size_t n) {
+static int pend_add(nn_gen_t *g, const char *s, size_t n) {
     if (g->len + n + 1 > g->cap) {
         const size_t cap = (g->len + n + 1) * 2;
         char *p = realloc(g->pend, cap);
@@ -281,7 +321,7 @@ static int pend_add(gen_t *g, const char *s, size_t n) {
 }
 
 /* longest suffix of pend that is a proper prefix of a stop string */
-static size_t pend_hold(const gen_t *g) {
+static size_t pend_hold(const nn_gen_t *g) {
     size_t hold = 0;
     for (int i = 0; i < g->p->n_stop; i++) {
         const char *s = g->p->stop[i];
@@ -293,7 +333,7 @@ static size_t pend_hold(const gen_t *g) {
 }
 
 /* cuts pend at the earliest stop string; 1 if one matched */
-static int pend_stop(gen_t *g) {
+static int pend_stop(nn_gen_t *g) {
     const char *first = NULL;
     for (int i = 0; i < g->p->n_stop; i++) {
         const char *s = g->p->stop[i];
@@ -307,7 +347,7 @@ static int pend_stop(gen_t *g) {
 }
 
 /* passes all but the last keep bytes of pend to the callback */
-static int pend_emit(gen_t *g, int32_t id, size_t keep) {
+static int pend_emit(nn_gen_t *g, int32_t id, size_t keep) {
     const size_t n = g->len - keep;
     const int rc = g->cb ? g->cb(g->user, id, g->pend, n) : 0;
     memmove(g->pend, g->pend + n, keep);
@@ -316,9 +356,100 @@ static int pend_emit(gen_t *g, int32_t id, size_t keep) {
     return rc;
 }
 
-/* Adds id's text, cuts it at a stop string and passes what became final to the callback. Sets
- * *done when a stop string matched or the callback asked to stop. */
-static int gen_push_text(gen_t *g, int32_t id, int *done) {
+static int check_params(const nn_gen_params_t *p) {
+    const char *bad = NULL;
+    if (!(p->temp >= 0) || !isfinite(p->temp)) bad = "temp must be finite and at least 0";
+    else if (p->top_k < 0) bad = "top_k must be at least 0";
+    else if (!(p->top_p >= 0 && p->top_p <= 1)) bad = "top_p must be in [0, 1]";
+    else if (!(p->min_p >= 0 && p->min_p <= 1)) bad = "min_p must be in [0, 1]";
+    else if (!(p->rep_penalty >= 0) || !isfinite(p->rep_penalty)) bad = "rep_penalty must be finite and at least 0";
+    else if (!isfinite(p->freq_penalty) || !isfinite(p->presence_penalty))
+        bad = "freq_penalty and presence_penalty must be finite";
+    else if (p->penalty_last_n < 0) bad = "penalty_last_n must be at least 0";
+    else if (p->max_tokens < 0) bad = "max_tokens must be at least 0";
+    else if (p->n_stop < 0 || (p->n_stop && !p->stop))
+        bad = "n_stop must be at least 0, and stop non-NULL when it is not";
+    if (!bad) return NN_OK;
+    snprintf(g_err, sizeof g_err, "nn_generate: %s", bad);
+    return NN_E_ARG;
+}
+
+void nn_gen_free(nn_gen_t *g) {
+    if (!g) return;
+    nn_detok_free(g->dt);
+    nn_sampler_free(g->smp);
+    free(g->scratch);
+    free(g->recent);
+    free(g->pend);
+    free(g);
+}
+
+int nn_gen_new(nn_gen_t **out, nn_model_t *m, const nn_gen_params_t *p, nn_token_cb_t cb, void *user) {
+    static const nn_gen_params_t greedy;
+    *out = NULL;
+    if (!m) return fail(NN_E_ARG, "nn_generate: model is NULL");
+    if (!p) p = &greedy;
+    int rc = check_params(p);
+    if (rc != NN_OK) return rc;
+    if (p->n_stop && need_tok(m, "nn_generate with stop strings") != NN_OK) return NN_E_UNSUPPORTED;
+    nn_gen_t *g = calloc(1, sizeof *g);
+    if (!g) return fail(NN_E_IO, "out of memory");
+    *g = (nn_gen_t){.m = m, .p = p, .cb = cb, .user = user};
+    g->penalized = p->penalty_last_n > 0 &&
+                   ((p->rep_penalty != 0 && p->rep_penalty != 1) || p->freq_penalty != 0 || p->presence_penalty != 0);
+    const int64_t vocab = nn_exec_model_info(m->x)->vocab;
+    const nn_sampler_params_t sp = {
+        .temp = p->temp,
+        .top_k = p->top_k,
+        .top_p = p->top_p == 0 ? 1 : p->top_p,
+        .min_p = p->min_p,
+        .rep_penalty = p->rep_penalty == 0 ? 1 : p->rep_penalty,
+        .freq_penalty = p->freq_penalty,
+        .presence_penalty = p->presence_penalty,
+        .penalty_last_n = p->penalty_last_n,
+        .seed = p->seed,
+    };
+    rc = pend_add(g, "", 0);
+    if (rc == NN_OK && (p->temp > 0 || g->penalized)) {
+        g->smp = nn_sampler_new(&sp, vocab);
+        g->scratch = malloc((size_t)vocab * sizeof *g->scratch);
+        if (!g->smp || !g->scratch) rc = fail(NN_E_IO, "out of memory for the sampler");
+    }
+    if (rc == NN_OK && m->tok) {
+        if (!(g->dt = nn_detok_new(m->tok))) rc = fail(NN_E_IO, "out of memory");
+        else nn_detok_set_render_special(g->dt, p->render_special);
+    }
+    if (rc != NN_OK) {
+        nn_gen_free(g);
+        return rc;
+    }
+    *out = g;
+    return NN_OK;
+}
+
+int nn_gen_sampled(const nn_gen_t *g) { return g->smp != NULL; }
+
+int32_t nn_gen_pick(nn_gen_t *g, const float *logits) {
+    const int64_t vocab = nn_exec_model_info(g->m->x)->vocab;
+    if (!g->smp) return nn_argmax(logits, vocab);
+    memcpy(g->scratch, logits, (size_t)vocab * sizeof *g->scratch);
+    return nn_sample(g->smp, g->scratch, vocab, g->recent, g->n_recent);
+}
+
+int nn_gen_push(nn_gen_t *g, int32_t id, int *done) {
+    const nn_gen_params_t *p = g->p;
+    if (g->penalized) {
+        if (g->n_recent == g->recent_cap) {
+            const size_t cap = g->recent_cap ? g->recent_cap * 2 : 256;
+            int32_t *r = realloc(g->recent, cap * sizeof *r);
+            if (!r) return fail(NN_E_IO, "out of memory");
+            g->recent = r;
+            g->recent_cap = cap;
+        }
+        g->recent[g->n_recent++] = id;
+    }
+    g->n++;
+    *done = (!p->ignore_eos && nn_model_eos(g->m, id)) || (p->max_tokens && g->n >= p->max_tokens);
     size_t keep = 0;
     if (g->dt) {
         const char *piece;
@@ -329,10 +460,22 @@ static int gen_push_text(gen_t *g, int32_t id, int *done) {
             if (rc != NN_OK) return rc;
         }
         if (pend_stop(g)) *done = g->stopped = 1;
-        else if (!*done && !(nn_tok_is_special(g->tok, id) && !g->p->render_special)) keep = pend_hold(g);
+        else if (!*done && !(nn_tok_is_special(g->m->tok, id) && !p->render_special)) keep = pend_hold(g);
     }
     if (pend_emit(g, id, keep)) *done = 1;
     return NN_OK;
+}
+
+int nn_gen_end(nn_gen_t *g, int rc) {
+    if ((rc == NN_OK || rc == NN_E_CTX) && g->dt && !g->stopped) {
+        const char *tail;
+        size_t len;
+        int frc = nn_detok_flush(g->dt, &tail, &len) == 0 ? NN_OK : fail(NN_E_IO, "out of memory");
+        if (frc == NN_OK && len && (frc = pend_add(g, tail, len)) == NN_OK) pend_stop(g);
+        if (frc != NN_OK) rc = frc;
+    }
+    if (rc == NN_OK || rc == NN_E_CTX) pend_emit(g, -1, 0);
+    return rc;
 }
 
 /* Greedy runs pipelined: the GPU picks each next token itself. Token i (id) is already running when
@@ -355,104 +498,41 @@ static int greedy_next(nn_ctx_t *c, const nn_gen_params_t *p, int32_t i, int32_t
     return rc;
 }
 
-static int check_params(const nn_gen_params_t *p) {
-    const char *bad = NULL;
-    if (!(p->temp >= 0) || !isfinite(p->temp)) bad = "temp must be finite and at least 0";
-    else if (p->top_k < 0) bad = "top_k must be at least 0";
-    else if (!(p->top_p >= 0 && p->top_p <= 1)) bad = "top_p must be in [0, 1]";
-    else if (!(p->min_p >= 0 && p->min_p <= 1)) bad = "min_p must be in [0, 1]";
-    else if (!(p->rep_penalty >= 0) || !isfinite(p->rep_penalty)) bad = "rep_penalty must be finite and at least 0";
-    else if (!isfinite(p->freq_penalty) || !isfinite(p->presence_penalty))
-        bad = "freq_penalty and presence_penalty must be finite";
-    else if (p->penalty_last_n < 0) bad = "penalty_last_n must be at least 0";
-    else if (p->max_tokens < 0) bad = "max_tokens must be at least 0";
-    else if (p->n_stop < 0 || (p->n_stop && !p->stop))
-        bad = "n_stop must be at least 0, and stop non-NULL when it is not";
-    if (!bad) return NN_OK;
-    snprintf(g_err, sizeof g_err, "nn_generate: %s", bad);
-    return NN_E_ARG;
-}
-
 int nn_generate(nn_ctx_t *c, const int32_t *prompt, size_t n, const nn_gen_params_t *p, nn_token_cb_t cb, void *user) {
-    static const nn_gen_params_t greedy;
     if (!c || (!prompt && n)) return fail(NN_E_ARG, "nn_generate: NULL context or prompt");
-    if (!p) p = &greedy;
-    int rc = check_params(p);
+    nn_gen_t *g = NULL;
+    int rc = nn_gen_new(&g, c->m, p, cb, user);
     if (rc != NN_OK) return rc;
-    nn_model_t *m = c->m;
-    if (p->n_stop && need_tok(m, "nn_generate with stop strings") != NN_OK) return NN_E_UNSUPPORTED;
+    p = g->p;
     const double t0 = now_ms();
-    if (n) {
-        if ((rc = nn_prefill(c, prompt, n, 0)) != NN_OK) return rc;
-    } else if (!c->have_logits) {
-        return fail(NN_E_ARG, "nn_generate: no prompt and no logits to continue from");
-    }
-
-    const int64_t vocab = nn_exec_model_info(m->x)->vocab;
-    const int penalized = p->penalty_last_n > 0 && ((p->rep_penalty != 0 && p->rep_penalty != 1) ||
-                                                    p->freq_penalty != 0 || p->presence_penalty != 0);
-    const nn_sampler_params_t sp = {
-        .temp = p->temp,
-        .top_k = p->top_k,
-        .top_p = p->top_p == 0 ? 1 : p->top_p,
-        .min_p = p->min_p,
-        .rep_penalty = p->rep_penalty == 0 ? 1 : p->rep_penalty,
-        .freq_penalty = p->freq_penalty,
-        .presence_penalty = p->presence_penalty,
-        .penalty_last_n = p->penalty_last_n,
-        .seed = p->seed,
-    };
-    nn_sampler_t *smp = NULL;
-    float *scratch = NULL;
-    int32_t *recent = NULL;
-    size_t n_recent = 0, recent_cap = 0;
-    gen_t g = {.p = p, .cb = cb, .user = user, .tok = m->tok};
-    rc = pend_add(&g, "", 0);
-    if (rc == NN_OK && (p->temp > 0 || penalized)) {
-        smp = nn_sampler_new(&sp, vocab);
-        scratch = malloc((size_t)vocab * sizeof *scratch);
-        if (!smp || !scratch) rc = fail(NN_E_IO, "out of memory for the sampler");
-    }
-    if (rc == NN_OK && m->tok) {
-        if (!(g.dt = nn_detok_new(m->tok))) rc = fail(NN_E_IO, "out of memory");
-        else nn_detok_set_render_special(g.dt, p->render_special);
+    if (n) rc = nn_prefill(c, prompt, n, 0);
+    else if (!c->have_logits) rc = fail(NN_E_ARG, "nn_generate: no prompt and no logits to continue from");
+    if (rc != NN_OK) {
+        nn_gen_free(g);
+        return rc;
     }
     /* with greedy steps in flight, a step queued past the token that ends generation is undone */
+    const int sampled = nn_gen_sampled(g);
     int inflight = 0;
     double td = -1;
     for (int32_t i = 0; rc == NN_OK; i++) {
         int32_t id;
-        if (!smp && i > 0) {
+        if (!sampled && i > 0) {
             inflight--;
             if ((rc = nn_exec_greedy_wait(c->x, &id, g_err, sizeof g_err)) != NN_OK) break;
             c->st.gen_tokens++;
-        } else if (smp) {
-            memcpy(scratch, nn_logits(c), (size_t)vocab * sizeof *scratch);
-            id = nn_sample(smp, scratch, vocab, recent, n_recent);
         } else {
-            id = nn_argmax(nn_logits(c), vocab);
+            id = nn_gen_pick(g, nn_logits(c));
         }
         if (i == 0) c->st.ttft_ms = now_ms() - t0;
-        if (penalized) {
-            if (n_recent == recent_cap) {
-                recent_cap = recent_cap ? recent_cap * 2 : 256;
-                int32_t *r = realloc(recent, recent_cap * sizeof *r);
-                if (!r) {
-                    rc = fail(NN_E_IO, "out of memory");
-                    break;
-                }
-                recent = r;
-            }
-            recent[n_recent++] = id;
-        }
-        int done = (!p->ignore_eos && nn_model_eos(m, id)) || (p->max_tokens && i + 1 >= p->max_tokens);
-        if ((rc = gen_push_text(&g, id, &done)) != NN_OK) break;
+        int done;
+        if ((rc = nn_gen_push(g, id, &done)) != NN_OK) break;
         if (done) {
             if (inflight && (rc = nn_exec_greedy_cancel(c->x, g_err, sizeof g_err)) == NN_OK) inflight = 0;
             break;
         }
         if (td < 0) td = now_ms();
-        if (!smp) {
+        if (!sampled) {
             rc = greedy_next(c, p, i, id, &inflight);
         } else if (nn_exec_ctx_pos(c->x) >= nn_exec_ctx_capacity(c->x)) {
             rc = fail(NN_E_CTX, "nn_generate: the context is full");
@@ -461,18 +541,7 @@ int nn_generate(nn_ctx_t *c, const int32_t *prompt, size_t n, const nn_gen_param
         }
     }
     if (td >= 0) c->st.decode_ms += now_ms() - td;
-    if ((rc == NN_OK || rc == NN_E_CTX) && g.dt && !g.stopped) {
-        const char *tail;
-        size_t len;
-        int frc = nn_detok_flush(g.dt, &tail, &len) == 0 ? NN_OK : fail(NN_E_IO, "out of memory");
-        if (frc == NN_OK && len && (frc = pend_add(&g, tail, len)) == NN_OK) pend_stop(&g);
-        if (frc != NN_OK) rc = frc;
-    }
-    if (rc == NN_OK || rc == NN_E_CTX) pend_emit(&g, -1, 0);
-    nn_detok_free(g.dt);
-    nn_sampler_free(smp);
-    free(scratch);
-    free(recent);
-    free(g.pend);
+    rc = nn_gen_end(g, rc);
+    nn_gen_free(g);
     return rc;
 }
