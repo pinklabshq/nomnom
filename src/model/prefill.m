@@ -505,6 +505,7 @@ void nn_pf_encode_rows(id<MTLCommandBuffer> cb,
                        id<MTLBuffer> out) {
     px_t x = {.cb = cb, .p = p, .pp = &p->pf, .w = w, .m = &w->dm, .L = nn_pf_layout(&w->dm, T), .X = scratch, .T = T};
     x.e = [cb computeCommandEncoder];
+    PROF(&x, NN_PG_UNEMBED);
     const gemm_in_t g = {.t = &w->unembed,
                          .xb = scratch,
                          .yb = out,

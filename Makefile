@@ -152,7 +152,7 @@ $(BUILD)/gpuprobe: bench/probes/gpuprobe.m
 
 # The profiler links graph.m and prefill.m compiled with NN_PROFILE (src/model/prof.h) in place of the
 # library's objects; the library is built without it.
-PROF_SRCS := src/model/graph.m src/model/prefill.m
+PROF_SRCS := src/model/graph.m src/model/prefill.m src/model/rows.m
 PROF_OBJS := $(patsubst %.m,$(OBJ)/prof/%.o,$(PROF_SRCS))
 PROF_LINK := $(OBJ)/bench/profile/profile.o $(PROF_OBJS) \
 	$(filter-out $(patsubst %.m,$(OBJ)/%.o,$(PROF_SRCS)),$(LIB_OBJS)) $(GEN_OBJS)
