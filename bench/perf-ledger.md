@@ -817,3 +817,32 @@ With no knob set, the decode and prefill code is unchanged: of the 77 objects `m
 ### Quality
 
 `make check` passes: 66 tests, none skipped (`t_exec_tiny` and `t_exec_real` included), 20 of 20 mutants killed, the ASan suite clean. `t_exp` covers the parser.
+
+## 2026-11-25: KL divergence in `nomnom ppl`
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, 20-core GPU, macOS 27.2 |
+| Power | AC Power, `powermode 2` (quality runs; nothing timed) |
+| Commits | before `5ee006f` (`perf`); after `733fc39` (`perf-ppl-kl`) |
+| Models | reference `~/models/inkling-2-mini-q4.nnq` (q4, NVFP4 unembedding, 14,709,796,611 B); test `~/models/inkling-2-mini-q4-unembed-mxfp8.nnq` (14,925,852,419 B, new: `nomnom convert ~/models/inkling-2-mini -o ... --unembed mxfp8`, 31 s) |
+| Method | `nomnom ppl <model> bench/data/tour-du-monde-fr.txt --save-ref DIR --topk K` with the reference model, then `--kl DIR` with each model; prefill path (`--ctx 2048 --chunk 512`) |
+
+Every lossy change needs a quality number finer than mean NLL. `nomnom ppl --save-ref DIR` stores the text's token ids and, per scored row, the log-sum-exp, the NLL and the top-K logits; `--kl DIR` runs the same windows and reports KL(ref ‖ new) over the stored top-K plus one tail bin (a lower bound on the full KL), its quantiles, top-1 agreement, and both runs' NLL, perplexity and top-1 accuracy.
+
+### Checks
+
+| Comparison | K | mean KL | median | p99 | max | same top-1 | mean tail mass | ΔNLL |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| q4 against itself | 64 | 0 | 0 | 0 | 0 | 100% | 0.0379 | 0 |
+| MXFP8 unembedding against q4 | 64 | 0.00311 | 0.00217 | 0.0165 | 0.0714 | 97.57% | 0.0379 | -0.230% |
+| same | 256 | 0.00368 | 0.00244 | 0.0187 | 0.0778 | 97.57% | 0.0117 | -0.230% |
+| same | 1024 | 0.00396 | 0.00254 | 0.0203 | 0.0805 | 97.57% | 0.0024 | -0.230% |
+
+The self-comparison is exactly zero (the log-probabilities are taken directly and the log-sum-exp is stored in f64). The MXFP8-unembedding file scores 1.89954 against q4's 1.90393 nats (-0.23%), matching the +0.18% to +0.33% the NVFP4 unembedding cost against MXFP8 on 2026-11-23; its KL against q4 is about 0.004 nats. With K = 64 the bound misses 21% of the K = 1024 value, with K = 256 7%; references for judging small changes use K = 1024 (41 MB for 5,175 rows; a save takes 18 s against 10.5 s for plain `ppl` on this text).
+
+Plain `ppl` output is unchanged: `sampler-c.txt` gives mean NLL 0.530564, top-1 87.62% with both `99b0ca2` and this build.
+
+### Quality
+
+`make check` passes: 68 tests, none skipped, 20 of 20 mutants killed, ASan clean. `t_kl` checks the log-sum-exp and the KL bound with its tail term against numpy values, top-K ties against brute force, and the exact zero of a row against itself.
