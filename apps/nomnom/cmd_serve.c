@@ -14,6 +14,7 @@ int cmd_serve(int argc, char **argv) {
         else if (!strcmp(a, "--host") && v) so.host = argv[++i];
         else if (!strcmp(a, "--ctx") && v) bad = cli_i64(a, argv[++i], 1, INT64_MAX, &so.ctx);
         else if (!strcmp(a, "--parallel") && v) bad = cli_i32(a, argv[++i], 1, NN_BATCH_MAX, &so.parallel);
+        else if (!strcmp(a, "--ignore-tools")) so.ignore_tools = 1;
         else if (a[0] != '-' && !so.artifact) so.artifact = a;
         else {
             cli_bad_arg(a);
@@ -24,9 +25,10 @@ int cmd_serve(int argc, char **argv) {
     if (bad || !so.artifact) {
         fprintf(stderr,
                 "usage: nomnom serve <model.nnq> [--host 127.0.0.1] [--port 8080] [--ctx 16384] "
-                "[--parallel %d]\n"
+                "[--parallel %d] [--ignore-tools]\n"
                 "--parallel: contexts of --ctx positions, fewer when they do not fit in the GPU's working set; "
-                "one per request decoded at once, the others cache recent prompts\n",
+                "one per request decoded at once, the others cache recent prompts\n"
+                "--ignore-tools: answer requests that define tools as plain chat instead of refusing them\n",
                 NN_BATCH_MAX);
         return 2;
     }

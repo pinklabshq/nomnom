@@ -84,6 +84,7 @@ struct server {
     nn_model_t *m;
     const char *family;
     int64_t ctx;
+    int ignore_tools;
     reply_parts_t parts;
     nn_ctx_t *pool[NN_BATCH_MAX];
     job_t *slot[NN_BATCH_MAX];
@@ -442,6 +443,11 @@ static void handle_gen(server_t *s, int fd, const http_req_t *rq, int chat) {
         respond_error(fd, 400, err);
         goto done;
     }
+    if (j->r.has_tools && !s->ignore_tools) {
+        respond_error(fd, 400,
+                      "tool calling is not supported; start the server with --ignore-tools to drop tool definitions");
+        goto done;
+    }
     j->stream = j->r.stream;
     pthread_mutex_lock(&s->mu);
     if (s->closing) {
@@ -608,7 +614,7 @@ static void wait_ms(pthread_cond_t *cv, pthread_mutex_t *mu, int ms) {
 }
 
 int nn_serve(const nn_serve_opts_t *o, char *err, size_t errsz) {
-    server_t s = {.ctx = o->ctx};
+    server_t s = {.ctx = o->ctx, .ignore_tools = o->ignore_tools};
     struct sockaddr_in addr = {.sin_family = AF_INET, .sin_port = htons((uint16_t)o->port)};
     if (inet_pton(AF_INET, o->host, &addr.sin_addr) != 1) {
         snprintf(err, errsz, "host %s is not an IPv4 address", o->host);

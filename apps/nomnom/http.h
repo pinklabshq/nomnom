@@ -16,7 +16,8 @@ typedef struct {
     const char *host;
     int port;
     int64_t ctx;
-    int parallel; /* contexts, 1..NN_BATCH_MAX */
+    int parallel;     /* contexts, 1..NN_BATCH_MAX */
+    int ignore_tools; /* accept requests with tool definitions and drop them */
 } nn_serve_opts_t;
 
 /* Serves until SIGINT or SIGTERM. 0, or -1 with err set. */
@@ -54,6 +55,7 @@ typedef struct {
     char *effort; /* reasoning_effort; NULL = the template default */
     int stream;
     int include_usage;  /* stream_options.include_usage: a usage chunk ends the stream */
+    int has_tools;      /* a non-empty tools or functions list (skipped) */
     int64_t max_tokens; /* 0 = until EOS or the context end */
     double temperature, top_p, min_p, freq_penalty, presence_penalty;
     int64_t top_k;

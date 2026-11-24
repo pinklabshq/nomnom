@@ -152,10 +152,16 @@ static void test_body(void) {
              "\"stream\":true,\"stream_options\":{\"include_usage\":true,\"other\":1},\"tools\":[],"
              "\"tool_choice\":\"auto\"}",
              1, &r, err);
-    CHECK(rc == 0 && r.stream && r.include_usage && r.n_msgs == 2, "stream_options.include_usage, empty tools list");
+    CHECK(rc == 0 && r.stream && r.include_usage && r.n_msgs == 2 && !r.has_tools,
+          "stream_options.include_usage, empty tools list");
     http_gen_req_free(&r);
     rc = gen("{\"prompt\":\"x\",\"stream_options\":null,\"tools\":null}", 0, &r, err);
-    CHECK(rc == 0 && !r.include_usage, "null stream_options and tools");
+    CHECK(rc == 0 && !r.include_usage && !r.has_tools, "null stream_options and tools");
+    http_gen_req_free(&r);
+    rc = gen("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[{\"type\":\"function\","
+             "\"function\":{\"name\":\"f\",\"parameters\":{\"type\":\"object\"}}}],\"functions\":[{\"name\":\"g\"}]}",
+             1, &r, err);
+    CHECK(rc == 0 && r.has_tools && r.n_msgs == 1, "a tools list parses and is flagged");
     http_gen_req_free(&r);
     rc = gen("{\"prompt\":\"x\",\"stream_options\":{\"include_usage\":false}}", 0, &r, err);
     CHECK(rc == 0 && !r.include_usage, "include_usage false");
@@ -193,7 +199,6 @@ static void test_body(void) {
         {"{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"input_audio\"}]}]}", 1, "audio part"},
         {"{\"messages\":[{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"1\"}]}]}", 1, "tool calls"},
         {"{\"messages\":[{\"role\":\"tool\",\"content\":\"x\"}]}", 1, "tool message"},
-        {"{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[{\"type\":\"function\"}]}", 1, "tools"},
         {"{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"audio\":{\"voice\":\"x\"}}", 1, "audio output"},
         {"{\"prompt\":\"x\",\"temperature\":3}", 0, "temperature out of range"},
         {"{\"prompt\":\"x\",\"temperature\":\"hot\"}", 0, "temperature as a string"},

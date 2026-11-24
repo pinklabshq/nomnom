@@ -497,8 +497,12 @@ static int top_field(jp_t *j, const char *key, void *ctx) {
         if (integer(j, key, &n, 1, 1 << 30) != 0) return -1;
         return n == 1 ? 0 : bad(j, "n must be 1");
     }
-    if (!strcmp(key, "tools") || !strcmp(key, "functions") || !strcmp(key, "audio"))
-        return absent(j) ? 0 : bad(j, "the %s field is not supported", key);
+    if (!strcmp(key, "tools") || !strcmp(key, "functions")) {
+        if (absent(j)) return 0;
+        r->has_tools = 1;
+        return skip(j);
+    }
+    if (!strcmp(key, "audio")) return absent(j) ? 0 : bad(j, "the audio field is not supported");
     return skip(j);
 }
 
