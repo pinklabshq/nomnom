@@ -59,6 +59,7 @@ Plain C, no GPU.
 | `t_tok` | Pre-tokenizer splits, BPE order, special tokens, the streaming detokenizer, malformed blobs, and chat rendering against `tests/fixtures/chat`. |
 | `t_tok_model` | The tokenizer built from the real model files: the `docs/inkling2.md` §7 chat example encodes to its 19 ids, and a large corpus encodes, pre-tokenizes and round-trips exactly as HF `tokenizers` does. |
 | `t_exp` | The `NOMNOM_EXP_*` knob parser reads typed values in table order and refuses unknown names, malformed and out-of-range values, repeats and a description that does not fit. |
+| `t_kl` | The arithmetic behind `nomnom ppl --kl`: log-sum-exp and the top-K KL bound with its tail term against numpy values, top-K selection with ties against brute force, an exact zero for a row against itself, and the quantile rule. |
 | `t_http` | The server's request framing, size caps, deadlines and JSON parsing (including `stream_options.include_usage` and an empty `tools` list), and the stream's usage event, over a socketpair, without a model. |
 
 ### 2.2 Kernel tests (`tests/gpu/t_*.m` against `tests/ref/`)

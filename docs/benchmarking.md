@@ -200,13 +200,16 @@ A result without the command, the revision and the power state is not a result.
 Speed changes that alter numerics (a lower precision, a different accumulation order, a fused kernel) need a quality number next to the speed number. `nomnom ppl` gives one.
 
 ```
-nomnom ppl <model.nnq> [<text-file>] [--ctx N (2048)] [--chunk N (512)] [--ref-fixtures DIR] [--json]
+nomnom ppl <model.nnq> [<text-file>] [--ctx N (2048)] [--chunk N (512)] [--ref-fixtures DIR]
+           [--save-ref DIR [--topk K (64)] | --kl DIR] [--json]
 ```
 
 The implementation is `apps/nomnom/cmd_ppl.c`.
 
 - **Perplexity.** The text is tokenized (no BOS) and cut into non-overlapping windows of `--ctx` tokens. Each window starts from an empty context and runs through `nn_prefill` with every row's logits, `--chunk` tokens per call. Row `i` predicts token `i + 1` of its window, so a window of `n` tokens scores `n - 1` predictions. The command reports the mean negative log-likelihood in nats (log-softmax over the softcapped logits, in double), `ppl = exp(mean NLL)`, top-1 next-token accuracy and the wall time.
 - **Reference agreement.** `--ref-fixtures DIR` reads a fixture written by `tools/ref/dump_fixtures.py` (`ids.i32`, `logits.f32 [T, Vu]`, `meta.txt`), runs its ids as one prefill and reports how many positions have the fixture's top-1 token, and the mean and max `|dlogit|` over every logit. Batched prefill sums in a different order from the reference, so near-tied positions can disagree (`docs/testing.md` §2.6).
+
+- **Reference distributions.** `--save-ref DIR` writes the text's token ids (`ids.i32`, so another engine can score exactly the same tokens), and for each scored row its log-sum-exp and NLL (`lse.f64`, `nll.f64`) and its top-K ids and logits in descending order (`topk_ids.i32`, `topk_logits.f32`, `[rows][K]`), plus `meta.json` (model, text, knobs, tokens, rows, ctx, chunk, topk). `--kl DIR` runs the same text in the same windows (the token ids and `--ctx` must match; `--chunk` may differ, so the prefill and decode paths can be compared with each other) and reports KL(ref ‖ new) per row: mean, median, p90, p99, p99.9 and max; how often the top-1 tokens agree; the reference's and this run's mean NLL, perplexity and top-1 accuracy; and the ten rows with the largest KL. With `p_i` the reference's probabilities over its stored top-K, `q_i` this run's over the same ids, and `p_tail`, `q_tail` the mass left over (`q_tail` clamped at 1e-12), the KL is `sum p_i log(p_i / q_i) + p_tail log(p_tail / q_tail)`: a lower bound on the full KL by the log-sum inequality, tight when the top-K holds nearly all the mass. The mean `p_tail` is printed so the bound can be judged: on `tour-du-monde-fr.txt` the q4 rows leave 3.8% of their mass outside the top 64, 1.2% outside the top 256 and 0.24% outside the top 1024, and the MXFP8-unembedding file's mean KL against q4 reads 0.0031, 0.0037 and 0.0040 at those K. Use `--topk 1024` for references that judge small changes. A run compared against its own reference gives exactly 0. A change to the decode kernels is measured with `--chunk 1`.
 
 The evaluation text is in `bench/data/` (`bench/data/README.md` lists sources and licenses). The baseline uses `origin-of-species.txt` with the defaults; `tour-du-monde-fr.txt` (French) and `sampler-c.txt` (C) cover other domains. Compare runs only with the same file, `--ctx` and `--chunk`; the numbers are not comparable across tokenizers or models.
 
