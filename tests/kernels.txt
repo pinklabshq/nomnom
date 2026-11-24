@@ -33,6 +33,7 @@ moe_w13_T           | nn_ref_gemv_q              | gpu/t_moe_prefill.m
 moe_w2_T            | nn_ref_gemv_q              | gpu/t_moe_prefill.m
 moe_sum             | (f64 sum in the test)      | gpu/t_moe_prefill.m
 qr_post_T           | nn_ref_qr_post             | gpu/t_attn_prefill.m
+lrel_T              | nn_ref_qr_post             | gpu/t_attn_prefill.m
 kv_post_T           | nn_ref_kv_post             | gpu/t_attn_prefill.m
 attn_prefill        | nn_ref_attn_query          | gpu/t_attn_prefill.m
 kv_commit           | (row copy in the test)     | gpu/t_attn_prefill.m

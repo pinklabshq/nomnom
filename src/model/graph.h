@@ -15,7 +15,7 @@
 typedef struct {
     id<MTLComputePipelineState> gemm[3][2][2]; /* [bf16, nvfp4, mxfp8][round][softcap] */
     id<MTLComputePipelineState> w13[2], w2[2]; /* NN_QFMT_* */
-    id<MTLComputePipelineState> route, group, sum, qr, kv, attn, commit, sconv, attn_res, msg_norm;
+    id<MTLComputePipelineState> route, group, sum, qr, lrel, kv, attn, commit, sconv, attn_res, msg_norm;
     id<MTLComputePipelineState> msg_out[2]; /* bf16, NVFP4 controllers */
     id<MTLComputePipelineState> embed[2];   /* NN_EMBED_* */
 } nn_pf_pipes_t;

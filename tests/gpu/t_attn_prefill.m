@@ -106,7 +106,7 @@ static void chunk_free(chunk_t *c) {
 }
 
 typedef struct {
-    id<MTLBuffer> qs, rs, proj, qin, rin, sink, gate, w[2], x[2], dl[2], st[2], kv, kc, vc, q, r, out;
+    id<MTLBuffer> qs, rs, proj, qin, rin, sink, gate, w[2], x[2], dl[2], st[2], kv, kc, vc, q, r, lb, out;
 } gpu_t;
 
 static gpu_t gpu_new(const chunk_t *c) {
@@ -133,11 +133,12 @@ static gpu_t gpu_new(const chunk_t *c) {
     for (size_t i = 0; i < cb / 2; i++) ((uint16_t *)b.kc.contents)[i] = ((uint16_t *)b.vc.contents)[i] = POISON;
     b.q = gt_buf(NULL, (size_t)T * H * d * 4);
     b.r = gt_buf(NULL, (size_t)T * H * R * 4);
+    b.lb = gt_buf(NULL, (size_t)T * H * m->X * 2);
     b.out = gt_buf(NULL, (size_t)T * H * d * 4);
     return b;
 }
 
-enum { ST_QR = 1, ST_KV = 2, ST_ATTN = 4, ST_COMMIT = 8, ST_ALL = 15 };
+enum { ST_QR = 1, ST_KV = 2, ST_ATTN = 4, ST_COMMIT = 8, ST_LREL = 16, ST_ALL = 31 };
 
 static void encode_chunk(id<MTLComputeCommandEncoder> enc, const chunk_t *c, const gpu_t *b, int mut, int stages) {
     const dims_t *m = &c->m;
@@ -155,6 +156,18 @@ static void encode_chunk(id<MTLComputeCommandEncoder> enc, const chunk_t *c, con
         [enc setBytes:&qa length:sizeof qa atIndex:NN_QRT_BUF_ARGS];
         [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)H, (NSUInteger)T, 1)
             threadsPerThreadgroup:MTLSizeMake((NSUInteger)d, 1, 1)];
+    }
+    if (stages & ST_LREL) {
+        const int nx = c->t0 + T < m->X ? (c->t0 + T + 1) / 2 * 2 : m->X;
+        const nn_lrelt_args la = {H, R, m->X, nx, T, H * R};
+        [enc setComputePipelineState:pf_pipe("lrel_T", mut)];
+        [enc setBuffer:b->r offset:0 atIndex:NN_LRT_BUF_R];
+        [enc setBuffer:b->proj offset:0 atIndex:NN_LRT_BUF_PROJ];
+        [enc setBuffer:b->lb offset:0 atIndex:NN_LRT_BUF_LB];
+        [enc setBytes:&la length:sizeof la atIndex:NN_LRT_BUF_ARGS];
+        [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(nx + 2 * NN_LRT_TG - 1) / (2 * NN_LRT_TG), (NSUInteger)H,
+                                              (NSUInteger)(T + NN_LRT_TOK - 1) / NN_LRT_TOK)
+            threadsPerThreadgroup:MTLSizeMake(NN_LRT_TG, 1, 1)];
     }
     if (stages & ST_KV) {
         const nn_kvt_args ka = {G, d, T, c->crows, c->dynamic, C, G * 4, GT_THETA_QK, GT_EPS};
@@ -174,12 +187,22 @@ static void encode_chunk(id<MTLComputeCommandEncoder> enc, const chunk_t *c, con
             threadsPerThreadgroup:MTLSizeMake((NSUInteger)d, 1, 1)];
     }
     if (stages & ST_ATTN) {
-        const nn_apf_args aa = {d,        R,     m->X,  T, c->t0, m->window, (int32_t)c->rows,
-                                c->crows, H * d, H * R, H, H * d, H * d,     (float)(1.0 / sqrt(d))};
+        const nn_apf_args aa = {d,
+                                H,
+                                m->X,
+                                T,
+                                c->t0,
+                                m->window,
+                                (int32_t)c->rows,
+                                c->crows,
+                                H * d,
+                                H,
+                                H * d,
+                                H * d,
+                                (float)(1.0 / sqrt(d))};
         [enc setComputePipelineState:pf_pipe("attn_prefill", mut)];
         [enc setBuffer:b->q offset:0 atIndex:NN_APF_BUF_Q];
-        [enc setBuffer:b->r offset:0 atIndex:NN_APF_BUF_R];
-        [enc setBuffer:b->proj offset:0 atIndex:NN_APF_BUF_PROJ];
+        [enc setBuffer:b->lb offset:0 atIndex:NN_APF_BUF_LB];
         [enc setBuffer:b->sink offset:0 atIndex:NN_APF_BUF_SINK];
         [enc setBuffer:b->gate offset:0 atIndex:NN_APF_BUF_GATE];
         [enc setBuffer:b->kv offset:0 atIndex:NN_APF_BUF_K];
@@ -325,10 +348,13 @@ static void case_chunk(const char *what, dims_t m, int32_t t0, int32_t T, int mu
     gt_expect(nm,
               !memcmp(b.st[0].contents, rst[0], (size_t)C * 12) && !memcmp(b.st[1].contents, rst[1], (size_t)C * 12));
 
-    /* attn_prefill on the GPU's q, r and chunk rows; lrel as the kernels form it (f32, j in order) */
+    /* lrel_T and attn_prefill on the GPU's q, r and chunk rows; lrel as the kernels form it (f32, j in
+     * order) */
     const float *gq = b.q.contents, *gr = b.r.contents, *go = b.out.contents;
+    const uint16_t *glb = b.lb.contents;
     float *aw = malloc((size_t)T * H * d * 4), *ag = malloc((size_t)T * H * d * 4);
-    int64_t n = 0;
+    float *lw = malloc((size_t)T * H * X * 4), *lg = malloc((size_t)T * H * X * 4);
+    int64_t n = 0, nl = 0;
     for (int32_t i = 0; i < T; i++) {
         if (!checked_query(i, &c)) continue;
         for (int h = 0; h < H; h++)
@@ -336,6 +362,9 @@ static void case_chunk(const char *what, dims_t m, int32_t t0, int32_t T, int mu
                 float acc = 0;
                 for (int j = 0; j < R; j++) acc += gr[(i * H + h) * R + j] * nn_ref_bf16_to_f32(c.proj[j * X + x]);
                 lrel[h * X + x] = nn_ref_bf16_round(acc);
+                if (x > t0 + i) continue; /* distances the query has */
+                lw[nl] = lrel[h * X + x];
+                lg[nl++] = nn_ref_bf16_to_f32(glb[((int64_t)i * H + h) * X + x]);
             }
         nn_ref_attn_query(gq + i * H * d, lrel, c.sink + i * H, c.gate + i * H * d, c.cache0, c.cache0 + c.half / 2,
                           c.rows, b.kc.contents, b.vc.contents, c.crows, H, G, d, X, t0 + i, t0, m.window,
@@ -343,6 +372,8 @@ static void case_chunk(const char *what, dims_t m, int32_t t0, int32_t T, int mu
         memcpy(ag + n, go + i * H * d, (size_t)H * d * 4);
         n += H * d;
     }
+    snprintf(nm, sizeof nm, "lrel_T %s t0=%d T=%d", what, t0, T);
+    gt_check_bf16(nm, lg, lw, nl, 0.001);
     snprintf(nm, sizeof nm, "attn_prefill %s t0=%d T=%d", what, t0, T);
     gt_check_out(nm, ag, aw, n, 0.05, 1.0 / 256);
 
@@ -391,6 +422,8 @@ static void case_chunk(const char *what, dims_t m, int32_t t0, int32_t T, int mu
     free(rst[1]);
     free(aw);
     free(ag);
+    free(lw);
+    free(lg);
     chunk_free(&c);
 }
 
@@ -412,6 +445,10 @@ static int suite(int mut) {
     case_chunk("tiny local", TINY_LOCAL, 5, 2, mut);
     for (int i = 0; i < 4; i++) case_chunk("tiny global", global_of(TINY_LOCAL, 1100), 0, tt[i], mut);
     case_chunk("tiny global log", global_of(TINY_LOCAL, 1100), 300, 64, mut);
+    /* long contexts: full local windows far into the sequence, global keys past several split sizes */
+    case_chunk("real local far", REAL_LOCAL, 4000, 100, mut);
+    case_chunk("real global", global_of(REAL_LOCAL, 3072), 2972, 100, mut);
+    case_chunk("real global log", global_of(REAL_LOCAL, 9216), 9116, 100, mut);
     return gt_fails;
 }
 
@@ -421,9 +458,9 @@ static int suite(int mut) {
 static void bench_chunk(const char *what, dims_t m, int32_t t0, int32_t T) {
     chunk_t c = chunk_new(m, t0, T);
     gpu_t b = gpu_new(&c);
-    const int stages[4] = {ST_QR, ST_KV, ST_ATTN, ST_COMMIT};
-    double best[4];
-    for (int s = 0; s < 4; s++) {
+    const int stages[5] = {ST_QR, ST_KV, ST_ATTN, ST_COMMIT, ST_LREL};
+    double best[5];
+    for (int s = 0; s < 5; s++) {
         best[s] = INFINITY;
         for (int it = -2; it < BENCH_RUNS; it++) {
             gt_dispatch_t dp = gt_begin(pf_pipe("qr_post_T", 0));
@@ -438,10 +475,10 @@ static void bench_chunk(const char *what, dims_t m, int32_t t0, int32_t T) {
         pairs += t - nn_attn_first_key(t, m.window) + 1;
     }
     const double flop = 4.0 * m.H * m.d * pairs;
-    printf("bench attn chunk %-12s t0=%5d T=%d  attn %8.1f us %5.2f TFLOP/s  qr %6.1f kv %6.1f commit %5.1f us  total "
-           "%.1f us/token\n",
-           what, t0, T, best[2] * 1e6, flop / best[2] / 1e12, best[0] * 1e6, best[1] * 1e6, best[3] * 1e6,
-           (best[0] + best[1] + best[2] + best[3]) * 1e6 / T);
+    printf("bench attn chunk %-12s t0=%5d T=%d  attn %8.1f us %5.2f TFLOP/s  qr %6.1f lrel %6.1f kv %6.1f commit %5.1f "
+           "us  total %.1f us/token\n",
+           what, t0, T, best[2] * 1e6, flop / best[2] / 1e12, best[0] * 1e6, best[4] * 1e6, best[1] * 1e6,
+           best[3] * 1e6, (best[0] + best[1] + best[2] + best[3] + best[4]) * 1e6 / T);
     chunk_free(&c);
 }
 
@@ -455,7 +492,7 @@ int main(int argc, char **argv) {
         bench_chunk("global", global_of(REAL_LOCAL, 32768), 32256, 512);
         return 0;
     }
-    const int muts[4] = {NN_PFM_QR, NN_PFM_KV, NN_PFM_ATTN, NN_PFM_KV_COMMIT};
-    const char *const what[4] = {"qr_post_T", "kv_post_T", "attn_prefill", "kv_commit"};
-    return gt_suites("t_attn_prefill", suite, NN_PFM_NONE, 4, muts, what);
+    const int muts[5] = {NN_PFM_QR, NN_PFM_KV, NN_PFM_ATTN, NN_PFM_KV_COMMIT, NN_PFM_LREL};
+    const char *const what[5] = {"qr_post_T", "kv_post_T", "attn_prefill", "kv_commit", "lrel_T"};
+    return gt_suites("t_attn_prefill", suite, NN_PFM_NONE, 5, muts, what);
 }

@@ -17,9 +17,10 @@
 
 /* Byte offsets into the prefill scratch for a chunk of T tokens. Activations are token-major f32
  * [T, n]; the block list S holds NN_ATTN_RES_MAX_SRC [T, D] slots (B ++ [h], as attn_res_T reads
- * them). Everything lives within one chunk: no scratch state crosses chunks. */
+ * them). Everything lives within one chunk: no scratch state crosses chunks. lb, lrel_T's bias
+ * table, shares umsg's bytes: the message gates of a visit run before its attention or after it. */
 typedef struct {
-    size_t S, sprev, msgs, xa, xg, u, qg, k0, v0, dk, dv, q, r, kc, vc, o;
+    size_t S, sprev, msgs, xa, xg, u, qg, k0, v0, dk, dv, q, r, lb, kc, vc, o;
     size_t umsg, z, zr, rids, rw, hdr, off, list, tiles, act, dout;
     size_t kpart, kcnt; /* split-K GEMM partials and tile counters (gpu/abi.h gemm_*) */
     size_t total;

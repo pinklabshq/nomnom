@@ -32,7 +32,8 @@ nn_pf_layout_t nn_pf_layout(const nn_dims_t *m, int T) {
     a.kc = nn_take(&top, t * Dkv * 2);
     a.vc = nn_take(&top, t * Dkv * 2);
     a.o = nn_take(&top, t * Dq * 4);
-    a.umsg = nn_take(&top, 3 * t * 2 * D * 4);
+    const size_t umsg = 3 * t * 2 * D * 4, lb = t * (size_t)(m->H * m->X) * 2;
+    a.umsg = a.lb = nn_take(&top, umsg > lb ? umsg : lb);
     a.z = nn_take(&top, 3 * t * (size_t)m->rank * 4);
     a.zr = nn_take(&top, t * (size_t)m->E * 4);
     a.rids = nn_take(&top, tk * 4);
@@ -242,6 +243,14 @@ static void attention(px_t *x, const nn_layer_wt_t *L, int v, const size_t u[3],
     nn_set_bytes(x->e, &qa, sizeof qa, NN_QRT_BUF_ARGS);
     nn_dispatch(x->e, x->pp->qr, (NSUInteger)H, (NSUInteger)T, 1, (NSUInteger)d);
 
+    const int32_t nx = (int32_t)(x->t0 + T < m->X ? (x->t0 + T + 1) / 2 * 2 : m->X);
+    const nn_lrelt_args la = {H, R, (int32_t)m->X, nx, T, H * R};
+    sx(x, P->r, NN_LRT_BUF_R);
+    sw(x, &L->rel_proj, NN_LRT_BUF_PROJ);
+    sx(x, P->lb, NN_LRT_BUF_LB);
+    nn_set_bytes(x->e, &la, sizeof la, NN_LRT_BUF_ARGS);
+    nn_dispatch(x->e, x->pp->lrel, nn_cdiv(nx, 2 * NN_LRT_TG), (NSUInteger)H, nn_cdiv(T, NN_LRT_TOK), NN_LRT_TG);
+
     const nn_kvt_args ka = {G, d, T, T, L->global, G * d, G * 4, m->th_qk, m->eps};
     sx(x, P->k0, NN_KV_BUF_XK);
     sx(x, P->v0, NN_KV_BUF_XV);
@@ -258,11 +267,10 @@ static void attention(px_t *x, const nn_layer_wt_t *L, int v, const size_t u[3],
 
     const int32_t window = L->global ? 0 : (int32_t)m->W, rows = (int32_t)nn_visit_kv_rows(m, v, x->c->ctx);
     const size_t kv = x->c->kv_off[v], half = nn_kv_half_bytes(G, d, rows);
-    const nn_apf_args aa = {d, R,  (int32_t)m->X, T,  x->t0, window, rows,
-                            T, Dq, H * R,         Nq, Nq,    Dq,     (float)(1.0 / sqrt((double)d))};
+    const nn_apf_args aa = {
+        d, H, (int32_t)m->X, T, x->t0, window, rows, T, Dq, Nq, Nq, Dq, (float)(1.0 / sqrt((double)d))};
     sx(x, P->q, NN_APF_BUF_Q);
-    sx(x, P->r, NN_APF_BUF_R);
-    sw(x, &L->rel_proj, NN_APF_BUF_PROJ);
+    sx(x, P->lb, NN_APF_BUF_LB);
     sx(x, P->qg + (size_t)(2 * Dq + H * R) * 4, NN_APF_BUF_SINK);
     sx(x, P->qg + (size_t)Dq * 4, NN_APF_BUF_GATE);
     nn_set_buf(x->e, x->c->kv, kv, NN_APF_BUF_K);

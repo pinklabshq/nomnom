@@ -74,6 +74,7 @@ int nn_pipes_init(nn_pipes_t *p, nn_gpu_t *g, const nn_dims_t *dm, char *err, si
     PIPE(pf->group, "moe_group", NULL, 0);
     PIPE(pf->sum, "moe_sum", NULL, 0);
     PIPE(pf->qr, "qr_post_T", NULL, 0);
+    PIPE(pf->lrel, "lrel_T", NULL, 0);
     PIPE(pf->kv, "kv_post_T", NULL, 0);
     PIPE(pf->attn, "attn_prefill", NULL, 0);
     PIPE(pf->commit, "kv_commit", NULL, 0);

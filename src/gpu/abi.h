@@ -521,7 +521,7 @@ NN_ABI_SIZE(nn_af_args, 56);
  * moe_w2_T: moe_w13_act, moe_w2_acc without the weighted sum). Its args struct appends a t to the
  * stem of the kernel's own name (nn_qrt_args, nn_attn_rest_args, nn_routet_args, nn_moet_args).
  * Kernels with no decode counterpart have plain names (gemm_*, moe_group, moe_sum, attn_prefill,
- * kv_commit, msg_norm).
+ * kv_commit, msg_norm). lrel_T is the lrel table of qr_post for each token.
  * Function-constant indices 128.. belong here. */
 enum nn_fc_prefill {
     NN_FC_PF_MUTATE = 128,    /* int: NN_PFM_*, the one prefill kernel that plants its bug */
@@ -547,6 +547,7 @@ enum {
     NN_PFM_EMBED = 13,
     NN_PFM_MSG_NORM = 14,
     NN_PFM_MSG_OUT = 15,
+    NN_PFM_LREL = 16,
 };
 
 /* ---- gemm_bf16, gemm_nvfp4, gemm_mxfp8 --------------------------------------------------------
@@ -676,7 +677,7 @@ NN_ABI_SIZE(nn_moet_args, 40);
 /* ---- attention over a chunk (§3.3 A1-A8 for queries t0 .. t0 + T - 1) ------------------------------
  * The chunk's own keys and values go to a chunk buffer first (kc, vc: bf16 [G][crows][d], row i =
  * position t0 + i, crows >= T): a local ring of W rows cannot take T new rows while the chunk's
- * earlier queries still need the rows they replace. Dispatch order: qr_post_T, kv_post_T,
+ * earlier queries still need the rows they replace. Dispatch order: qr_post_T, lrel_T, kv_post_T,
  * attn_prefill, then kv_commit copies the chunk into the visit's cache (layout as kv_post).
  * qr_post_T: qr_post per token without lrel: q [T, H d] at ld ldq and r [T, H R] at ld ldr, each from
  *   qin / rin at ld ldqin / ldrin (rows of the fused u_q projection), with tau(t0 + t).
@@ -684,32 +685,43 @@ NN_ABI_SIZE(nn_moet_args, 40);
  * kv_post_T: kv_post per token: x [T, G d] at ld ldx, delta [T, G 4] at ld ldd (dynamic); the conv
  *   state seeds the first three tokens and ends holding the chunk's last three inputs. Writes rows
  *   0 .. T - 1 of kc, vc. Grid: (G, 2, ceil(T / NN_KVT_TOK)) threadgroups of d threads.
+ * lrel_T: qr_post's lrel for each token: lb[t, h, x] = bf16(r_{t,h} . proj[:, x]) for x < nx, bf16
+ *   bits [T][H][X], from r [T, H R] at ld ldr (qr_post_T's output), proj bf16 [R, X]. nx = min(X,
+ *   t0 + T) covers every distance of the chunk. R <= 16, X and nx even.
+ *   Grid: (ceil(nx / (2 NN_LRT_TG)), H, ceil(T / NN_LRT_TOK)) threadgroups of NN_LRT_TG threads.
  * attn_prefill: out [T, H d] at ld ldo, as attn_dec_* for each query: keys s0(t) .. t, those below t0
- *   from the cache (rows, window as nn_attn_args), the rest from the chunk; the relative bias is
- *   bf16(r_h . proj[:, t - s]) for t - s < X, as qr_post's lrel; sink f32 [T, H] at ld ldsink; gate
- *   f32 [T, H d] at ld ldgate. H == NN_ATTN_GROUP G, d in {32, 64, 128}, R <= 16.
+ *   from the cache (rows, window as nn_attn_args), the rest from the chunk; the relative bias of query
+ *   t and key s is lb[t - t0, h, t - s] for t - s < X (lrel_T's table); sink f32 [T, H] at ld ldsink;
+ *   gate f32 [T, H d] at ld ldgate. H == NN_ATTN_GROUP G, d in {32, 64, 128}.
  *   Grid: (ceil(T / NN_APF_QB), G) threadgroups of NN_APF_TG threads.
  * kv_commit: cache row of position s = chunk row s - t0, for the chunk's last min(T, rows) positions
  *   (a local ring keeps only W). Grid: (ceil(min(T, rows) d / 8 / NN_KVC_TG), G, 2) threadgroups of
  *   NN_KVC_TG threads. */
 enum {
     NN_APF_BUF_Q = 0,
-    NN_APF_BUF_R = 1,
-    NN_APF_BUF_PROJ = 2,
-    NN_APF_BUF_SINK = 3,
-    NN_APF_BUF_GATE = 4,
-    NN_APF_BUF_K = 5, /* the visit's cache halves */
-    NN_APF_BUF_V = 6,
-    NN_APF_BUF_KC = 7, /* the chunk's */
-    NN_APF_BUF_VC = 8,
-    NN_APF_BUF_OUT = 9,
-    NN_APF_BUF_ARGS = 10,
+    NN_APF_BUF_LB = 1,
+    NN_APF_BUF_SINK = 2,
+    NN_APF_BUF_GATE = 3,
+    NN_APF_BUF_K = 4, /* the visit's cache halves */
+    NN_APF_BUF_V = 5,
+    NN_APF_BUF_KC = 6, /* the chunk's */
+    NN_APF_BUF_VC = 7,
+    NN_APF_BUF_OUT = 8,
+    NN_APF_BUF_ARGS = 9,
 };
 typedef struct {
-    int32_t d, R, X, T, t0, window, rows, crows, ldq, ldr, ldsink, ldgate, ldo;
+    int32_t d, H, X, T, t0, window, rows, crows, ldq, ldsink, ldgate, ldo;
     float scale; /* (float)(1 / sqrt(d)) */
 } nn_apf_args;
-NN_ABI_SIZE(nn_apf_args, 56);
+NN_ABI_SIZE(nn_apf_args, 52);
+
+enum { NN_LRT_BUF_R = 0, NN_LRT_BUF_PROJ = 1, NN_LRT_BUF_LB = 2, NN_LRT_BUF_ARGS = 3 };
+typedef struct {
+    int32_t H, R, X, nx, T, ldr;
+} nn_lrelt_args;
+NN_ABI_SIZE(nn_lrelt_args, 24);
+#define NN_LRT_TG 256
+#define NN_LRT_TOK 32
 
 #define NN_APF_QB 16 /* queries per threadgroup: 2 x 8 rows for each of the NN_ATTN_GROUP heads */
 #define NN_APF_TG (32 * 2 * NN_ATTN_GROUP)

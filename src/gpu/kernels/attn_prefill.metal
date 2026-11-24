@@ -34,6 +34,36 @@ kernel void qr_post_T(device const float *qin [[buffer(NN_QR_BUF_QIN)]],
     q[(long)t * a.ldq + h * d + ti] = qo;
 }
 
+/* qr_post's lrel for NN_LRT_TOK tokens: a thread owns distances x, x + 1 and keeps their proj columns
+ * in registers, the tokens' r rows are staged once; j runs in order as in qr_post, so the table holds
+ * its values */
+kernel void lrel_T(device const float *r [[buffer(NN_LRT_BUF_R)]],
+                   device const bfloat *proj [[buffer(NN_LRT_BUF_PROJ)]],
+                   device ushort *lb [[buffer(NN_LRT_BUF_LB)]],
+                   constant nn_lrelt_args &a [[buffer(NN_LRT_BUF_ARGS)]],
+                   uint3 tg [[threadgroup_position_in_grid]],
+                   uint ti [[thread_index_in_threadgroup]]) {
+    const int x = 2 * (int)(tg.x * NN_LRT_TG + ti), h = (int)tg.y, R = pf_mutate == NN_PFM_LREL ? a.R - 1 : a.R;
+    const int t0 = (int)tg.z * NN_LRT_TOK, n = min(NN_LRT_TOK, a.T - t0);
+    threadgroup float rs[NN_LRT_TOK][16];
+    for (int u = (int)ti; u < NN_LRT_TOK * 16; u += NN_LRT_TG) {
+        const int i = u / 16, j = u % 16;
+        rs[i][j] = i < n && j < R ? r[(long)(t0 + i) * a.ldr + h * a.R + j] : 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (x >= a.nx) return;
+    float2 pj[16];
+#pragma clang loop unroll(full)
+    for (int j = 0; j < 16; j++) pj[j] = j < R ? float2(*(device const bfloat2 *)(proj + j * a.X + x)) : 0.0f;
+    for (int i = 0; i < n; i++) {
+        float2 acc = 0;
+#pragma clang loop unroll(full)
+        for (int j = 0; j < 16; j++) acc += rs[i][j] * pj[j];
+        const uint lo = as_type<uint>(bf16_round(acc.x)) >> 16, hi = as_type<uint>(bf16_round(acc.y)) & 0xffff0000u;
+        *(device uint *)(lb + ((long)(t0 + i) * a.H + h) * a.X + x) = lo | hi;
+    }
+}
+
 /* kv_post for a run of NN_KVT_TOK tokens: a thread owns one channel and slides the conv window along
  * the run; per token the head's d channels meet for the clip or RMS. Only the first run reads the
  * conv state, and the same threads then rewrite it, so no other threadgroup races with the update. */
@@ -129,9 +159,9 @@ kernel void kv_commit(device const uint4 *kc [[buffer(NN_KVC_BUF_KC)]],
  * simdgroup matrices: q, k, p and v are bf16 values, so products are exact and sums f32 (§6).
  * As in attn_dec, the probabilities are rounded to bf16 after normalization (M:134-135), which needs
  * each row's final max and denominator first: pass 1 runs the keys for them (online, on the rounded
- * logits), pass 2 recomputes the same logits and accumulates bf16(exp(l - M) / Z) V. */
-constant constexpr int ap_kb = 32;                /* keys per block */
-constant constexpr int ap_nd = ap_kb + NN_APF_QB; /* distances one key block spans for the block */
+ * logits), pass 2 recomputes the same logits and accumulates bf16(exp(l - M) / Z) V. The relative
+ * bias comes from lrel_T's table. */
+constant constexpr int ap_kb = 32; /* keys per block */
 static_assert(NN_APF_TG == 32 * 2 * NN_ATTN_GROUP && NN_APF_QB == 16, "two halves of 8 queries per head");
 
 /* stage keys kb .. kb + ap_kb - 1 of head g (zeros past hi) from the cache or the chunk */
@@ -159,8 +189,7 @@ static inline void ap_stage(device const uint4 *cache,
 
 template <int DF>
 static inline void ap_body(device const float *q,
-                           device const float *r,
-                           device const bfloat *proj,
+                           device const ushort *lb,
                            device const float *sink,
                            device const float *gate,
                            device const uint4 *kcache,
@@ -171,13 +200,12 @@ static inline void ap_body(device const float *q,
                            constant nn_apf_args &a,
                            threadgroup bfloat *ks,
                            threadgroup bfloat *vs,
-                           threadgroup float *pj,
                            uint2 tg,
                            uint tid,
                            uint sg,
                            uint lane) {
     constexpr int d = 8 * DF, ld = d + 8;
-    const int g = (int)tg.y, h = g * NN_ATTN_GROUP + (int)sg % NN_ATTN_GROUP, R = a.R;
+    const int g = (int)tg.y, h = g * NN_ATTN_GROUP + (int)sg % NN_ATTN_GROUP;
     const int fr = gm_frag_row(lane), fc = gm_frag_col(lane);
     const int tq0 = a.t0 + (int)tg.x * NN_APF_QB, tlast = min(tq0 + NN_APF_QB - 1, a.t0 + a.T - 1);
     const int tq = tq0 + (int)(sg / NN_ATTN_GROUP) * 8 + fr, t = min(tq, tlast), ri = t - a.t0;
@@ -190,14 +218,11 @@ static inline void ap_body(device const float *q,
         const float2 v = *(device const float2 *)(q + (long)ri * a.ldq + h * d + 8 * f + fc);
         reinterpret_cast<thread vec<bfloat, 2> &>(qf[f].thread_elements()) = vec<bfloat, 2>(bfloat(v.x), bfloat(v.y));
     }
-    float rr[16];
-#pragma clang loop unroll(full)
-    for (int j = 0; j < 16; j++) rr[j] = j < R ? r[(long)ri * a.ldr + h * R + j] : 0.0f;
     const float sk = sink[(long)ri * a.ldsink + h];
+    device const ushort *lbt = lb + ((long)ri * a.H + h) * a.X;
 
     /* this lane's logits of key block kb: columns 8c + fc + e */
     auto logits = [&](int kb, thread float *lg, thread bool *ok) {
-        const int dmin = tq0 - kb - (ap_kb - 1);
 #pragma clang loop unroll(full)
         for (int c = 0; c < 4; c++) {
             simdgroup_float8x8 acc = simdgroup_float8x8(0.0f);
@@ -211,34 +236,18 @@ static inline void ap_body(device const float *q,
 #pragma clang loop unroll(full)
             for (int e = 0; e < 2; e++) {
                 const int s = kb + 8 * c + fc + e, dist = t - s;
-                /* the bias as qr_post's lrel, f32 over j in order, then bf16 (M:263); none at
-                 * distance >= X (M:268-270) */
-                float b = 0;
-                if (dist < a.X) {
-                    threadgroup const float *pr = pj + (dist - dmin) * 16;
-#pragma clang loop unroll(full)
-                    for (int j = 0; j < 16; j++) b += rr[j] * pr[j];
-                }
-                const float l = bf16_round(bf16_round(bf16_round(v[e]) * a.scale) + bf16_round(b));
-                ok[2 * c + e] = s >= s0 && s <= t;
-                lg[2 * c + e] = l;
+                const bool in = s >= s0 && s <= t;
+                /* no bias at distance >= X (M:268-270) */
+                const float b = in && dist < a.X ? as_type<float>((uint)lbt[dist] << 16) : 0.0f;
+                ok[2 * c + e] = in;
+                lg[2 * c + e] = bf16_round(bf16_round(bf16_round(v[e]) * a.scale) + b);
             }
-        }
-    };
-
-    /* proj[:, dist] for the block's distances, as rows of 16 (zeros past R or outside [0, X)) */
-    auto stage_proj = [&](int kb) {
-        const int dmin = tq0 - kb - (ap_kb - 1);
-        for (int u = (int)tid; u < ap_nd * 16; u += NN_APF_TG) {
-            const int i = u / 16, j = u % 16, dist = dmin + i;
-            pj[u] = j < R && dist >= 0 && dist < a.X ? float(proj[j * a.X + dist]) : 0.0f;
         }
     };
 
     float m = attn_low, l = 0;
     for (int kb = lo; kb <= tlast; kb += ap_kb) {
         ap_stage(kcache, kchunk, ks, a, g, kb, tlast, ld, tid);
-        stage_proj(kb);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         float lg[8];
         bool ok[8];
@@ -270,7 +279,6 @@ static inline void ap_body(device const float *q,
     for (int kb = lo; kb <= tlast; kb += ap_kb) {
         ap_stage(kcache, kchunk, ks, a, g, kb, tlast, ld, tid);
         ap_stage(vcache, vchunk, vs, a, g, kb, tlast, ld, tid);
-        stage_proj(kb);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         float lg[8];
         bool ok[8];
@@ -308,8 +316,7 @@ static inline void ap_body(device const float *q,
 }
 
 kernel void attn_prefill(device const float *q [[buffer(NN_APF_BUF_Q)]],
-                         device const float *r [[buffer(NN_APF_BUF_R)]],
-                         device const bfloat *proj [[buffer(NN_APF_BUF_PROJ)]],
+                         device const ushort *lb [[buffer(NN_APF_BUF_LB)]],
                          device const float *sink [[buffer(NN_APF_BUF_SINK)]],
                          device const float *gate [[buffer(NN_APF_BUF_GATE)]],
                          device const uint4 *kcache [[buffer(NN_APF_BUF_K)]],
@@ -323,10 +330,8 @@ kernel void attn_prefill(device const float *q [[buffer(NN_APF_BUF_Q)]],
                          uint sg [[simdgroup_index_in_threadgroup]],
                          uint lane [[thread_index_in_simdgroup]]) {
     threadgroup bfloat ks[ap_kb * (128 + 8)], vs[ap_kb * (128 + 8)];
-    threadgroup float pj[ap_nd * 16];
-    if (a.d == 128)
-        ap_body<16>(q, r, proj, sink, gate, kcache, vcache, kchunk, vchunk, out, a, ks, vs, pj, tg, tid, sg, lane);
+    if (a.d == 128) ap_body<16>(q, lb, sink, gate, kcache, vcache, kchunk, vchunk, out, a, ks, vs, tg, tid, sg, lane);
     else if (a.d == 64)
-        ap_body<8>(q, r, proj, sink, gate, kcache, vcache, kchunk, vchunk, out, a, ks, vs, pj, tg, tid, sg, lane);
-    else ap_body<4>(q, r, proj, sink, gate, kcache, vcache, kchunk, vchunk, out, a, ks, vs, pj, tg, tid, sg, lane);
+        ap_body<8>(q, lb, sink, gate, kcache, vcache, kchunk, vchunk, out, a, ks, vs, tg, tid, sg, lane);
+    else ap_body<4>(q, lb, sink, gate, kcache, vcache, kchunk, vchunk, out, a, ks, vs, tg, tid, sg, lane);
 }
