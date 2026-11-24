@@ -1,15 +1,19 @@
-/* serve - OpenAI-compatible endpoint over one context, one connection at a
- * time; others wait in the listen backlog.
+/* serve - OpenAI-compatible endpoint that runs its requests together.
  *
  * POST /v1/chat/completions and /v1/completions (stream or not), GET
- * /v1/models and /health. Every request starts from an empty context and every
- * response closes the connection. Chat replies carry the model's reasoning in
- * reasoning_content, apart from content. */
+ * /v1/models and /health. A thread per connection reads the request and
+ * writes the response. One scheduler thread owns the model and a pool of
+ * contexts: it admits queued requests into free contexts, prefills their
+ * prompts up to PF_SLICE tokens at a time between decode steps, and steps every generating
+ * request in one nn_step_batch call. Every request starts from an empty context
+ * and every response closes the connection. Chat replies carry the model's
+ * reasoning in reasoning_content, apart from content. */
 #include <arpa/inet.h>
 #include <errno.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -18,12 +22,16 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "api/gen.h"
 #include "cli.h"
 #include "http.h"
 
 #define HEADER_MS 10000
 #define BODY_MS 30000
 #define SEND_TIMEOUT_S 30
+#define MAX_CONN 64
+/* prompt tokens prefilled between two decode steps, over one or more prompts */
+#define PF_SLICE 256
 
 #define PUT(b, lit) http_put(b, lit, sizeof lit - 1)
 
@@ -34,12 +42,55 @@ static void on_signal(int sig) {
     g_quit = 1;
 }
 
-typedef struct {
+enum { JOB_QUEUED, JOB_RUNNING, JOB_DONE };
+
+typedef struct server server_t;
+
+typedef struct job {
+    server_t *s;
+    struct job *next; /* in the queue */
+    http_gen_req_t r;
+    int chat, stream;
+    char id[32];
+    long long created;
+    double t0;
+    uint64_t seq; /* admission order */
+    /* the scheduler's, until the job is done */
+    nn_gen_params_t gp;
+    nn_gen_t *g;
+    char *rendered;
+    int32_t *ids;
+    size_t n_ids, fed; /* prompt tokens, those prefilled */
+    int32_t tok;       /* runs at the next step */
+    reply_parts_t parts;
+    int64_t n_tokens; /* sampled, EOS excluded */
+    int32_t last;
+    http_buf_t content, reasoning;
+    /* under s->mu */
+    int state;
+    int code; /* HTTP status of an error before generation ran */
+    int rc;
+    char err[512];
+    const char *finish;
+    http_buf_t out; /* stream events not yet sent */
+    int gone;       /* the client stopped reading */
+    pthread_cond_t cv;
+} job_t;
+
+struct server {
     nn_model_t *m;
-    nn_ctx_t *c;
+    const char *family;
     int64_t ctx;
-    uint64_t n_req;
-} server_t;
+    reply_parts_t parts;
+    nn_ctx_t *pool[NN_BATCH_MAX];
+    job_t *slot[NN_BATCH_MAX];
+    int n_pool, batch; /* contexts per step: n_pool, or 1 when the file has no batched kernels */
+    uint64_t n_req, n_admitted;
+    pthread_mutex_t mu;
+    pthread_cond_t work, idle;
+    job_t *head, *tail;
+    int closing, conns;
+};
 
 static int send_all(int fd, const char *p, size_t n) {
     while (n) {
@@ -75,132 +126,297 @@ static void respond_error(int fd, int code, const char *msg) {
     free(b.p);
 }
 
-typedef struct {
-    server_t *s;
-    int fd, stream, chat;
-    reply_parts_t parts;
-    http_buf_t content, reasoning;
-    char id[32];
-    long long created;
-    int64_t n_tokens; /* sampled, EOS excluded */
-    int32_t last;
-    int gone; /* the client stopped reading */
-} gen_t;
-
 /* "data: {...}\n\n" with the chunk fields shared by every event, then extra */
-static int send_event(gen_t *g, const char *extra_fmt, const char *text, size_t len, const char *finish) {
-    http_buf_t b = {0};
-    http_printf(&b,
+static void put_event(http_buf_t *b, const job_t *j, const char *extra, const char *text, size_t len, const char *fin) {
+    http_printf(b,
                 "data: {\"id\":\"%s\",\"object\":\"%s\",\"created\":%lld,\"model\":\"%s\",\"choices\":[{\"index\":0,",
-                g->id, g->chat ? "chat.completion.chunk" : "text_completion", g->created, nn_model_family(g->s->m));
-    http_put(&b, extra_fmt, strlen(extra_fmt));
+                j->id, j->chat ? "chat.completion.chunk" : "text_completion", j->created, j->s->family);
+    http_put(b, extra, strlen(extra));
     if (text) {
-        http_put_json_str(&b, text, len);
-        if (g->chat) PUT(&b, "}");
+        http_put_json_str(b, text, len);
+        if (j->chat) PUT(b, "}");
     }
-    if (finish) http_printf(&b, ",\"finish_reason\":\"%s\"}]}\n\n", finish);
-    else PUT(&b, ",\"finish_reason\":null}]}\n\n");
-    const int rc = b.oom || send_all(g->fd, b.p, b.len) != 0 ? -1 : 0;
-    free(b.p);
-    return rc;
+    if (fin) http_printf(b, ",\"finish_reason\":\"%s\"}]}\n\n", fin);
+    else PUT(b, ",\"finish_reason\":null}]}\n\n");
 }
 
+/* the scheduler's token callback: text goes to the job's buffers, events to its connection thread */
 static int on_token(void *user, int32_t id, const char *text, size_t len) {
-    gen_t *g = user;
+    job_t *j = user;
+    server_t *s = j->s;
     if (id >= 0) {
-        g->last = id;
-        if (!nn_model_eos(g->s->m, id)) g->n_tokens++;
+        j->last = id;
+        if (!nn_model_eos(s->m, id)) j->n_tokens++;
     }
-    if (len) {
-        const int thinking = g->chat && g->parts.thinking;
-        if (!g->stream) {
-            http_put(thinking ? &g->reasoning : &g->content, text, len);
-        } else {
-            const char *field = !g->chat   ? "\"text\":"
-                                : thinking ? "\"delta\":{\"reasoning_content\":"
-                                           : "\"delta\":{\"content\":";
-            if (send_event(g, field, text, len, NULL) != 0) g->gone = 1;
+    const int thinking = j->chat && j->parts.thinking;
+    if (len && !j->stream) http_put(thinking ? &j->reasoning : &j->content, text, len);
+    http_buf_t ev = {0};
+    if (len && j->stream) {
+        const char *field = !j->chat   ? "\"text\":"
+                            : thinking ? "\"delta\":{\"reasoning_content\":"
+                                       : "\"delta\":{\"content\":";
+        put_event(&ev, j, field, text, len, NULL);
+    }
+    if (j->chat && id >= 0) reply_parts_step(&j->parts, id);
+    pthread_mutex_lock(&s->mu);
+    if (ev.len || ev.oom) {
+        if (ev.oom) j->out.oom = 1;
+        else http_put(&j->out, ev.p, ev.len);
+        pthread_cond_signal(&j->cv);
+    }
+    const int stop = j->gone || j->out.oom;
+    pthread_mutex_unlock(&s->mu);
+    free(ev.p);
+    return stop || g_quit || j->content.oom || j->reasoning.oom;
+}
+
+/* hands job i over to its connection thread; the scheduler does not touch it afterwards */
+static void finish(server_t *s, int i, int code, int rc, const char *msg) {
+    job_t *j = s->slot[i];
+    s->slot[i] = NULL;
+    if (j->g) rc = nn_gen_end(j->g, rc);
+    if (rc != NN_OK && rc != NN_E_CTX && !code && !msg) msg = nn_last_error();
+    nn_gen_free(j->g);
+    j->g = NULL;
+    const int length =
+        rc == NN_E_CTX || (j->gp.max_tokens && j->n_tokens >= j->gp.max_tokens && !nn_model_eos(s->m, j->last));
+    pthread_mutex_lock(&s->mu);
+    j->code = code;
+    j->rc = rc;
+    if (msg) snprintf(j->err, sizeof j->err, "%s", msg);
+    j->finish = length ? "length" : "stop";
+    j->state = JOB_DONE;
+    pthread_cond_signal(&j->cv);
+    pthread_mutex_unlock(&s->mu);
+}
+
+/* renders and tokenizes job i's prompt into its context; a request error finishes it */
+static void start(server_t *s, int i) {
+    job_t *j = s->slot[i];
+    const http_gen_req_t *r = &j->r;
+    char err[512];
+    const char *text = r->prompt;
+    if (j->chat) {
+        nn_chat_msg_t *msgs = malloc(r->n_msgs * sizeof *msgs);
+        if (!msgs) {
+            finish(s, i, 500, NN_E_IO, "out of memory");
+            return;
+        }
+        for (size_t k = 0; k < r->n_msgs; k++) {
+            msgs[k].role = strcmp(r->msgs[k].role, "developer") ? r->msgs[k].role : "system";
+            msgs[k].content = r->msgs[k].content ? r->msgs[k].content : "";
+        }
+        text = j->rendered = nn_chat_render(s->m, msgs, r->n_msgs, r->effort);
+        free(msgs);
+        if (!text) {
+            finish(s, i, 400, NN_E_ARG, nn_last_error());
+            return;
         }
     }
-    if (g->chat && id >= 0) reply_parts_step(&g->parts, id);
-    return g->gone || g_quit || g->content.oom || g->reasoning.oom;
+    const int trc = nn_tokenize(s->m, text, strlen(text), &j->ids, &j->n_ids);
+    if (trc != NN_OK || !j->n_ids || (int64_t)j->n_ids >= s->ctx) {
+        if (trc != NN_OK) snprintf(err, sizeof err, "%s", nn_last_error());
+        else if (!j->n_ids) snprintf(err, sizeof err, "the prompt is empty");
+        else
+            snprintf(err, sizeof err, "the prompt has %zu tokens; the context holds %lld", j->n_ids, (long long)s->ctx);
+        finish(s, i, trc == NN_E_TOK || trc == NN_OK ? 400 : 500, trc, err);
+        return;
+    }
+    const int penalized = r->freq_penalty != 0 || r->presence_penalty != 0;
+    j->gp = (nn_gen_params_t){
+        .temp = (float)r->temperature,
+        .top_k = (int32_t)r->top_k,
+        .top_p = (float)r->top_p,
+        .min_p = (float)r->min_p,
+        .freq_penalty = (float)r->freq_penalty,
+        .presence_penalty = (float)r->presence_penalty,
+        .penalty_last_n = penalized ? 64 : 0,
+        .seed = r->seed,
+        .max_tokens = (int32_t)r->max_tokens,
+        .stop = (const char *const *)r->stop,
+        .n_stop = r->n_stop,
+    };
+    const int grc = nn_gen_new(&j->g, s->m, &j->gp, on_token, j);
+    if (grc != NN_OK) {
+        finish(s, i, grc == NN_E_IO ? 500 : 400, grc, nn_last_error());
+        return;
+    }
+    j->parts = s->parts;
+    nn_ctx_reset(s->pool[i]);
+    pthread_mutex_lock(&s->mu);
+    j->state = JOB_RUNNING;
+    pthread_cond_signal(&j->cv);
+    pthread_mutex_unlock(&s->mu);
+}
+
+/* takes id as job i's next token; the job finishes when generation ends at it or its context is full */
+static void take(server_t *s, int i, int32_t id) {
+    job_t *j = s->slot[i];
+    int done = 0;
+    const int rc = nn_gen_push(j->g, id, &done);
+    if (rc != NN_OK || done) {
+        finish(s, i, 0, rc, NULL);
+        return;
+    }
+    if (nn_ctx_pos(s->pool[i]) >= s->ctx) {
+        finish(s, i, 0, NN_E_CTX, NULL);
+        return;
+    }
+    j->tok = id;
+}
+
+/* up to PF_SLICE prompt tokens, earliest admitted prompts first */
+static void prefill(server_t *s) {
+    for (size_t budget = PF_SLICE; budget;) {
+        int i = -1;
+        for (int k = 0; k < s->n_pool; k++) {
+            const job_t *j = s->slot[k];
+            if (j && j->g && j->fed < j->n_ids && (i < 0 || j->seq < s->slot[i]->seq)) i = k;
+        }
+        if (i < 0) return;
+        job_t *j = s->slot[i];
+        const size_t n = j->n_ids - j->fed < budget ? j->n_ids - j->fed : budget;
+        const int rc = nn_prefill(s->pool[i], j->ids + j->fed, n, 0);
+        budget -= n;
+        if (rc != NN_OK) {
+            finish(s, i, 0, rc, NULL);
+            continue;
+        }
+        j->fed += n;
+        if (j->fed == j->n_ids) take(s, i, nn_gen_pick(j->g, nn_logits(s->pool[i])));
+    }
+}
+
+/* one decode step for the n jobs in slots at[] */
+static void step_some(server_t *s, const int *at, int n) {
+    nn_ctx_t *ctxs[NN_BATCH_MAX];
+    int32_t ids[NN_BATCH_MAX], next[NN_BATCH_MAX];
+    for (int r = 0; r < n; r++) {
+        ctxs[r] = s->pool[at[r]];
+        ids[r] = s->slot[at[r]]->tok;
+    }
+    const int rc = nn_step_batch(s->m, ctxs, ids, n, next);
+    if (rc == NN_E_UNSUPPORTED && n > 1) {
+        fprintf(stderr, "nomnom serve: %s; stepping one request at a time\n", nn_last_error());
+        s->batch = 1;
+        for (int r = 0; r < n; r++) step_some(s, at + r, 1);
+        return;
+    }
+    for (int r = 0; r < n; r++) {
+        job_t *j = s->slot[at[r]];
+        if (rc != NN_OK) finish(s, at[r], 0, rc, NULL);
+        else take(s, at[r], nn_gen_sampled(j->g) ? nn_gen_pick(j->g, nn_logits(ctxs[r])) : next[r]);
+    }
+}
+
+static void step(server_t *s) {
+    int at[NN_BATCH_MAX], n = 0;
+    for (int i = 0; i < s->n_pool; i++) {
+        const job_t *j = s->slot[i];
+        if (j && j->g && j->fed == j->n_ids) at[n++] = i;
+    }
+    for (int k = 0; k < n; k += s->batch) step_some(s, at + k, n - k < s->batch ? n - k : s->batch);
+}
+
+static void *scheduler(void *arg) {
+    server_t *s = arg;
+    for (;;) {
+        int fresh[NN_BATCH_MAX], n_fresh = 0, busy = 0;
+        pthread_mutex_lock(&s->mu);
+        for (;;) {
+            for (int i = 0; i < s->n_pool; i++) busy |= s->slot[i] != NULL;
+            if (busy || s->head || s->closing) break;
+            pthread_cond_wait(&s->work, &s->mu);
+        }
+        for (job_t *j; s->closing && (j = s->head);) {
+            s->head = j->next;
+            j->code = 503;
+            snprintf(j->err, sizeof j->err, "the server is shutting down");
+            j->state = JOB_DONE;
+            pthread_cond_signal(&j->cv);
+        }
+        for (int i = 0; i < s->n_pool && s->head; i++) {
+            if (s->slot[i]) continue;
+            job_t *j = s->head;
+            s->head = j->next;
+            j->seq = s->n_admitted++;
+            s->slot[i] = j;
+            fresh[n_fresh++] = i;
+            busy = 1;
+        }
+        const int closing = s->closing;
+        pthread_mutex_unlock(&s->mu);
+        if (closing && !busy) break;
+        for (int k = 0; k < n_fresh; k++) start(s, fresh[k]);
+        for (int i = 0; closing && i < s->n_pool; i++) {
+            const job_t *j = s->slot[i];
+            if (j && j->fed < j->n_ids) finish(s, i, 0, NN_OK, NULL);
+        }
+        prefill(s);
+        step(s);
+    }
+    return NULL;
 }
 
 static void handle_gen(server_t *s, int fd, const http_req_t *rq, int chat) {
-    http_gen_req_t r;
+    job_t *j = calloc(1, sizeof *j);
+    if (!j) {
+        respond_error(fd, 500, "out of memory");
+        return;
+    }
     char err[512];
-    char *rendered = NULL;
-    int32_t *ids = NULL;
-    size_t n_ids = 0;
-    gen_t g = {.s = s, .fd = fd, .chat = chat, .last = -1};
-    if (http_parse_gen(rq->body, rq->body_len, chat, &r, err, sizeof err) != 0) {
+    *j = (job_t){.s = s, .chat = chat, .last = -1, .t0 = now_s(), .created = (long long)time(NULL)};
+    pthread_cond_init(&j->cv, NULL);
+    if (http_parse_gen(rq->body, rq->body_len, chat, &j->r, err, sizeof err) != 0) {
         respond_error(fd, 400, err);
         goto done;
     }
-    const char *text = r.prompt;
-    if (chat) {
-        nn_chat_msg_t *msgs = malloc(r.n_msgs * sizeof *msgs);
-        if (!msgs) {
-            respond_error(fd, 500, "out of memory");
-            goto done;
-        }
-        for (size_t i = 0; i < r.n_msgs; i++) {
-            msgs[i].role = strcmp(r.msgs[i].role, "developer") ? r.msgs[i].role : "system";
-            msgs[i].content = r.msgs[i].content ? r.msgs[i].content : "";
-        }
-        text = rendered = nn_chat_render(s->m, msgs, r.n_msgs, r.effort);
-        free(msgs);
-        if (!text) {
-            respond_error(fd, 400, nn_last_error());
-            goto done;
-        }
-    }
-    const int trc = nn_tokenize(s->m, text, strlen(text), &ids, &n_ids);
-    if (trc != NN_OK || !n_ids || (int64_t)n_ids >= s->ctx) {
-        if (trc != NN_OK) snprintf(err, sizeof err, "%s", nn_last_error());
-        else if (!n_ids) snprintf(err, sizeof err, "the prompt is empty");
-        else snprintf(err, sizeof err, "the prompt has %zu tokens; the context holds %lld", n_ids, (long long)s->ctx);
-        respond_error(fd, trc == NN_E_TOK || trc == NN_OK ? 400 : 500, err);
+    j->stream = j->r.stream;
+    pthread_mutex_lock(&s->mu);
+    if (s->closing) {
+        pthread_mutex_unlock(&s->mu);
+        respond_error(fd, 503, "the server is shutting down");
         goto done;
     }
-
-    const int penalized = r.freq_penalty != 0 || r.presence_penalty != 0;
-    const nn_gen_params_t gp = {
-        .temp = (float)r.temperature,
-        .top_k = (int32_t)r.top_k,
-        .top_p = (float)r.top_p,
-        .min_p = (float)r.min_p,
-        .freq_penalty = (float)r.freq_penalty,
-        .presence_penalty = (float)r.presence_penalty,
-        .penalty_last_n = penalized ? 64 : 0,
-        .seed = r.seed,
-        .max_tokens = (int32_t)r.max_tokens,
-        .stop = (const char *const *)r.stop,
-        .n_stop = r.n_stop,
-    };
-    g.stream = r.stream;
-    snprintf(g.id, sizeof g.id, "%s-%llu", chat ? "chatcmpl" : "cmpl", (unsigned long long)++s->n_req);
-    g.created = (long long)time(NULL);
-    if (chat) reply_parts_init(&g.parts, s->m);
-    if (g.stream) {
+    snprintf(j->id, sizeof j->id, "%s-%llu", chat ? "chatcmpl" : "cmpl", (unsigned long long)++s->n_req);
+    if (s->tail && s->head) s->tail->next = j;
+    else s->head = j;
+    s->tail = j;
+    pthread_cond_signal(&s->work);
+    while (j->state == JOB_QUEUED) pthread_cond_wait(&j->cv, &s->mu);
+    const int refused = j->state == JOB_DONE && j->code;
+    pthread_mutex_unlock(&s->mu);
+    if (refused) {
+        respond_error(fd, j->code, j->err);
+        goto done;
+    }
+    int gone = 0;
+    if (j->stream) {
         static const char head[] = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n"
                                    "Connection: close\r\n\r\n";
-        if (send_all(fd, head, sizeof head - 1) != 0 ||
-            (chat && send_event(&g, "\"delta\":{\"role\":\"assistant\",\"content\":\"\"}", NULL, 0, NULL) != 0))
-            goto done;
+        http_buf_t b = {0};
+        if (chat) put_event(&b, j, "\"delta\":{\"role\":\"assistant\",\"content\":\"\"}", NULL, 0, NULL);
+        gone = b.oom || send_all(fd, head, sizeof head - 1) != 0 || send_all(fd, b.p, b.len) != 0;
+        free(b.p);
     }
-    const double t0 = now_s();
-    nn_ctx_reset(s->c);
-    const int rc = nn_generate(s->c, ids, n_ids, &gp, on_token, &g);
-    const char *finish = rc == NN_E_CTX || (gp.max_tokens && g.n_tokens >= gp.max_tokens && !nn_model_eos(s->m, g.last))
-                             ? "length"
-                             : "stop";
-    fprintf(stderr, "%s %s: %zu prompt + %lld generated tokens in %.0f ms (%s)\n", rq->method, rq->path, n_ids,
-            (long long)g.n_tokens, (now_s() - t0) * 1e3, rc == NN_OK || rc == NN_E_CTX ? finish : nn_last_error());
-    if (g.gone) goto done;
-    if (g.content.oom || g.reasoning.oom || (rc != NN_OK && rc != NN_E_CTX)) {
-        const char *msg = rc != NN_OK && rc != NN_E_CTX ? nn_last_error() : "out of memory";
-        if (!g.stream) {
+    for (int done = 0; !done;) {
+        pthread_mutex_lock(&s->mu);
+        j->gone |= gone;
+        while (!j->out.len && j->state != JOB_DONE) pthread_cond_wait(&j->cv, &s->mu);
+        http_buf_t out = j->out;
+        j->out = (http_buf_t){.oom = out.oom};
+        done = j->state == JOB_DONE;
+        pthread_mutex_unlock(&s->mu);
+        if (out.len && !gone) gone = send_all(fd, out.p, out.len) != 0;
+        free(out.p);
+    }
+    const int rc = j->rc;
+    fprintf(stderr, "%s %s: %zu prompt + %lld generated tokens in %.0f ms (%s)\n", rq->method, rq->path, j->n_ids,
+            (long long)j->n_tokens, (now_s() - j->t0) * 1e3, rc == NN_OK || rc == NN_E_CTX ? j->finish : j->err);
+    if (gone) goto done;
+    if (j->content.oom || j->reasoning.oom || j->out.oom || (rc != NN_OK && rc != NN_E_CTX)) {
+        const char *msg = rc != NN_OK && rc != NN_E_CTX ? j->err : "out of memory";
+        if (!j->stream) {
             respond_error(fd, 500, msg);
         } else {
             http_buf_t b = {0};
@@ -212,39 +428,45 @@ static void handle_gen(server_t *s, int fd, const http_req_t *rq, int chat) {
         }
         goto done;
     }
-    if (g.stream) {
-        if (send_event(&g, chat ? "\"delta\":{}" : "\"text\":\"\"", NULL, 0, finish) == 0)
-            send_all(fd, "data: [DONE]\n\n", sizeof "data: [DONE]\n\n" - 1);
+    if (j->stream) {
+        http_buf_t b = {0};
+        put_event(&b, j, chat ? "\"delta\":{}" : "\"text\":\"\"", NULL, 0, j->finish);
+        PUT(&b, "data: [DONE]\n\n");
+        if (!b.oom) send_all(fd, b.p, b.len);
+        free(b.p);
         goto done;
     }
     http_buf_t b = {0};
     http_printf(&b, "{\"id\":\"%s\",\"object\":\"%s\",\"created\":%lld,\"model\":\"%s\",\"choices\":[{\"index\":0,",
-                g.id, chat ? "chat.completion" : "text_completion", g.created, nn_model_family(s->m));
+                j->id, chat ? "chat.completion" : "text_completion", j->created, s->family);
     if (chat) {
         PUT(&b, "\"message\":{\"role\":\"assistant\",\"content\":");
-        http_put_json_str(&b, g.content.p ? g.content.p : "", g.content.len);
-        if (g.reasoning.len) {
+        http_put_json_str(&b, j->content.p ? j->content.p : "", j->content.len);
+        if (j->reasoning.len) {
             PUT(&b, ",\"reasoning_content\":");
-            http_put_json_str(&b, g.reasoning.p, g.reasoning.len);
+            http_put_json_str(&b, j->reasoning.p, j->reasoning.len);
         }
         PUT(&b, "}");
     } else {
         PUT(&b, "\"text\":");
-        http_put_json_str(&b, g.content.p ? g.content.p : "", g.content.len);
+        http_put_json_str(&b, j->content.p ? j->content.p : "", j->content.len);
     }
     http_printf(&b,
                 ",\"finish_reason\":\"%s\"}],\"usage\":{\"prompt_tokens\":%zu,\"completion_tokens\":%lld,"
                 "\"total_tokens\":%lld}}",
-                finish, n_ids, (long long)g.n_tokens, (long long)n_ids + g.n_tokens);
+                j->finish, j->n_ids, (long long)j->n_tokens, (long long)j->n_ids + j->n_tokens);
     if (b.oom) respond_error(fd, 500, "out of memory");
     else respond(fd, 200, "application/json", b.p, b.len);
     free(b.p);
 done:
-    free(g.content.p);
-    free(g.reasoning.p);
-    free(ids);
-    free(rendered);
-    http_gen_req_free(&r);
+    pthread_cond_destroy(&j->cv);
+    free(j->content.p);
+    free(j->reasoning.p);
+    free(j->out.p);
+    free(j->ids);
+    free(j->rendered);
+    http_gen_req_free(&j->r);
+    free(j);
 }
 
 static void handle_conn(server_t *s, int fd) {
@@ -269,7 +491,7 @@ static void handle_conn(server_t *s, int fd) {
         const int n = snprintf(body, sizeof body,
                                "{\"object\":\"list\",\"data\":[{\"id\":\"%s\",\"object\":\"model\",\"owned_by\":"
                                "\"nomnom\"}]}",
-                               nn_model_family(s->m));
+                               s->family);
         respond(fd, 200, "application/json", body, (size_t)n);
     } else if (post && (chat || compl)) {
         if (rq.content_length <= 0) respond_error(fd, 400, "a JSON body with Content-Length is required");
@@ -280,6 +502,34 @@ static void handle_conn(server_t *s, int fd) {
         respond_error(fd, 404, "not found");
     }
     free(rq.body);
+}
+
+typedef struct {
+    server_t *s;
+    int fd;
+} conn_t;
+
+static void *connection(void *arg) {
+    conn_t *c = arg;
+    server_t *s = c->s;
+    handle_conn(s, c->fd);
+    close(c->fd);
+    free(c);
+    pthread_mutex_lock(&s->mu);
+    s->conns--;
+    pthread_cond_signal(&s->idle);
+    pthread_mutex_unlock(&s->mu);
+    return NULL;
+}
+
+/* waits on cv for up to ms; a signal may land on a Metal thread, so waiters wake to look at g_quit */
+static void wait_ms(pthread_cond_t *cv, pthread_mutex_t *mu, int ms) {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_nsec += (long)ms * 1000000L;
+    ts.tv_sec += ts.tv_nsec / 1000000000L;
+    ts.tv_nsec %= 1000000000L;
+    pthread_cond_timedwait(cv, mu, &ts);
 }
 
 int nn_serve(const nn_serve_opts_t *o, char *err, size_t errsz) {
@@ -294,48 +544,88 @@ int nn_serve(const nn_serve_opts_t *o, char *err, size_t errsz) {
         snprintf(err, errsz, "%s", nn_last_error());
         return -1;
     }
+    s.family = nn_model_family(s.m);
     int32_t *probe = NULL;
     size_t n_probe = 0;
-    int ret = -1, lfd = -1;
+    int ret = -1, lfd = -1, sched = 0;
+    pthread_t sched_thread;
+    pthread_mutex_init(&s.mu, NULL);
+    pthread_cond_init(&s.work, NULL);
+    pthread_cond_init(&s.idle, NULL);
     if (nn_tokenize(s.m, "", 0, &probe, &n_probe) != NN_OK) {
         snprintf(err, errsz, "%s", nn_last_error());
         goto done;
     }
-    if (!(s.c = nn_ctx_new(s.m))) {
+    reply_parts_init(&s.parts, s.m);
+    while (s.n_pool < o->parallel && (s.pool[s.n_pool] = nn_ctx_new(s.m))) s.n_pool++;
+    if (!s.n_pool) {
         snprintf(err, errsz, "%s", nn_last_error());
         goto done;
     }
+    if (s.n_pool < o->parallel) fprintf(stderr, "nomnom serve: %s\n", nn_last_error());
+    s.batch = s.n_pool;
     const int one = 1;
     if ((lfd = socket(AF_INET, SOCK_STREAM, 0)) < 0 || setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one) ||
-        bind(lfd, (struct sockaddr *)&addr, sizeof addr) != 0 || listen(lfd, 16) != 0) {
+        bind(lfd, (struct sockaddr *)&addr, sizeof addr) != 0 || listen(lfd, MAX_CONN) != 0) {
         snprintf(err, errsz, "listen on %s:%d: %s", o->host, o->port, strerror(errno));
         goto done;
     }
+    if (pthread_create(&sched_thread, NULL, scheduler, &s) != 0) {
+        snprintf(err, errsz, "could not start the scheduler thread");
+        goto done;
+    }
+    sched = 1;
     struct sigaction sa = {.sa_handler = on_signal};
     sigemptyset(&sa.sa_mask);
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGTERM, &sa, NULL);
-    fprintf(stderr, "nomnom serve: %s (%s, ctx %lld) on http://%s:%d\n", o->artifact, nn_model_family(s.m),
-            (long long)o->ctx, o->host, o->port);
+    fprintf(stderr, "nomnom serve: %s (%s, ctx %lld, %d requests at a time) on http://%s:%d\n", o->artifact, s.family,
+            (long long)o->ctx, s.n_pool, o->host, o->port);
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
     while (!g_quit) {
-        /* the signal may land on a Metal thread instead of interrupting poll, so wake up to look */
+        pthread_mutex_lock(&s.mu);
+        while (s.conns >= MAX_CONN && !g_quit) wait_ms(&s.idle, &s.mu, 250);
+        pthread_mutex_unlock(&s.mu);
         struct pollfd pf = {lfd, POLLIN, 0};
-        if (poll(&pf, 1, 250) <= 0) continue;
+        if (g_quit || poll(&pf, 1, 250) <= 0) continue;
         const int fd = accept(lfd, NULL, NULL);
         if (fd < 0) continue;
         const struct timeval tv = {SEND_TIMEOUT_S, 0};
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
         setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
-        handle_conn(&s, fd);
-        close(fd);
+        conn_t *c = malloc(sizeof *c);
+        pthread_t t;
+        pthread_mutex_lock(&s.mu);
+        if (c) *c = (conn_t){&s, fd};
+        if (c && pthread_create(&t, &attr, connection, c) == 0) {
+            s.conns++;
+        } else {
+            free(c);
+            close(fd);
+        }
+        pthread_mutex_unlock(&s.mu);
     }
+    pthread_attr_destroy(&attr);
     fprintf(stderr, "nomnom serve: shutting down\n");
     ret = 0;
 done:
     if (lfd >= 0) close(lfd);
+    pthread_mutex_lock(&s.mu);
+    s.closing = 1;
+    pthread_cond_signal(&s.work);
+    pthread_mutex_unlock(&s.mu);
+    if (sched) pthread_join(sched_thread, NULL);
+    pthread_mutex_lock(&s.mu);
+    while (s.conns > 0) wait_ms(&s.idle, &s.mu, 250);
+    pthread_mutex_unlock(&s.mu);
     free(probe);
-    nn_ctx_free(s.c);
+    for (int i = 0; i < s.n_pool; i++) nn_ctx_free(s.pool[i]);
     nn_model_close(s.m);
+    pthread_cond_destroy(&s.idle);
+    pthread_cond_destroy(&s.work);
+    pthread_mutex_destroy(&s.mu);
     return ret;
 }

@@ -12,7 +12,7 @@ nomnom runs [Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-M
 - **Fits a 24 GB Mac.** The default 4-bit build stores the experts and large dense matrices as NVFP4 (14.71 GB on disk). Weights plus a full 32k-token context need about 16.2 GB, inside Metal's 19.07 GB recommended working set on a 24 GB M4 Pro, so the whole model stays resident on the GPU.
 - **Batched prefill.** Prompts run in chunks of up to 512 tokens, one command buffer per chunk, with batched GEMM and attention kernels.
 - **Pipelined greedy decode.** The GPU picks each next token itself, so the next step is queued while the CPU detokenizes and streams the current one.
-- **OpenAI-compatible server.** `POST /v1/chat/completions` and `/v1/completions`, streaming or not, with the model's reasoning returned separately as `reasoning_content`.
+- **OpenAI-compatible server with continuous batching.** `POST /v1/chat/completions` and `/v1/completions`, streaming or not, with the model's reasoning returned separately as `reasoning_content`. Up to 16 requests decode together in one pass over the weights; new requests join between steps.
 - **Reference-checked.** A Python reference implementation is bit-exact with HF transformers in bf16; the engine is checked against it at every one of the 48 layer visits, and every Metal kernel against a scalar C reference ([testing](docs/testing.md)).
 
 ## Benchmarks
@@ -106,7 +106,7 @@ The reply's `choices[0].message` holds the answer in `content` and the model's r
 | `nomnom chat <model.nnq>` | Interactive chat, one user turn per input line; `/quit` leaves | `--system`, `--effort`, sampling options as for `run` |
 | `nomnom bench <model.nnq>` | Prefill throughput, time to first token and decode throughput | `--prompt-tokens N` (512), `--decode N` (128), `--reps R` (3, at most 50), `--json` |
 | `nomnom ppl <model.nnq> [<text-file>]` | Perplexity, mean NLL and top-1 next-token accuracy over a text; with `--ref-fixtures DIR`, top-1 agreement and logit error against `tools/ref` fixtures | `--ctx N` (window, 2048), `--chunk N` (512), `--ref-fixtures DIR`, `--json` |
-| `nomnom serve <model.nnq>` | OpenAI-compatible HTTP server: `/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health` | `--host` (127.0.0.1), `--port` (8080), `--ctx` (4096) |
+| `nomnom serve <model.nnq>` | OpenAI-compatible HTTP server: `/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health` | `--host` (127.0.0.1), `--port` (8080), `--ctx` (4096), `--parallel` (16: requests decoded together, fewer if their contexts do not fit) |
 
 Each command prints its options when run without arguments; `nomnom --help` lists the commands. Generation is greedy unless `--temp` is set. The context defaults to 4096 tokens and can be raised to 32768 with `--ctx`.
 
@@ -182,7 +182,7 @@ This prints the reasoning and the answer as one stream. To tell them apart, trac
 
 - Text only. The converter skips the vision tower, and the server rejects image and audio inputs and tool calls.
 - Contexts of up to 32,768 tokens.
-- One sequence at a time. The server handles one request at a time, each from an empty context.
+- Up to 16 sequences per decode step. The server decodes up to 16 requests together, each from an empty context, and queues the rest.
 - A context cannot drop positions, so `chat` re-runs the whole conversation as a prompt on every turn.
 - No speculative decoding with the MTP drafter.
 - Apple Silicon and macOS 15 or later only.
@@ -192,7 +192,7 @@ This prints the reasoning and the answer as one stream. To tell them apart, trac
 ## Roadmap
 
 - **Now:** Inkling-2-Mini text generation, the 4-bit build, a single sequence, contexts up to 32k tokens.
-- **Next:** speculative decoding with the model's bundled MTP drafter; multiple concurrent sequences in the server; longer contexts; vision input.
+- **Next:** speculative decoding with the model's bundled MTP drafter; longer contexts; vision input.
 - **Later:** more open-weight model families on the same engine, which means generalizing the model layer, the converter and the kernels; tuning across Apple Silicon generations from M1 to M4.
 
 ## Project layout

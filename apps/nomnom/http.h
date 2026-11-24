@@ -16,6 +16,7 @@ typedef struct {
     const char *host;
     int port;
     int64_t ctx;
+    int parallel; /* contexts, 1..NN_BATCH_MAX */
 } nn_serve_opts_t;
 
 /* Serves until SIGINT or SIGTERM. 0, or -1 with err set. */

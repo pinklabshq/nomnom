@@ -6,13 +6,14 @@
 #include "http.h"
 
 int cmd_serve(int argc, char **argv) {
-    nn_serve_opts_t so = {.host = "127.0.0.1", .port = 8080, .ctx = 4096};
+    nn_serve_opts_t so = {.host = "127.0.0.1", .port = 8080, .ctx = 4096, .parallel = NN_BATCH_MAX};
     int bad = 0;
     for (int i = 0; i < argc && !bad; i++) {
         const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
         if (!strcmp(a, "--port") && v) bad = cli_i32(a, argv[++i], 1, 65535, &so.port);
         else if (!strcmp(a, "--host") && v) so.host = argv[++i];
         else if (!strcmp(a, "--ctx") && v) bad = cli_i64(a, argv[++i], 1, INT64_MAX, &so.ctx);
+        else if (!strcmp(a, "--parallel") && v) bad = cli_i32(a, argv[++i], 1, NN_BATCH_MAX, &so.parallel);
         else if (a[0] != '-' && !so.artifact) so.artifact = a;
         else {
             cli_bad_arg(a);
@@ -21,7 +22,12 @@ int cmd_serve(int argc, char **argv) {
     }
     if (!bad && !so.artifact) fprintf(stderr, "missing <model.nnq>\n");
     if (bad || !so.artifact) {
-        fprintf(stderr, "usage: nomnom serve <model.nnq> [--host 127.0.0.1] [--port 8080] [--ctx 4096]\n");
+        fprintf(stderr,
+                "usage: nomnom serve <model.nnq> [--host 127.0.0.1] [--port 8080] [--ctx 4096] "
+                "[--parallel %d]\n"
+                "--parallel: requests decoded together, each in a context of --ctx positions; fewer when they "
+                "do not fit in the GPU's working set\n",
+                NN_BATCH_MAX);
         return 2;
     }
     char err[1024];

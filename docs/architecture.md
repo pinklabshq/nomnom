@@ -44,7 +44,7 @@ nomnom runs one model, Inkling-2-Mini (`docs/inkling2.md`), on the GPU of an App
 | `nomnom chat <model.nnq> [...]` | `cmd_chat.c` | Interactive chat, one user turn per input line. |
 | `nomnom bench <model.nnq> [...]` | `cmd_bench.c` | Prefill, TTFT and decode throughput (`docs/benchmarking.md`). |
 | `nomnom ppl <model.nnq> [<text-file>] [...]` | `cmd_ppl.c` | Perplexity and top-1 accuracy over a text, and logit agreement with `tools/ref` fixtures (`docs/benchmarking.md` §7). |
-| `nomnom serve <model.nnq> [--host] [--port] [--ctx]` | `cmd_serve.c`, `serve.c`, `http.c` | OpenAI-compatible HTTP server: `POST /v1/chat/completions`, `POST /v1/completions` (streaming or not), `GET /v1/models`, `GET /health`. |
+| `nomnom serve <model.nnq> [--host] [--port] [--ctx] [--parallel]` | `cmd_serve.c`, `serve.c`, `http.c` | OpenAI-compatible HTTP server: `POST /v1/chat/completions`, `POST /v1/completions` (streaming or not), `GET /v1/models`, `GET /health`. Requests run together in batched decode steps (section 5). |
 
 The converter is in `apps/`, not `src/`, because the runtime never reads safetensors or quantizes.
 
@@ -134,6 +134,15 @@ Design points:
 
 **Several sequences.** A caller with several contexts runs each prompt with `nn_prefill`, then steps all of them together with `nn_step_batch` (up to `NN_BATCH_MAX` = 16 contexts a call). Steps are synchronous: the call waits for the GPU, so a context can join or leave between any two steps. `src/api/gen.h` gives such a caller what `nn_generate` does per token.
 
+**Serving** (`apps/nomnom/serve.c`). A thread per connection reads and parses its request, queues it and writes the response. One scheduler thread owns the model and a pool of contexts (`--parallel`, default 16; fewer when they do not fit). It loops:
+
+1. Admit queued requests into free contexts, in arrival order; render and tokenize their prompts.
+2. Prefill up to 256 prompt tokens, earliest admitted prompts first; a longer prompt takes several rounds. A prompt's last slice gives its first token.
+3. Run one `nn_step_batch` over every request that is generating. Greedy requests take the GPU's pick; sampled ones read their own logits.
+4. Retire the requests whose generation ended (EOS, `max_tokens`, a stop string, the context end, a client that stopped reading) and free their contexts.
+
+The 256-token budget bounds how long new prompts hold up the running requests between two steps. The token side runs through `src/api/gen.h`, so a request gets what `nn_generate` would give it with the same parameters, up to the multi-row step's f32 summation order. Output goes to the connection thread through a buffer, so a slow client never stalls the batch. On SIGINT or SIGTERM, queued requests get 503 and running ones end at their next token. A file the batched kernels cannot read (native) is served one request per step.
+
 `nn_stats` accumulates prompt and generated token counts, prefill and decode time, TTFT of the last call, load time, mapped weight bytes and reserved KV bytes. With the sampler, decode time sums the `nn_decode_step` calls. In greedy mode it is the wall time from the first submitted step to the end of the loop, including detokenization and the callback.
 
 ## 6. Tokenizer and chat
@@ -169,7 +178,7 @@ Each of these is a deliberate limit of the current code, not a bug:
 | Vision and audio | The converter skips `model.visual.*` (`apps/nomnom/convert.c`); the chat template is text only; the server rejects image and audio parts and tool fields (`apps/nomnom/http.c`). |
 | MTP drafter (speculative decoding) | The drafter ships in a separate `mtp.safetensors` that the converter does not read (`docs/inkling2.md` §2.5), and there is no code for it. |
 | Context above 32k | `NN_CTX_MAX` is 32768 in `src/api/nomnom.c`. |
-| More than 16 sequences per step | `NN_BATCH_MAX`. |
+| More than 16 sequences per step | `NN_BATCH_MAX`; the server queues requests beyond its pool. |
 | Contexts of different capacities | Every context of a model has `nn_open_opts_t.ctx` positions: the multi-row step passes per-visit offsets once for all rows. |
 | Batched steps on native files | `nn_step_batch` with more than one context needs a q4 file (`docs/multirow.md` §8). |
 | Dropping positions | The API has only `nn_ctx_reset` (section 3). |
