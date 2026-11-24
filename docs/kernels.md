@@ -34,6 +34,7 @@ The parity target is the HF reference in bf16 (`docs/inkling2.md` §6). The engi
   | 96-98 | embedding, quantized message gates |
   | 128-132 | prefill |
   | 160-165 | fused decode |
+  | 192-197 | multi-row decode |
 
   A new constant takes the next free index in its block's range.
 - **One translation unit.** `tools/gen_kernels_src.py` concatenates every `src/gpu/kernels/*.metal` file, with local `#include`s expanded once, into a single source. The offline metallib and the runtime-compile fallback both compile that same text. Consequences:
@@ -61,6 +62,9 @@ Naming: a `_T` suffix marks the T-token (prefill) form of a decode kernel or dec
 | `src/gpu/kernels/msg.h` | the RMS helper of the message gates |
 | `src/gpu/kernels/gemm.h` | the tiled simdgroup-matrix core of the prefill matmuls |
 | `src/gpu/kernels/prefill.h` | the prefill mutation switch |
+| `src/gpu/kernels/attn_fused.h` | `attn_fused`'s attention phases after q, r and the new K and V rows, shared with `attn_rows` |
+| `src/gpu/kernels/mmr.h` | the simdgroup-matrix core of the multi-row matmuls |
+| `src/gpu/kernels/rows.h` | the multi-row function constants and per-row conv history helpers |
 | `src/gpu/kv_layout.h` | KV cache layout and attention split sizes (host side, shared with tests) |
 
 ## 2. Catalogue
@@ -173,6 +177,28 @@ One launch handles up to 4 gates (q, k, v, or mlp) of a layer: gate `g` is threa
 `e2m1 * e4m3` is exact in f32, so the NVFP4 embedding rounds once, when the factor is applied; the `fma` keeps fast math from reassociating that into `scale * factor` first.
 
 `argmax` splits the logits into `NN_ARGMAX_TGS` contiguous slices, one threadgroup each; the threadgroup that finishes last, found with a device-scope counter as in the router, reduces the slices' results. A single threadgroup reading the whole vocabulary took longer than that handoff. The result does not depend on the reduction order: (larger value, then lower index) is a total order.
+
+### 2.8 Multi-row decode (`docs/multirow.md`)
+
+One step over R <= 16 rows, each a token of a context at its next position. The step also runs `embed_gather_T`, `rmsnorm_w`, `attn_res_T` (with `NN_FC_ATTN_RES_NORM`, the fused norm of `attn_res`), `msg_gate_down_q` and `msg_gate_out_q` (with `NN_FC_MSG_ROWS`, one row per grid z), `route_T`, and the decode split attention for global-visit rows past 1024 keys.
+
+| Kernel | File | Computes |
+|---|---|---|
+| `gemv_rows` | `gemv_rows.metal` | up to 5 NVFP4 or MXFP8 GEMVs of one K over R rows on simdgroup matrices; the attention conv epilogue per run, or the softcap |
+| `router_rows` | `moe_rows.metal` | the router's logits for every row from one pass over W, in the router's order |
+| `moe_group_rows` | `moe_rows.metal` | each selected expert's (row, slot) entries in row order, one tile per expert in the size class of its entry count, the classes' indirect grids |
+| `moe_w13_rows`, `moe_w2_rows` | `moe_rows.metal` | the expert matmuls of one size class: the decode kernels' lanes per entry up to 4 entries, simdgroup matrices beyond |
+| `moe_sum_rows` | `moe_rows.metal` | the weighted expert sum in slot order, the MLP conv per run, `h = bf16(r + SConv(m))` |
+| `kv_rows` | `attn_rows.metal` | `attn_fused`'s K and V rows for each run's rows in order, into the cache (global) or staging rows (local) |
+| `attn_rows` | `attn_rows.metal` | `attn_fused`'s attention for one row against its context's cache and its run's staged rows |
+| `kv_commit_rows` | `attn_rows.metal` | the staged rows into each context's ring |
+
+Design:
+- **Per-row state through GPU addresses.** Each context keeps its own KV and conv buffers. The rows reach them through an `nn_row` table of `gpuAddress` values bound with `setBytes`; the encoder declares the buffers with `useResource`.
+- **Runs.** A context's rows are consecutive. A thread that owns a conv channel walks a run's rows in order, so the history passes from row to row in registers and the state is read once and written once.
+- **Staged local rows.** A local ring cannot take a run's rows before attention (the later rows would overwrite keys the earlier ones read), so `kv_rows` stages them and `kv_commit_rows` writes them back after `attn_rows`.
+- **Matmuls on simdgroup matrices.** At R rows the decode GEMV form costs about 0.6 of a decode step's weight-streaming time per row, growing linearly in R. `gemv_rows` and large expert tiles run 8 x 8 bfloat MMAs whose weight fragment each lane decodes straight into registers, K permuted within 128-element blocks so a lane's weights are one load. Their cost is that of 8 (or 16) rows whatever R is. Small expert tiles keep the decode lanes, where the cost grows with the entries but starts at decode's efficiency.
+- **Numerics.** Attention, AttnRes, message gates, the router and small expert tiles keep the decode kernels' summation orders; the simdgroup-matrix sums differ from decode in f32 order only.
 
 ## 3. Adding or changing a kernel
 

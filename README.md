@@ -222,6 +222,7 @@ docs/             specifications and design notes
 | [docs/inkling2.md](docs/inkling2.md) | The Inkling-2-Mini text forward pass, checked against HF transformers |
 | [docs/nnq-format.md](docs/nnq-format.md) | The `.nnq` file format |
 | [docs/kernels.md](docs/kernels.md) | The Metal kernels, their numerics and ABI conventions |
+| [docs/multirow.md](docs/multirow.md) | The multi-row decode step: several sequences or consecutive tokens in one pass over the weights |
 | [docs/testing.md](docs/testing.md) | Test tiers, tolerances, mutation testing, fixtures |
 | [docs/benchmarking.md](docs/benchmarking.md) | Benchmark protocol and the comparison with llama.cpp and MLX |
 

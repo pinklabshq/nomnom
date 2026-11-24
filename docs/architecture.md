@@ -28,7 +28,7 @@ nomnom runs one model, Inkling-2-Mini (`docs/inkling2.md`), on the GPU of an App
 |---|---|
 | `src/api` | `src/api/nomnom.c`: the public API in `include/nomnom/nomnom.h`. Opens the model, owns contexts, runs `nn_generate` (sampling loop, UTF-8 withholding, stop strings), keeps `nn_stats_t`. `test_hooks.h` exposes the executor context behind a public one to the tests. |
 | `src/format` | `nnq.c` (the `.nnq` reader, `docs/nnq-format.md`), `safetensors.c` (used by the converter), `sha256.c` (multithreaded region hashing), `map.c` (mmap), `json_walk.c`, `fail.c` (the readers' error helper). |
-| `src/model` | `weights.m` (file to Metal buffers), `ctx.m` (per-sequence GPU state), `graph.m` (encodes one token), `prefill.m` (encodes a chunk of prompt tokens with the batched kernels), `exec.m` (runs tokens, owns command buffers), `enc.h` (encoder helpers shared by the graph, the prefill and the context layout), `prof.h` (kernel-group marks for `make profile`; empty unless compiled with `NN_PROFILE`). |
+| `src/model` | `weights.m` (file to Metal buffers), `ctx.m` (per-sequence GPU state), `graph.m` (encodes one token), `prefill.m` (encodes a chunk of prompt tokens with the batched kernels), `rows.m` (encodes a multi-row decode step, `docs/multirow.md`), `exec.m` (runs tokens, owns command buffers), `enc.h` (encoder helpers shared by the graph, the prefill and the context layout), `prof.h` (kernel-group marks for `make profile`; empty unless compiled with `NN_PROFILE`). |
 | `src/gpu` | `device.m` (device, queue, library, pipeline cache, no-copy wrapping, residency sets), `abi.h` (the host/kernel contract, `docs/kernels.md`), `kv_layout.h`, `kernels/` (Metal sources). |
 | `src/tok` | `tokenizer.c` (byte-level BPE over the blob in the `.nnq`), `pretok.c` (the o200k split regex, hand-written over the tables in `unicode_tables.h`), `chat_template.c`. |
 | `src/sample` | `sampler.c`: penalties, temperature, top-k, top-p, min-p, categorical draw; `nn_argmax` for greedy. |
@@ -119,6 +119,8 @@ Design points:
 
 - **Greedy** (`nn_exec_greedy_submit`, `nn_exec_greedy_wait`, `nn_exec_greedy_cancel` in `src/model/exec.m`). The decode graph also runs `argmax` over the logits on the GPU (ties go to the lowest id) and writes the chosen id into the arena. A step submitted without a token reads its input from there, so the next step can be queued before the CPU has seen the current token. At most two steps are in flight. `nn_exec_greedy_wait` waits for the oldest and returns the token it picked. `nn_exec_greedy_cancel` rolls back a step that was queued behind another: it restores the conv states from a snapshot taken when the step was queued and moves the position back; the KV rows it wrote lie past the position, where the next step overwrites them.
 - **Sampled** (`nn_decode_step`). One `nn_exec_run` with `n = 1`, which waits for the command buffer; the CPU then reads the logits.
+
+**Multi-row steps** (`nn_exec_step_rows`, internal) run up to 16 rows, each a token of some context at its next position, in one command buffer: independent contexts, consecutive tokens of one context (causal among themselves), or both. The dense weights are read once for all rows and each selected expert once for the rows that chose it. `docs/multirow.md` describes the layout, the per-context state and the kernels; nothing in the public API uses it yet.
 
 ## 5. Generation
 

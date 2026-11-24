@@ -183,7 +183,7 @@ A precision or numerics change is judged against the recorded baseline in `bench
 `make profile` builds `build/profile` (`bench/profile/profile.m`). It is not part of the CLI or the library: it links `src/model/graph.m` and `src/model/prefill.m` compiled with `NN_PROFILE`, which turns the group marks of `src/model/prof.h` into encoder boundaries. Without `NN_PROFILE` the marks expand to nothing; the library's objects are byte-identical with or without them.
 
 ```
-build/profile <model.nnq> [--pos P[,P...] (64,2000)] [--tokens N (32)] [--warmup N (8)] [--chunk T (512)] [--reps R (8)] [--bw GB/s (242)]
+build/profile <model.nnq> [--pos P[,P...] (64,2000)] [--tokens N (32)] [--warmup N (8)] [--chunk T (512)] [--reps R (8)] [--bw GB/s (242)] [--rows R[,R...]] [--text F[,F...]]
 ```
 
 For each position `P` it prefills `P` synthetic tokens, then runs greedy decode steps. After `--warmup` steps it alternates two encodings of a step:
@@ -192,5 +192,7 @@ For each position `P` it prefills `P` synthetic tokens, then runs greedy decode 
 - **Split.** A new compute encoder at each change of kernel group, with GPU timestamps at the start and end of every encoder (`MTLCounterSamplingPointAtStageBoundary`; Apple GPUs do not sample at dispatch boundaries). The groups are those of `prof.h`: embed, attn_res (+norm), message gates, q/k/v projections, fused or split attention, wo + conv, router, moe_group, expert w13 + activation, expert w2 + accumulate, unembed + softcap, argmax.
 
 Each table reports the median over `N` tokens of each group's time, its share of the sum, the unique bytes the group reads (weights, KV rows, AttnRes sources), the achieved bandwidth, and the time those bytes take at `--bw` GB/s (use the figure `make probes` measures on the same machine). It then runs a `T`-token prefill chunk at position 0 with the last row's logits the same two ways and reports time, bytes and TFLOP/s per group; a chunk counts every expert as read once per visit.
+
+With `--rows`, for each R it also times, at the first `P`: R tokens of one sequence through the batched prefill path with every row's logits; the same R tokens as one multi-row step (`nn_rows_encode`, `docs/multirow.md`); and one multi-row step of R independent sequences, context i at position `P + 61 i mod 256`. Each runs from the same saved state every time, and a summary table gives GPU and wall time per step and tokens per second. Bytes count each distinct expert the step's rows select (found by tracing each row's decode step and undoing it) and each row's own KV rows. Sequences are synthetic token ids unless `--text` names files: sequence i is then file `i mod n` from its own offset. Synthetic ids select fewer distinct experts than text; use text for throughput numbers.
 
 Splitting adds an encoder start of a few microseconds per group change (about 500 per token), so the split GPU time exceeds the shipped one; the tool prints both. Use the shares and the per-group times to choose a target, and the shipped GPU time and `nomnom bench` to measure the result.
