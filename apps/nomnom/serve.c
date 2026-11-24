@@ -34,6 +34,7 @@
 #define MAX_CONN 64
 /* prompt tokens prefilled between two decode steps, over one or more prompts */
 #define PF_SLICE 256
+#define SYS_CACHE_MIN 512 /* tokens */
 
 #define PUT(b, lit) http_put(b, lit, sizeof lit - 1)
 
@@ -64,6 +65,7 @@ typedef struct job {
     char *rendered;
     int32_t *ids;
     size_t n_ids, fed, cached; /* prompt tokens, those prefilled, those a cached prompt gave */
+    size_t n_sys;              /* the system message's tokens when they are cached on the way, else 0 */
     int32_t tok;               /* runs at the next step */
     reply_parts_t parts;
     int64_t n_tokens; /* sampled, EOS excluded */
@@ -236,24 +238,37 @@ static void place(server_t *s, job_t *j) {
     j->at = i;
 }
 
-/* keeps a copy of j's context at the end of its prompt, for later requests that extend it */
-static void cache(server_t *s, job_t *j) {
+/* keeps a copy of j's context after its first n prompt tokens, for later requests that extend them */
+static void cache(server_t *s, job_t *j, size_t n) {
     for (int i = 0; i < s->n_pool; i++)
-        if (!s->slot[i] && s->n_cached[i] == j->n_ids && !memcmp(s->cached[i], j->ids, j->n_ids * sizeof *j->ids)) {
+        if (!s->slot[i] && s->n_cached[i] == n && !memcmp(s->cached[i], j->ids, n * sizeof *j->ids)) {
             s->used[i] = ++s->clock;
             return;
         }
     const int i = spare(s, -1);
     if (i < 0) return;
     uncache(s, i);
-    if (!(s->cached[i] = malloc(j->n_ids * sizeof *j->ids))) return;
+    if (!(s->cached[i] = malloc(n * sizeof *j->ids))) return;
     if (nn_ctx_copy(s->pool[i], s->pool[j->at]) != NN_OK) {
         uncache(s, i);
         return;
     }
-    memcpy(s->cached[i], j->ids, j->n_ids * sizeof *j->ids);
-    s->n_cached[i] = j->n_ids;
+    memcpy(s->cached[i], j->ids, n * sizeof *j->ids);
+    s->n_cached[i] = n;
     s->used[i] = ++s->clock;
+}
+
+/* Tokens of the rendered system message sys when job j's prompt starts with them and they are enough
+ * to be worth a cache entry: agent clients send one long system message with every new conversation.
+ * 0 otherwise. */
+static size_t system_prefix(server_t *s, const job_t *j, const char *sys) {
+    int32_t *ids = NULL;
+    size_t n = 0;
+    if (nn_tokenize(s->m, sys, strlen(sys), &ids, &n) != NN_OK || n < SYS_CACHE_MIN || n >= j->n_ids ||
+        memcmp(ids, j->ids, n * sizeof *ids) != 0)
+        n = 0;
+    free(ids);
+    return n;
 }
 
 /* renders and tokenizes job j's prompt and places it in a context; a request error finishes it */
@@ -261,6 +276,7 @@ static void start(server_t *s, job_t *j) {
     const http_gen_req_t *r = &j->r;
     char err[512];
     const char *text = r->prompt;
+    char *sys = NULL;
     if (j->chat) {
         nn_chat_msg_t *msgs = malloc(r->n_msgs * sizeof *msgs);
         if (!msgs) {
@@ -272,13 +288,18 @@ static void start(server_t *s, job_t *j) {
             msgs[k].content = r->msgs[k].content ? r->msgs[k].content : "";
         }
         text = j->rendered = nn_chat_render(s->m, msgs, r->n_msgs, r->effort);
+        sys =
+            text && r->n_msgs > 1 && !strcmp(msgs[0].role, "system") ? nn_chat_render(s->m, msgs, 1, r->effort) : NULL;
         free(msgs);
         if (!text) {
+            free(sys);
             finish(s, j, 400, NN_E_ARG, nn_last_error());
             return;
         }
     }
     const int trc = nn_tokenize(s->m, text, strlen(text), &j->ids, &j->n_ids);
+    if (sys && trc == NN_OK) j->n_sys = system_prefix(s, j, sys);
+    free(sys);
     if (trc != NN_OK || !j->n_ids || (int64_t)j->n_ids >= s->ctx) {
         if (trc != NN_OK) snprintf(err, sizeof err, "%s", nn_last_error());
         else if (!j->n_ids) snprintf(err, sizeof err, "the prompt is empty");
@@ -342,7 +363,8 @@ static void prefill(server_t *s) {
             if (x && x->fed < x->n_ids && (!j || x->seq < j->seq)) j = x;
         }
         if (!j) return;
-        const size_t n = j->n_ids - j->fed < budget ? j->n_ids - j->fed : budget;
+        const size_t end = j->fed < j->n_sys ? j->n_sys : j->n_ids;
+        const size_t n = end - j->fed < budget ? end - j->fed : budget;
         nn_ctx_t *c = s->pool[j->at];
         const int rc = nn_prefill(c, j->ids + j->fed, n, 0);
         budget -= n;
@@ -351,9 +373,10 @@ static void prefill(server_t *s) {
             continue;
         }
         j->fed += n;
+        if (j->fed == j->n_sys) cache(s, j, j->n_sys);
         if (j->fed < j->n_ids) continue;
         const int32_t first = nn_gen_pick(j->g, nn_logits(c));
-        cache(s, j);
+        cache(s, j, j->n_ids);
         take(s, j, first);
     }
 }
