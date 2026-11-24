@@ -234,7 +234,7 @@ make test     # kernel coverage gate, then every test program
 make check    # test, mutation pass, then the suite under ASan and UBSan: the gate before a PR
 make fmt      # clang-format (brew install clang-format)
 make debug    # -O0 -g build in build/debug
-make probes   # hardware probes: CPU and GPU read bandwidth, GPU dispatch latency
+make probes   # hardware probes: CPU and GPU read bandwidth, GPU dispatch latency, simdgroup-matrix rate
 make profile  # build/profile: GPU time per kernel group of decode and prefill on a real model
 ```
 

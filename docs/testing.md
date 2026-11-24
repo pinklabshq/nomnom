@@ -161,4 +161,4 @@ Run the self-check on the tiny model:
 
 ## 5. Hardware probes
 
-`make probes` builds and runs `bench/probes/membw.c` (CPU memory read bandwidth across thread counts) and `bench/probes/gpuprobe.m` (GPU read bandwidth, dispatch floor, command-buffer round trip). They measure the machine, not nomnom; `docs/benchmarking.md` uses the GPU bandwidth for the decode ceiling.
+`make probes` builds and runs `bench/probes/membw.c` (CPU memory read bandwidth across thread counts), `bench/probes/gpuprobe.m` (GPU read bandwidth, dispatch floor, command-buffer round trip) and `bench/probes/mmaprobe.m` (simdgroup-matrix throughput and a tiled GEMM with and without NVFP4 decode). They measure the machine, not nomnom; `docs/benchmarking.md` uses the GPU bandwidth for the decode ceiling and the matrix rate for the prefill ceiling.

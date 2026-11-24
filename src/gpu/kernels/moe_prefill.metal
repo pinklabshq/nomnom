@@ -26,10 +26,11 @@ kernel void route_T(device const float *z [[buffer(NN_ROUTET_BUF_Z)]],
     }
 }
 
-/* Threads (e, part) count and then list expert e's entries among tokens [part T / P, (part + 1) T / P);
- * prefix sums over the parts and the experts place each run, so every list comes out in token order
- * without a sort. */
-constant constexpr int mg_parts = NN_MGRP_TG / NN_ROUTER_MAX_E;
+/* Simdgroup g owns part g of the entries (a contiguous range) and takes it 32 at a time, one entry per
+ * lane: it counts each expert's entries, then lists them, a lane placing its entry after the earlier
+ * lanes' entries of the same expert. Prefix sums over the parts and the experts place each run, so
+ * every list comes out in entry (token) order without a sort. */
+constant constexpr int mg_parts = NN_MGRP_TG / 32;
 
 kernel void moe_group(device const int *ids [[buffer(NN_MGRP_BUF_IDS)]],
                       device nn_moe_group_hdr &hdr [[buffer(NN_MGRP_BUF_HDR)]],
@@ -37,57 +38,97 @@ kernel void moe_group(device const int *ids [[buffer(NN_MGRP_BUF_IDS)]],
                       device int *list [[buffer(NN_MGRP_BUF_LIST)]],
                       device int4 *tiles [[buffer(NN_MGRP_BUF_TILES)]],
                       constant nn_moe_group_args &a [[buffer(NN_MGRP_BUF_ARGS)]],
-                      uint tid [[thread_index_in_threadgroup]]) {
-    threadgroup int cnt[NN_ROUTER_MAX_E][mg_parts], toff[NN_ROUTER_MAX_E + 1], tbase[NN_ROUTER_MAX_E];
-    const int e = (int)tid / mg_parts, part = (int)tid % mg_parts, k = a.k;
-    const int t0 = a.T * part / mg_parts, t1 = a.T * (part + 1) / mg_parts;
-    int c = 0;
-    if (e < a.E)
-        for (int p = t0 * k; p < t1 * k; p++) c += ids[p] == e;
-    cnt[e][part] = c;
+                      uint tid [[thread_index_in_threadgroup]],
+                      uint sg [[simdgroup_index_in_threadgroup]],
+                      uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup atomic_int cnt[mg_parts][NN_ROUTER_MAX_E];
+    threadgroup int toff[NN_ROUTER_MAX_E + 1], tbase[NN_ROUTER_MAX_E + 1], gsum[NN_ROUTER_MAX_E / 32][2];
+    const int n_ent = a.T * a.k, p0 = n_ent * (int)sg / mg_parts, p1 = n_ent * ((int)sg + 1) / mg_parts;
+    for (int i = (int)tid; i < mg_parts * NN_ROUTER_MAX_E; i += NN_MGRP_TG)
+        atomic_store_explicit(&cnt[0][0] + i, 0, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid == 0) {
-        int o = 0, nt = 0;
-        for (int i = 0; i < a.E; i++) {
-            int n = 0;
-            for (int j = 0; j < mg_parts; j++) n += cnt[i][j];
-            toff[i] = o;
-            tbase[i] = nt;
-            o += n;
-            nt += (n + NN_MOET_BM - 1) / NN_MOET_BM;
+    for (int c0 = p0; c0 < p1; c0 += 32) {
+        const int p = c0 + (int)lane;
+        if (p < p1) atomic_fetch_add_explicit(&cnt[sg][ids[p]], 1, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    /* thread e < NN_ROUTER_MAX_E turns expert e's part counts into starts and scans the totals and tile
+     * counts over the experts */
+    const int e = (int)tid;
+    int n = 0, nt = 0, o = 0, ot = 0;
+    if (e < NN_ROUTER_MAX_E) {
+        for (int j = 0; j < mg_parts; j++) {
+            const int c = atomic_load_explicit(&cnt[j][e], memory_order_relaxed);
+            atomic_store_explicit(&cnt[j][e], n, memory_order_relaxed);
+            n += c;
         }
-        toff[a.E] = o;
-        hdr.ntiles = (uint)nt;
-        hdr.grid13[0] = hdr.grid2[0] = (uint)nt;
+        nt = (n + NN_MOET_BM - 1) / NN_MOET_BM;
+        o = simd_prefix_exclusive_sum(n);
+        ot = simd_prefix_exclusive_sum(nt);
+        if (lane == 31) {
+            gsum[sg][0] = o + n;
+            gsum[sg][1] = ot + nt;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (e < NN_ROUTER_MAX_E) {
+        for (uint g = 0; g < sg; g++) {
+            o += gsum[g][0];
+            ot += gsum[g][1];
+        }
+        toff[e] = o;
+        tbase[e] = ot;
+        if (e == NN_ROUTER_MAX_E - 1) {
+            toff[NN_ROUTER_MAX_E] = o + n;
+            tbase[NN_ROUTER_MAX_E] = ot + nt;
+        }
+        for (int j = 0; j < mg_parts; j++) atomic_fetch_add_explicit(&cnt[j][e], o, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    /* the mutation places a run's entries backwards within each group of 32 */
+    const bool rev = pf_mutate == NN_PFM_GROUP;
+    for (int c0 = p0; c0 < p1; c0 += 32) {
+        const int p = c0 + (int)lane, ex = p < p1 ? ids[p] : -1;
+        int before = 0, after = 0;
+        for (ushort j = 0; j < 32; j++) {
+            const int other = simd_shuffle(ex, j);
+            before += other == ex && j < lane;
+            after += other == ex && j > lane;
+        }
+        if (ex >= 0) {
+            const int at = atomic_load_explicit(&cnt[sg][ex], memory_order_relaxed);
+            list[at + (rev ? after : before)] = p;
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        if (ex >= 0 && after == 0) atomic_fetch_add_explicit(&cnt[sg][ex], before + 1, memory_order_relaxed);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (tid == 0) {
+        const uint ntiles = (uint)tbase[NN_ROUTER_MAX_E];
+        hdr.ntiles = ntiles;
+        hdr.grid13[0] = hdr.grid2[0] = ntiles;
         hdr.grid13[1] = (uint)a.ncol13;
         hdr.grid2[1] = (uint)a.ncol2;
         hdr.grid13[2] = hdr.grid2[2] = 1;
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
     if (e >= a.E) return;
-    int at = toff[e];
-    for (int j = 0; j < part; j++) at += cnt[e][j];
-    /* the mutation lists each part's entries backwards */
-    const bool rev = pf_mutate == NN_PFM_GROUP;
-    for (int i = t0 * k; i < t1 * k; i++) {
-        const int p = rev ? t0 * k + t1 * k - 1 - i : i;
-        if (ids[p] == e) list[at++] = p;
-    }
-    if (part != 0) return;
     off[e] = toff[e];
     if (e == a.E - 1) off[a.E] = toff[a.E];
-    const int n = toff[e + 1] - toff[e];
-    for (int b = 0; b * NN_MOET_BM < n; b++)
-        tiles[tbase[e] + b] = int4(e, toff[e] + b * NN_MOET_BM, min(NN_MOET_BM, n - b * NN_MOET_BM), 0);
+    const int ne = toff[e + 1] - toff[e];
+    for (int b = 0; b * NN_MOET_BM < ne; b++)
+        tiles[tbase[e] + b] = int4(e, toff[e] + b * NN_MOET_BM, min(NN_MOET_BM, ne - b * NN_MOET_BM), 0);
 }
 
 static inline ushort mt_bits(float v) { return (ushort)(as_type<uint>(v) >> 16); }
 
 /* A tile is up to NN_MOET_BM entries of one expert against NN_MOET_BN weight rows; its entries are
  * gathered rows of y (w13) or consecutive rows of act (w2), xrow_of(r) giving the X row of tile row r.
- * The simdgroups sit side by side along the weight rows, each 8 MI x 32, and a tile of at most 8
- * entries runs with MI = 1: the MMA work an expert with few tokens wastes stays small. */
-static_assert(NN_MOET_TG == NN_MOET_BN && NN_MOET_BM == 16, "simdgroups side by side; MI 1 or 2");
+ * The simdgroups sit side by side along the weight rows, each 8 MI x 32 with MI = ceil(entries / 8):
+ * the MMA work an expert with few tokens wastes stays small. */
+static_assert(NN_MOET_TG == NN_MOET_BN && NN_MOET_BM == 32, "simdgroups side by side; MI 1 to 4");
 
 template <int FMT, int MI, typename XT, typename XROW>
 static inline void mt_tile(device const uchar *base,
@@ -190,6 +231,49 @@ static inline void mt_w2(device const uchar *w,
     }
 }
 
+/* the instantiation of a tile's MI (1 to 4) */
+template <int FMT>
+static inline void mt_w13_fill(int mi,
+                               device const uchar *w,
+                               device const float *factor,
+                               device const int *list,
+                               device const int4 *tiles,
+                               constant nn_moet_args &a,
+                               device const float *y,
+                               device ushort *act,
+                               threadgroup bfloat *xs,
+                               threadgroup bfloat *ws,
+                               uint2 tg,
+                               uint tid,
+                               uint sg,
+                               uint lane) {
+    if (mi == 1) mt_w13<FMT, 1>(w, factor, list, tiles, a, y, act, xs, ws, tg, tid, sg, lane);
+    else if (mi == 2) mt_w13<FMT, 2>(w, factor, list, tiles, a, y, act, xs, ws, tg, tid, sg, lane);
+    else if (mi == 3) mt_w13<FMT, 3>(w, factor, list, tiles, a, y, act, xs, ws, tg, tid, sg, lane);
+    else mt_w13<FMT, 4>(w, factor, list, tiles, a, y, act, xs, ws, tg, tid, sg, lane);
+}
+
+template <int FMT>
+static inline void mt_w2_fill(int mi,
+                              device const uchar *w,
+                              device const float *factor,
+                              device const int *list,
+                              device const int4 *tiles,
+                              constant nn_moet_args &a,
+                              device const ushort *act,
+                              device ushort *dout,
+                              threadgroup bfloat *xs,
+                              threadgroup bfloat *ws,
+                              uint2 tg,
+                              uint tid,
+                              uint sg,
+                              uint lane) {
+    if (mi == 1) mt_w2<FMT, 1>(w, factor, list, tiles, a, act, dout, xs, ws, tg, tid, sg, lane);
+    else if (mi == 2) mt_w2<FMT, 2>(w, factor, list, tiles, a, act, dout, xs, ws, tg, tid, sg, lane);
+    else if (mi == 3) mt_w2<FMT, 3>(w, factor, list, tiles, a, act, dout, xs, ws, tg, tid, sg, lane);
+    else mt_w2<FMT, 4>(w, factor, list, tiles, a, act, dout, xs, ws, tg, tid, sg, lane);
+}
+
 kernel void moe_w13_T(device const uchar *w [[buffer(NN_MOET_BUF_W)]],
                       device const float *factor [[buffer(NN_MOET_BUF_FACTOR)]],
                       device const int *list [[buffer(NN_MOET_BUF_LIST)]],
@@ -204,14 +288,10 @@ kernel void moe_w13_T(device const uchar *w [[buffer(NN_MOET_BUF_W)]],
                       uint lane [[thread_index_in_simdgroup]]) {
     if (tg.x >= hdr.ntiles) return;
     threadgroup bfloat xs[NN_MOET_BM * gm_ld], ws[NN_MOET_BN * gm_ld];
-    const bool two = tiles[tg.x].z > 8;
-    if (fc_pf_qfmt == NN_QFMT_NVFP4) {
-        if (two) mt_w13<NN_QFMT_NVFP4, 2>(w, factor, list, tiles, a, y, act, xs, ws, tg, tid, sg, lane);
-        else mt_w13<NN_QFMT_NVFP4, 1>(w, factor, list, tiles, a, y, act, xs, ws, tg, tid, sg, lane);
-    } else {
-        if (two) mt_w13<NN_QFMT_MXFP8, 2>(w, factor, list, tiles, a, y, act, xs, ws, tg, tid, sg, lane);
-        else mt_w13<NN_QFMT_MXFP8, 1>(w, factor, list, tiles, a, y, act, xs, ws, tg, tid, sg, lane);
-    }
+    const int mi = (tiles[tg.x].z + 7) / 8;
+    if (fc_pf_qfmt == NN_QFMT_NVFP4)
+        mt_w13_fill<NN_QFMT_NVFP4>(mi, w, factor, list, tiles, a, y, act, xs, ws, tg, tid, sg, lane);
+    else mt_w13_fill<NN_QFMT_MXFP8>(mi, w, factor, list, tiles, a, y, act, xs, ws, tg, tid, sg, lane);
 }
 
 kernel void moe_w2_T(device const uchar *w [[buffer(NN_MOET_BUF_W)]],
@@ -228,14 +308,10 @@ kernel void moe_w2_T(device const uchar *w [[buffer(NN_MOET_BUF_W)]],
                      uint lane [[thread_index_in_simdgroup]]) {
     if (tg.x >= hdr.ntiles) return;
     threadgroup bfloat xs[NN_MOET_BM * gm_ld], ws[NN_MOET_BN * gm_ld];
-    const bool two = tiles[tg.x].z > 8;
-    if (fc_pf_qfmt == NN_QFMT_NVFP4) {
-        if (two) mt_w2<NN_QFMT_NVFP4, 2>(w, factor, list, tiles, a, act, dout, xs, ws, tg, tid, sg, lane);
-        else mt_w2<NN_QFMT_NVFP4, 1>(w, factor, list, tiles, a, act, dout, xs, ws, tg, tid, sg, lane);
-    } else {
-        if (two) mt_w2<NN_QFMT_MXFP8, 2>(w, factor, list, tiles, a, act, dout, xs, ws, tg, tid, sg, lane);
-        else mt_w2<NN_QFMT_MXFP8, 1>(w, factor, list, tiles, a, act, dout, xs, ws, tg, tid, sg, lane);
-    }
+    const int mi = (tiles[tg.x].z + 7) / 8;
+    if (fc_pf_qfmt == NN_QFMT_NVFP4)
+        mt_w2_fill<NN_QFMT_NVFP4>(mi, w, factor, list, tiles, a, act, dout, xs, ws, tg, tid, sg, lane);
+    else mt_w2_fill<NN_QFMT_MXFP8>(mi, w, factor, list, tiles, a, act, dout, xs, ws, tg, tid, sg, lane);
 }
 
 kernel void moe_sum(device const ushort4 *dout [[buffer(NN_MOET_BUF_X)]],

@@ -518,7 +518,7 @@ NN_ABI_SIZE(nn_af_args, 56);
  * moe_w2_T: moe_w13_act, moe_w2_acc without the weighted sum). Its args struct appends a t to the
  * stem of the kernel's own name (nn_qrt_args, nn_attn_rest_args, nn_routet_args, nn_moet_args).
  * Kernels with no decode counterpart have plain names (gemm_*, moe_group, moe_sum, attn_prefill,
- * kv_commit, msg_norm, msg_mix).
+ * kv_commit, msg_norm).
  * Function-constant indices 128.. belong here. */
 enum nn_fc_prefill {
     NN_FC_PF_MUTATE = 128,    /* int: NN_PFM_*, the one prefill kernel that plants its bug */
@@ -543,7 +543,7 @@ enum {
     NN_PFM_ATTN_RES = 12,
     NN_PFM_EMBED = 13,
     NN_PFM_MSG_NORM = 14,
-    NN_PFM_MSG_MIX = 15,
+    NN_PFM_MSG_OUT = 15,
 };
 
 /* ---- gemm_bf16, gemm_nvfp4, gemm_mxfp8 --------------------------------------------------------
@@ -553,14 +553,29 @@ enum {
  * layouts above (bf16 [*, K] is codes, S unread). Grid z is a batch of up to NN_GEMM_MAX_BATCH
  * independent problems of equal shape: entry b offsets X and Y by b * x_bs, b * y_bs elements, the
  * codes and scales by b * w_bs, b * s_bs bytes, and uses factor[b].
- * K % 16 == 0 (K % 32 == 0 for MXFP8). Grid: (ceil(T / NN_GEMM_BM), ceil(N / NN_GEMM_BN), batch)
- * threadgroups of NN_GEMM_TG threads. */
-enum { NN_GEMM_BUF_W = 0, NN_GEMM_BUF_S = 1, NN_GEMM_BUF_X = 2, NN_GEMM_BUF_Y = 3, NN_GEMM_BUF_ARGS = 4 };
+ * Split K: with ksplit > 1, grid z runs over batch x ksplit, threadgroup z = b ksplit + s summing the
+ * K steps of split s (ceil(K / ksplit) rounded up to 32 per split) of a tile into PART f32
+ * [batch * ksplit * tiles][NN_GEMM_BM * NN_GEMM_BN], tiles = ceil(T / NN_GEMM_BM) ceil(N / NN_GEMM_BN).
+ * It then counts itself in CNT uint32 [batch * tiles], which must be zero at launch and is left zero;
+ * the tile's last threadgroup adds its ksplit partials in split order and applies the epilogue.
+ * batch * tiles * ksplit <= NN_GEMM_SPLIT_TGS. With ksplit 0 or 1 PART and CNT are unread.
+ * K % 16 == 0 (K % 32 == 0 for MXFP8). Grid: (ceil(T / NN_GEMM_BM), ceil(N / NN_GEMM_BN),
+ * batch max(ksplit, 1)) threadgroups of NN_GEMM_TG threads. */
+enum {
+    NN_GEMM_BUF_W = 0,
+    NN_GEMM_BUF_S = 1,
+    NN_GEMM_BUF_X = 2,
+    NN_GEMM_BUF_Y = 3,
+    NN_GEMM_BUF_ARGS = 4,
+    NN_GEMM_BUF_PART = 5,
+    NN_GEMM_BUF_CNT = 6
+};
 #define NN_GEMM_MAX_BATCH 4
 typedef struct {
     int32_t T, N, K, row0, ldx, ldy, x_bs, y_bs;
     uint32_t w_bs, s_bs;
-    float softcap, pad;
+    float softcap;
+    int32_t ksplit;
     float factor[NN_GEMM_MAX_BATCH];
 } nn_gemm_args;
 NN_ABI_SIZE(nn_gemm_args, 64);
@@ -568,6 +583,7 @@ NN_ABI_SIZE(nn_gemm_args, 64);
 #define NN_GEMM_BM 64
 #define NN_GEMM_BN 64
 #define NN_GEMM_TG 128
+#define NN_GEMM_SPLIT_TGS 256
 
 /* ---- route_T (M2-M3 over T tokens) -------------------------------------------------------------
  * z f32 [T, E] at ld ldz is the router logits (gemm_bf16 of y against mlp.gate.weight, unrounded).
@@ -613,7 +629,7 @@ typedef struct {
 NN_ABI_SIZE(nn_moe_group_args, 20);
 
 #define NN_MGRP_TG 1024
-#define NN_MOET_BM 16
+#define NN_MOET_BM 32
 #define NN_MOET_BN 128
 #define NN_MOET_TG 128
 
@@ -748,21 +764,22 @@ typedef struct {
 } nn_embedt_args;
 NN_ABI_SIZE(nn_embedt_args, 8);
 
-/* ---- msg_norm, msg_mix: P9 for ng gates over T tokens --------------------------------------------
- * The gate's two projections run as batched GEMMs: z = gemm (rounded) of u against Down [R, 2D], then
- * fz and gz = gemm (unrounded) of z against F and Gn [D, R] (NVFP4: the GEMM applies the factor).
+/* ---- msg_norm, msg_gate_out_T, msg_gate_out_q_T: P9 for ng gates over T tokens ------------------
  * Gate g of token t reads x + g x_gs + t x_ts (x_gs = 0 shares x) and m + g m_gs + t m_ts.
- * msg_norm: u f32 [ng][T][2D] = [bf16(rms(x)); bf16(rms(m))], msg_gate_down's input.
+ * msg_norm: u f32 [ng][T][2D] = [bf16(rms(x)); bf16(rms(m))], msg_gate_down's input; z = gemm
+ *   (rounded) of u against Down [R, 2D] follows as a batched GEMM.
  *   Grid: (T, ng) threadgroups of NN_MSG_TG threads.
- * msg_mix: out + g o_gs + t o_ts = (1 - tanh(fz)) x + tanh(gz) m, with fz, gz f32 [ng][T][D].
- *   Grid: (ceil(D / 4 / NN_MSG_TG), T, ng) threadgroups of NN_MSG_TG threads. D % 4 == 0. */
+ * msg_gate_out_T (bf16 F, Gn), msg_gate_out_q_T (NVFP4, factors ff[g], fg[g]): msg_gate_out per
+ *   token, out + g o_gs + t o_ts = (1 - tanh(fz)) x + tanh(gz) m with fz = F_g z, gz = Gn_g z in f32
+ *   (times the factor), z f32 [ng][T][R] at z + g z_gs. F_g, Gn_g [D, R] sit w_bs (codes) and s_bs
+ *   (scales) bytes after gate g - 1's. A GEMM tile of NN_GEMM_BM tokens against NN_GEMM_BN / 2 rows of
+ *   F and the same rows of Gn, so each lane holds both pre-activations of an output; its sums are those
+ *   of gemm_* over the same tile. R % 16 == 0. Grid: (ceil(T / NN_GEMM_BM), ceil(2 D / NN_GEMM_BN),
+ *   ng) threadgroups of NN_GEMM_TG threads. */
 enum {
     NN_MSGT_BUF_X = 0,
     NN_MSGT_BUF_M = 1,
     NN_MSGT_BUF_U = 2,
-    NN_MSGT_BUF_FZ = 3,
-    NN_MSGT_BUF_GZ = 4,
-    NN_MSGT_BUF_OUT = 5,
     NN_MSGT_BUF_ARGS = 6,
 };
 typedef struct {
@@ -937,5 +954,23 @@ typedef struct {
 NN_ABI_SIZE(nn_attnr_args, 80);
 
 #define NN_KVCR_TG 64
+
+enum {
+    NN_MSGOT_BUF_F = 0,
+    NN_MSGOT_BUF_FS = 1,
+    NN_MSGOT_BUF_G = 2,
+    NN_MSGOT_BUF_GS = 3,
+    NN_MSGOT_BUF_Z = 4,
+    NN_MSGOT_BUF_X = 5,
+    NN_MSGOT_BUF_M = 6,
+    NN_MSGOT_BUF_OUT = 7,
+    NN_MSGOT_BUF_ARGS = 8,
+};
+typedef struct {
+    int32_t D, R, T, z_gs, x_gs, x_ts, m_gs, m_ts, o_gs, o_ts;
+    uint32_t w_bs, s_bs;
+    float ff[NN_GEMM_MAX_BATCH], fg[NN_GEMM_MAX_BATCH];
+} nn_msgot_args;
+NN_ABI_SIZE(nn_msgot_args, 80);
 
 #endif /* NN_ABI_H */

@@ -62,6 +62,16 @@ template <int FMT> static inline gm_raw gm_fetch_w16(gm_wmat m, int row, int k, 
     return r;
 }
 
+/* two matrices of one shape and format read as one with their rows interleaved: row 2 i is row i of
+ * a, row 2 i + 1 row i of b */
+struct gm_wpair {
+    gm_wmat a, b;
+};
+
+template <int FMT> static inline gm_raw gm_fetch_w16(gm_wpair m, int row, int k, int K) {
+    return gm_fetch_w16<FMT>(row % 2 ? m.b : m.a, row / 2, k, K);
+}
+
 /* Decodes a gm_fetch_w16 result to bfloat at dst. mutate swaps element pairs (an order bug). */
 template <int FMT> static inline void gm_put_w16(gm_raw r, threadgroup bfloat *dst, bool mutate) {
     threadgroup bfloat4 *d4 = (threadgroup bfloat4 *)dst;
@@ -138,13 +148,13 @@ static inline void gm_mma_step(
     threadgroup const bfloat *xs, threadgroup const bfloat *ws, int r0, int c0, thread simdgroup_float8x8 *acc) {
 #pragma clang loop unroll(full)
     for (int kk = 0; kk < gm_bk; kk += 8) {
-        simdgroup_bfloat8x8 a[4], b[4];
+        simdgroup_bfloat8x8 a[MI], b[4];
 #pragma clang loop unroll(full)
-        for (int i = 0; i < 4; i++) simdgroup_load(a[i], xs + (r0 + 8 * i) * gm_ld + kk, gm_ld);
+        for (int i = 0; i < MI; i++) simdgroup_load(a[i], xs + (r0 + 8 * i) * gm_ld + kk, gm_ld);
 #pragma clang loop unroll(full)
         for (int j = 0; j < 4; j++) simdgroup_load(b[j], ws + (c0 + 8 * j) * gm_ld + kk, gm_ld, ulong2(0, 0), true);
 #pragma clang loop unroll(full)
-        for (int i = 0; i < 4; i++)
+        for (int i = 0; i < MI; i++)
 #pragma clang loop unroll(full)
             for (int j = 0; j < 4; j++) simdgroup_multiply_accumulate(acc[4 * i + j], a[i], b[j], acc[4 * i + j]);
     }
@@ -159,12 +169,12 @@ static inline int gm_unit_row(uint tid, int i, int NT) { return (int)tid / gm_up
 
 /* The K loop of a BM x BN tile computed by NT threads, simdgroup block of 8 MI x 32 at (r0, c0): thread tid stages
  * its X units from xrow[i] (the start of X row gm_unit_row(tid, i), for those rows < BM) and its W
- * units from weight rows wrow[i]. The next step's loads are issued before this step's MMAs, so
- * memory latency overlaps the math. */
-template <int FMT, int BM, int BN, int NT, int MI, typename XT>
+ * units from weight rows wrow[i] of W (a gm_wmat or gm_wpair). The next step's loads are issued before this step's
+ * MMAs, so memory latency overlaps the math. */
+template <int FMT, int BM, int BN, int NT, int MI, typename XT, typename WM>
 static inline void gm_block(device const XT *const thread *xrow,
                             const thread int *wrow,
-                            gm_wmat W,
+                            WM W,
                             int K,
                             bool mutate,
                             threadgroup bfloat *xs,

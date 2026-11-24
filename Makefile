@@ -138,15 +138,20 @@ fmt:
 	clang-format -i $$(find src apps tests include bench -name '*.[chm]' ! -name unicode_tables.h)
 	clang-format -i --assume-filename=kernel.cpp $$(find src/gpu/kernels -name '*.metal')
 
-probes: $(BUILD)/membw $(BUILD)/gpuprobe
+probes: $(BUILD)/membw $(BUILD)/gpuprobe $(BUILD)/mmaprobe
 	$(BUILD)/membw
 	$(BUILD)/gpuprobe
+	$(BUILD)/mmaprobe
 
 $(BUILD)/membw: bench/probes/membw.c
 	@mkdir -p $(dir $@)
 	$(CC) -O3 -std=c11 $(WARN) $< -o $@
 
 $(BUILD)/gpuprobe: bench/probes/gpuprobe.m
+	@mkdir -p $(dir $@)
+	$(CC) -O2 $(WARN) $(OBJCFLAGS) $(FRAMEWORKS) $< -o $@
+
+$(BUILD)/mmaprobe: bench/probes/mmaprobe.m
 	@mkdir -p $(dir $@)
 	$(CC) -O2 $(WARN) $(OBJCFLAGS) $(FRAMEWORKS) $< -o $@
 

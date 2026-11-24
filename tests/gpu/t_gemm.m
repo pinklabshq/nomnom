@@ -24,6 +24,9 @@ static id<MTLComputePipelineState> gemm_pipe(int fmt, int round, int softcap) {
     return gt_pipeline(fn[fmt], fc, 3);
 }
 
+/* split-K partials and tile counters, shared by every launch; the counters must stay zero */
+static id<MTLBuffer> g_part, g_cnt;
+
 static void encode_gemm(id<MTLComputeCommandEncoder> enc,
                         id<MTLBuffer> w,
                         id<MTLBuffer> s,
@@ -31,14 +34,29 @@ static void encode_gemm(id<MTLComputeCommandEncoder> enc,
                         id<MTLBuffer> y,
                         nn_gemm_args a,
                         int batch) {
+    if (!g_part) {
+        g_part = gt_buf(NULL, (size_t)NN_GEMM_SPLIT_TGS * NN_GEMM_BM * NN_GEMM_BN * 4);
+        g_cnt = gt_buf(NULL, (size_t)NN_GEMM_SPLIT_TGS * 4);
+    }
     [enc setBuffer:w offset:0 atIndex:NN_GEMM_BUF_W];
     [enc setBuffer:s offset:0 atIndex:NN_GEMM_BUF_S];
     [enc setBuffer:x offset:0 atIndex:NN_GEMM_BUF_X];
     [enc setBuffer:y offset:0 atIndex:NN_GEMM_BUF_Y];
     [enc setBytes:&a length:sizeof a atIndex:NN_GEMM_BUF_ARGS];
+    [enc setBuffer:g_part offset:0 atIndex:NN_GEMM_BUF_PART];
+    [enc setBuffer:g_cnt offset:0 atIndex:NN_GEMM_BUF_CNT];
     [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(a.T + NN_GEMM_BM - 1) / NN_GEMM_BM,
-                                          (NSUInteger)(a.N + NN_GEMM_BN - 1) / NN_GEMM_BN, (NSUInteger)batch)
+                                          (NSUInteger)(a.N + NN_GEMM_BN - 1) / NN_GEMM_BN,
+                                          (NSUInteger)(batch * (a.ksplit > 1 ? a.ksplit : 1)))
         threadsPerThreadgroup:MTLSizeMake(NN_GEMM_TG, 1, 1)];
+}
+
+/* every split-K tile counter is back at zero */
+static int counters_clear(void) {
+    const uint32_t *c = g_cnt.contents;
+    for (int i = 0; i < NN_GEMM_SPLIT_TGS; i++)
+        if (c[i]) return 0;
+    return 1;
 }
 
 static void fill_w(int fmt, id<MTLBuffer> w, id<MTLBuffer> s, int64_t rows, int64_t K) {
@@ -86,7 +104,8 @@ static void case_gemm(int fmt,
                       int64_t T,
                       int round,
                       float softcap,
-                      int batch) {
+                      int batch,
+                      int ksplit) {
     const int64_t ldx = K + 16, ldy = N + 3, cb = code_bytes(fmt, rows, K), sb = scale_bytes(fmt, rows, K);
     id<MTLBuffer> w = gt_buf(NULL, (size_t)(cb * batch)), s = gt_buf(NULL, (size_t)(sb * batch));
     float factor[NN_GEMM_MAX_BATCH] = {0};
@@ -114,7 +133,7 @@ static void case_gemm(int fmt,
                       (uint32_t)cb,
                       (uint32_t)sb,
                       softcap,
-                      0,
+                      ksplit,
                       {0}};
     memcpy(a.factor, factor, sizeof factor);
     gt_dispatch_t d = gt_begin(gemm_pipe(fmt, round, softcap > 0));
@@ -137,11 +156,12 @@ static void case_gemm(int fmt,
     for (int b = 0; b < batch; b++)
         for (int64_t i = 0; i < ldy; i++) clean &= y[b * (T + 1) * ldy + T * ldy + i] == SENTINEL;
     char nm[192];
-    snprintf(nm, sizeof nm, "gemm_%s %s T=%lld N=%lld K=%lld row0=%lld r=%d c=%g b=%d", fmt_name(fmt), what,
-             (long long)T, (long long)N, (long long)K, (long long)row0, round, softcap, batch);
+    snprintf(nm, sizeof nm, "gemm_%s %s T=%lld N=%lld K=%lld row0=%lld r=%d c=%g b=%d s=%d", fmt_name(fmt), what,
+             (long long)T, (long long)N, (long long)K, (long long)row0, round, softcap, batch, ksplit);
     gt_check_dot(nm, got, v, va, n, round, softcap, GT_GEMM_TOL);
-    snprintf(nm, sizeof nm, "gemm_%s %s writes only Y[0..T)[0..N)", fmt_name(fmt), what);
-    gt_expect(nm, clean);
+    snprintf(nm, sizeof nm, "gemm_%s %s writes only Y[0..T)[0..N), leaves the split counters zero", fmt_name(fmt),
+             what);
+    gt_expect(nm, clean && counters_clear());
 
     /* prefill = decode: the decode GEMV over the same tokens, at most one bf16 step apart */
     if (batch == 1 && g_mut == MUT_NONE && N * K * T <= (int64_t)1 << 28) {
@@ -259,23 +279,29 @@ static int suite(int mut) {
     decoders();
     for (int fmt = NN_QFMT_NVFP4; fmt <= FMT_BF16; fmt++) {
         /* Inkling-2-Mini: the fused u_q projection [q | gate | wr | sink], k, wo */
-        case_gemm(fmt, "real fused", 6552, 2304, 0, 6552, 512, 1, 0, 1);
-        case_gemm(fmt, "real fused gate rows", 6552, 2304, 3072, 3072, 64, 1, 0, 1);
-        case_gemm(fmt, "real k f32", 1024, 2304, 0, 1024, 7, 0, 0, 1);
-        case_gemm(fmt, "real fused f32", 6552, 2304, 0, 6552, 64, 0, 0, 1);
-        case_gemm(fmt, "real wo", 2304, 3072, 0, 2304, 512, 1, 0, 1);
-        case_gemm(fmt, "real wo T=1", 2304, 3072, 0, 2304, 1, 1, 0, 1);
+        case_gemm(fmt, "real fused", 6552, 2304, 0, 6552, 512, 1, 0, 1, 1);
+        case_gemm(fmt, "real fused gate rows", 6552, 2304, 3072, 3072, 64, 1, 0, 1, 1);
+        case_gemm(fmt, "real k f32", 1024, 2304, 0, 1024, 7, 0, 0, 1, 1);
+        case_gemm(fmt, "real fused f32", 6552, 2304, 0, 6552, 64, 0, 0, 1, 1);
+        case_gemm(fmt, "real wo", 2304, 3072, 0, 2304, 512, 1, 0, 1, 1);
+        case_gemm(fmt, "real wo T=1", 2304, 3072, 0, 2304, 1, 1, 0, 1, 1);
         /* tiny model: hidden 256, 6 heads x 32, 2 kv heads, d_rel 16 */
         const int64_t tt[] = {1, 7, 64, 512};
-        for (int i = 0; i < 4; i++) case_gemm(fmt, "tiny fused", 486, 256, 0, 486, tt[i], 1, 0, 1);
-        case_gemm(fmt, "tiny unembed", 2003, 256, 0, 2003, 65, 1, 30.0f, 1);
-        case_gemm(fmt, "tiny softcap f32", 2003, 256, 0, 2003, 7, 0, 30.0f, 1);
-        case_gemm(fmt, "N=1 T=1", 7, 256, 3, 1, 1, 0, 0, 1);
+        for (int i = 0; i < 4; i++) case_gemm(fmt, "tiny fused", 486, 256, 0, 486, tt[i], 1, 0, 1, 1);
+        case_gemm(fmt, "tiny unembed", 2003, 256, 0, 2003, 65, 1, 30.0f, 1, 1);
+        case_gemm(fmt, "tiny softcap f32", 2003, 256, 0, 2003, 7, 0, 30.0f, 1, 1);
+        case_gemm(fmt, "N=1 T=1", 7, 256, 3, 1, 1, 0, 0, 1, 1);
         /* message gates: down [64, 2D] for 3 gates in one launch, and the tiny model's K = R = 16 */
-        case_gemm(fmt, "real msg down x3", 64, 4608, 0, 64, 64, 1, 0, 3);
-        if (fmt != NN_QFMT_MXFP8) case_gemm(fmt, "tiny msg out K=16", 256, 16, 0, 256, 33, 0, 0, 2);
+        case_gemm(fmt, "real msg down x3", 64, 4608, 0, 64, 64, 1, 0, 3, 1);
+        if (fmt != NN_QFMT_MXFP8) case_gemm(fmt, "tiny msg out K=16", 256, 16, 0, 256, 33, 0, 0, 2, 1);
+        /* split K: the router and the message-gate down projections as prefill runs them, splits of
+         * unequal depth, and splits past the end of K */
+        case_gemm(fmt, "real router split", 128, 2304, 0, 128, 512, 0, 0, 1, 8);
+        case_gemm(fmt, "real msg down x3 split", 64, 4608, 0, 64, 512, 1, 0, 3, 8);
+        case_gemm(fmt, "uneven split", 75, 1056, 5, 70, 100, 1, 0, 2, 5);
+        case_gemm(fmt, "short split", 64, 160, 0, 64, 70, 0, 0, 1, 8);
     }
-    case_gemm(NN_QFMT_MXFP8, "real unembed", 200058, 2304, 0, 200058, 2, 1, 30.0f, 1);
+    case_gemm(NN_QFMT_MXFP8, "real unembed", 200058, 2304, 0, 200058, 2, 1, 30.0f, 1, 1);
     return gt_fails;
 }
 

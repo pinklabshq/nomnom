@@ -87,6 +87,7 @@ Design:
 - `gemv_q` gives a row 8 lanes and each lane 4 rows, so one load of `x` serves 4 rows.
 - `gemv_seg_*` exists because at batch 1 the per-visit projections (`uq_fused`, `wk`, `wv` and on global layers the two `weight_proj`) are each too small to fill the GPU. One launch over all of them does. Each segment keeps the per-row summation order (lanes per row, split of K) of the single-matrix kernel, so its output is bit-identical to running that kernel on it alone; the tile shape may differ. With `NN_FC_SEG_SCONV`, a one-segment launch also applies the attention short conv and the residual add (`r = [h +] SConv(a)`, unrounded) as an epilogue, which is how the output projection `wo` runs.
 - `gemm_*` stage X (bf16 values) and decoded W as bfloat in threadgroup memory and multiply on simdgroup matrices. Products are exact and sums f32, so a GEMM row equals the GEMV's result up to summation order. `half` would not work: small bf16 activations and MXFP8 weights fall into its subnormal range (`src/gpu/kernels/gemm.h`).
+- **Split K.** A launch with too few tiles to fill the GPU (the router, `wk` and `wv`, the message-gate down projections; `ksplit` in `src/model/prefill.m`) splits K over up to 8 threadgroups per tile. Each writes its partial tile in f32; the last of a tile's threadgroups, found with a device-scope counter as in the router, adds the partials in split order and applies the epilogue. The order is fixed, so results are deterministic; they differ from the unsplit GEMM only in f32 summation order.
 
 ### 2.2 Router and MoE (`docs/inkling2.md` §3.4)
 
@@ -161,7 +162,8 @@ The decode graph does not dispatch `sconv_res`: the attention-side conv runs as 
 | `msg_gate_down` | `msg_gate.metal` | yes (bf16 controllers) | `z = f32(bf16(Down . bf16([rms(x); rms(m)])))`, Down bf16 `[64, 4608]` |
 | `msg_gate_out` | `msg_gate.metal` | yes (bf16 controllers) | `out = (1 - tanh(F z)) x + tanh(Gn z) m`, f32 |
 | `msg_gate_down_q`, `msg_gate_out_q` | `msg_gate_q.metal` | yes (q4 controllers) | the same with NVFP4 `Down`, `F`, `Gn`, each with its own factor |
-| `msg_norm`, `msg_mix` | `prefill_misc.metal` | no (prefill) | the norm-and-round input and the final mix over T tokens; the projections run as batched GEMMs |
+| `msg_norm` | `prefill_misc.metal` | no (prefill) | the norm-and-round input over T tokens; the down projection runs as a batched GEMM |
+| `msg_gate_out_T`, `msg_gate_out_q_T` | `prefill_misc.metal` | no (prefill) | `msg_gate_out` over T tokens: the F and Gn projections as one GEMM with their rows interleaved, the mix as its epilogue |
 
 One launch handles up to 4 gates (q, k, v, or mlp) of a layer: gate `g` is threadgroup row `g`, and its matrices sit at a fixed byte stride from gate 0's. `src/model/weights.m` checks at load that the converter laid the controllers out that way. Every threadgroup of `msg_gate_down` recomputes both RMS norms (cached reads of `2 D` values) so the 64 rows of `Down` can spread over several threadgroups. A threadgroup takes `NN_MSG_DOWN_ROWS_PER_TG` rows and splits K over its simdgroups, whose partial sums meet in threadgroup memory: `Down` is read once per visit, so what sets the launch's time is the length of each lane's chain of dependent loads, and one simdgroup per row over all of K made that chain long.
 
