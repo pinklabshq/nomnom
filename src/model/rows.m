@@ -1,0 +1,556 @@
+#include "model/rows.h"
+
+#include <math.h>
+#include <stddef.h>
+#include <stdio.h>
+
+#include "gpu/kv_layout.h"
+#include "model/enc.h"
+#include "model/prof.h"
+#include "nomnom/nomnom.h"
+
+/* columns of the fused u_q projection: [q (H d) | gate (H d) | r (H R) | sink (H)] */
+static size_t nq_cols(const nn_dims_t *m) { return (size_t)(2 * m->H * m->d + m->H * m->R + m->H); }
+
+nn_rows_layout_t nn_rows_layout(const nn_dims_t *m, int R) {
+    const size_t r = (size_t)R, D = (size_t)m->D, Dq = (size_t)(m->H * m->d), Dkv = (size_t)(m->G * m->d);
+    const size_t rk = r * (size_t)m->k;
+    nn_rows_layout_t a = {0};
+    size_t top = 0;
+    a.S = nn_take(&top, NN_ATTN_RES_MAX_SRC * r * D * 4);
+    a.msgs = nn_take(&top, 4 * NN_LOOP_LAYERS * r * D * 4);
+    a.xa = nn_take(&top, 3 * r * D * 4);
+    a.xg = nn_take(&top, 3 * r * D * 4);
+    a.u = nn_take(&top, 3 * r * D * 4);
+    a.qg = nn_take(&top, r * nq_cols(m) * 4);
+    a.k0 = nn_take(&top, r * Dkv * 4);
+    a.v0 = nn_take(&top, r * Dkv * 4);
+    a.dk = nn_take(&top, r * (size_t)m->G * 4 * 4);
+    a.dv = nn_take(&top, r * (size_t)m->G * 4 * 4);
+    a.kst = nn_take(&top, 2 * r * Dkv * 2);
+    a.o = nn_take(&top, r * Dq * 4);
+    a.x2 = nn_take(&top, r * D * 4);
+    a.x2g = nn_take(&top, r * D * 4);
+    a.y = nn_take(&top, r * D * 4);
+    a.z = nn_take(&top, r * 4 * (size_t)m->rank * 4);
+    a.zr = nn_take(&top, r * (size_t)m->E * 4);
+    a.rids = nn_take(&top, rk * 4);
+    a.rw = nn_take(&top, rk * 4);
+    a.hdr = nn_take(&top, sizeof(nn_moer_hdr));
+    a.list = nn_take(&top, rk * 4);
+    a.tiles = nn_take(&top, (size_t)NN_MOE_CLASSES * NN_ROUTER_MAX_E * 16);
+    a.act = nn_take(&top, rk * (size_t)m->I * 4);
+    a.dout = nn_take(&top, rk * D * 4);
+    a.yf = nn_take(&top, r * D * 4);
+    a.logits = nn_take(&top, r * (size_t)m->Vu * 4);
+    a.total = top;
+    return a;
+}
+
+int nn_rows_pipes_init(nn_rows_pipes_t *p, nn_gpu_t *g, const nn_weights_t *w, int R, char *err, size_t errlen) {
+    const nn_dims_t *dm = &w->dm;
+    const char *bad = NULL;
+#define PIPE(dst, fn, fcs, n)                                                                                          \
+    do {                                                                                                               \
+        dst = nn_gpu_pipeline_fc(g, fn, fcs, n);                                                                       \
+        if (!dst && !bad) bad = fn;                                                                                    \
+    } while (0)
+    const nn_fc_t rows = {NN_FC_ROWS, 0, R}, nv = {NN_FC_ROWS_FMT, 0, NN_QFMT_NVFP4};
+    const nn_fc_t head_fmt = {NN_FC_ROWS_FMT, 0, w->unembed.fmt == NNQ_NVFP4 ? NN_QFMT_NVFP4 : NN_QFMT_MXFP8};
+    const nn_fc_t fproj[2] = {rows, nv}, fwo[3] = {rows, nv, {NN_FC_ROWS_SCONV, 1, 1}};
+    const nn_fc_t fhead[3] = {rows, head_fmt, {NN_FC_ROWS_SOFTCAP, 1, 1}};
+    PIPE(p->proj, "gemv_rows", fproj, 2);
+    PIPE(p->wo, "gemv_rows", fwo, 3);
+    PIPE(p->head, "gemv_rows", fhead, 3);
+    PIPE(p->router, "router_rows", &rows, 1);
+    for (int f = 0; f < 2; f++)
+        for (int c = 0; c < NN_MOE_CLASSES && 1 << c < R; c++) {
+            const nn_fc_t fx[2] = {{NN_FC_ROWS, 0, 2 << c}, {NN_FC_ROWS_FMT, 0, f}};
+            PIPE(p->w13[f][c], "moe_w13_rows", fx, 2);
+            PIPE(p->w2[f][c], "moe_w2_rows", fx, 2);
+        }
+    PIPE(p->group, "moe_group_rows", NULL, 0);
+    PIPE(p->sum, "moe_sum_rows", NULL, 0);
+    const nn_fc_t fd[2] = {{NN_FC_HEAD_D, 0, (int32_t)dm->d}, {NN_FC_REL_R, 0, (int32_t)dm->R}};
+    PIPE(p->kv, "kv_rows", fd, 1);
+    PIPE(p->attn, "attn_rows", fd, 2);
+    PIPE(p->commit, "kv_commit_rows", fd, 1);
+    const nn_fc_t fn = {NN_FC_ATTN_RES_NORM, 1, 1}, fm = {NN_FC_MSG_ROWS, 1, 1};
+    PIPE(p->attn_res_norm, "attn_res_T", &fn, 1);
+    PIPE(p->msg_down, "msg_gate_down_q", &fm, 1);
+    PIPE(p->msg_out, "msg_gate_out_q", &fm, 1);
+#undef PIPE
+    if (bad) {
+        snprintf(err, errlen, "Metal kernel %s is missing or failed to build", bad);
+        *p = (nn_rows_pipes_t){0};
+        return NN_E_GPU;
+    }
+    return NN_OK;
+}
+
+const char *nn_rows_unsupported(const nn_weights_t *w) {
+    if (w->unembed.fmt != NNQ_NVFP4 && w->unembed.fmt != NNQ_MXFP8) return "the unembedding is not NVFP4 or MXFP8";
+    if (w->dm.W > NN_AF_MAX_KEYS) return "the local window exceeds the fused attention's keys";
+    for (int l = 0; l < NN_LAYERS; l++) {
+        const nn_layer_wt_t *L = &w->layer[l];
+        const nn_wt_t *t[6] = {&L->uq, &L->wk, &L->wv, &L->wo, &L->k_dyn, &L->v_dyn};
+        for (int i = 0; i < (L->global ? 6 : 4); i++)
+            if (t[i]->fmt != NNQ_NVFP4) return "a dense projection is not NVFP4 (multi-row steps need a q4 file)";
+        for (int c = 0; L->loop && c < 4; c++)
+            if (L->ctl_down[c].fmt != NNQ_NVFP4 || L->ctl_forget[c].fmt != NNQ_NVFP4 || L->ctl_gain[c].fmt != NNQ_NVFP4)
+                return "a message gate is not NVFP4 (multi-row steps need a q4 file)";
+    }
+    return NULL;
+}
+
+/* One step's encoding state; one serial compute encoder orders every dispatch after the previous. */
+typedef struct {
+    id<MTLCommandBuffer> cb;
+    id<MTLComputeCommandEncoder> e;
+    const nn_pipes_t *p;
+    const nn_rows_pipes_t *rp;
+    const nn_weights_t *w;
+    const nn_dims_t *m;
+    nn_ctx_bufs_t *const *c;
+    nn_rows_layout_t L;
+    id<MTLBuffer> X;
+    int R, nb; /* |B|; h lives at S[nb] */
+    nn_row rows[NN_ROWS_MAX];
+} rx_t;
+
+/* bytes of one [R, D] slot */
+static size_t slot(const rx_t *x) { return (size_t)x->R * (size_t)x->m->D * 4; }
+static size_t S(const rx_t *x, int i) { return x->L.S + (size_t)i * slot(x); }
+
+static void sx(rx_t *x, size_t off, NSUInteger i) { nn_set_buf(x->e, x->X, off, i); }
+static void sw(rx_t *x, const nn_wt_t *t, NSUInteger i) { nn_set_buf(x->e, t->buf, t->off, i); }
+static void set_rows(rx_t *x, NSUInteger i) { nn_set_bytes(x->e, x->rows, (NSUInteger)x->R * sizeof(nn_row), i); }
+
+/* the contexts' KV and conv buffers, which kernels reach through the row table's GPU addresses */
+static void use_ctx(rx_t *x) {
+    for (int r = 0; r < x->R; r++) {
+        if (r && x->c[r] == x->c[r - 1]) continue;
+        [x->e useResource:x->c[r]->kv usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+        [x->e useResource:x->c[r]->conv usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+    }
+}
+
+static void mark(rx_t *x, int g) {
+#ifdef NN_PROFILE
+    const void *e = (__bridge const void *)x->e;
+    NN_PROF(x->cb, x->e, g);
+    if ((__bridge const void *)x->e != e) use_ctx(x);
+#else
+    (void)x;
+    (void)g;
+#endif
+}
+
+/* gemv_rows over up to NN_SEG_MAX matrices of one K: t[i] reads the scratch rows at xo[i] and writes
+ * rows at yo[i]; the conv epilogue's bindings are the caller's */
+typedef struct {
+    const nn_wt_t *t;
+    size_t xo, yo;
+} gr_in_t;
+
+static void gemv_rows(rx_t *x,
+                      id<MTLComputePipelineState> ps,
+                      const gr_in_t *in,
+                      int n,
+                      int64_t K,
+                      float softcap,
+                      int has_base,
+                      uint64_t conv_off) {
+    nn_gemvr_args a = {
+        .K = (int32_t)K, .nseg = n, .has_base = has_base, .conv_off = (uint32_t)conv_off, .softcap = softcap};
+    int tiles = 0;
+    for (int i = 0; i < NN_SEG_MAX; i++) {
+        const nn_wt_t *t = in[i < n ? i : 0].t;
+        sw(x, t, NN_GEMVR_BUF_W + (NSUInteger)i);
+        nn_set_buf(x->e, t->sbuf, t->soff, NN_GEMVR_BUF_S + (NSUInteger)i);
+        if (i >= n) continue;
+        tiles += (int)nn_cdiv(t->rows, NN_GEMVR_ROWS_PER_TG);
+        a.s[i] = (nn_seg){tiles, (int32_t)t->rows, (int32_t)(in[i].xo / 4), (int32_t)(in[i].yo / 4), t->factor, {0}};
+    }
+    sx(x, 0, NN_GEMVR_BUF_X);
+    sx(x, 0, NN_GEMVR_BUF_Y);
+    nn_set_bytes(x->e, &a, sizeof a, NN_GEMVR_BUF_ARGS);
+    nn_dispatch(x->e, ps, (NSUInteger)tiles, 1, 1, NN_GEMVR_TG);
+}
+
+/* n rows of D in the scratch at xo, one shared gamma */
+static void rmsw(rx_t *x, size_t xo, const nn_wt_t *gamma, size_t out, int n) {
+    const nn_rmsw_args a = {(int32_t)x->m->D, 0, x->m->eps};
+    sx(x, xo, NN_RMSW_BUF_X);
+    sw(x, gamma, NN_RMSW_BUF_GAMMA);
+    sx(x, out, NN_RMSW_BUF_OUT);
+    nn_set_bytes(x->e, &a, sizeof a, NN_RMSW_BUF_ARGS);
+    nn_dispatch(x->e, x->p->rmsw, (NSUInteger)n, 1, 1, NN_RMSW_TG);
+}
+
+/* P6 for every row over the n sources at S[first..first+n); query j's rows at out + j slot; with
+ * gamma, output j is also rmsw'd by gamma[j] */
+static void
+attn_res(rx_t *x, int first, int n, id<MTLBuffer> qb, uint64_t qo, int nq, size_t out, const nn_wt_t *gamma) {
+    /* ambiguity 25: the class-default eps, not rms_norm_eps */
+    const nn_attn_rest_args a = {(int32_t)x->m->D, n, (int32_t)(slot(x) / 4), (int32_t)(slot(x) / 4), 1e-6f};
+    sx(x, S(x, first), NN_ATTN_RES_BUF_SRC);
+    nn_set_buf(x->e, qb, qo, NN_ATTN_RES_BUF_Q);
+    sx(x, out, NN_ATTN_RES_BUF_OUT);
+    nn_set_bytes(x->e, &a, sizeof a, NN_ATTN_RES_BUF_ARGS);
+    if (gamma) {
+        const nn_attn_res_norm_args na = {x->m->eps};
+        nn_set_bytes(x->e, &na, sizeof na, NN_ATTN_RES_BUF_NORM);
+        for (int j = 0; j < 3; j++) sw(x, &gamma[j < nq ? j : 0], NN_ATTN_RES_BUF_GAMMA + (NSUInteger)j);
+    }
+    nn_dispatch(x->e, gamma ? x->rp->attn_res_norm : x->p->pf.attn_res, (NSUInteger)nq, (NSUInteger)x->R, 1,
+                NN_ATTN_RES_TG);
+}
+
+/* P9 for controllers c0..c0+ng-1 of L, every row: gate g reads x at xo + g x_gs (bytes; 0 shares x)
+ * and the message at mo + g slot, writes out + g slot */
+static void msg_gate(rx_t *x, size_t xo, size_t x_gs, size_t mo, const nn_layer_wt_t *L, int c0, int ng, size_t out) {
+    const nn_wt_t *dn = &L->ctl_down[c0], *fg = &L->ctl_forget[c0], *gn = &L->ctl_gain[c0];
+    const int64_t D = x->m->D;
+    const NSUInteger down_tg = (NSUInteger)(x->m->rank / NN_MSG_DOWN_ROWS_PER_TG);
+    const NSUInteger out_tg = (NSUInteger)(D / NN_MSG_OUT_ROWS_PER_TG);
+    const nn_msgr_args ra = {(int32_t)(slot(x) / 4), (int32_t)D, 4 * (int32_t)x->m->rank, 0};
+    nn_msgq_args a = {
+        (int32_t)D, (int32_t)x->m->rank, (int32_t)(x_gs / 4), L->ctl_stride[0], L->ctl_sstride[0], x->m->eps, {0}, {0}};
+    for (int g = 0; g < ng; g++) a.f[g] = dn[g].factor;
+    sx(x, xo, NN_MSGQ_BUF_X);
+    sx(x, mo, NN_MSGQ_BUF_M);
+    sw(x, dn, NN_MSGQ_BUF_W);
+    nn_set_buf(x->e, dn->sbuf, dn->soff, NN_MSGQ_BUF_S);
+    sx(x, x->L.z, NN_MSGQ_BUF_Z);
+    nn_set_bytes(x->e, &a, sizeof a, NN_MSGQ_BUF_ARGS);
+    nn_set_bytes(x->e, &ra, sizeof ra, NN_MSGQ_BUF_ROWS);
+    nn_dispatch(x->e, x->rp->msg_down, down_tg, (NSUInteger)ng, (NSUInteger)x->R, NN_MSG_DOWN_TG);
+    a.w_stride = L->ctl_stride[1];
+    a.s_stride = L->ctl_sstride[1];
+    for (int g = 0; g < ng; g++) {
+        a.f[g] = fg[g].factor;
+        a.f2[g] = gn[g].factor;
+    }
+    sw(x, fg, NN_MSGQ_BUF_W);
+    nn_set_buf(x->e, fg->sbuf, fg->soff, NN_MSGQ_BUF_S);
+    sw(x, gn, NN_MSGQ_BUF_W2);
+    nn_set_buf(x->e, gn->sbuf, gn->soff, NN_MSGQ_BUF_S2);
+    sx(x, out, NN_MSGQ_BUF_OUT);
+    nn_set_bytes(x->e, &a, sizeof a, NN_MSGQ_BUF_ARGS);
+    nn_dispatch(x->e, x->rp->msg_out, out_tg, (NSUInteger)ng, (NSUInteger)x->R, NN_MSG_TG);
+}
+
+/* A1-A8 for row r of a global visit past attn_fused's keys: the decode graph's split path, with
+ * r's context's arena as scratch and its cache and conv states, after kv_rows ran its run's earlier
+ * rows */
+static void attention_split(rx_t *x, const nn_layer_wt_t *L, int v, int r, const nn_attnr_args *aa) {
+    const nn_dims_t *m = x->m;
+    nn_ctx_bufs_t *c = x->c[r];
+    const nn_arena_t *ar = &c->ar;
+    const int32_t t = x->rows[r].t;
+    const size_t Dq = (size_t)(m->H * m->d), qrow = x->L.qg + (size_t)r * nq_cols(m) * 4;
+    const nn_qr_args qa = {(int32_t)m->X, t, 1, m->th_qk, m->th_rel, m->alpha, (float)m->n0};
+    sx(x, qrow, NN_QR_BUF_QIN);
+    sx(x, qrow + 2 * Dq * 4, NN_QR_BUF_RIN);
+    sw(x, &L->q_scale, NN_QR_BUF_QSCALE);
+    sw(x, &L->rel_scale, NN_QR_BUF_RSCALE);
+    sw(x, &L->rel_proj, NN_QR_BUF_PROJ);
+    nn_set_buf(x->e, c->arena, ar->q, NN_QR_BUF_Q);
+    nn_set_buf(x->e, c->arena, ar->lrel, NN_QR_BUF_LREL);
+    nn_set_bytes(x->e, &qa, sizeof qa, NN_QR_BUF_ARGS);
+    nn_dispatch(x->e, x->p->qr, (NSUInteger)m->H, 1, 1, NN_QR_TG);
+
+    const size_t Dkv = (size_t)(m->G * m->d);
+    const nn_kv_args ka = {(int32_t)m->G, aa->crows, t, 1, m->th_qk, m->eps};
+    sx(x, x->L.k0 + (size_t)r * Dkv * 4, NN_KV_BUF_XK);
+    sx(x, x->L.v0 + (size_t)r * Dkv * 4, NN_KV_BUF_XV);
+    sw(x, &L->k_conv, NN_KV_BUF_WK);
+    sw(x, &L->v_conv, NN_KV_BUF_WV);
+    sx(x, x->L.dk + (size_t)r * (size_t)m->G * 16, NN_KV_BUF_DK);
+    sx(x, x->L.dv + (size_t)r * (size_t)m->G * 16, NN_KV_BUF_DV);
+    nn_set_buf(x->e, c->conv, c->conv_off[v][NN_CONV_K], NN_KV_BUF_SK);
+    nn_set_buf(x->e, c->conv, c->conv_off[v][NN_CONV_V], NN_KV_BUF_SV);
+    nn_set_buf(x->e, c->kv, aa->kv_off, NN_KV_BUF_K);
+    nn_set_buf(x->e, c->kv, aa->kv_off + aa->v_off, NN_KV_BUF_V);
+    nn_set_bytes(x->e, &ka, sizeof ka, NN_KV_BUF_ARGS);
+    nn_dispatch(x->e, x->p->kv, (NSUInteger)m->G, 2, 1, (NSUInteger)m->d);
+
+    nn_attn_args a = {(int32_t)m->H, (int32_t)m->X, t, 0, aa->crows, 0, 0, aa->scale};
+    nn_attn_split(t + 1, &a.chunk, &a.nsplit);
+    nn_set_buf(x->e, c->arena, ar->q, NN_ATTN_BUF_Q);
+    nn_set_buf(x->e, c->kv, aa->kv_off, NN_ATTN_BUF_K);
+    nn_set_buf(x->e, c->kv, aa->kv_off + aa->v_off, NN_ATTN_BUF_V);
+    nn_set_buf(x->e, c->arena, ar->lrel, NN_ATTN_BUF_LREL);
+    sx(x, qrow + (2 * Dq + (size_t)(m->H * m->R)) * 4, NN_ATTN_BUF_SINK);
+    sx(x, qrow + Dq * 4, NN_ATTN_BUF_GATE);
+    nn_set_buf(x->e, c->arena, ar->att_logits, NN_ATTN_BUF_LOGITS);
+    nn_set_buf(x->e, c->arena, ar->att_stats, NN_ATTN_BUF_STATS);
+    nn_set_buf(x->e, c->arena, ar->att_part, NN_ATTN_BUF_PART);
+    sx(x, x->L.o + (size_t)r * Dq * 4, NN_ATTN_BUF_OUT);
+    nn_set_bytes(x->e, &a, sizeof a, NN_ATTN_BUF_ARGS);
+    nn_dispatch(x->e, x->p->qk, (NSUInteger)a.nsplit, (NSUInteger)m->G, 1, NN_ATTN_TG);
+    nn_dispatch(x->e, x->p->pv, (NSUInteger)a.nsplit, (NSUInteger)m->G, 1, NN_ATTN_TG);
+    nn_dispatch(x->e, x->p->out, (NSUInteger)m->H, 1, 1, (NSUInteger)m->d);
+}
+
+/* §3.3 A1-A8 and L5-L6 for visit v: the projections, the K and V rows, attention per row, then wo
+ * with the attention conv writing r to S[nb] (nb already advanced at a block boundary) */
+static void attention(rx_t *x, const nn_layer_wt_t *L, int v, const size_t u[3], int bd) {
+    const nn_dims_t *m = x->m;
+    const nn_rows_layout_t *P = &x->L;
+    const nn_ctx_bufs_t *c0 = x->c[0];
+    const gr_in_t in[5] = {{&L->uq, u[0], P->qg},
+                           {&L->wk, u[1], P->k0},
+                           {&L->wv, u[2], P->v0},
+                           {&L->k_dyn, u[1], P->dk},
+                           {&L->v_dyn, u[2], P->dv}};
+    mark(x, NN_PG_PROJ);
+    gemv_rows(x, x->rp->proj, in, L->global ? 5 : 3, m->D, 0, 0, 0);
+
+    const int32_t G = (int32_t)m->G, d = (int32_t)m->d, crows = (int32_t)nn_visit_kv_rows(m, v, c0->ctx);
+    const nn_attnr_args a = {x->R,
+                             (int32_t)m->H,
+                             G,
+                             (int32_t)m->X,
+                             L->global ? 0 : (int32_t)m->W,
+                             crows,
+                             L->global,
+                             !L->global,
+                             L->global ? NN_AF_MAX_KEYS : INT32_MAX,
+                             (int32_t)nq_cols(m),
+                             (uint32_t)c0->kv_off[v],
+                             (uint32_t)nn_kv_half_bytes(G, d, crows),
+                             {(uint32_t)c0->conv_off[v][NN_CONV_K], (uint32_t)c0->conv_off[v][NN_CONV_V]},
+                             m->th_qk,
+                             m->th_rel,
+                             m->alpha,
+                             (float)m->n0,
+                             m->eps,
+                             (float)(1.0 / sqrt((double)m->d))};
+    mark(x, NN_PG_ATTN);
+    sx(x, P->k0, NN_KVR_BUF_XK);
+    sx(x, P->v0, NN_KVR_BUF_XV);
+    sw(x, &L->k_conv, NN_KVR_BUF_WK);
+    sw(x, &L->v_conv, NN_KVR_BUF_WV);
+    sx(x, P->dk, NN_KVR_BUF_DK);
+    sx(x, P->dv, NN_KVR_BUF_DV);
+    sx(x, P->kst, NN_KVR_BUF_ST);
+    nn_set_bytes(x->e, &a, sizeof a, NN_KVR_BUF_ARGS);
+    set_rows(x, NN_KVR_BUF_ROWS);
+    nn_dispatch(x->e, x->rp->kv, (NSUInteger)G, 2, (NSUInteger)x->R, (NSUInteger)d);
+    for (int r = 0; r < x->R; r++)
+        if (x->rows[r].t >= a.tmax) {
+            mark(x, NN_PG_ATTN_SPLIT);
+            attention_split(x, L, v, r, &a);
+        }
+
+    mark(x, NN_PG_ATTN);
+    sx(x, P->qg, NN_AR_BUF_QIN);
+    sw(x, &L->q_scale, NN_AR_BUF_QSCALE);
+    sw(x, &L->rel_scale, NN_AR_BUF_RSCALE);
+    sw(x, &L->rel_proj, NN_AR_BUF_PROJ);
+    sx(x, P->kst, NN_AR_BUF_ST);
+    sx(x, P->o, NN_AR_BUF_OUT);
+    nn_set_bytes(x->e, &a, sizeof a, NN_AR_BUF_ARGS);
+    set_rows(x, NN_AR_BUF_ROWS);
+    nn_dispatch(x->e, x->rp->attn, (NSUInteger)G, (NSUInteger)x->R, 1, NN_AF_TG);
+    if (a.staged) {
+        sx(x, P->kst, NN_KVR_BUF_ST);
+        nn_set_bytes(x->e, &a, sizeof a, NN_KVR_BUF_ARGS);
+        set_rows(x, NN_KVR_BUF_ROWS);
+        nn_dispatch(x->e, x->rp->commit, nn_cdiv(G * d / 8, NN_KVCR_TG), 2, (NSUInteger)x->R, NN_KVCR_TG);
+    }
+
+    const gr_in_t wo = {&L->wo, P->o, S(x, x->nb)};
+    mark(x, NN_PG_WO);
+    sw(x, &L->attn_sconv, NN_GEMVR_BUF_CW);
+    set_rows(x, NN_GEMVR_BUF_ROWS);
+    sx(x, S(x, x->nb), NN_GEMVR_BUF_BASE);
+    gemv_rows(x, x->rp->wo, &wo, 1, m->H * m->d, 0, !bd, c0->conv_off[v][NN_CONV_ATTN]);
+}
+
+/* §3.4 and L10-L11 for every row: logits, selection, one tile per distinct expert, the two expert
+ * matmuls, then the weighted sum with the MLP conv writing h over r at S[nb] */
+static void moe(rx_t *x, const nn_layer_wt_t *L, int v) {
+    const nn_dims_t *m = x->m;
+    const nn_rows_layout_t *P = &x->L;
+    const int32_t E = (int32_t)m->E, k = (int32_t)m->k;
+    const nn_routerr_args ra = {E, (int32_t)m->D};
+    mark(x, NN_PG_ROUTER);
+    sw(x, &L->router_w, NN_ROUTERR_BUF_W);
+    sx(x, P->y, NN_ROUTERR_BUF_Y);
+    sx(x, P->zr, NN_ROUTERR_BUF_Z);
+    nn_set_bytes(x->e, &ra, sizeof ra, NN_ROUTERR_BUF_ARGS);
+    nn_dispatch(x->e, x->rp->router, nn_cdiv(E, NN_ROUTER_ROWS_PER_TG), 1, 1, NN_ROUTER_TG);
+    const nn_routet_args rs = {E, k, E, m->route_scale};
+    sx(x, P->zr, NN_ROUTET_BUF_Z);
+    sw(x, &L->router_b, NN_ROUTET_BUF_BIAS);
+    sx(x, P->rids, NN_ROUTET_BUF_IDS);
+    sx(x, P->rw, NN_ROUTET_BUF_W);
+    nn_set_bytes(x->e, &rs, sizeof rs, NN_ROUTET_BUF_ARGS);
+    nn_dispatch(x->e, x->p->pf.route, (NSUInteger)x->R, 1, 1, NN_ROUTER_TG);
+
+    const nn_moer_args ma = {(int32_t)m->D,
+                             (int32_t)m->I,
+                             k,
+                             L->stride,
+                             L->w13_off,
+                             L->w13_soff,
+                             L->w2_off,
+                             L->w2_soff,
+                             (uint32_t)x->c[0]->conv_off[v][NN_CONV_MLP],
+                             x->R,
+                             E,
+                             (int32_t)(2 * m->I / NN_MOE_W13_ROWS_PER_TG),
+                             (int32_t)(m->D / NN_MOEW2R_ROWS_PER_TG),
+                             {0}};
+    mark(x, NN_PG_MOE_GROUP);
+    sx(x, P->rids, NN_MOER_BUF_IDS);
+    sx(x, P->hdr, NN_MOER_BUF_HDR);
+    sx(x, P->list, NN_MOER_BUF_LIST);
+    sx(x, P->tiles, NN_MOER_BUF_TILES);
+    nn_set_bytes(x->e, &ma, sizeof ma, NN_MOER_BUF_ARGS);
+    nn_dispatch(x->e, x->rp->group, 1, 1, 1, NN_ROUTER_MAX_E);
+
+    /* one launch per tile class a row count can fill: an expert has at most R entries */
+    const int nv = L->xfmt == NN_QFMT_NVFP4;
+    for (int s = 0; s < 2; s++) {
+        mark(x, s ? NN_PG_W2 : NN_PG_W13);
+        nn_set_buf(x->e, L->xbuf, L->xoff, NN_MOER_BUF_W);
+        /* MXFP8 reads no factor; any buffer satisfies the binding */
+        if (nv) nn_set_buf(x->e, L->factors.buf, L->factors.off + (s ? (uint64_t)E * 4 : 0), NN_MOER_BUF_FACTOR);
+        else sx(x, P->rw, NN_MOER_BUF_FACTOR);
+        sx(x, P->list, NN_MOER_BUF_LIST);
+        sx(x, s ? P->act : P->y, NN_MOER_BUF_X);
+        sx(x, s ? P->dout : P->act, NN_MOER_BUF_OUT);
+        nn_set_bytes(x->e, &ma, sizeof ma, NN_MOER_BUF_ARGS);
+        for (int c = 0; c < NN_MOE_CLASSES && 1 << c < x->R; c++) {
+            sx(x, P->tiles + (size_t)c * NN_ROUTER_MAX_E * 16, NN_MOER_BUF_TILES);
+            [x->e setComputePipelineState:s ? x->rp->w2[L->xfmt][c] : x->rp->w13[L->xfmt][c]];
+            [x->e dispatchThreadgroupsWithIndirectBuffer:x->X
+                                    indirectBufferOffset:P->hdr +
+                                                         (s ? offsetof(nn_moer_hdr, grid2[c])
+                                                            : offsetof(nn_moer_hdr, grid13[c]))threadsPerThreadgroup
+                                                        :MTLSizeMake(NN_MOE_TG, 1, 1)];
+        }
+    }
+    sx(x, P->dout, NN_MOER_BUF_X);
+    sx(x, P->rw, NN_MOER_BUF_RW);
+    sw(x, &L->mlp_sconv, NN_MOER_BUF_CW);
+    set_rows(x, NN_MOER_BUF_ROWS);
+    sx(x, S(x, x->nb), NN_MOER_BUF_OUT);
+    nn_set_bytes(x->e, &ma, sizeof ma, NN_MOER_BUF_ARGS);
+    nn_dispatch(x->e, x->rp->sum, nn_cdiv(m->D, NN_MOESR_TG), 1, 1, NN_MOESR_TG);
+}
+
+/* §3.2 L1-L11 for visit v; j is the loop-layer index whose messages gate the inputs, or -1 */
+static void layer(rx_t *x, int l, int v, int j) {
+    const nn_layer_wt_t *L = &x->w->layer[l];
+    const nn_rows_layout_t *P = &x->L;
+    const size_t sl = slot(x);
+    const int nq = L->global ? 3 : 1;
+    const size_t mo = j >= 0 ? P->msgs + (size_t)(4 * j) * sl : 0;
+    size_t u[3];
+    for (int i = 0; i < 3; i++) u[i] = P->u + (L->global ? (size_t)i * sl : 0);
+    mark(x, NN_PG_ATTN_RES);
+    if (l == 0) {
+        rmsw(x, S(x, x->nb), &L->in_norm[0], P->u, x->R);
+    } else if (j < 0) {
+        attn_res(x, 0, x->nb + 1, L->attn_query.buf, L->attn_query.off, nq, P->u, L->in_norm);
+    } else {
+        attn_res(x, 0, x->nb + 1, L->attn_query.buf, L->attn_query.off, nq, P->xa, NULL);
+        /* L2: controllers attn, k, v gate q, k, v (ambiguity 12); local inputs share one x */
+        mark(x, NN_PG_MSG);
+        msg_gate(x, P->xa, L->global ? sl : 0, mo, L, 0, 3, P->xg);
+        mark(x, NN_PG_ATTN_RES);
+        if (L->global) {
+            for (int i = 0; i < 3; i++) rmsw(x, P->xg + (size_t)i * sl, &L->in_norm[i], u[i], x->R);
+        } else {
+            /* ambiguity 16: one attn_norm over three differently gated inputs */
+            rmsw(x, P->xg, &L->in_norm[0], P->u, 3 * x->R);
+            for (int i = 0; i < 3; i++) u[i] = P->u + (size_t)i * sl;
+        }
+    }
+
+    /* L6, ambiguity 14: at a block boundary h joins B and the residual restarts at a' */
+    const int bd = l % NN_BLOCK == 0;
+    if (bd) x->nb++;
+    attention(x, L, v, u, bd);
+
+    mark(x, NN_PG_ATTN_RES);
+    if (j < 0) {
+        attn_res(x, 0, x->nb + 1, L->mlp_query.buf, L->mlp_query.off, 1, P->y, &L->mlp_norm);
+    } else {
+        attn_res(x, 0, x->nb + 1, L->mlp_query.buf, L->mlp_query.off, 1, P->x2, NULL);
+        mark(x, NN_PG_MSG);
+        msg_gate(x, P->x2, 0, mo + 3 * sl, L, 3, 1, P->x2g);
+        mark(x, NN_PG_ATTN_RES);
+        rmsw(x, P->x2g, &L->mlp_norm, P->y, x->R);
+    }
+    moe(x, L, v);
+}
+
+void nn_rows_encode(id<MTLCommandBuffer> cb,
+                    const nn_pipes_t *p,
+                    const nn_rows_pipes_t *rp,
+                    const nn_weights_t *w,
+                    nn_ctx_bufs_t *const *c,
+                    const int32_t *ids,
+                    int R,
+                    id<MTLBuffer> scratch) {
+    rx_t x = {
+        .cb = cb, .p = p, .rp = rp, .w = w, .m = &w->dm, .c = c, .L = nn_rows_layout(&w->dm, R), .X = scratch, .R = R};
+    const nn_rows_layout_t *P = &x.L;
+    for (int r = 0; r < R; r++) {
+        const int run = r && c[r] == c[r - 1] ? x.rows[r - 1].run : r;
+        x.rows[r] = (nn_row){c[r]->kv.gpuAddress, c[r]->conv.gpuAddress, (int32_t)(c[r]->pos + (r - run)), run, {0}};
+    }
+    x.e = [cb computeCommandEncoder];
+    use_ctx(&x);
+
+    /* T1 */
+    const nn_embedt_args ea = {(int32_t)w->dm.D, w->embed.factor};
+    mark(&x, NN_PG_EMBED);
+    sw(&x, &w->embed, NN_EMBEDT_BUF_W);
+    nn_set_buf(x.e, w->embed.sbuf, w->embed.soff, NN_EMBEDT_BUF_S);
+    sx(&x, P->xa, NN_EMBEDT_BUF_OUT);
+    nn_set_bytes(x.e, ids, (NSUInteger)R * 4, NN_EMBEDT_BUF_IDS);
+    nn_set_bytes(x.e, &ea, sizeof ea, NN_EMBEDT_BUF_ARGS);
+    nn_dispatch(x.e, p->pf.embed[w->embed.fmt == NNQ_NVFP4 ? NN_EMBED_NVFP4 : NN_EMBED_BF16],
+                nn_cdiv(w->dm.D, NN_EMBED_TG), (NSUInteger)R, 1, NN_EMBED_TG);
+    rmsw(&x, P->xa, &w->embed_norm, S(&x, 0), R);
+
+    for (int v = 0; v < NN_VISITS; v++) {
+        const int j = nn_visit_loop_index(v);
+        if (j == 0) {
+            /* T5 as in the decode graph: every loop message of the pass from [P2, P3] of the previous pass */
+            mark(&x, NN_PG_ATTN_RES);
+            attn_res(&x, 2, x.nb - 1, w->msgq, 0, 4 * NN_LOOP_LAYERS, P->msgs, NULL);
+            x.nb = 1;
+        }
+        layer(&x, nn_visit_layer(v), v, j);
+    }
+
+    /* T7, T8 */
+    mark(&x, NN_PG_ATTN_RES);
+    attn_res(&x, 0, x.nb + 1, w->out_query.buf, w->out_query.off, 1, P->yf, &w->norm);
+    const gr_in_t head = {&w->unembed, P->yf, P->logits};
+    mark(&x, NN_PG_UNEMBED);
+    gemv_rows(&x, rp->head, &head, 1, w->dm.D, w->dm.softcap, 0, 0);
+    [x.e endEncoding];
+
+    /* each context's last row's logits where a decode step leaves them; positions advance */
+    const size_t V = (size_t)w->dm.Vu * 4;
+    id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
+    for (int r = 0; r < R; r++) {
+        if (r + 1 < R && c[r + 1] == c[r]) continue;
+        [b copyFromBuffer:scratch
+                 sourceOffset:P->logits + (size_t)r * V
+                     toBuffer:c[r]->arena
+            destinationOffset:c[r]->ar.logits + (size_t)(x.rows[r].t % 2) * V
+                         size:V];
+        c[r]->pos = x.rows[r].t + 1;
+    }
+    [b endEncoding];
+}

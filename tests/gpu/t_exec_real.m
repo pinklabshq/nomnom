@@ -9,7 +9,10 @@
  * fixture's top-1 leads the runner-up by more than TIE_MARGIN; near ties are reported. Then greedy
  * generation after the batched prompt against generation after a token-by-token prompt (chunk 1):
  * bf16-level differences may flip a later token, so the first MIN_SAME tokens must agree and the
- * divergence point is reported. Paths: NOMNOM_INKLING_Q4 (default ~/models/inkling-2-mini-q4.nnq)
+ * divergence point is reported. Multi-row steps (nn_exec_step_rows) run the prompt as consecutive rows and as
+ * rows of three contexts, held as the batched prompt; then 8 consecutive rows from position LONG_POS, where the
+ * global visits cross the 1024 keys after which they take the split path, against 8 decode steps from the same
+ * state. Paths: NOMNOM_INKLING_Q4 (default ~/models/inkling-2-mini-q4.nnq)
  * and NOMNOM_Q4_FIXTURES (default ~/models/fixtures/q4_chat19). Exits 77 when either is missing. */
 #include <math.h>
 #include <stdio.h>
@@ -18,11 +21,15 @@
 #include <unistd.h>
 
 #include "gpu/gpu_test.h"
+#include "model/exec.h"
 #include "nomnom/nomnom.h"
 
 #define MAX_ABS 6.0
 #define TIE_MARGIN 1.0
 #define MAX_T 64
+
+#define LONG_POS 1020
+#define LONG_ROWS 8
 
 #define N_GEN 12
 #define N_GEN_LONG 32
@@ -90,6 +97,73 @@ static int generate(const char *model, int chunk, const int32_t *ids, int T, int
     nn_ctx_free(c);
     nn_model_close(m);
     return rc != NN_OK || out[0] != N_GEN_LONG;
+}
+
+/* the multi-row checks of the header comment; 0 when they could run */
+static int run_rows(const char *model, const int32_t *ids, int T, const float *want, int64_t Vu) {
+    char err[512];
+    nn_exec_model_t *m = NULL;
+    nn_exec_ctx_t *c[3] = {NULL};
+    int rc = nn_exec_model_open(&m, model, LONG_POS + 2 * LONG_ROWS, 0, err, sizeof err);
+    for (int i = 0; rc == NN_OK && i < 3; i++) rc = nn_exec_ctx_new(&c[i], m, err, sizeof err);
+    float *lg = malloc((size_t)LONG_ROWS * (size_t)Vu * 4), *dec = malloc((size_t)(LONG_ROWS + 1) * (size_t)Vu * 4);
+    nn_exec_row_t rows[LONG_ROWS];
+
+    score_t s = {0};
+    for (int t0 = 0; rc == NN_OK && t0 < T; t0 += LONG_ROWS) {
+        const int R = T - t0 < LONG_ROWS ? T - t0 : LONG_ROWS;
+        for (int i = 0; i < R; i++) rows[i] = (nn_exec_row_t){c[0], ids[t0 + i]};
+        rc = nn_exec_step_rows(m, rows, R, lg, err, sizeof err);
+        for (int i = 0; rc == NN_OK && i < R; i++)
+            score(&s, lg + (size_t)i * (size_t)Vu, want + (size_t)(t0 + i) * (size_t)Vu, Vu);
+    }
+    if (rc == NN_OK) report("multi-row steps of consecutive prompt tokens", &s, 1);
+
+    static const int at[3] = {5, 12, 16};
+    score_t s3 = {0};
+    for (int i = 0; rc == NN_OK && i < 3; i++) {
+        nn_exec_ctx_reset(c[i]);
+        rc = nn_exec_prefill(c[i], ids, (size_t)at[i], NN_CHUNK_MAX, NULL, err, sizeof err);
+    }
+    for (int step = 0; rc == NN_OK && step < 3; step++) {
+        for (int i = 0; i < 3; i++) rows[i] = (nn_exec_row_t){c[i], ids[at[i] + step]};
+        rc = nn_exec_step_rows(m, rows, 3, lg, err, sizeof err);
+        for (int i = 0; rc == NN_OK && i < 3; i++)
+            score(&s3, lg + (size_t)i * (size_t)Vu, want + (size_t)(at[i] + step) * (size_t)Vu, Vu);
+    }
+    if (rc == NN_OK) report("multi-row steps of three contexts", &s3, 1);
+
+    /* the same LONG_POS synthetic tokens into two contexts; decode steps in one, rows in the other */
+    int32_t *pre = malloc((LONG_POS + LONG_ROWS + 1) * 4);
+    for (int i = 0; i < LONG_POS + LONG_ROWS + 1; i++) pre[i] = 1000 + (int32_t)((uint32_t)i * 2654435761u % 50000u);
+    for (int i = 0; rc == NN_OK && i < 2; i++) {
+        nn_exec_ctx_reset(c[i]);
+        rc = nn_exec_prefill(c[i], pre, LONG_POS, NN_CHUNK_MAX, NULL, err, sizeof err);
+    }
+    if (rc == NN_OK) rc = nn_exec_run(c[0], pre + LONG_POS, LONG_ROWS + 1, dec, err, sizeof err);
+    for (int i = 0; i < LONG_ROWS; i++) rows[i] = (nn_exec_row_t){c[1], pre[LONG_POS + i]};
+    if (rc == NN_OK) rc = nn_exec_step_rows(m, rows, LONG_ROWS, lg, err, sizeof err);
+    score_t sl = {0};
+    for (int i = 0; rc == NN_OK && i < LONG_ROWS; i++)
+        score(&sl, lg + (size_t)i * (size_t)Vu, dec + (size_t)i * (size_t)Vu, Vu);
+    /* then that context in a step beside another */
+    nn_exec_ctx_reset(c[2]);
+    rows[0] = (nn_exec_row_t){c[2], ids[0]};
+    rows[1] = (nn_exec_row_t){c[1], pre[LONG_POS + LONG_ROWS]};
+    if (rc == NN_OK) rc = nn_exec_step_rows(m, rows, 2, lg, err, sizeof err);
+    if (rc == NN_OK) {
+        score(&sl, lg + (size_t)Vu, dec + (size_t)LONG_ROWS * (size_t)Vu, Vu);
+        report("multi-row steps across 1024 keys against decode steps", &sl, 1);
+    } else {
+        printf("FAIL multi-row steps: %s\n", err);
+        fails++;
+    }
+    free(pre);
+    free(lg);
+    free(dec);
+    for (int i = 0; i < 3; i++) nn_exec_ctx_free(c[i]);
+    nn_exec_model_close(m);
+    return rc != NN_OK;
 }
 
 int main(void) {
@@ -181,6 +255,7 @@ int main(void) {
         printf(" (token %d: %d batched, %d token by token)", n_same, batched[1 + n_same], serial[1 + n_same]);
     printf("\n");
     if (n_same < MIN_SAME) fails++;
+    run_rows(model, ids, T, want, Vu);
     free(ids);
     free(want);
     printf("t_exec_real: %s\n", fails ? "FAILED" : "all passed");

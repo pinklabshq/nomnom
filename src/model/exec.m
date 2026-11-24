@@ -8,6 +8,7 @@
 #include "model/ctx.h"
 #include "model/graph.h"
 #include "model/prefill.h"
+#include "model/rows.h"
 #include "model/weights.h"
 
 /* command buffers in flight during a prompt before the oldest is waited on */
@@ -19,6 +20,8 @@ struct nn_exec_model {
     nn_pipes_t pipes;
     nn_exec_info_t info;
     int64_t ctx;
+    nn_rows_pipes_t rows[NN_ROWS_MAX + 1]; /* built on a step's first use of R rows */
+    id<MTLBuffer> rows_buf;                /* multi-row step scratch for NN_ROWS_MAX rows */
 };
 
 struct nn_exec_ctx {
@@ -70,6 +73,8 @@ int nn_exec_model_open(
 
 void nn_exec_model_close(nn_exec_model_t *m) {
     if (!m) return;
+    for (int r = 0; r <= NN_ROWS_MAX; r++) m->rows[r] = (nn_rows_pipes_t){0};
+    m->rows_buf = nil;
     nn_pipes_free(&m->pipes);
     nn_weights_free(m->w, m->gpu);
     nn_gpu_free(m->gpu);
@@ -361,6 +366,76 @@ int nn_exec_greedy_cancel(nn_exec_ctx_t *c, char *err, size_t errlen) {
     memcpy(c->b.conv.contents, c->snap.contents, c->b.conv_bytes);
     c->b.pos--;
     return NN_OK;
+}
+
+/* rows[] grouped by context, each context of m with room for its rows and valid ids; drains greedy
+ * steps in flight */
+static int
+rows_check(nn_exec_model_t *m, const nn_exec_row_t *rows, int n, nn_ctx_bufs_t **bufs, char *err, size_t errlen) {
+    if (n < 1 || n > NN_ROWS_MAX) {
+        snprintf(err, errlen, "%d rows is outside [1, %d]", n, NN_ROWS_MAX);
+        return NN_E_ARG;
+    }
+    for (int i = 0; i < n; i++) {
+        nn_exec_ctx_t *c = rows[i].c;
+        if (!c || c->m != m) {
+            snprintf(err, errlen, "row %d has no context of this model", i);
+            return NN_E_ARG;
+        }
+        if (i && rows[i - 1].c == c) continue;
+        for (int j = 0; j < i; j++)
+            if (rows[j].c == c) {
+                snprintf(err, errlen, "row %d: a context's rows must be consecutive", i);
+                return NN_E_ARG;
+            }
+        int k = 1;
+        while (i + k < n && rows[i + k].c == c) k++;
+        int32_t ids[NN_ROWS_MAX];
+        for (int j = 0; j < k; j++) ids[j] = rows[i + j].tok;
+        const int rc = run_check(c, ids, (size_t)k, err, errlen);
+        if (rc != NN_OK) return rc;
+    }
+    for (int i = 0; i < n; i++) bufs[i] = &rows[i].c->b;
+    return NN_OK;
+}
+
+int nn_exec_step_rows(nn_exec_model_t *m, const nn_exec_row_t *rows, int n, float *logits, char *err, size_t errlen) {
+    nn_ctx_bufs_t *bufs[NN_ROWS_MAX];
+    int rc = rows_check(m, rows, n, bufs, err, errlen);
+    if (rc != NN_OK) return rc;
+    if (n == 1) return nn_exec_run(rows[0].c, &rows[0].tok, 1, logits, err, errlen);
+    const char *why = nn_rows_unsupported(m->w);
+    if (why) {
+        snprintf(err, errlen, "multi-row step: %s", why);
+        return NN_E_UNSUPPORTED;
+    }
+    if (!m->rows[n].proj && (rc = nn_rows_pipes_init(&m->rows[n], m->gpu, m->w, n, err, errlen)) != NN_OK) return rc;
+    if (!m->rows_buf) {
+        const size_t bytes = nn_rows_layout(&m->w->dm, NN_ROWS_MAX).total;
+        if (!(m->rows_buf = nn_gpu_alloc(m->gpu, bytes, 0))) {
+            snprintf(err, errlen, "multi-row scratch (%zu bytes) could not be allocated", bytes);
+            return NN_E_GPU;
+        }
+    }
+    int32_t ids[NN_ROWS_MAX];
+    for (int i = 0; i < n; i++) ids[i] = rows[i].tok;
+    @autoreleasepool {
+        /* every buffer the step binds is owned by the model or a context and outlives the wait */
+        id<MTLCommandBuffer> cb = [m->gpu->queue commandBufferWithUnretainedReferences];
+        nn_rows_encode(cb, &m->pipes, &m->rows[n], m->w, bufs, ids, n, m->rows_buf);
+        [cb commit];
+        [cb waitUntilCompleted];
+        for (int i = 0; i < n; i++) {
+            nn_exec_ctx_t *c = rows[i].c;
+            c->lslot = (int)((c->b.pos - 1) % 2);
+            if (rc == NN_OK) rc = check_cb(c, cb, err, errlen);
+            else c->failed = 1;
+        }
+    }
+    if (rc == NN_OK && logits)
+        memcpy(logits, (const uint8_t *)m->rows_buf.contents + nn_rows_layout(&m->w->dm, n).logits,
+               (size_t)n * (size_t)m->info.vocab * 4);
+    return rc;
 }
 
 int nn_exec_ctx_trace(nn_exec_ctx_t *c, int on) { return nn_ctx_bufs_trace(&c->b, c->m->gpu, &c->m->w->dm, on); }

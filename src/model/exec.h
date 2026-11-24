@@ -70,6 +70,20 @@ int nn_exec_greedy_submit(nn_exec_ctx_t *c, int32_t tok, char *err, size_t errle
 int nn_exec_greedy_wait(nn_exec_ctx_t *c, int32_t *next, char *err, size_t errlen);
 int nn_exec_greedy_cancel(nn_exec_ctx_t *c, char *err, size_t errlen);
 
+/* One decode step over n rows (1 <= n <= NN_ROWS_MAX), each a token of a context of m at that context's
+ * next position, in one pass over the weights (docs/multirow.md). A context may contribute several
+ * rows, consecutive in rows[], which run at consecutive positions and attend to each other causally.
+ * Each row's logits equal what nn_exec_run gives for the same context state, bit for bit; with
+ * logits they are copied to logits + i * vocab, and each context's last row's are its nn_exec_logits.
+ * One row runs the decode graph. Waits for the GPU. NN_E_ARG for a bad row list or id, NN_E_CTX when
+ * a context cannot hold its rows (nothing runs in either case), NN_E_UNSUPPORTED for a file the
+ * multi-row kernels cannot read (q4 files only), NN_E_GPU as nn_exec_run. */
+typedef struct {
+    nn_exec_ctx_t *c;
+    int32_t tok;
+} nn_exec_row_t;
+int nn_exec_step_rows(nn_exec_model_t *m, const nn_exec_row_t *rows, int n, float *logits, char *err, size_t errlen);
+
 /* Test hook: with trace on, every token records h after each visit, f32 [n_visits][hidden], and
  * the router output of each visit, nn_route [n_visits] (gpu/abi.h). */
 int nn_exec_ctx_trace(nn_exec_ctx_t *c, int on);
