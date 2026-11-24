@@ -367,3 +367,76 @@ Budget: mean NLL up at most 0.5% on every text, and fixture top-1 agreement at l
 ## 2026-11-23: attention and the NVFP4 option together
 
 `perf` with the attention specialization and `--unembed nvfp4` merged, AC power, `nomnom bench --reps 3`. q4 (MXFP8 unembedding, the default): pp512 547.9 tok/s, tg128 63.45 tok/s, TTFT 934.5 ms. q4u (NVFP4 unembedding): pp512 548.6 tok/s, tg128 66.96 tok/s, TTFT 933.4 ms.
+
+## 2026-11-24: multi-row decode
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, macOS 27.2 |
+| Power | AC Power, no thermal or performance warning (`pmset -g therm`) |
+| Commit | `perf-multirow` at `aaa8171` (`docs/multirow.md`) |
+| Model | `~/models/inkling-2-mini-q4.nnq` (q4, NVFP4 unembedding) |
+| Method | `build/profile <model> --pos 64 --tokens 16 --warmup 4 --reps 8 --bw 260 --rows 1,2,4,8,16 --text bench/data/origin-of-species.txt,bench/data/tour-du-monde-fr.txt,bench/data/sampler-c.txt`. Consecutive: R tokens of one English sequence at positions 64 .. 63 + R. Independent: R contexts, context i at position 64 + 61 i mod 256 of text i mod 3 (English, French, C) from its own offset. Each step runs 8 times from the same saved state; medians. |
+
+### Throughput
+
+GPU time per step as shipped (one command buffer); wall time adds encode, commit and wait (0.3-0.5 ms). R = 1 is the decode graph.
+
+| R | consecutive ms | tok/s | x decode | independent ms | tok/s | x decode | prefill path ms (consecutive) |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 14.63 | 68.3 | 1.00 | 14.63 | 68.3 | 1.00 | 84.79 |
+| 2 | 22.95 | 87.1 | 1.28 | 25.41 | 78.7 | 1.15 | 90.53 |
+| 4 | 34.93 | 114.5 | 1.68 | 39.07 | 102.4 | 1.50 | 99.36 |
+| 8 | 50.95 | 157.0 | 2.30 | 60.35 | 132.6 | 1.94 | 115.26 |
+| 16 | 82.57 | 193.8 | 2.84 | 104.68 | 152.9 | 2.24 | 135.52 |
+
+Distinct experts per visit and bytes per step (weights, KV rows, AttnRes sources):
+
+| R | consecutive experts | MB | floor ms @ 260 GB/s | of floor | independent experts | MB | floor ms | of floor |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 8.00 | 2,791 | 10.73 | 73% | 8.00 | 2,791 | 10.73 | 73% |
+| 2 | 12.50 | 3,770 | 14.50 | 63% | 15.33 | 4,391 | 16.89 | 66% |
+| 4 | 18.38 | 5,066 | 19.48 | 56% | 28.17 | 7,241 | 27.85 | 71% |
+| 8 | 29.00 | 7,418 | 28.53 | 56% | 43.85 | 10,791 | 41.50 | 69% |
+| 16 | 40.27 | 9,986 | 38.41 | 47% | 66.31 | 15,943 | 61.32 | 59% |
+
+The text's expert counts match those of the engine's generated trajectories (`docs/multirow.md` §1: 27.8 and 38.7 consecutive, 43.4 and 61.4 independent at R = 8 and 16).
+
+### Where the time goes
+
+Split into group encoders; ms per step, MB read per step.
+
+| Group | R 8 cons ms | MB | GB/s | R 8 ind ms | MB | GB/s | R 16 cons ms | MB | GB/s | R 16 ind ms | MB | GB/s |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| attn_res (+norm) | 1.18 | 26 | 22 | 1.35 | 26 | 20 | 1.27 | 51 | 40 | 1.36 | 51 | 38 |
+| message gates | 2.11 | 32 | 15 | 2.15 | 32 | 15 | 3.75 | 32 | 9 | 3.80 | 32 | 8 |
+| q/k/v projections | 3.80 | 536 | 141 | 3.83 | 536 | 140 | 6.99 | 536 | 77 | 6.99 | 536 | 77 |
+| attention | 1.92 | 110 | 57 | 2.93 | 289 | 99 | 2.91 | 230 | 79 | 5.13 | 589 | 115 |
+| wo + conv | 1.90 | 191 | 101 | 2.01 | 191 | 95 | 3.14 | 191 | 61 | 3.45 | 191 | 55 |
+| router | 0.77 | 28 | 37 | 0.78 | 28 | 36 | 1.50 | 28 | 19 | 1.55 | 28 | 18 |
+| moe_group | 0.46 | 0 | | 0.47 | 0 | | 0.79 | 0 | | 0.79 | 0 | |
+| moe w13 + act | 24.04 | 4,157 | 173 | 29.42 | 6,286 | 214 | 37.66 | 5,772 | 153 | 49.99 | 9,504 | 190 |
+| moe w2 + acc | 14.41 | 2,079 | 144 | 17.07 | 3,143 | 184 | 22.19 | 2,886 | 130 | 29.23 | 4,752 | 163 |
+| unembed + softcap | 1.53 | 259 | 170 | 1.53 | 259 | 170 | 3.18 | 259 | 82 | 3.17 | 259 | 82 |
+| **sum of groups** | **52.25** | 7,418 | 142 | **61.43** | 10,791 | 176 | **83.41** | 9,986 | 120 | **105.17** | 15,943 | 152 |
+| GPU as shipped | 50.95 | | | 60.35 | | | 82.57 | | | 104.68 | | |
+
+At R = 2 the experts stream at 200-236 GB/s (77-91% of the floor), at R = 4 at 144-232 GB/s.
+
+### Quality
+
+Rows equal decode up to f32 summation order (`docs/multirow.md` §3). `t_exec_real` on the 19-token chat fixture: the prompt as rows of 8, 8 and 3 misses no top-1 token (batched prefill misses 2, decode steps 0), max |dlogit| 4.15 against decode's 3.63; three contexts over three steps miss none, max 2.25; 8 consecutive rows from position 1020 (global visits cross to the split path at 1024) against 8 decode steps from the same state: same top-1 everywhere, max |dlogit| 0.27. `t_exec_tiny`: 152 of 176 rows bit-identical to the decode steps, the rest within the noise bounds. Decode itself is unchanged: its logits are bit-identical to `af4dc9a` on the three tiny files, and the decode step above (14.63 ms) matches the 2026-11-23 entries.
+
+### What did not help
+
+- **The batched prefill path.** 84.8-135.5 ms for 1-16 rows (table above): its GEMMs stage every 32-wide K step through threadgroup memory between two barriers and stream at 19-24 GB/s at a few rows.
+- **Keeping decode's summation order everywhere.** The first version of the step reproduced decode bit for bit at every R on the tiny model. Its matmuls used the decode GEMV lanes with R inputs per weight load; each input still costs about 0.6 of a decode step's weight-streaming time (every lane reloads each input's x chunk for every pair of weight rows), so the step ran 84 ms at R = 8 and 158 ms at R = 16 (synthetic ids, 96-101 tok/s). Arrays sized for 16 inputs and bounded by a function constant spilled until each input count got its own template instance and the loops were fully unrolled.
+- **Two 8-row blocks per simdgroup** in `gemv_rows` (x fragments shared): no change. **Half-precision MMA**: no change. The simdgroup matrix runs at the plain FMA rate.
+- **Simdgroup matrices for every expert tile.** At 1-4 entries a tile the decode lanes are faster (they start at decode's 220 GB/s; the matrix always pays for 8 entries), hence the size classes.
+
+### Reading the result
+
+- Throughput is 2.3x decode at R = 8 and 2.8x at R = 16 for consecutive tokens, 1.9x and 2.2x for independent sequences, which select 1.5-1.65x as many distinct experts. Against the 25-27 tok/s of llama.cpp and MLX (`README.md`), 8 independent sequences give about 5x, 16 about 6x.
+- The experts are 74% of the step. Tiles of up to 4 rows run at 170-236 GB/s; larger tiles on simdgroup matrices pay for 8 or 16 rows, which is why consecutive rows (more rows per expert) stream slower than independent ones.
+- The GPU is near its arithmetic limit, not its bandwidth: decoding an NVFP4 weight takes about 5 operations and every row one FMA per weight it uses (8 per block of 8 rows on simdgroup matrices), at about 2.7 T operations per second. At R = 16 that is roughly 30 ms of FMAs and 25-30 ms of decoding for independent rows. A cheaper NVFP4 decode is the main lever left.
+- Smaller groups: message gates (3.8 ms at R = 16; the row variant rereads the gate weights per row), the router (1.5 ms, the same), attention at mixed positions (5.1 ms).
