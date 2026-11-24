@@ -18,73 +18,93 @@
 
 #include "gpu/kernels/gemm.h"
 
-/* One K block of BK = 8 H at k0 into acc[rb TB + tb] (see above); xr[tb][e] is input 8 tb + fc + e. */
-template <int FMT, int H, int RB, int TB>
+/* One K block of BK = 8 H at k0 into acc[rb TB + tb] (see above). With PX, xp[tb] is the lane's pair of
+ * inputs 8 tb + fc, + 1 as bf16 pairs (one 4-byte word per element); else xr[tb][e] is input
+ * 8 tb + fc + e in f32. NVFP4 weights multiply in half: e2m1 * 2^-14 times the e4m3 scale has at most
+ * 6 significant bits on a grid of 2^-24 below 0.17, so the half product is exact and acc holds the dot
+ * times 2^-14. */
+template <int FMT, int H, int RB, int TB, bool PX>
 static inline void mmr_block(device const uchar *const thread *codes,
                              device const uchar *const thread *scales,
                              device const float *const thread (*xr)[2],
+                             device const uint *const thread *xp,
                              int k0,
                              int qa,
                              int qb,
                              bool mutate,
                              thread simdgroup_float8x8 *acc) {
     constexpr int NW = 2 * H / 8; /* 32-bit words of NVFP4 codes per lane */
-    float4 wl[RB][2 * H / 4];
-    float sc[RB][2];
+    half2 wh[RB][H];
+    half hs[RB][2];
+    float sc[RB];
     uint m8[RB][2 * H / 4];
 #pragma clang loop unroll(full)
     for (int rb = 0; rb < RB; rb++) {
         if (FMT == NN_QFMT_NVFP4) {
-            uint u[NW];
             device const uint *cw = (device const uint *)(codes[rb] + (k0 + qa) / 2);
 #pragma clang loop unroll(full)
             for (int i = 0; i < NW; i++) {
-                u[i] = cw[i];
-                if (mutate) u[i] = ((u[i] >> 4) & 0x0f0f0f0fu) | ((u[i] << 4) & 0xf0f0f0f0u);
-                q_e2m1x8(u[i], wl[rb][2 * i], wl[rb][2 * i + 1]);
+                uint u = cw[i];
+                if (mutate) u = ((u >> 4) & 0x0f0f0f0fu) | ((u << 4) & 0xf0f0f0f0u);
+                q_e2m1h8(u, &wh[rb][4 * i]);
             }
-            /* q_e2m1x8's 2^-14 meets the scales' 2^14; a lane's halves share a scale below 16 + 16 */
+            /* a lane's halves share a scale below 16 + 16 */
             device const uchar *sp = scales[rb] + (k0 + qa) / 16;
-            sc[rb][0] = q_e4m3(sp[0]) * 0x1p14f;
-            sc[rb][1] = H >= 16 ? q_e4m3(sp[1]) * 0x1p14f : sc[rb][0];
+            hs[rb][0] = q_e4m3h(sp[0]);
+            hs[rb][1] = H >= 16 ? q_e4m3h(sp[1]) : hs[rb][0];
         } else {
             device const uint *cw = (device const uint *)(codes[rb] + k0 + qa);
 #pragma clang loop unroll(full)
             for (int i = 0; i < 2 * H / 4; i++) m8[rb][i] = cw[i];
             if (mutate) m8[rb][0] = (m8[rb][0] >> 8) | (m8[rb][0] << 24);
-            sc[rb][0] = sc[rb][1] = q_ue8m0_x256(scales[rb][(k0 + qa) / 32]);
+            sc[rb] = q_ue8m0_x256(scales[rb][(k0 + qa) / 32]);
         }
     }
-    float4 xv[TB][2][H / 4];
+    float4 xv[TB][PX ? 1 : 2][PX ? 1 : H / 4];
+    uint4 xq[TB][PX ? H / 4 : 1];
 #pragma clang loop unroll(full)
-    for (int tb = 0; tb < TB; tb++)
+    for (int tb = 0; tb < TB; tb++) {
+        if (PX) {
 #pragma clang loop unroll(full)
-        for (int e = 0; e < 2; e++)
+            for (int i = 0; i < H / 4; i++) xq[tb][i] = ((device const uint4 *)(xp[tb] + k0 + qb))[i];
+        } else {
 #pragma clang loop unroll(full)
-            for (int i = 0; i < H / 4; i++) xv[tb][e][i] = ((device const float4 *)(xr[tb][e] + k0 + qb))[i];
+            for (int e = 0; e < 2; e++)
+#pragma clang loop unroll(full)
+                for (int i = 0; i < H / 4; i++) xv[tb][e][i] = ((device const float4 *)(xr[tb][e] + k0 + qb))[i];
+        }
+    }
 #pragma clang loop unroll(full)
     for (int j = 0; j < H; j++) {
         simdgroup_bfloat8x8 b[TB];
 #pragma clang loop unroll(full)
         for (int tb = 0; tb < TB; tb++) {
-            b[tb].thread_elements()[0] = bfloat(xv[tb][0][j / 4][j % 4]);
-            b[tb].thread_elements()[1] = bfloat(xv[tb][1][j / 4][j % 4]);
+            if (PX) {
+                const bfloat2 p = as_type<bfloat2>(xq[tb][j / 4][j % 4]);
+                b[tb].thread_elements()[0] = p.x;
+                b[tb].thread_elements()[1] = p.y;
+            } else {
+                b[tb].thread_elements()[0] = bfloat(xv[tb][0][j / 4][j % 4]);
+                b[tb].thread_elements()[1] = bfloat(xv[tb][1][j / 4][j % 4]);
+            }
         }
 #pragma clang loop unroll(full)
         for (int rb = 0; rb < RB; rb++) {
-            float2 wv;
+            simdgroup_bfloat8x8 a;
             if (FMT == NN_QFMT_NVFP4) {
-                wv = float2(wl[rb][j / 4][j % 4] * sc[rb][0], wl[rb][(H + j) / 4][j % 4] * sc[rb][1]);
+                /* element i is nibble i % 8 of word i / 8: half2 4 (i / 8) + i % 4, half (i % 8) / 4 */
+                const half2 p0 = wh[rb][4 * (j / 8) + j % 4], p1 = wh[rb][4 * ((H + j) / 8) + j % 4];
+                a.thread_elements()[0] = bfloat((j % 8 < 4 ? p0.x : p0.y) * hs[rb][0]);
+                a.thread_elements()[1] = bfloat(((H + j) % 8 < 4 ? p1.x : p1.y) * hs[rb][1]);
             } else {
                 const uint w0 = (m8[rb][j / 4] >> (8 * (j % 4))) & 0xffu;
                 const uint w1 = (m8[rb][(H + j) / 4] >> (8 * (j % 4))) & 0xffu;
-                wv = q_e4m3x4(w0 | w1 << 8).xy * sc[rb][0];
+                float2 wv = q_e4m3x4(w0 | w1 << 8).xy * sc[rb];
                 if ((w0 & 0x7fu) == 0x7fu) wv.x = as_type<float>(q_nan_bits);
                 if ((w1 & 0x7fu) == 0x7fu) wv.y = as_type<float>(q_nan_bits);
+                a.thread_elements()[0] = bfloat(wv.x);
+                a.thread_elements()[1] = bfloat(wv.y);
             }
-            simdgroup_bfloat8x8 a;
-            a.thread_elements()[0] = bfloat(wv.x);
-            a.thread_elements()[1] = bfloat(wv.y);
 #pragma clang loop unroll(full)
             for (int tb = 0; tb < TB; tb++)
                 simdgroup_multiply_accumulate(acc[rb * TB + tb], a, b[tb], acc[rb * TB + tb]);
@@ -93,12 +113,13 @@ static inline void mmr_block(device const uchar *const thread *codes,
 }
 
 /* RB blocks of 8 weight rows (codes and scales already at the lane's row, frag_row, of each block)
- * against TB blocks of 8 inputs: acc[rb TB + tb] = W block rb . x block tb over K. xrow(t) gives input
- * t, clamped by the caller to a live one. */
-template <int FMT, int RB, int TB, typename XR>
+ * against TB blocks of 8 inputs: acc[rb TB + tb] = W block rb . x block tb over K. With PX, xin(p)
+ * gives the bf16 pair p of inputs 2 p, 2 p + 1 (one 4-byte word per element), else input p in f32;
+ * the caller clamps p to a live one. */
+template <int FMT, int RB, int TB, bool PX, typename XI>
 static inline void mmr_dot(device const uchar *const thread *codes,
                            device const uchar *const thread *scales,
-                           XR xrow,
+                           XI xin,
                            int K,
                            bool mutate,
                            uint lane,
@@ -107,19 +128,33 @@ static inline void mmr_dot(device const uchar *const thread *codes,
 #pragma clang loop unroll(full)
     for (int i = 0; i < RB * TB; i++) acc[i] = simdgroup_float8x8(0.0f);
     device const float *xr[TB][2];
+    device const uint *xp[TB];
 #pragma clang loop unroll(full)
-    for (int tb = 0; tb < TB; tb++)
+    for (int tb = 0; tb < TB; tb++) {
+        if (PX) {
+            xp[tb] = (device const uint *)xin(4 * tb + fc / 2);
+        } else {
 #pragma clang loop unroll(full)
-        for (int e = 0; e < 2; e++) xr[tb][e] = xrow(8 * tb + fc + e);
+            for (int e = 0; e < 2; e++) xr[tb][e] = (device const float *)xin(8 * tb + fc + e);
+        }
+    }
     int k0 = 0;
     for (; k0 + 128 <= K; k0 += 128)
-        mmr_block<FMT, 16, RB, TB>(codes, scales, xr, k0, 32 * (fc / 2), 32 * (fr / 2) + 16 * (fr % 2), mutate, acc);
+        mmr_block<FMT, 16, RB, TB, PX>(codes, scales, xr, xp, k0, 32 * (fc / 2), 32 * (fr / 2) + 16 * (fr % 2), mutate,
+                                       acc);
     if (k0 + 64 <= K) {
-        mmr_block<FMT, 8, RB, TB>(codes, scales, xr, k0, 16 * (fc / 2), 16 * (fr / 2) + 8 * (fr % 2), mutate, acc);
+        mmr_block<FMT, 8, RB, TB, PX>(codes, scales, xr, xp, k0, 16 * (fc / 2), 16 * (fr / 2) + 8 * (fr % 2), mutate,
+                                      acc);
         k0 += 64;
     }
     if (k0 < K)
-        mmr_block<FMT, 4, RB, TB>(codes, scales, xr, k0, 8 * (fc / 2), 8 * (fr / 2) + 4 * (fr % 2), mutate, acc);
+        mmr_block<FMT, 4, RB, TB, PX>(codes, scales, xr, xp, k0, 8 * (fc / 2), 8 * (fr / 2) + 4 * (fr % 2), mutate,
+                                      acc);
+    if (FMT == NN_QFMT_NVFP4)
+#pragma clang loop unroll(full)
+        for (int i = 0; i < RB * TB; i++)
+#pragma clang loop unroll(full)
+            for (int e = 0; e < 2; e++) acc[i].thread_elements()[e] *= 0x1p14f;
 }
 
 #endif

@@ -104,7 +104,7 @@ static inline void mr_w13(device const uchar *w,
     for (int t = 0; t < NT; t++) {
         if (t >= n) continue;
         const float g = bf16_round(f * acc[t]), u = bf16_round(f * acc[NT + t]);
-        act[(long)list[p0 + t] * a.I + i] = rows_mutate ? moe_act(u, g) : moe_act(g, u);
+        act[(long)(p0 + t) * a.I + i] = rows_mutate ? moe_act(u, g) : moe_act(g, u);
     }
 }
 
@@ -125,7 +125,7 @@ static inline void mr_w2(device const uchar *w,
     const int first = (int)tg.y * NN_MOEW2R_ROWS_PER_TG + (int)sg * 8 + (int)(lane - sub) / 8 * 2;
     uint xo[NT];
 #pragma clang loop unroll(full)
-    for (int t = 0; t < NT; t++) xo[t] = (uint)list[p0 + min(t, n - 1)] * (uint)a.I / 4;
+    for (int t = 0; t < NT; t++) xo[t] = (uint)(p0 + min(t, n - 1)) * (uint)a.I / 4;
     float acc[2 * NT];
     mr_dot<4, 2, 2, NT>(base + a.w2_off, base + a.w2_scale_off, a.I, first, (device const float4 *)act, xo, n, sub,
                         acc);
@@ -141,21 +141,22 @@ static inline void mr_w2(device const uchar *w,
     }
 }
 
-/* rows n0 .. n0 + 7 of an expert matrix (frag_row's at the lane) on simdgroup matrices */
-template <int TB, typename XR>
+/* rows n0 .. n0 + 7 of an expert matrix (frag_row's at the lane) on simdgroup matrices; xin as mmr_dot's
+ * with PX */
+template <int TB, bool PX, typename XI>
 static inline void mr_mma(device const uchar *codes,
                           device const uchar *scales,
                           int K,
                           int n0,
-                          XR xrow,
+                          XI xin,
                           uint lane,
                           thread simdgroup_float8x8 *acc) {
     const bool nv = fc_rows_fmt == NN_QFMT_NVFP4;
     const ulong row = (ulong)(n0 + gm_frag_row(lane));
     device const uchar *cp[1] = {codes + row * (ulong)(nv ? K / 2 : K)};
     device const uchar *sp[1] = {scales + row * (ulong)(nv ? K / 16 : K / 32)};
-    if (nv) mmr_dot<NN_QFMT_NVFP4, 1, TB>(cp, sp, xrow, K, rows_mutate, lane, acc);
-    else mmr_dot<NN_QFMT_MXFP8, 1, TB>(cp, sp, xrow, K, rows_mutate, lane, acc);
+    if (nv) mmr_dot<NN_QFMT_NVFP4, 1, TB, PX>(cp, sp, xin, K, rows_mutate, lane, acc);
+    else mmr_dot<NN_QFMT_MXFP8, 1, TB, PX>(cp, sp, xin, K, rows_mutate, lane, acc);
 }
 
 template <int TB>
@@ -175,19 +176,22 @@ static inline void mr_w13_mma(device const uchar *w,
     const int n0 = (int)tg.y * NN_MOE_W13_ROWS_PER_TG + (int)sg * 8;
     const auto xrow = [&](int t) { return y + (long)(list[p0 + min(t, n - 1)] / a.k) * a.D; };
     simdgroup_float8x8 acc[TB];
-    mr_mma<TB>(base + a.w13_off, base + a.w13_scale_off, a.D, n0, xrow, lane, acc);
+    mr_mma<TB, false>(base + a.w13_off, base + a.w13_scale_off, a.D, n0, xrow, lane, acc);
     const float f = fc_rows_fmt == NN_QFMT_NVFP4 ? factor[e] : 1.0f;
     const int fr = gm_frag_row(lane), fc = gm_frag_col(lane);
     for (int tb = 0; tb < TB; tb++)
         for (int k = 0; k < 2; k++) stage[fr][8 * tb + fc + k] = bf16_round(f * acc[tb].thread_elements()[k]);
     simdgroup_barrier(mem_flags::mem_threadgroup);
-    /* lane (pair, entry): rows 2 pair (gate) and 2 pair + 1 (up), ambiguity 6 */
+    /* lane (pair, entry): rows 2 pair (gate) and 2 pair + 1 (up), ambiguity 6; written as bf16 row pairs
+     * for mr_w2_mma */
     const int pair = (int)lane % 4;
+    device ushort *ap = (device ushort *)(act + (long)p0 * a.I);
     for (int tb = 0; tb < TB; tb++) {
         const int t = 8 * tb + (int)lane / 4;
         if (t >= n) continue;
         const float g = stage[2 * pair][t], u = stage[2 * pair + 1][t];
-        act[(long)list[p0 + t] * a.I + n0 / 2 + pair] = rows_mutate ? moe_act(u, g) : moe_act(g, u);
+        const float v = rows_mutate ? moe_act(u, g) : moe_act(g, u);
+        ap[2 * ((long)(t / 2) * a.I + n0 / 2 + pair) + t % 2] = (ushort)(as_type<uint>(v) >> 16);
     }
 }
 
@@ -205,9 +209,10 @@ static inline void mr_w2_mma(device const uchar *w,
     const int e = tl.x, p0 = tl.y, n = tl.z;
     device const uchar *base = w + (ulong)e * a.expert_stride;
     const int n0 = (int)tg.y * NN_MOEW2R_ROWS_PER_TG + (int)sg * 8;
-    const auto xrow = [&](int t) { return act + (long)list[p0 + min(t, n - 1)] * a.I; };
+    device const uint *ap = (device const uint *)act + (long)p0 * a.I;
+    const auto xpair = [&](int p) { return ap + (long)min(p, (n - 1) / 2) * a.I; };
     simdgroup_float8x8 acc[TB];
-    mr_mma<TB>(base + a.w2_off, base + a.w2_scale_off, a.I, n0, xrow, lane, acc);
+    mr_mma<TB, true>(base + a.w2_off, base + a.w2_scale_off, a.I, n0, xpair, lane, acc);
     const float f = fc_rows_fmt == NN_QFMT_NVFP4 ? factor[e] : 1.0f;
     const int fr = gm_frag_row(lane), fc = gm_frag_col(lane);
     for (int tb = 0; tb < TB; tb++)

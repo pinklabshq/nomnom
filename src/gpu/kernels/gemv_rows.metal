@@ -53,11 +53,11 @@ static inline void gr_rows(device const uchar *w,
         cp[rb] = w + row * (nv ? (ulong)K / 2 : (ulong)K);
         sp[rb] = s + row * (nv ? (ulong)K / 16 : (ulong)K / 32);
     }
-    device const float *x = X + a.s[si].x;
-    const auto xrow = [&](int t) { return x + (long)min(t, rows_n - 1) * K; };
+    device const uint *xp = (device const uint *)X + a.s[si].x;
+    const auto xpair = [&](int p) { return xp + (long)min(p, (rows_n - 1) / 2) * K; };
     simdgroup_float8x8 acc[gr_rb * TB];
-    if (nv) mmr_dot<NN_QFMT_NVFP4, gr_rb, TB>(cp, sp, xrow, K, rows_mutate, lane, acc);
-    else mmr_dot<NN_QFMT_MXFP8, gr_rb, TB>(cp, sp, xrow, K, rows_mutate, lane, acc);
+    if (nv) mmr_dot<NN_QFMT_NVFP4, gr_rb, TB, true>(cp, sp, xpair, K, rows_mutate, lane, acc);
+    else mmr_dot<NN_QFMT_MXFP8, gr_rb, TB, true>(cp, sp, xpair, K, rows_mutate, lane, acc);
 
     const float f = a.s[si].factor;
     if (!gr_sconv) {
@@ -128,4 +128,18 @@ kernel void gemv_rows(device const uchar *w0 [[buffer(NN_GEMVR_BUF_W)]],
     device const uchar *w = gr_pick(si, w0, w1, w2, w3, w4), *s = gr_pick(si, s0, s1, s2, s3, s4);
     if (rows_n <= 8) gr_rows<1>(w, s, si, tile0, X, Y, a, cw, rows, base, stage[sg], tg, sg, lane);
     else gr_rows<2>(w, s, si, tile0, X, Y, a, cw, rows, base, stage[sg], tg, sg, lane);
+}
+
+kernel void rows_pack(device const float4 *x [[buffer(NN_PACKR_BUF_X)]],
+                      device uint4 *xp [[buffer(NN_PACKR_BUF_XP)]],
+                      constant nn_packr_args &a [[buffer(NN_PACKR_BUF_ARGS)]],
+                      uint3 tg [[threadgroup_position_in_grid]],
+                      uint tid [[thread_index_in_threadgroup]]) {
+    const uint K4 = (uint)a.K / 4, k = tg.x * NN_PACKR_TG + tid, r = 2 * tg.y;
+    if (k >= K4) return;
+    device const float4 *xb = x + tg.z * (a.xs / 4);
+    const uint4 lo = as_type<uint4>(xb[r * K4 + k]);
+    const uint4 hi = r + 1 < (uint)a.R ? as_type<uint4>(xb[(r + 1) * K4 + k]) : uint4(0);
+    xp[tg.z * (a.ps / 4) + tg.y * K4 + k] =
+        rows_mutate ? (hi >> 16) | (lo & 0xffff0000u) : (lo >> 16) | (hi & 0xffff0000u);
 }

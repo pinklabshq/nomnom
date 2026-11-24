@@ -16,7 +16,7 @@
 #include "gpu/quant_test.h"
 #include "ref/ref_attn.h"
 
-enum { M_NONE, M_GEMV, M_ROUTER, M_GROUP, M_W13, M_W2, M_SUM, M_KV, M_ATTN, M_COMMIT, M_COUNT };
+enum { M_NONE, M_PACK, M_GEMV, M_ROUTER, M_GROUP, M_W13, M_W2, M_SUM, M_KV, M_ATTN, M_COMMIT, M_COUNT };
 
 static int mut;
 
@@ -45,7 +45,55 @@ static runs_t runs_new(const int *len, int nrun, const int32_t *t0) {
     return s;
 }
 
-/* ---- gemv_rows ---------------------------------------------------------------------------------- */
+/* ---- rows_pack, gemv_rows ----------------------------------------------------------------------- */
+
+/* nb [R, K] blocks of x as rows_pack's bf16 row pairs, ceil(R / 2) K words per block */
+static uint32_t *pairs_of(const float *x, int R, int64_t K, int nb) {
+    const int64_t pr = (R + 1) / 2;
+    uint32_t *p = calloc((size_t)(nb * pr * K), 4);
+    for (int b = 0; b < nb; b++)
+        for (int r = 0; r < R; r++)
+            for (int64_t k = 0; k < K; k++) {
+                uint32_t u;
+                memcpy(&u, &x[(b * R + r) * K + k], 4);
+                p[(b * pr + r / 2) * K + k] |= r % 2 ? u & 0xffff0000u : u >> 16;
+            }
+    return p;
+}
+
+/* nb blocks of R rows, the blocks xs words apart in X and ps apart in XP, against pairs_of bit for bit */
+static void case_pack(int R, int64_t K, int nb) {
+    const int64_t pr = (R + 1) / 2, xs = R * K + 4, ps = pr * K + 8;
+    float *x = gt_fill_act(nb * xs, 3.0f), *xc = malloc((size_t)(nb * R * K) * 4);
+    for (int b = 0; b < nb; b++) memcpy(xc + b * R * K, x + b * xs, (size_t)(R * K) * 4);
+    id<MTLBuffer> xb = gt_buf(x, (size_t)(nb * xs) * 4), pb = gt_buf(NULL, (size_t)(nb * ps) * 4);
+    uint32_t *got = pb.contents;
+    for (int64_t i = 0; i < nb * ps; i++) got[i] = 0xdeadbeefu;
+    const nn_packr_args a = {(int32_t)K, R, (uint32_t)xs, (uint32_t)ps};
+    const nn_fc_t none[1] = {{0, 0, 0}};
+    gt_dispatch_t d = gt_begin(rows_pipe("rows_pack", M_PACK, none, 0));
+    [d.enc setBuffer:xb offset:0 atIndex:NN_PACKR_BUF_X];
+    [d.enc setBuffer:pb offset:0 atIndex:NN_PACKR_BUF_XP];
+    [d.enc setBytes:&a length:sizeof a atIndex:NN_PACKR_BUF_ARGS];
+    [d.enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(K / 4 + NN_PACKR_TG - 1) / NN_PACKR_TG, (NSUInteger)pr,
+                                            (NSUInteger)nb)
+          threadsPerThreadgroup:MTLSizeMake(NN_PACKR_TG, 1, 1)];
+    gt_run_encoded(d);
+    uint32_t *want = pairs_of(xc, R, K, nb);
+    int same = 1, clean = 1;
+    for (int b = 0; b < nb; b++) {
+        same &= !memcmp(got + b * ps, want + b * pr * K, (size_t)(pr * K) * 4);
+        for (int64_t i = pr * K; i < ps; i++) clean &= got[b * ps + i] == 0xdeadbeefu;
+    }
+    char nm[96];
+    snprintf(nm, sizeof nm, "rows_pack R=%d K=%lld blocks=%d bit for bit", R, (long long)K, nb);
+    gt_expect(nm, same);
+    snprintf(nm, sizeof nm, "rows_pack R=%d K=%lld writes only its pairs", R, (long long)K);
+    gt_expect(nm, clean);
+    free(want);
+    free(xc);
+    free(x);
+}
 
 typedef struct {
     int64_t N;
@@ -109,7 +157,11 @@ static void case_gemv(int fmt, int R, int64_t K, const int64_t *Ns, int nseg, fl
         yo += R * Ns[s] + 4;
     }
     float *x = gt_fill_act(xo, 2.0f);
-    id<MTLBuffer> xb = gt_buf(x, (size_t)xo * 4), yb = gt_buf(NULL, (size_t)yo * 4);
+    const int64_t pr = (R + 1) / 2;
+    uint32_t *xp = pairs_of(x, R, K, nseg);
+    for (int s = 0; s < nseg; s++) a.s[s].x = (int32_t)(s * pr * K);
+    id<MTLBuffer> xb = gt_buf(xp, (size_t)(nseg * pr * K) * 4), yb = gt_buf(NULL, (size_t)yo * 4);
+    free(xp);
     for (int64_t i = 0; i < yo; i++) ((float *)yb.contents)[i] = 12345.0f;
     nn_fc_t fc[4] = {
         {NN_FC_ROWS, 0, R}, {NN_FC_ROWS_FMT, 0, fmt}, {NN_FC_ROWS_SOFTCAP, 1, softcap > 0}, {NN_FC_ROWS_SCONV, 1, 0}};
@@ -122,7 +174,7 @@ static void case_gemv(int fmt, int R, int64_t K, const int64_t *Ns, int nseg, fl
         v = vs;
         vabs = va;
         for (int t = 0; t < R; t++) {
-            nn_ref_gemv_q(&q, x + a.s[s].x + t * K, v, vabs);
+            nn_ref_gemv_q(&q, x + (s * R + t) * K, v, vabs);
             char nm[128];
             snprintf(nm, sizeof nm, "gemv_rows %s R=%d K=%lld seg %d row %d%s", fmt ? "mxfp8" : "nvfp4", R,
                      (long long)K, s, t, softcap > 0 ? " softcap" : "");
@@ -171,6 +223,39 @@ static void case_gemv(int fmt, int R, int64_t K, const int64_t *Ns, int nseg, fl
     free(want);
     free(cw);
     free(x);
+}
+
+/* gemv_rows' NVFP4 decode, exhaustively: row r holds code r % 16 in column 0 (zeros elsewhere) under
+ * scale r / 16, and x is one in column 0 and zero elsewhere, so each output is exactly the decoded
+ * weight (bf16 holds every e2m1 * e4m3) and a misplaced code reads a zero */
+static void case_decoders(void) {
+    const int64_t K = 32, N = 256 * 16;
+    const int R = 2;
+    gmat_t m = {N, gt_buf(NULL, (size_t)gq_code_bytes(NN_QFMT_NVFP4, N, K)),
+                gt_buf(NULL, (size_t)gq_scale_bytes(NN_QFMT_NVFP4, N, K)), 1.0f};
+    uint8_t *w = m.codes.contents, *sc = m.scales.contents;
+    for (int64_t r = 0; r < N; r++) {
+        w[r * K / 2] = (uint8_t)(r % 16);
+        sc[r * 2] = (uint8_t)(r / 16);
+        sc[r * 2 + 1] = 0x38;
+    }
+    uint32_t xp[32] = {0x3f803f80u};
+    id<MTLBuffer> xb = gt_buf(xp, sizeof xp), yb = gt_buf(NULL, (size_t)(R * N) * 4);
+    nn_gemvr_args a = {.K = (int32_t)K, .nseg = 1};
+    a.s[0] = (nn_seg){(int32_t)(N / NN_GEMVR_ROWS_PER_TG), (int32_t)N, 0, 0, 1.0f, {0}};
+    const nn_fc_t fc[4] = {
+        {NN_FC_ROWS, 0, R}, {NN_FC_ROWS_FMT, 0, NN_QFMT_NVFP4}, {NN_FC_ROWS_SOFTCAP, 1, 0}, {NN_FC_ROWS_SCONV, 1, 0}};
+    gemv_launch(rows_pipe("gemv_rows", M_GEMV, fc, 4), &m, 1, xb, yb, &a, N / NN_GEMVR_ROWS_PER_TG, nil, NULL, nil,
+                NULL, 0);
+    const float *y = yb.contents;
+    int64_t bad = 0;
+    for (int t = 0; t < R; t++)
+        for (int64_t r = 0; r < N; r++) {
+            const float want = nn_ref_e2m1((uint8_t)(r % 16)) * nn_ref_e4m3((uint8_t)(r / 16)), got = y[t * N + r];
+            if (!gt_same(got, want) && !(want == 0 && got == 0) && bad++ < 4)
+                printf("  row %d scale 0x%02llx code %lld: got %g want %g\n", t, r / 16, r % 16, got, want);
+        }
+    gt_expect("decode gemv_rows nvfp4: 16 codes x 256 e4m3 scales exact, NaN scales NaN", bad == 0);
 }
 
 /* ---- router_rows -------------------------------------------------------------------------------- */
@@ -290,6 +375,7 @@ static void case_moe(int fmt, const char *what, int64_t D, int64_t I, int E, int
             tl[0] = e, tl[1] = off[e], tl[2] = n, tl[3] = 0;
         }
     }
+    off[E] = nk;
     const nn_moer_hdr *h = hdr.contents;
     int ok = !memcmp(list.contents, want_list, (size_t)nk * 4);
     int classes = 0;
@@ -328,10 +414,18 @@ static void case_moe(int fmt, const char *what, int64_t D, int64_t I, int E, int
         gt_run_encoded(e);
     }
     int64_t bad13 = 0, n13 = 0;
-    float *v = malloc((size_t)D * 4), *va = malloc((size_t)D * 4);
-    for (int p = 0; p < nk; p++) {
+    float *v = malloc((size_t)D * 4), *va = malloc((size_t)D * 4), *ap = malloc((size_t)I * 4);
+    for (int q = 0; q < nk; q++) {
+        /* entry p at list position q, entry t of its expert's tile of n */
+        const int p = want_list[q], t = q - off[ids[p]], n = off[ids[p] + 1] - off[ids[p]];
         const nn_ref_qmat w13 = gq_expert(&L, ids[p], 0), w2 = gq_expert(&L, ids[p], 1);
-        const float *yr = y + (p / k) * D, *ap = (float *)act.contents + p * I;
+        const float *yr = y + (p / k) * D;
+        for (int64_t i = 0; i < I; i++) {
+            const uint32_t *aw = (const uint32_t *)act.contents + (off[ids[p]] + t / 2) * I + i;
+            const uint32_t b = t % 2 ? *aw & 0xffff0000u : *aw << 16;
+            if (n > 4) memcpy(&ap[i], &b, 4);
+            else ap[i] = ((float *)act.contents)[q * I + i];
+        }
         for (int64_t i = 0; i < I; i++, n13++) {
             double ag, au;
             const double g = nn_ref_q_dot(&w13, 2 * i, yr, &ag), u = nn_ref_q_dot(&w13, 2 * i + 1, yr, &au);
@@ -344,6 +438,7 @@ static void case_moe(int fmt, const char *what, int64_t D, int64_t I, int E, int
     snprintf(nm, sizeof nm, "moe_w13_rows %s R=%d: %lld activations, %lld bad", what, R, (long long)n13,
              (long long)bad13);
     gt_expect(nm, bad13 == 0);
+    free(ap);
 
     /* the sum and MLP conv over runs of 2, R - 3 and 1 rows */
     const int len[3] = {2, R - 3, 1};
@@ -696,14 +791,18 @@ static int suite(int m) {
     case_attn("real global", 24, 8, 128, 16, 1024, 0, 2048, (int[]){3, 2}, (int32_t[]){0, 1023}, 2, NN_AF_MAX_KEYS);
     case_attn("tiny local", 6, 2, 32, 16, 8, 8, 64, (int[]){12, 1, 3}, (int32_t[]){3, 0, 30}, 3, INT32_MAX);
     case_attn("tiny global", 6, 2, 32, 16, 8, 0, 64, (int[]){2, 5}, (int32_t[]){7, 40}, 2, INT32_MAX);
+    case_pack(16, 2304, 3);
+    case_pack(7, 3072, 1);
+    case_pack(1, 192, 2);
+    case_decoders();
     return gt_fails;
 }
 
 int main(int argc, char **argv) {
     gt_init(argc, argv);
-    const int muts[M_COUNT - 1] = {M_GEMV, M_ROUTER, M_GROUP, M_W13, M_W2, M_SUM, M_KV, M_ATTN, M_COMMIT};
-    const char *const what[M_COUNT - 1] = {"gemv_rows",    "router_rows", "moe_group_rows",
-                                           "moe_w13_rows", "moe_w2_rows", "moe_sum_rows",
-                                           "kv_rows",      "attn_rows",   "kv_commit_rows"};
+    const int muts[M_COUNT - 1] = {M_PACK, M_GEMV, M_ROUTER, M_GROUP, M_W13, M_W2, M_SUM, M_KV, M_ATTN, M_COMMIT};
+    const char *const what[M_COUNT - 1] = {"rows_pack",    "gemv_rows",     "router_rows",  "moe_group_rows",
+                                           "moe_w13_rows", "moe_w2_rows",   "moe_sum_rows", "kv_rows",
+                                           "attn_rows",    "kv_commit_rows"};
     return gt_suites("t_rows", suite, M_NONE, M_COUNT - 1, muts, what);
 }

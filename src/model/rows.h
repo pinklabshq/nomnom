@@ -17,8 +17,8 @@
 
 /* Byte offsets into the step scratch for R rows; activations token-major as in docs/multirow.md §3 */
 typedef struct {
-    size_t S, msgs, xa, xg, u, qg, k0, v0, dk, dv, kst, o, x2, x2g, y, z, zr, rids, rw;
-    size_t hdr, list, tiles, act, dout, yf, logits;
+    size_t S, msgs, xa, xg, u, up, qg, k0, v0, dk, dv, kst, o, op, x2, x2g, y, z, zr, rids, rw;
+    size_t hdr, list, tiles, act, dout, yf, yfp, logits;
     size_t total;
 } nn_rows_layout_t;
 
@@ -26,7 +26,7 @@ nn_rows_layout_t nn_rows_layout(const nn_dims_t *m, int R);
 
 /* the kernels of the step specialized for one R */
 typedef struct {
-    id<MTLComputePipelineState> proj, wo, head, router, group, sum, kv, attn, commit;
+    id<MTLComputePipelineState> pack, proj, wo, head, router, group, sum, kv, attn, commit;
     id<MTLComputePipelineState> w13[2][NN_MOE_CLASSES], w2[2][NN_MOE_CLASSES]; /* [NN_QFMT_*][tile class] */
     id<MTLComputePipelineState> attn_res_norm, msg_down, msg_out;
 } nn_rows_pipes_t;
