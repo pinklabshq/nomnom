@@ -76,7 +76,10 @@ int nn_pipes_init(nn_pipes_t *p, nn_gpu_t *g, const nn_dims_t *dm, char *err, si
     PIPE(pf->qr, "qr_post_T", NULL, 0);
     PIPE(pf->lrel, "lrel_T", NULL, 0);
     PIPE(pf->kv, "kv_post_T", NULL, 0);
-    PIPE(pf->attn, "attn_prefill", NULL, 0);
+    for (int st = 0; st < 2; st++) {
+        nn_fc_t fs[1] = {{NN_FC_APF_STORE, 1, st}};
+        PIPE(pf->attn[st], "attn_prefill", fs, 1);
+    }
     PIPE(pf->commit, "kv_commit", NULL, 0);
     PIPE(pf->sconv, "sconv_res_T", NULL, 0);
     PIPE(pf->attn_res, "attn_res_T", NULL, 0);

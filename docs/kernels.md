@@ -32,7 +32,7 @@ The parity target is the HF reference in bf16 (`docs/inkling2.md` §6). The engi
   | 32-39 | decode attention, short conv |
   | 64-67 | quantized weights: router, experts, quantized GEMV |
   | 96-98 | embedding, quantized message gates |
-  | 128-132 | prefill |
+  | 128-133 | prefill |
   | 160-165 | fused decode |
   | 192-197 | multi-row decode |
 
@@ -139,7 +139,7 @@ Design:
 | `attn_prefill` | `attn_prefill.metal` | causal, windowed attention for T queries; keys before the chunk from the cache, the rest from the chunk buffer |
 | `kv_commit` | `attn_prefill.metal` | copies the chunk's rows into the visit's cache (a local ring keeps only the last W) |
 
-Design: the chunk's own K and V go to a separate buffer first, because a local ring of W rows cannot take T new rows while the chunk's earlier queries still need the rows they would replace. `attn_prefill` runs `S = Q K^T` and `O += P V` on simdgroup matrices with bf16 inputs (exact products, f32 sums). It keeps the post-normalization rounding with two passes over the keys: pass 1 computes each row's final max and denominator on the rounded logits, pass 2 recomputes the logits and accumulates `bf16(exp(l - M) / Z) V`. Each logit's relative bias is one bf16 load from `lrel_T`'s table: computing `r_h . proj[:, t - s]` per key in both passes took about 16% of `attn_prefill`'s time on a full local window. The table (25 MB at 512 tokens) shares the prefill scratch of the message gates' norm, which is dead during attention.
+Design: the chunk's own K and V go to a separate buffer first, because a local ring of W rows cannot take T new rows while the chunk's earlier queries still need the rows they would replace. `attn_prefill` runs `S = Q K^T` and `O += P V` on simdgroup matrices with bf16 inputs (exact products, f32 sums). It keeps the post-normalization rounding with two passes over the keys: pass 1 computes each row's final max and denominator on the rounded logits, pass 2 recomputes the logits and accumulates `bf16(exp(l - M) / Z) V`. Each logit's relative bias is one bf16 load from `lrel_T`'s table: computing `r_h . proj[:, t - s]` per key in both passes took about 16% of `attn_prefill`'s time on a full local window. The table (25 MB at 512 tokens) shares the prefill scratch of the message gates' norm, which is dead during attention. On local visits (`NN_FC_APF_STORE`) pass 1 also stores each lane's rounded logits, at most 1,056 keys per query, and pass 2 reads them back instead of staging K and recomputing them; global visits would need the logits of every key, 252 MB per visit at 10k positions, and recompute.
 
 ### 2.5 Short convolutions and AttnRes
 

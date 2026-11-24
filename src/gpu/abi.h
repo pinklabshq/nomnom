@@ -529,6 +529,7 @@ enum nn_fc_prefill {
     NN_FC_GEMM_SOFTCAP = 130, /* bool: as NN_FC_GEMV_SOFTCAP */
     NN_FC_PF_QFMT = 131,      /* int, required: NN_QFMT_*, the expert format of moe_w13_T / moe_w2_T */
     NN_FC_PF_EMBED_FMT = 132, /* int: NN_EMBED_* of embed_gather_T */
+    NN_FC_APF_STORE = 133,    /* bool: attn_prefill keeps pass 1's logits in lgs for pass 2 */
 };
 enum {
     NN_PFM_NONE = 0,
@@ -692,7 +693,9 @@ NN_ABI_SIZE(nn_moet_args, 40);
  * attn_prefill: out [T, H d] at ld ldo, as attn_dec_* for each query: keys s0(t) .. t, those below t0
  *   from the cache (rows, window as nn_attn_args), the rest from the chunk; the relative bias of query
  *   t and key s is lb[t - t0, h, t - s] for t - s < X (lrel_T's table); sink f32 [T, H] at ld ldsink;
- *   gate f32 [T, H d] at ld ldgate. H == NN_ATTN_GROUP G, d in {32, 64, 128}.
+ *   gate f32 [T, H d] at ld ldgate. H == NN_ATTN_GROUP G, d in {32, 64, 128}. With NN_FC_APF_STORE,
+ *   lgs bf16 [T][H][nlk] holds each query's logits between the passes, nlk = nn_apf_keys(window)
+ *   (local visits only); otherwise lgs is unread.
  *   Grid: (ceil(T / NN_APF_QB), G) threadgroups of NN_APF_TG threads.
  * kv_commit: cache row of position s = chunk row s - t0, for the chunk's last min(T, rows) positions
  *   (a local ring keeps only W). Grid: (ceil(min(T, rows) d / 8 / NN_KVC_TG), G, 2) threadgroups of
@@ -708,12 +711,13 @@ enum {
     NN_APF_BUF_VC = 7,
     NN_APF_BUF_OUT = 8,
     NN_APF_BUF_ARGS = 9,
+    NN_APF_BUF_LGS = 10,
 };
 typedef struct {
-    int32_t d, H, X, T, t0, window, rows, crows, ldq, ldsink, ldgate, ldo;
+    int32_t d, H, X, T, t0, window, rows, crows, ldq, ldsink, ldgate, ldo, nlk;
     float scale; /* (float)(1 / sqrt(d)) */
 } nn_apf_args;
-NN_ABI_SIZE(nn_apf_args, 52);
+NN_ABI_SIZE(nn_apf_args, 56);
 
 enum { NN_LRT_BUF_R = 0, NN_LRT_BUF_PROJ = 1, NN_LRT_BUF_LB = 2, NN_LRT_BUF_ARGS = 3 };
 typedef struct {
@@ -725,6 +729,10 @@ NN_ABI_SIZE(nn_lrelt_args, 24);
 
 #define NN_APF_QB 16 /* queries per threadgroup: 2 x 8 rows for each of the NN_ATTN_GROUP heads */
 #define NN_APF_TG (32 * 2 * NN_ATTN_GROUP)
+
+/* keys one query block of a local visit runs over, in whole blocks of 32: its window plus the
+ * block's other queries */
+static inline int32_t nn_apf_keys(int32_t window) { return (window + NN_APF_QB - 1 + 31) / 32 * 32; }
 
 typedef struct {
     int32_t d, R, t0, log_scale, ldqin, ldrin, ldq, ldr;

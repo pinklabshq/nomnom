@@ -42,8 +42,10 @@ nn_pf_layout_t nn_pf_layout(const nn_dims_t *m, int T) {
     a.off = nn_take(&top, (size_t)(m->E + 1) * 4);
     a.list = nn_take(&top, tk * 4);
     a.tiles = nn_take(&top, (size_t)nn_moe_max_tiles(T, (int32_t)m->k, (int32_t)m->E) * 16);
-    a.act = nn_take(&top, tk * (size_t)m->I * 2);
-    a.dout = nn_take(&top, tk * D * 2);
+    const size_t act = tk * (size_t)m->I * 2, dout = tk * D * 2;
+    const size_t lgs = t * (size_t)m->H * (size_t)nn_apf_keys((int32_t)m->W) * 2;
+    a.act = a.lgs = nn_take(&top, act + dout >= lgs ? act : lgs - dout);
+    a.dout = nn_take(&top, dout);
     a.kpart = nn_take(&top, (size_t)NN_GEMM_SPLIT_TGS * NN_GEMM_BM * NN_GEMM_BN * 4);
     a.kcnt = nn_take(&top, (size_t)NN_GEMM_SPLIT_TGS * 4);
     a.total = top;
@@ -267,10 +269,23 @@ static void attention(px_t *x, const nn_layer_wt_t *L, int v, const size_t u[3],
 
     const int32_t window = L->global ? 0 : (int32_t)m->W, rows = (int32_t)nn_visit_kv_rows(m, v, x->c->ctx);
     const size_t kv = x->c->kv_off[v], half = nn_kv_half_bytes(G, d, rows);
-    const nn_apf_args aa = {
-        d, H, (int32_t)m->X, T, x->t0, window, rows, T, Dq, Nq, Nq, Dq, (float)(1.0 / sqrt((double)d))};
+    const nn_apf_args aa = {d,
+                            H,
+                            (int32_t)m->X,
+                            T,
+                            x->t0,
+                            window,
+                            rows,
+                            T,
+                            Dq,
+                            Nq,
+                            Nq,
+                            Dq,
+                            nn_apf_keys(window),
+                            (float)(1.0 / sqrt((double)d))};
     sx(x, P->q, NN_APF_BUF_Q);
     sx(x, P->lb, NN_APF_BUF_LB);
+    sx(x, P->lgs, NN_APF_BUF_LGS);
     sx(x, P->qg + (size_t)(2 * Dq + H * R) * 4, NN_APF_BUF_SINK);
     sx(x, P->qg + (size_t)Dq * 4, NN_APF_BUF_GATE);
     nn_set_buf(x->e, x->c->kv, kv, NN_APF_BUF_K);
@@ -279,7 +294,7 @@ static void attention(px_t *x, const nn_layer_wt_t *L, int v, const size_t u[3],
     sx(x, P->vc, NN_APF_BUF_VC);
     sx(x, P->o, NN_APF_BUF_OUT);
     nn_set_bytes(x->e, &aa, sizeof aa, NN_APF_BUF_ARGS);
-    nn_dispatch(x->e, x->pp->attn, nn_cdiv(T, NN_APF_QB), (NSUInteger)G, 1, NN_APF_TG);
+    nn_dispatch(x->e, x->pp->attn[!L->global], nn_cdiv(T, NN_APF_QB), (NSUInteger)G, 1, NN_APF_TG);
 
     const nn_kvc_args ca = {d, T, x->t0, window, rows, T};
     sx(x, P->kc, NN_KVC_BUF_KC);

@@ -25,6 +25,12 @@ static id<MTLComputePipelineState> pf_pipe(const char *fn, int mut) {
     return gt_pipeline(fn, fc, 1);
 }
 
+/* attn_prefill as the prefill runs it: local visits keep their logits between the passes */
+static id<MTLComputePipelineState> apf_pipe(int store, int mut) {
+    nn_fc_t fc[2] = {{NN_FC_PF_MUTATE, 0, mut}, {NN_FC_APF_STORE, 1, store}};
+    return gt_pipeline("attn_prefill", fc, 2);
+}
+
 /* one visit's weights, its cache and conv state before the chunk, and the chunk's inputs */
 typedef struct {
     dims_t m;
@@ -106,7 +112,7 @@ static void chunk_free(chunk_t *c) {
 }
 
 typedef struct {
-    id<MTLBuffer> qs, rs, proj, qin, rin, sink, gate, w[2], x[2], dl[2], st[2], kv, kc, vc, q, r, lb, out;
+    id<MTLBuffer> qs, rs, proj, qin, rin, sink, gate, w[2], x[2], dl[2], st[2], kv, kc, vc, q, r, lb, lgs, out;
 } gpu_t;
 
 static gpu_t gpu_new(const chunk_t *c) {
@@ -134,6 +140,7 @@ static gpu_t gpu_new(const chunk_t *c) {
     b.q = gt_buf(NULL, (size_t)T * H * d * 4);
     b.r = gt_buf(NULL, (size_t)T * H * R * 4);
     b.lb = gt_buf(NULL, (size_t)T * H * m->X * 2);
+    b.lgs = gt_buf(NULL, (size_t)T * H * nn_apf_keys(m->window) * 2);
     b.out = gt_buf(NULL, (size_t)T * H * d * 4);
     return b;
 }
@@ -199,8 +206,10 @@ static void encode_chunk(id<MTLComputeCommandEncoder> enc, const chunk_t *c, con
                                 H,
                                 H * d,
                                 H * d,
+                                nn_apf_keys(m->window),
                                 (float)(1.0 / sqrt(d))};
-        [enc setComputePipelineState:pf_pipe("attn_prefill", mut)];
+        [enc setComputePipelineState:apf_pipe(m->window != 0, mut)];
+        [enc setBuffer:b->lgs offset:0 atIndex:NN_APF_BUF_LGS];
         [enc setBuffer:b->q offset:0 atIndex:NN_APF_BUF_Q];
         [enc setBuffer:b->lb offset:0 atIndex:NN_APF_BUF_LB];
         [enc setBuffer:b->sink offset:0 atIndex:NN_APF_BUF_SINK];

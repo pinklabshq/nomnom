@@ -160,7 +160,11 @@ kernel void kv_commit(device const uint4 *kc [[buffer(NN_KVC_BUF_KC)]],
  * As in attn_dec, the probabilities are rounded to bf16 after normalization (M:134-135), which needs
  * each row's final max and denominator first: pass 1 runs the keys for them (online, on the rounded
  * logits), pass 2 recomputes the same logits and accumulates bf16(exp(l - M) / Z) V. The relative
- * bias comes from lrel_T's table. */
+ * bias comes from lrel_T's table. With NN_FC_APF_STORE (local visits, whose keys per query are few)
+ * pass 1 keeps each lane's rounded logits in lgs and pass 2 reads them back instead of recomputing
+ * them; every lane reads only what it wrote. */
+constant bool fc_apf_store [[function_constant(NN_FC_APF_STORE)]];
+constant bool apf_store = is_function_constant_defined(fc_apf_store) && fc_apf_store;
 constant constexpr int ap_kb = 32; /* keys per block */
 static_assert(NN_APF_TG == 32 * 2 * NN_ATTN_GROUP && NN_APF_QB == 16, "two halves of 8 queries per head");
 
@@ -190,6 +194,7 @@ static inline void ap_stage(device const uint4 *cache,
 template <int DF>
 static inline void ap_body(device const float *q,
                            device const ushort *lb,
+                           device uint *lgs,
                            device const float *sink,
                            device const float *gate,
                            device const uint4 *kcache,
@@ -220,6 +225,8 @@ static inline void ap_body(device const float *q,
     }
     const float sk = sink[(long)ri * a.ldsink + h];
     device const ushort *lbt = lb + ((long)ri * a.H + h) * a.X;
+    /* this lane's stored logits of key block kb: columns 8c + fc, 8c + fc + 1 as one bf16 pair */
+    device uint *lgt = lgs + (((long)ri * a.H + h) * a.nlk + fc) / 2;
 
     /* this lane's logits of key block kb: columns 8c + fc + e */
     auto logits = [&](int kb, thread float *lg, thread bool *ok) {
@@ -252,6 +259,11 @@ static inline void ap_body(device const float *q,
         float lg[8];
         bool ok[8];
         logits(kb, lg, ok);
+        if (apf_store)
+#pragma clang loop unroll(full)
+            for (int c = 0; c < 4; c++)
+                lgt[(kb - lo + 8 * c) / 2] =
+                    as_type<uint>(lg[2 * c]) >> 16 | (as_type<uint>(lg[2 * c + 1]) & 0xffff0000u);
 #pragma clang loop unroll(full)
         for (int i = 0; i < 8; i++) {
             if (!ok[i]) continue;
@@ -277,12 +289,26 @@ static inline void ap_body(device const float *q,
 #pragma clang loop unroll(full)
     for (int f = 0; f < DF; f++) of[f] = simdgroup_float8x8(0.0f);
     for (int kb = lo; kb <= tlast; kb += ap_kb) {
-        ap_stage(kcache, kchunk, ks, a, g, kb, tlast, ld, tid);
+        if (!apf_store) ap_stage(kcache, kchunk, ks, a, g, kb, tlast, ld, tid);
         ap_stage(vcache, vchunk, vs, a, g, kb, tlast, ld, tid);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         float lg[8];
         bool ok[8];
-        logits(kb, lg, ok);
+        if (apf_store) {
+#pragma clang loop unroll(full)
+            for (int c = 0; c < 4; c++) {
+                const uint w = lgt[(kb - lo + 8 * c) / 2];
+                lg[2 * c] = as_type<float>(w << 16);
+                lg[2 * c + 1] = as_type<float>(w & 0xffff0000u);
+#pragma clang loop unroll(full)
+                for (int e = 0; e < 2; e++) {
+                    const int s = kb + 8 * c + fc + e;
+                    ok[2 * c + e] = s >= s0 && s <= t;
+                }
+            }
+        } else {
+            logits(kb, lg, ok);
+        }
         simdgroup_bfloat8x8 pf[4];
 #pragma clang loop unroll(full)
         for (int c = 0; c < 4; c++) {
@@ -317,6 +343,7 @@ static inline void ap_body(device const float *q,
 
 kernel void attn_prefill(device const float *q [[buffer(NN_APF_BUF_Q)]],
                          device const ushort *lb [[buffer(NN_APF_BUF_LB)]],
+                         device uint *lgs [[buffer(NN_APF_BUF_LGS)]],
                          device const float *sink [[buffer(NN_APF_BUF_SINK)]],
                          device const float *gate [[buffer(NN_APF_BUF_GATE)]],
                          device const uint4 *kcache [[buffer(NN_APF_BUF_K)]],
@@ -330,8 +357,9 @@ kernel void attn_prefill(device const float *q [[buffer(NN_APF_BUF_Q)]],
                          uint sg [[simdgroup_index_in_threadgroup]],
                          uint lane [[thread_index_in_simdgroup]]) {
     threadgroup bfloat ks[ap_kb * (128 + 8)], vs[ap_kb * (128 + 8)];
-    if (a.d == 128) ap_body<16>(q, lb, sink, gate, kcache, vcache, kchunk, vchunk, out, a, ks, vs, tg, tid, sg, lane);
+    if (a.d == 128)
+        ap_body<16>(q, lb, lgs, sink, gate, kcache, vcache, kchunk, vchunk, out, a, ks, vs, tg, tid, sg, lane);
     else if (a.d == 64)
-        ap_body<8>(q, lb, sink, gate, kcache, vcache, kchunk, vchunk, out, a, ks, vs, tg, tid, sg, lane);
-    else ap_body<4>(q, lb, sink, gate, kcache, vcache, kchunk, vchunk, out, a, ks, vs, tg, tid, sg, lane);
+        ap_body<8>(q, lb, lgs, sink, gate, kcache, vcache, kchunk, vchunk, out, a, ks, vs, tg, tid, sg, lane);
+    else ap_body<4>(q, lb, lgs, sink, gate, kcache, vcache, kchunk, vchunk, out, a, ks, vs, tg, tid, sg, lane);
 }
