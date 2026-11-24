@@ -137,6 +137,19 @@ The ceiling ignores everything except bytes: launch latency, command-buffer roun
 
 The loop is why the dense weights matter: layers 6-17 run three times per token, so their attention weights and the experts they select are read three times. The experts are the largest share of the q4 budget, then the attention matrices, then the unembedding.
 
+### Prefill
+
+A prompt chunk is bound by compute instead: every token is multiplied through the weights it uses. A 512-token chunk at position 0 is 4.60 TFLOP of matmuls: 3.13 in the experts, 1.32 in the attention matrices, 0.08 in attention itself, 0.06 in the loop controllers and 0.01 in the router. `make probes` (`bench/probes/mmaprobe.m`) measures the rate the prefill kernels multiply at. On the M4 Pro (20 GPU cores):
+
+| | TFLOP/s |
+|---|---:|
+| simdgroup MMA, half or bfloat inputs, f32 accumulators, from registers | 7.66 |
+| the same fed from threadgroup memory, 4 x 4 accumulators per simdgroup | 7.27 |
+| tiled GEMM, 64 x 64 tiles staged from device memory, bfloat weights | 6.78 |
+| the same with NVFP4 weights decoded on staging | 6.63 |
+
+half accumulators are not allowed (§1.1 of `docs/kernels.md`) and run at a fifth of that rate anyway. The chunk ceiling is its FLOPs at the register rate: 601 ms, 852 tok/s. Report prefill results as a fraction of it.
+
 ## 5. Microbenchmarks
 
 GPU kernel tests accept `--bench` (`tests/gpu/gpu_test.h`) and print kernel times alongside the checks. Use them to compare kernel variants. They are not the end-to-end numbers above and should not be quoted as such.
