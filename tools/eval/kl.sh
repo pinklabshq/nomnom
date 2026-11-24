@@ -1,0 +1,39 @@
+#!/bin/sh
+# kl.sh - save the q4 reference distributions of the evaluation corpus, or compare a model against them.
+#
+#   tools/eval/kl.sh save <model.nnq> [decode] [prefill] [long]
+#   tools/eval/kl.sh cmp  <model.nnq> [decode] [prefill] [long]      (default: decode)
+#
+# decode: short.txt at --ctx 2048 --chunk 1 (one decode step per token); prefill: the same text in
+# 512-token chunks; long: long-origin.txt at --ctx 16384 in 512-token chunks. NOMNOM_EXP_* variables
+# pass through to nomnom. EVAL_DIR (~/models/evals) holds corpus/ and the reference directory
+# REF (default $EVAL_DIR/ref-q4-99b0ca2). cmp prints one JSON line per path after the text report.
+set -eu
+mode=${1:?usage: kl.sh save|cmp <model.nnq> [decode] [prefill] [long]}
+model=${2:?missing model}
+shift 2
+[ $# -gt 0 ] || set -- decode
+EVAL_DIR=${EVAL_DIR:-$HOME/models/evals}
+REF=${REF:-$EVAL_DIR/ref-q4-99b0ca2}
+NOMNOM=${NOMNOM:-build/nomnom}
+for path in "$@"; do
+    case $path in
+    decode) text=short.txt ctx=2048 chunk=1 ;;
+    prefill) text=short.txt ctx=2048 chunk=512 ;;
+    long) text=long-origin.txt ctx=16384 chunk=512 ;;
+    *) echo "kl.sh: unknown path $path" >&2; exit 2 ;;
+    esac
+    dir=$REF/$path
+    case $mode in
+    save) mkdir -p "$REF"; "$NOMNOM" ppl "$model" "$EVAL_DIR/corpus/$text" --ctx $ctx --chunk $chunk --topk 1024 --save-ref "$dir" ;;
+    cmp)
+        "$NOMNOM" ppl "$model" "$EVAL_DIR/corpus/$text" --ctx $ctx --chunk $chunk --kl "$dir" --json |
+            sed "s/^{/{\"path\":\"$path\",/" | tee /dev/stderr | python3 -c '
+import json, sys
+d = json.load(sys.stdin); k = d["kl"]
+print("%s: KL mean %.5f p99 %.4f max %.3f | same top-1 %.2f%% | dNLL %+.3f%% | tail %.4f | %.0f s" % (
+    d["path"], k["mean"], k["p99"], k["max"], 100 * k["same_top1"], k["dnll_pct"], k["mean_p_tail"], d["seconds"]))'
+        ;;
+    *) echo "kl.sh: unknown mode $mode" >&2; exit 2 ;;
+    esac
+done
