@@ -47,10 +47,12 @@ static inline uint attn_e4m3_code(float v) {
     return s | ((b >> 23) - 120u) << 3 | (b >> 20 & 7u);
 }
 
-/* the bf16 bits of e4m3 code c, exactly */
-static inline uint attn_e4m3_bf16(uint c) {
-    const uint s = (c & 0x80u) << 8, e = c >> 3 & 15u, m = c & 7u;
-    return e ? s | (e + 120u) << 7 | m << 4 : s | as_type<uint>((float)m * 0x1p-9f) >> 16;
+/* two e4m3 codes (bytes 0 and 1 of w) as a half2, exactly: each code's sign, exponent and mantissa
+ * placed in a half and scaled by 2^8 (e4m3's exponent bias is 7, half's 15), which also turns e4m3
+ * subnormals into the right half values */
+static inline half2 attn_e4m3x2(uint w) {
+    const uint h = (w & 0x80u) << 8 | (w & 0x7fu) << 7 | (w & 0x8000u) << 16 | (w & 0x7f00u) << 15;
+    return as_type<half2>(h) * half2(256.0h);
 }
 
 /* 8 cache elements, as 8 bf16 in a uint4 (element 2i in the low half of word i): from 16 bf16 bytes,
@@ -60,8 +62,8 @@ static inline uint4 attn_kv_load8(device const uchar *c, ulong e, uint part) {
     const uint2 w = ((device const uint2 *)(c + e))[part];
     uint4 r;
     for (uint i = 0; i < 4; i++) {
-        const uint x = i < 2 ? w.x >> 16 * i : w.y >> 16 * (i - 2);
-        r[i] = attn_e4m3_bf16(x & 0xffu) | attn_e4m3_bf16(x >> 8 & 0xffu) << 16;
+        const float2 f = float2(attn_e4m3x2((i < 2 ? w.x : w.y) >> 16 * (i % 2)));
+        r[i] = as_type<uint>(f.x) >> 16 | (as_type<uint>(f.y) & 0xffff0000u);
     }
     return r;
 }
