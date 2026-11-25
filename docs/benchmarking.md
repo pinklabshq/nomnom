@@ -246,6 +246,28 @@ build/nomnom serve <model.nnq> --port 8091 --ctx 32768 --parallel 1 &
 
 `needle` needs a context of 32,768 positions. A full run takes about an hour; run it on finalists, not on every point of a sweep.
 
+### 7.3 Quality tiers
+
+Every lossy setting ships with a tier. The tier is decided by `tools/eval/kl.sh cmp <model> decode` against the q4 references (decode path, `short.txt`, top 1024 per row) and, for a setting proposed as a tier's default, a `run_evals.py` run against the q4 baseline. Where the measured anchors sit, all against the q4 reference:
+
+| Anchor | path | mean KL | p99 KL | same top-1 | ΔNLL |
+|---|---|---:|---:|---:|---:|
+| q4 against itself | decode | 0 | 0 | 100% | 0 |
+| q4, prefill path against the decode reference (f32 summation order only) | prefill | 0.0112 | 0.122 | 97.41% | +0.005% |
+| llama.cpp IQ4_NL (5.3 bits per parameter), second half of each window, chat excluded | prefill | 0.0241 | 0.240 | 95.08% | -0.69% |
+| MLX 4-bit (mlx-community, 5.3 bits per parameter) | prefill | 0.0521 | 0.602 | 93.24% | +0.15% |
+
+| Tier | mean KL | p99 KL | same top-1 | ΔNLL | evals |
+|---|---:|---:|---:|---:|---|
+| exact | 0, or at most 0.015 for a change that only reorders f32 sums | ≤ 0.15 | ≥ 97% | within ±0.05% | unchanged |
+| balanced | ≤ 0.03 | ≤ 0.35 | ≥ 95% | ≤ +0.15% (MLX 4-bit's own gap) | every suite within its run-to-run noise or 1 point |
+| turbo | ≤ 0.08 | ≤ 1.0 | ≥ 92% | ≤ +1.0% | at most 2 points down per suite |
+
+- The exact tier's bound is the noise between two correct implementations: a change that only reorders sums cannot be held below what the prefill and decode paths already show between themselves.
+- Balanced keeps the distribution closer to q4 than either competitor is, and the NLL within MLX 4-bit's: a balanced build is as accurate as MLX's 4-bit build by NLL.
+- Turbo allows about MLX's distance from q4 in KL with more headroom in the tail. A turbo build is reported with its numbers, never as equal in quality to the 4-bit builds.
+- The q4 baseline of the evals is recorded in `bench/perf-ledger.md` (2026-11-25, task evals).
+
 A precision or numerics change is judged against the recorded baseline in `bench/perf-ledger.md`: report the change in mean NLL and top-1 accuracy with the speedup.
 
 ## 8. Where the time goes: `make profile`
