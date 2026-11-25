@@ -1219,3 +1219,58 @@ A 2-bit proxy with exact NVFP4 scoring of its top 16-64 rows would always pick t
 ### Why blocked
 
 The saving needs the proxy GEMV to run near its own byte floor: 144 MB in 0.55 ms instead of 259 MB in 1.02 ms. The decoder probe (2026-11-25, hardware probes) found every low-bit decoder in a GEMV instruction-bound at or below NVFP4's rate: 2-bit codes at 393 Gweights/s, which is 1.17 ms for the unembedding's 461 M weights, slower than NVFP4 today. L4, like the low-bit expert formats of L6-L7, waits on a cheaper decode-and-dot inner loop (products in half, several weights per instruction). With such a loop the projected saving is 0.4-0.5 ms per token, close to the plan's 0.5 ms bar.
+
+## 2026-11-25: dynamic expert count (L2)
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, 20-core GPU, macOS 27.2 |
+| Power | quality runs: AC Power, `powermode 2`; speed runs: AC Power, `powermode 2`, no thermal or performance warning at the start; the last speed round lost AC power at 13:43 and its runs after the switch are discarded (below) |
+| Commits | `perf-topk`: router pruning `NN_FC_ROUTE_PRUNE` and the `NOMNOM_EXP_TOPK*` knobs; speed rounds at `172bee3` (both pruned tiles plain), `fa02270` (w13 and w2 tiles shrunk), `0bfd7dc` (w13 tiles shrunk, as committed) |
+| Model | `~/models/inkling-2-mini-q4.nnq` |
+| Method | Quality: `NOMNOM_EXP_... tools/eval/kl.sh cmp <model> decode` against the q4 decode references (27,904 rows). Speed: `nomnom bench <model> --reps 3` and `build/profile <model> --bw 260 --pos 64,12000 --tokens 16 --warmup 4 --reps 3`, each policy alternating with plain q4, two rounds |
+
+The routing statistics (same day) show the router's weight is flat: one expert fewer per visit is 215 MB per token. The router can now drop selected experts by a fixed count, a weight relative to the visit's largest, an absolute weight, or a mass prefix; dropped slots get id -1 and weight 0 and the expert kernels skip them before loading anything (decode and prefill; multi-row steps refuse the knobs).
+
+### Quality, decode path
+
+| policy | experts per visit (text) | mean KL | p99 KL | same top-1 | ΔNLL | tier |
+|---|---:|---:|---:|---:|---:|---|
+| `TOPK_MIN_ABS=0.05` | 7.63 | 0.0172 | 0.180 | 96.79% | -0.083% | balanced |
+| `TOPK_MIN_W=0.2` | 7.35 | 0.0229 | 0.277 | 95.95% | -0.320% | balanced |
+| `TOPK=7` | 7.00 | 0.0262 | 0.287 | 95.37% | +0.542% | turbo |
+| `TOPK_MASS=0.9` | 6.87 | 0.0283 | 0.340 | 95.39% | +0.364% | turbo |
+| `TOPK_MIN_W=0.3` | 6.54 | 0.0441 | 0.514 | 94.18% | +0.358% | turbo |
+| `TOPK_MIN_ABS=0.08` | 6.28 | 0.0426 | 0.539 | 94.21% | +0.804% | turbo |
+| `TOPK=6` | 6.00 | 0.0462 | 0.635 | 93.74% | +1.214% | none |
+| `TOPK_MASS=0.8` | 5.73 | 0.0507 | 0.687 | 93.06% | +1.758% | none |
+| `TOPK=6 TOPK_RENORM=1` | 6.00 | 0.0590 | 0.806 | 92.98% | +2.377% | none |
+| `TOPK_MASS=0.9 TOPK_RENORM=1` | 6.87 | 0.0333 | 0.432 | 94.84% | +0.957% | turbo |
+
+Weight thresholds beat fixed counts and mass prefixes at the same expert count, and the two mildest lower the NLL: the low-weight tail experts add more noise than signal on this corpus. Renormalizing the kept weights always hurts.
+
+### Speed
+
+`nomnom bench` and `build/profile` feed synthetic token ids, on which the router is more peaked than on text: the same policies keep 6.42 (`MIN_W=0.2`), 5.08 (`MIN_W=0.3`) and 5.19 (`MIN_ABS=0.08`) experts per visit there, against 7.35, 6.54 and 6.28 on the corpus.
+
+tg128 tok/s, best rounds as committed (`0bfd7dc`, AC, 13:33-13:42):
+
+| policy | tg128 | GPU ms at 64 | GPU ms at 12k | w13 + w2 ms at 64 |
+|---|---|---|---|---|
+| q4 | 64.02, 63.31, 62.76, 65.26, 65.66 | 14.82-15.87 | 18.20-18.98 | 4.80-5.29 + 2.62-2.88 |
+| `TOPK_MIN_W=0.2` | 66.55, 66.19 | 14.92, 15.27 | 17.96, 18.21 | 4.66 + 2.59 |
+| `TOPK_MIN_W=0.3` | 70.64, 71.89 | 14.39, 14.19 | 17.46, 17.07 | 4.10 + 2.28 |
+| `TOPK_MIN_ABS=0.08` | 71.6 | 13.80 | 17.62 | 3.99 + 2.21 |
+
+The second round's last two runs (q4 45.62, `MIN_ABS=0.08` 48.4 tok/s) ran after the switch to battery and are left out.
+
+### What did not help, and why the gain is smaller than the bytes
+
+- Dropping three experts per visit saves 0.75 ms (first round, `172bee3`), not the 2.5 ms their bytes take at 260 GB/s. The expert kernels lose bandwidth as their work shrinks: w13 went from 1,147 MB in 4.92 ms (233 GB/s) to 729 MB in 4.26 ms (171 GB/s) at 5 experts. With fewer experts all of a dispatch's threadgroups fit in one wave, and its time approaches one threadgroup's latency rather than its bytes.
+- Smaller w2 tiles (4 rows per threadgroup instead of 8): w2 slower, 2.32 -> 3.00 ms at 5 experts; each 256-thread threadgroup carries a barrier and a slot sum, and twice as many cost more than the parallelism gives. Reverted.
+- Smaller w13 tiles (64-thread threadgroups of 16 rows under pruning, kept): w13 4.26 -> 4.08 ms at 5 experts.
+- `TOPK_MIN_ABS=0.05` (7.31 experts on synthetic ids) is no faster than q4: one pruned slot per visit on average saves less than the variance of its dispatch.
+
+### Reading the result
+
+Balanced pruning (`TOPK_MIN_W=0.2`) is 2-3% faster, turbo (`TOPK_MIN_W=0.3`, `TOPK_MIN_ABS=0.08`) 9-12%, on synthetic tokens. The quality is better than the byte savings suggest; the speed is worse, held back by the expert kernels' fixed cost once fewer than 8 experts run. The task evals of the finalists did not finish on battery and are still to run; until then the knobs stay off by default, as every lossy setting does.
