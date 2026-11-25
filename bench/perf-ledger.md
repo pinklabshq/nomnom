@@ -1559,3 +1559,19 @@ About +2% tg128, exact. pp512 drifted down within each session (605 to 490 tok/s
 | HumanEval (100) | 84.0% | 82.0% |
 
 Both differences are one or two items, inside the sampling error at n = 100 (about ±3.7 points for HumanEval). Speculative output differs from plain greedy (multi-row numerics, entry "greedy speculative decoding"), but task accuracy does not move beyond noise. `NOMNOM_EXP_ROWS_EXACT=1` makes the rows bit-identical on the tiny models but not yet on the real model (3 of 5 workloads still differ) and costs most of the speculative gain (copy 83 → 57.7 tok/s against 56.3 plain), so it stays off.
+
+## 2026-11-26: single-pass global prefill attention (#86, killed)
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, 20-core GPU, macOS 27.2; AC Power, `powermode 2`; subagent tests paused |
+| Commits | `perf-prefill-1pass` (not merged), on `5c442e5` |
+| Method | `nomnom bench <model> --reps 3` and `--prompt-tokens 10000 --decode 4 --reps 1`, knob off/on A B B A; `NOMNOM_EXP_PREFILL_1PASS=1 tools/eval/kl.sh cmp <model> long` |
+
+| | off | on |
+|---|---|---|
+| pp512 tok/s | 604.8, 604.9 | 557.7, 605.9 |
+| 10k-prompt TTFT s | 19.05, 21.07 | 21.08, 20.94 |
+| long-text KL (ctx 16384) | | mean 0.0033, p99 0.026, same top-1 97.43%, ΔNLL +0.020% |
+
+Computing Q·K^T once per tile instead of twice removes a third of the global attention FLOPs and half its K reads, inside the exact tier, but prefill gets no faster: global attention in prefill is not limited by that work. Killed; branch kept.
