@@ -1655,3 +1655,53 @@ Three changes on top of round one: small `w13` tiles in 8-row single-simdgroup t
 - The fused weighted sum serializes all tiles of a channel block inside one threadgroup; at R <= 4 that costs more than the `dout` traffic it saves (~0.6 MB per visit).
 - The finer `w13` split is neutral.
 Not merged; `main` keeps round one (speculative bench 90.5 tok/s in this session).
+
+## 2026-11-26: MTP drafter in the speculative loop (not merged)
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, 20-core GPU, macOS 27.2; AC Power, `powermode 2`; subagent tests paused |
+| Commits | `perf-mtp-drafter` (`f3204a1` plus the integration, committed as `b9f0a19`) |
+| Model | `inkling-2-mini-q4-mtp.nnq` (q4 converted with `--mtp`, which also carries the proxy unembedding) |
+| Method | `NOMNOM_EXP_SPEC=<k> NOMNOM_EXP_SPEC_W=<w> nomnom bench <model> --reps 3`; `tools/eval/spec_workloads.py --reps 1` against `nomnom serve`; draft GPU time from `GPUEndTime - GPUStartTime` of the draft command buffer |
+
+`NOMNOM_EXP_SPEC=2` runs the MTP drafter every step, feeds it the committed tap rows only (decode taps, the emitted rows of a verify, the prefill tail) and verifies whichever of the n-gram and MTP windows has the larger expected accepted count.
+
+| | tg128 tok/s |
+|---|---:|
+| `SPEC=0` | 64.94 |
+| `SPEC=1 W=4` | 86.42 |
+| `SPEC=2 W=4` | 25.66 |
+| `SPEC=2 W=8` | 22.93 |
+
+Workloads, `SPEC=1` / `SPEC=2` (tok/s): copy 84.1 / 44.5, edit 57.1 / 23.1, chat 58.9 / 23.6, prose 61.7 / 25.8 and 62.5 / 25.8.
+
+A draft took 22.9 ms of GPU time (a decode step is about 15 ms):
+
+| phase | ms |
+|---|---:|
+| backbone, 3 layers | 13.5 |
+| of which bf16 `down_proj` (2304 x 9216, K above `NN_QROW_MAX`, so not quantized) | 3 x 3.9 |
+| candidates: proxy scan of 7 rows over 200k rows | 3.5-4.0 |
+| candidates: top-K and merge, 7 rows one after another | 7 x (0.20 + 0.12) |
+
+The bf16 GEMV indexed its accumulators with the runtime row count, so nothing unrolled; unrolled with vector loads it takes 0.52 ms (backbone 13.5 -> 4.5 ms, same summation order, `t_mtp` unchanged). A draft is then about 10 ms.
+
+### Why it stops here
+
+With the current verify cost `T(R)` = 1.35 / 2.2 / 2.95 decode steps at 2 / 4 / 8 rows and a draft cut to about 3.5 ms (0.23 steps; batched top-K, a faster proxy scan), the measured drafter acceptance (`docs/inkling2-mtp.md` section 9: alpha 0.67 pooled, 0.75-0.84 code, 0.5-0.6 prose) projects to:
+
+| alpha | w = 2 | w = 4 | w = 8 |
+|---|---:|---:|---:|
+| 0.55 (prose) | 0.98 | 0.86 | 0.69 |
+| 0.67 (pooled) | 1.06 | 1.00 | 0.79 |
+| 0.80 (code) | 1.14 | 1.21 | 1.31 |
+
+That is below the 1.3x pooled the plan asks for, and copy-heavy text already gets +46% from the n-gram drafter. The drafter pays only once a 4-row verify costs about 1.6 decode steps or less.
+
+### Also found, to fix if this comes back
+
+- The decayed MTP acceptance starts at 0.5; one miss puts it below the width gate, and since it only updates when MTP drafts are verified, MTP stays off for the rest of the generation while the drafter keeps running every step.
+- The drafter runs before the n-gram decision and even when the step cannot verify.
+- The prefill tap buffer is per model while its position is per context, so interleaved serve jobs can seed one context's drafter with another's prompt tail.
+- `nn_spec_free` leaves decode tap capture on for the context.
