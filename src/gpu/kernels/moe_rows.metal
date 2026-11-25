@@ -261,6 +261,8 @@ kernel void moe_w2_rows(device const uchar *w [[buffer(NN_MOER_BUF_W)]],
 
 /* Thread e lists expert e's entries in row order; the experts' offsets come from a prefix sum over the
  * threadgroup, and each selected expert takes the next tile of its size class. */
+static_assert(NN_ROWS_MAX * NN_MOE_MAX_K <= NN_ROUTER_MAX_E, "one bitset word per 32 entries");
+
 kernel void moe_group_rows(device const int *ids [[buffer(NN_MOER_BUF_IDS)]],
                            device nn_moer_hdr &hdr [[buffer(NN_MOER_BUF_HDR)]],
                            device int *list [[buffer(NN_MOER_BUF_LIST)]],
@@ -279,7 +281,7 @@ kernel void moe_group_rows(device const int *ids [[buffer(NN_MOER_BUF_IDS)]],
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if ((int)e < nk) {
         const int id = ids[e];
-        atomic_fetch_or_explicit(&match[id * 4 + e / 32], 1u << (e % 32), memory_order_relaxed);
+        if (id >= 0 && id < a.E) atomic_fetch_or_explicit(&match[id * 4 + e / 32], 1u << (e % 32), memory_order_relaxed);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     uint bits[4] = {0, 0, 0, 0};
