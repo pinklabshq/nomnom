@@ -1693,8 +1693,8 @@ With the current verify cost `T(R)` = 1.35 / 2.2 / 2.95 decode steps at 2 / 4 / 
 
 | alpha | w = 2 | w = 4 | w = 8 |
 |---|---:|---:|---:|
-| 0.55 (prose) | 0.98 | 0.86 | 0.69 |
-| 0.67 (pooled) | 1.06 | 1.00 | 0.79 |
+| 0.55 (prose) | 0.98 | 0.83 | 0.69 |
+| 0.67 (pooled) | 1.06 | 1.00 | 0.79 (measured N(8) = 2.52) |
 | 0.80 (code) | 1.14 | 1.21 | 1.31 |
 
 That is below the 1.3x pooled the plan asks for, and copy-heavy text already gets +46% from the n-gram drafter. The drafter pays only once a 4-row verify costs about 1.6 decode steps or less.
