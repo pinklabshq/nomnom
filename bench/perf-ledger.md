@@ -1606,3 +1606,27 @@ Pipelining the plain steps is slower (bench -4%, chat -16%, prose -7 to -11%) wi
 | step | 16.98 (66%) | 38.43 (48%) |
 
 The expert row kernels are 62% of a 4-row step at ~2 rows per expert, streaming at 106-137 GB/s against 207-230 GB/s in decode. That is where verify steps can get cheaper.
+
+## 2026-11-26: decode-shaped expert row kernels for small tiles
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, 20-core GPU, macOS 27.2; AC Power, `powermode 2`; subagent tests paused |
+| Commits | `edff160` (merged as `6d3b499`) against `main` `274bf95` |
+| Method | `build/profile <model> --bw 260 --pos 2000 --rows 2,4,8 --text ~/models/evals/corpus/short.txt --tokens 16 --warmup 4 --reps 3`; `NOMNOM_EXP_SPEC=1 NOMNOM_EXP_SPEC_W=4 nomnom bench <model> --reps 3`, A B B A |
+
+At R = 2..8 most expert tiles hold one to four rows (~2 rows per expert at R = 4), and the row kernels streamed them far below decode's rate. The grids are now weight-row-block-major as decode's, small `w2` tiles use decode's split (8 output rows per 32-thread group, 288 groups per expert instead of 72), the size classes merge to <=4 / 5-8 / 9-16 (one dispatch per kernel at R <= 4 instead of two), and `moe_group_rows` builds per-entry bitsets instead of rescanning the entry list twice per expert. Lane-to-row assignment and per-entry accumulation are unchanged, so outputs equal the previous row kernels.
+
+| rows | step ms before | step ms after | w13 % of floor | w2 % of floor |
+|---:|---:|---:|---|---|
+| 2 | 23.11 | 22.66 | 85 → 84 | 70 → 66 |
+| 4 | 37.75 | 34.20 | 60 → 68 | 48 → 51 |
+| 8 | 50.21 | 46.31 | 62 → 69 | 53 → 58 |
+
+| | before | after |
+|---|---|---|
+| `SPEC=1` bench tg128 | 89.29, 89.30 | 92.54, 92.85 |
+
+### Reading the result
+
+A 4-row verify step is 9% cheaper and the speculative bench 3.8% faster (92.7 tok/s, 3.7x MLX's 25.2). `w2` is still at about half its floor in rows and 79% in decode; that is the next target.
