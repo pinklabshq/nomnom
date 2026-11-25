@@ -1705,3 +1705,25 @@ That is below the 1.3x pooled the plan asks for, and copy-heavy text already get
 - The drafter runs before the n-gram decision and even when the step cannot verify.
 - The prefill tap buffer is per model while its position is per context, so interleaved serve jobs can seed one context's drafter with another's prompt tail.
 - `nn_spec_free` leaves decode tap capture on for the context.
+
+## 2026-11-26: simdgroup-matrix w2 for small expert tiles
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, 20-core GPU, macOS 27.2; AC Power, `powermode 2`; subagent tests paused |
+| Commits | `perf-rows-mma` against `main` `e0849eb` |
+| Method | `build/profile <model> --bw 260 --pos 2000 --rows 2,4,8 --text short.txt --tokens 16 --warmup 4 --reps 3`; `NOMNOM_EXP_SPEC=1 NOMNOM_EXP_SPEC_W=4 nomnom bench <model> --reps 3`, A B B A |
+
+Expert tiles of up to 4 entries summed every entry on the lanes, 2-4 FMAs per decoded weight. Two variants:
+
+| rows | step GPU ms, `main` / all small tiles on MMA / only w2 on MMA | w13 ms | w2 ms (% of floor) |
+|---:|---|---|---|
+| 2 | 24.68 / 27.03 / 24.54 | 7.16 / 9.66 / 7.15 | 4.89 (60%) / 4.82 (61%) / 4.94 (60%) |
+| 4 | 36.88 / 35.88 / 34.60 | 12.83 / 13.84 / 12.37 | 8.48 (50%) / 6.36 (66%) / 6.24 (67%) |
+| 8 | 50.11 / 50.96 / 49.15 | 18.11 / 21.56 / 18.22 | 10.76 (56%) / 9.41 (64%) / 9.77 (61%) |
+
+`SPEC=1` bench tg128: all on MMA 82.05, 82.01 against `main` 86.11, 86.32; only w2 on MMA 86.75, 86.82 against `main` 85.96, 86.15 (+0.9%).
+
+Merged the w2-only variant: small w13 tiles stay on the lanes (matrix w13 costs 8 entries of work and loses at every R) and write the bf16 row pairs the matrix w2 reads. The scalar small-w2 path is gone. Multi-row logits change by summation order only; `t_rows` checks every kernel against the reference, the real-model multi-row pick check has 0 mismatches, and on the tiny random model one of two repeated-continuation probes now flips a near tie, so the probe search in `t_spec` widens to 48 prompts.
+
+This session's numbers run about 4% under the earlier ones on unchanged code (`main` 86.1 against 90.6 at 01:58), so compare only within a pair.
