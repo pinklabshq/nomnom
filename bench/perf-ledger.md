@@ -1128,3 +1128,43 @@ Folding AttnRes into its consumers (K1) and computing the message half of the ga
 - **K1 killed.** Removing the 47 AttnRes dispatches of the first two sites saves 0.40 ms. A fold does not remove that work: each consumer threadgroup must still run AttnRes's chain of dependent phases (two passes over up to five sources, two reductions, a norm) before its first dot product. What a fold saves is the launch, about 0.4 us each in the decode stream (2026-11-24), and whatever of the prologue overlaps the consumer's weight loads. The router's GEMV is itself latency-bound, so the MLP site has nothing to overlap with (its whole dispatch is worth 0.02-0.15 ms here); the q/k/v site is worth 0.15-0.18 ms at most, of which a prologue that still sits in front of the dots keeps a fraction. The bar after the first two sites was 0.15 ms; the fold cannot reach it.
 - **K2 killed.** With the message half of `Down` skipped entirely, the message-gates group does not get faster: `msg_gate_down_q` is bound by its norm reduction, its K loop of about two iterations per thread and its final reduction, not by the half of K it would no longer read. A batched launch per pass would add work on top. The bar was 0.1 ms.
 - The skip-both setting is the nearest thing to an AttnRes cost in the shipped graph: 8.4 us per dispatch, close to the census's 8.3 us average for the group.
+
+## 2026-11-25: local attention at full windows (K3 killed)
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, 20-core GPU, macOS 27.2 |
+| Power | AC Power, `powermode 2`, no thermal or performance warning before or after (12:07-12:15) |
+| Commits | base `99b0ca2`-equivalent decode (`../nomnom-base`, `build/profile`); variant on `perf-attn-local` (not merged): `attn_fused`'s logits with `NN_FC_AF_QL` lanes per key row below 16, chosen per visit when it attends at least 512 keys |
+| Method | `build/profile <model> --bw 260 --pos 64,4000,12000 --tokens 16 --warmup 4 --reps 3`, two rounds of base, L=2, L=4, L=8, control (variant build, never switching), base |
+
+`attn_fused` costs 2.26 ms per token past 1,024 positions: 40 local visits at about 56 us each, one threadgroup per kv head on 8 of the 20 cores. Its logit phase gives each key row to 16 lanes and adds their parts with four rounds of shuffles per head; with fewer lanes per row each lane sums more dimensions and fewer shuffles are needed.
+
+### Kernel alone (`t_attn_fused --bench`, us per visit, two rounds)
+
+| keys | L=16 (shipped) | L=8 | L=4 | L=2 | L=1 |
+|---|---:|---:|---:|---:|---:|
+| 64 | 25.5, 10.2 | 22.5, 10.4 | 26.2, 11.4 | 25.3, 14.8 | 28.4, 14.2 |
+| 1024 local | 62.9, 38.3 | 50.1, 34.0 | 48.0, 33.4 | 43.3, 33.7 | 43.1, 31.6 |
+
+### In the decode (local attention group, ms per token at 12k positions)
+
+| build | runs |
+|---|---|
+| base | 2.264, 2.269, 2.241, 2.262 |
+| L=2 from 512 keys | 2.163, 2.208 |
+| L=4 | 2.303, 2.301 |
+| L=8 | 2.301, 2.322 |
+| control | 2.326, 2.259 |
+
+The best variant saves about 0.07 ms per token at 12k positions. The bar was 0.3 ms. Outputs stayed within the attention tests (`t_attn_fused` runs every case with both layouts; `t_rows` keeps `attn_rows` bit-identical to `attn_fused`; `t_exec_tiny` passes).
+
+### What did not help
+
+- **Fewer lanes per key row.** 5-7 us per visit alone at 1,024 cold keys, 1.5-2.5 us in the decode, and slower at short windows (hence the switch at 512 keys).
+- **The relative bias computed by the lane that writes the key's logits**, removing the bias phase and its barrier: slower everywhere, attention 0.96 -> 1.37 ms per token at position 64. One lane per key then runs 16 strided `proj` loads and 48 FMAs per key serially, where the separate phase spreads them over 512 threads.
+- The kernel-alone numbers overstate the gain: the decode's local keys are mostly cache-resident and the phases' chain, not the logits' arithmetic, sets the time.
+
+### Not tried
+
+Spreading one visit over 2-3 threadgroups (the plan's variant B) needs threadgroups that wait for each other, which is safe only if they are co-resident; K6 step 1 measures that first. The simdgroup-matrix logits (variant A) were not built: a layout change of the same phase gave 3% of the attention time.
