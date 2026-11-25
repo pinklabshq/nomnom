@@ -1168,3 +1168,27 @@ The best variant saves about 0.07 ms per token at 12k positions. The bar was 0.3
 ### Not tried
 
 Spreading one visit over 2-3 threadgroups (the plan's variant B) needs threadgroups that wait for each other, which is safe only if they are co-resident; K6 step 1 measures that first. The simdgroup-matrix logits (variant A) were not built: a layout change of the same phase gave 3% of the attention time.
+
+## 2026-11-25: CPU-SLC-GPU interaction and dispatch costs (H4, H5; K7 and K8 dropped)
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, 20-core GPU, macOS 27.2 |
+| Power | AC Power, `powermode 2`, no thermal or performance warning |
+| Commits | `9a4b884` (`perf-hw-probes2`) |
+| Method | `build/dispatchprobe` and `build/slcprobe`, each alone under the GPU lock; tables in `docs/apple-silicon.md` §10.5-10.6 |
+
+These two probes decide whether a CPU thread prefetching weights into the SLC (K7) and a Metal 4 encoder overlapping weight streaming with latency-bound kernels (K8) are worth building.
+
+### Results
+
+- **Barriers.** A chain of dependent dispatches costs 1.22 us per tiny dispatch and 27.59 us per latency-bound one in Metal 3's serial encoder, and exactly the same with a Metal 4 `MTL4ComputeCommandEncoder` and intra-pass barriers. The concurrent Metal 3 encoder with buffer barriers is slower (1.39, 28.75 us).
+- **Overlap.** An 8 MB stream and a latency-bound kernel dispatched together with no barrier take 76.7 us per pair (Metal 3 concurrent) and 80.1 us (Metal 4) against 66.0 and 64.7 us one after the other: 16-24% slower than the sum.
+- **CPU-warmed lines.** After a P-core reads a buffer, the GPU reads it at 155-186 GB/s for 2-8 MB, slower than after eviction (182-234), and faster only at 16-32 MB (279-305 against 249-251).
+- **Progress visibility.** A spinning CPU sees 1-2 of 64 per-dispatch progress stores before the command buffer completes; `MTLSharedEvent` wakes a waiting CPU 47 us after the GPU ends.
+- **Interference.** CPU threads streaming memory take bandwidth from the GPU: 239 GB/s alone, 162 GB/s beside 10 P-cores reading 101 GB/s.
+
+### Decisions
+
+- **K8 (Metal 4 encoder for decode): dropped.** Its premise was a barrier at most 0.2 us and real overlap of streaming with latency-bound work; the barrier costs what the serial encoder already does and the overlap is negative.
+- **K7 (CPU prefetch into the SLC): dropped.** It needed a GPU speedup from CPU-warmed lines and progress visibility under 10 us. The speedup exists only for 16-32 MB regions and is negative for the 4-11 MB per-visit regions a prefetch would target, the CPU cannot see the GPU's progress, and its own traffic slows the GPU's.
