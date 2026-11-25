@@ -63,7 +63,8 @@ int nn_pipes_init(nn_pipes_t *p, nn_gpu_t *g, const nn_dims_t *dm, const nn_exp_
     PIPE(p->pv, "attn_dec_pv", fk, kv8 ? 2 : 1);
     PIPE(p->out, "attn_dec_out", fd, 1);
     nn_fc_t fa[3] = {{NN_FC_HEAD_D, 0, (int32_t)dm->d}, {NN_FC_REL_R, 0, (int32_t)dm->R}, {NN_FC_KV_FP8, 1, 1}};
-    PIPE(p->attn_fused, "attn_fused", fa, kv8 ? 3 : 2);
+    PIPE(p->attn_fused[0], "attn_fused", fa, 2);
+    PIPE(p->attn_fused[1], "attn_fused", fa, kv8 ? 3 : 2);
     nn_fc_t fr[1] = {{NN_FC_ROUTE_PRUNE, 1, 1}};
     PIPE(p->router, "router", fr, prune);
     PIPE(p->argmax, "argmax", NULL, 0);
@@ -89,12 +90,14 @@ int nn_pipes_init(nn_pipes_t *p, nn_gpu_t *g, const nn_dims_t *dm, const nn_exp_
     PIPE(pf->qr, "qr_post_T", NULL, 0);
     PIPE(pf->lrel, "lrel_T", NULL, 0);
     nn_fc_t fk8[1] = {{NN_FC_KV_FP8, 1, 1}};
-    PIPE(pf->kv, "kv_post_T", fk8, kv8);
+    PIPE(pf->kv[0], "kv_post_T", NULL, 0);
+    PIPE(pf->kv[1], "kv_post_T", fk8, kv8);
     for (int st = 0; st < 2; st++) {
         nn_fc_t fs[2] = {{NN_FC_APF_STORE, 1, st}, {NN_FC_KV_FP8, 1, 1}};
-        PIPE(pf->attn[st], "attn_prefill", fs, kv8 ? 2 : 1);
+        PIPE(pf->attn[st], "attn_prefill", fs, kv8 && !st ? 2 : 1);
     }
-    PIPE(pf->commit, "kv_commit", fk8, kv8);
+    PIPE(pf->commit[0], "kv_commit", NULL, 0);
+    PIPE(pf->commit[1], "kv_commit", fk8, kv8);
     PIPE(pf->sconv, "sconv_res_T", NULL, 0);
     PIPE(pf->attn_res, "attn_res_T", NULL, 0);
     PIPE(pf->msg_norm, "msg_norm", NULL, 0);
@@ -267,7 +270,7 @@ static attn_geo_t attn_geo(const gx_t *x, const nn_layer_wt_t *L, int v) {
     const nn_dims_t *m = x->m;
     attn_geo_t a = {.window = L->global ? 0 : (int32_t)m->W, .rows = nn_visit_kv_rows(m, v, x->c->ctx)};
     a.kv = x->c->kv_off[v];
-    a.half = nn_kv_half_bytes_e((int32_t)m->G, (int32_t)m->d, a.rows, m->kv_esize);
+    a.half = nn_kv_half_bytes_e((int32_t)m->G, (int32_t)m->d, a.rows, nn_visit_kv_esize(m, v));
     a.n = x->t - nn_attn_first_key(x->t, a.window) + 1;
     a.scale = (float)(1.0 / sqrt((double)m->d));
     return a;
@@ -307,7 +310,7 @@ static void attention_fused(gx_t *x, const nn_layer_wt_t *L, int v, const attn_g
     nn_set_buf(x->e, x->c->kv, g->kv + g->half, NN_AF_BUF_V);
     arg_a(x, ar->o, NN_AF_BUF_OUT);
     nn_set_bytes(x->e, &a, sizeof a, NN_AF_BUF_ARGS);
-    nn_dispatch(x->e, x->p->attn_fused, (NSUInteger)m->G, 1, 1, NN_AF_TG);
+    nn_dispatch(x->e, x->p->attn_fused[L->global], (NSUInteger)m->G, 1, 1, NN_AF_TG);
 }
 
 /* A1-A8 in five launches for keys beyond attn_fused's threadgroup: qr_post, kv_post, then the

@@ -17,10 +17,11 @@
 typedef struct {
     id<MTLComputePipelineState> gemm[3][2][2]; /* [bf16, nvfp4, mxfp8][round][softcap] */
     id<MTLComputePipelineState> w13[2], w2[2]; /* NN_QFMT_* */
-    id<MTLComputePipelineState> route, group, sum, qr, lrel, kv, commit, sconv, attn_res, msg_norm;
-    id<MTLComputePipelineState> attn[2];    /* attn_prefill, [NN_FC_APF_STORE] (local visits) */
-    id<MTLComputePipelineState> msg_out[2]; /* bf16, NVFP4 controllers */
-    id<MTLComputePipelineState> embed[2];   /* NN_EMBED_* */
+    id<MTLComputePipelineState> route, group, sum, qr, lrel, sconv, attn_res, msg_norm;
+    id<MTLComputePipelineState> kv[2], commit[2]; /* [local, global visit] */
+    id<MTLComputePipelineState> attn[2];          /* attn_prefill, [NN_FC_APF_STORE] (local visits) */
+    id<MTLComputePipelineState> msg_out[2];       /* bf16, NVFP4 controllers */
+    id<MTLComputePipelineState> embed[2];         /* NN_EMBED_* */
 } nn_pf_pipes_t;
 
 typedef struct {
@@ -28,7 +29,7 @@ typedef struct {
     id<MTLComputePipelineState> seg[2][2];   /* gemv_seg_[bf16, nvfp4][sconv epilogue] */
     id<MTLComputePipelineState> embed[2][2]; /* [NN_EMBED_*][row from the ids slot] */
     id<MTLComputePipelineState> rmsw, attn_res, attn_res_norm, msg_down, msg_out, msg_down_q, msg_out_q, qr, kv, qk, pv,
-        out, attn_fused, router, argmax;
+        out, attn_fused[2], router, argmax;
     id<MTLComputePipelineState> w13[2], w2[2]; /* NN_QFMT_*; w2 with the MLP conv epilogue */
     nn_router_args route;                      /* E, D, k, route_scale and the pruning knobs */
     int route_prune;                           /* router and experts built with NN_FC_ROUTE_PRUNE */

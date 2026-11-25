@@ -237,7 +237,7 @@ static void count(const nn_weights_t *w,
             f[NN_PG_PROJ] += 2.0 * T * wt_params(proj[i]);
         }
         const int32_t window = L->global ? 0 : (int32_t)m->W;
-        const double key_bytes = (double)(m->G * m->d) * 2 * (m->kv_esize ? m->kv_esize : 2);
+        const double key_bytes = (double)(m->G * m->d) * 2 * (L->global && m->kv_esize == 1 ? 1 : 2);
         double keys = 0;
         int ag = NN_PG_ATTN;
         if (chunk && ts[T - 1] + 1 > NN_AF_MAX_KEYS && !window) ag = NN_PG_ATTN_SPLIT;
