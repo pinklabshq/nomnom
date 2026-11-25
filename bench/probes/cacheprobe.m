@@ -36,8 +36,12 @@ static id<MTLComputePipelineState> pipe_for(const char *name) {
 }
 
 /* best GPU time of `reps` command buffers after `warmups` untimed ones, one dispatch each */
-static double time_dispatch(id<MTLComputePipelineState> p, void (^bind)(id<MTLComputeCommandEncoder>), MTLSize grid,
-                            NSUInteger tg, int warmups, int reps) {
+static double time_dispatch(id<MTLComputePipelineState> p,
+                            void (^bind)(id<MTLComputeCommandEncoder>),
+                            MTLSize grid,
+                            NSUInteger tg,
+                            int warmups,
+                            int reps) {
     double best = 1e9;
     for (int it = -warmups; it < reps; it++) {
         id<MTLCommandBuffer> cb = [queue commandBuffer];
@@ -76,16 +80,13 @@ static void build_split(uint32_t *slots, uint32_t *idx, uint32_t chunk) {
             idx[i] = idx[j];
             idx[j] = t;
         }
-        for (uint32_t i = 0; i < chunk; i++)
-            slots[(size_t)(base + idx[i]) * SLOT_U32] = base + idx[(i + 1) % chunk];
+        for (uint32_t i = 0; i < chunk; i++) slots[(size_t)(base + idx[i]) * SLOT_U32] = base + idx[(i + 1) % chunk];
     }
 }
 
 static void fmt_size(size_t b, char *s, size_t cap) {
-    if (b >= (size_t)1 << 20)
-        snprintf(s, cap, "%.2f MB", (double)b / 1048576.0);
-    else
-        snprintf(s, cap, "%.0f KB", (double)b / 1024.0);
+    if (b >= (size_t)1 << 20) snprintf(s, cap, "%.2f MB", (double)b / 1048576.0);
+    else snprintf(s, cap, "%.0f KB", (double)b / 1024.0);
 }
 
 typedef struct {
@@ -93,9 +94,7 @@ typedef struct {
     double bw, lat1, lat32;
 } row;
 
-static void usage(void) {
-    fprintf(stderr, "usage: cacheprobe [--max-mb 512] [--tg 256] [--quick]\n");
-}
+static void usage(void) { fprintf(stderr, "usage: cacheprobe [--max-mb 512] [--tg 256] [--quick]\n"); }
 
 int main(int argc, char **argv) {
     @autoreleasepool {
@@ -249,8 +248,8 @@ int main(int argc, char **argv) {
                 char a[32], b[32];
                 fmt_size(rows[i - 1].bytes, a, sizeof a);
                 fmt_size(rows[i].bytes, b, sizeof b);
-                printf("  latency 1 chain   %s -> %s : %.2f -> %.2f ns (%.1fx)\n", a, b, rows[i - 1].lat1,
-                       rows[i].lat1, rows[i].lat1 / rows[i - 1].lat1);
+                printf("  latency 1 chain   %s -> %s : %.2f -> %.2f ns (%.1fx)\n", a, b, rows[i - 1].lat1, rows[i].lat1,
+                       rows[i].lat1 / rows[i - 1].lat1);
                 any = 1;
             }
             if (rows[i].lat32 > rows[i - 1].lat32 * 1.5) {

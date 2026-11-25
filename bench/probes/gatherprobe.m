@@ -238,7 +238,7 @@ int main(int argc, char **argv) {
                 bufs[i] = pl ? [dev newBufferWithBytesNoCopy:(char *)map + off
                                                       length:(NSUInteger)pl
                                                      options:MTLResourceStorageModeShared
-                                                   deallocator:nil]
+                                                 deallocator:nil]
                              : nil;
             }
             if (!bufs[0]) die("newBufferWithBytesNoCopy failed");
@@ -295,8 +295,8 @@ int main(int argc, char **argv) {
         }
         double fill = now_s() - tf;
         outbuf = [dev newBufferWithLength:8u << 20 options:MTLResourceStorageModeShared];
-        printf("buffers: %u x %.2f GB shared, %.1f GB total, filled in %.0f ms (%.1f GB/s CPU)\n", nbuf,
-               bufbytes / 1e9, nbuf * bufbytes / 1e9, fill * 1e3, nbuf * bufbytes / fill / 1e9);
+        printf("buffers: %u x %.2f GB shared, %.1f GB total, filled in %.0f ms (%.1f GB/s CPU)\n", nbuf, bufbytes / 1e9,
+               nbuf * bufbytes / 1e9, fill * 1e3, nbuf * bufbytes / fill / 1e9);
 
         printf("\n(1) sequential read, one dispatch\n");
         uint64_t seq = bufbytes < (1ull << 30) ? bufbytes : (1ull << 30);
@@ -324,8 +324,8 @@ int main(int argc, char **argv) {
                 }
                 double ts = run_dispatches(&sc, 1, outbuf);
                 double tq = run_dispatches(&sq, 1, outbuf);
-                printf("  %6.2f MB %2u %10.1f %8.1f %10.1f %8.1f %6.2f\n", b / 1e6, n, total / ts / 1e9,
-                       ts * 1e6, total / tq / 1e9, tq * 1e6, ts / tq);
+                printf("  %6.2f MB %2u %10.1f %8.1f %10.1f %8.1f %6.2f\n", b / 1e6, n, total / ts / 1e9, ts * 1e6,
+                       total / tq / 1e9, tq * 1e6, ts / tq);
             }
         }
 
