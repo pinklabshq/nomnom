@@ -1192,3 +1192,30 @@ These two probes decide whether a CPU thread prefetching weights into the SLC (K
 
 - **K8 (Metal 4 encoder for decode): dropped.** Its premise was a barrier at most 0.2 us and real overlap of streaming with latency-bound work; the barrier costs what the serial encoder already does and the overlap is negative.
 - **K7 (CPU prefetch into the SLC): dropped.** It needed a GPU speedup from CPU-warmed lines and progress visibility under 10 us. The speedup exists only for 16-32 MB regions and is negative for the 4-11 MB per-visit regions a prefetch would target, the CPU cannot see the GPU's progress, and its own traffic slows the GPU's.
+
+## 2026-11-25: a cheaper unembedding with exact rerank, recall analysis (L4 blocked)
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, 20-core GPU, macOS 27.2 |
+| Power | AC Power, `powermode 2` for the dump; the analysis runs on the CPU |
+| Commits | `routes_dump --y` and `tools/eval/unembed_proxy.py` (`perf-unembed-proxy`) |
+| Method | `build/routes_dump <model> ~/models/evals/routes/ytok --text ~/models/evals/corpus/short.txt --tokens 4096 --window 2048 --y`, then `.venv/bin/python tools/eval/unembed_proxy.py --y ..._y.npy --nnq <model> --n 2048` (exact logits from the dequantized NVFP4 unembedding; proxies built from the same matrix) |
+
+The unembedding reads 259 MB per token and takes 1.02 ms at 98% of its byte floor. If a cheap proxy finds the true top tokens, the exact rows are needed only for a few candidates.
+
+### Recall on 2,048 real final states
+
+| proxy | MB | proxy top-1 = true top-1 | true top-1 within the proxy's top 16 / 64 / 1024 | true top-64 within the proxy's top 256 / 1024 |
+|---|---:|---:|---:|---:|
+| 2-bit, scale per 16 | 144 | 89.9% | 100 / 100 / 100% | 99.8 / 100% |
+| 3-bit | 202 | 95.8% | 100 / 100 / 100% | 100 / 100% |
+| 4-bit uniform | 259 | 97.4% | 100 / 100 / 100% | 100 / 100% |
+| rank 128 | 52 | 7.0% | 30.5 / 49.5 / 86.9% | 50.2 / 73.8% |
+| rank 512 | 207 | 18.4% | 66.1 / 83.2 / 96.6% | 71.6 / 90.7% |
+
+A 2-bit proxy with exact NVFP4 scoring of its top 16-64 rows would always pick the true top token (the bar was 99.9% at K = 1024). Low-rank proxies fail: the unembedding is close to full rank (a rank-1024 approximation still has a relative Frobenius error of 0.66).
+
+### Why blocked
+
+The saving needs the proxy GEMV to run near its own byte floor: 144 MB in 0.55 ms instead of 259 MB in 1.02 ms. The decoder probe (2026-11-25, hardware probes) found every low-bit decoder in a GEMV instruction-bound at or below NVFP4's rate: 2-bit codes at 393 Gweights/s, which is 1.17 ms for the unembedding's 461 M weights, slower than NVFP4 today. L4, like the low-bit expert formats of L6-L7, waits on a cheaper decode-and-dot inner loop (products in half, several weights per instruction). With such a loop the projected saving is 0.4-0.5 ms per token, close to the plan's 0.5 ms bar.
