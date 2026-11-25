@@ -1400,3 +1400,39 @@ At 30k positions the medians are 20.01 and 19.62 ms, and the cleaner second roun
 ### Reading the result
 
 Exact tier and 2-3% faster past 30k positions, neutral below. It stays an opt-in knob, as every lossy setting does; long-context runs should turn it on.
+
+## 2026-11-25: greedy speculative decoding with prompt-lookup drafts (S3)
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, 20-core GPU, macOS 27.2 |
+| Power | AC Power, `powermode 2`, no thermal or performance warning, 21:22-21:49; every run started with no test process and would have repeated on a power change or a test process (none happened) |
+| Commits | `e653f6a` (speculative loop on top of rollback `da441fd` and the drafter `fd9b530`) |
+| Model | `~/models/inkling-2-mini-q4.nnq` |
+| Method | Workloads: `nomnom serve <model>` per label, `tools/eval/spec_workloads.py --reps 2` (decode tok/s from the first streamed token), plain spec spec plain. Bench: `nomnom bench <model> --reps 3`, plain spec spec plain. Speculation: `NOMNOM_EXP_SPEC=1 NOMNOM_EXP_SPEC_W=4` |
+
+A CPU prompt-lookup drafter proposes up to w-1 tokens from the latest earlier occurrence of the current suffix (2-8 tokens); one consecutive multi-row step verifies `[last, drafts]`; the longest prefix matching the per-row greedy picks is accepted plus the bonus pick, and the context rolls back past the rejected rows (capture opt-in, snapshots on the GPU). A gate drafts only when 1 + expected accepted drafts exceeds the step cost (1.35x / 2.2x / 2.95x decode at 2 / 4 / 8 rows, entry "multi-row step costs").
+
+### Speed
+
+| workload | plain, decode tok/s | speculative | change |
+|---|---|---|---|
+| copy (rewrite a 289-line C file) | 56.9, 56.9 | 83.0, 83.0 | +46% |
+| edit | 59.0, 59.1 | 58.9, 58.6 | -0.5% |
+| chat | 61.4, 61.6 | 60.6, 59.7 | -2.3% |
+| prose1 | 64.0, 64.1 | 63.6, 62.6 | -1.6% |
+| prose2 | 64.9, 65.3 | 64.6, 63.7 | -1.6% |
+| `nomnom bench` tg128 | 66.56, 66.76 | 86.94, 86.02 | +30% |
+
+### Quality
+
+Plain against plain and speculative against speculative produce identical text on every workload. Plain against speculative differs on every workload, from 0-40% of the way in: multi-row logits are not bit-identical to single-row decode (expert reductions depend on how many rows chose an expert, entry "multi-row step costs"), so greedy picks flip on near-ties. Same quality tier, different token stream; the plan's token-for-token done-when is not met. A GSM8K/HumanEval check with speculation off and on is pending.
+
+### What did not help, or not yet
+
+- The gate still drafts at a small loss on prose and chat (-1.6 to -2.3%): the accept-rate prior (0.5) and `SPEC_MIN` 0.5 let low-yield drafts through.
+- Copy reaches +46%, not 2x: with w = 4 a fully accepted step emits 4 tokens for 2.2x the cost, at most 1.8x even at full acceptance; wider steps (w = 8) are the next thing to try.
+
+### Reading the result
+
+The first change that moves tg128 substantially: 66.7 to 86.5 tok/s on the bench (3.4x MLX's 25.2, 3.2x llama.cpp's 27.1), +46% on copy-heavy work. Opt-in behind `NOMNOM_EXP_SPEC`.
