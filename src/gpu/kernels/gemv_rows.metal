@@ -40,6 +40,7 @@ static inline void gr_rows(device const uchar *w,
                            device const bfloat4 *cw,
                            constant nn_row *rows,
                            device const float *base,
+                           device bfloat *cap,
                            threadgroup float (*stage)[NN_ROWS_MAX],
                            uint tg,
                            uint sg,
@@ -95,6 +96,7 @@ static inline void gr_rows(device const uchar *w,
     rows_hist h;
     for (int t = 0; t < rows_n; t++) {
         const float v = stage[lane][t];
+        if (a.cap) cap[(uint)t * (uint)N + (uint)c] = bfloat(v);
         if (rows[t].run == t) h.begin(rows_state(rows, t, a.conv_off), (uint)N, (uint)c);
         const float x1 = sconv_p7(wc, h.m3, h.m2, h.m1, v, v);
         h.push(v);
@@ -119,6 +121,7 @@ kernel void gemv_rows(device const uchar *w0 [[buffer(NN_GEMVR_BUF_W)]],
                       device const bfloat4 *cw [[buffer(NN_GEMVR_BUF_CW), function_constant(gr_sconv)]],
                       constant nn_row *rows [[buffer(NN_GEMVR_BUF_ROWS), function_constant(gr_sconv)]],
                       device const float *base [[buffer(NN_GEMVR_BUF_BASE), function_constant(gr_sconv)]],
+                      device bfloat *cap [[buffer(NN_GEMVR_BUF_CAP)]],
                       uint tg [[threadgroup_position_in_grid]],
                       uint sg [[simdgroup_index_in_threadgroup]],
                       uint lane [[thread_index_in_simdgroup]]) {
@@ -126,8 +129,8 @@ kernel void gemv_rows(device const uchar *w0 [[buffer(NN_GEMVR_BUF_W)]],
     int tile0;
     const int si = gr_find(a, tg, tile0);
     device const uchar *w = gr_pick(si, w0, w1, w2, w3, w4), *s = gr_pick(si, s0, s1, s2, s3, s4);
-    if (rows_n <= 8) gr_rows<1>(w, s, si, tile0, X, Y, a, cw, rows, base, stage[sg], tg, sg, lane);
-    else gr_rows<2>(w, s, si, tile0, X, Y, a, cw, rows, base, stage[sg], tg, sg, lane);
+    if (rows_n <= 8) gr_rows<1>(w, s, si, tile0, X, Y, a, cw, rows, base, cap, stage[sg], tg, sg, lane);
+    else gr_rows<2>(w, s, si, tile0, X, Y, a, cw, rows, base, cap, stage[sg], tg, sg, lane);
 }
 
 kernel void rows_pack(device const float4 *x [[buffer(NN_PACKR_BUF_X)]],

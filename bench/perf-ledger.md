@@ -1274,3 +1274,27 @@ The second round's last two runs (q4 45.62, `MIN_ABS=0.08` 48.4 tok/s) ran after
 ### Reading the result
 
 Balanced pruning (`TOPK_MIN_W=0.2`) is 2-3% faster, turbo (`TOPK_MIN_W=0.3`, `TOPK_MIN_ABS=0.08`) 9-12%, on synthetic tokens. The quality is better than the byte savings suggest; the speed is worse, held back by the expert kernels' fixed cost once fewer than 8 experts run. The task evals of the finalists did not finish on battery and are still to run; until then the knobs stay off by default, as every lossy setting does.
+
+## 2026-11-25: fewer loop passes (L9, measurement only)
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, 20-core GPU, macOS 27.2 |
+| Power | AC Power, `powermode 2` (quality runs, nothing timed) |
+| Commits | `c8c7718` (`perf-passes`, not merged): knob `NOMNOM_EXP_PASSES=1\|2\|3`, Python reference `--passes`, GPU test `t_exp_passes` |
+| Model | `~/models/inkling-2-mini-q4.nnq` |
+| Method | `NOMNOM_EXP_PASSES=<p> tools/eval/kl.sh cmp <model> decode` against the q4 decode references (27,904 rows) |
+
+Layers 6-17 run three times per token. With 2 passes the third pass (visits 30-41) is skipped and the suffix reads pass 2's state; with 1 pass the second and third are skipped. The GPU test matches the Python reference with the same option within the existing noise bound, and `PASSES=3` is bit-identical to the default.
+
+| passes | visits | mean KL | p99 KL | same top-1 | ΔNLL |
+|---:|---:|---:|---:|---:|---:|
+| 3 (q4) | 48 | 0 | 0 | 100% | 0 |
+| 2 | 36 | 0.766 | 5.93 | 69.99% | +40.19% |
+| 1 | 24 | 0.980 | 5.50 | 64.29% | +54.96% |
+
+### Reading the result
+
+- Far outside every tier (turbo allows ΔNLL +1%): the checkpoint was trained with a fixed three-pass loop, and dropping a pass is not a quality knob.
+- As a self-drafter (S5) a 2-pass model costs about 36/48 of a step and agrees with the full model's top-1 on 70% of tokens, so its expected accepted length per draft step is too short to pay for the drafts. S5 stays open only for the fewer-experts variant.
+- The knob stays on `perf-passes` and is not merged: nothing ships with it, and its traces leave the skipped visits' rows stale (`bench/routes`, `bench/mtp/dump`, the profile census), which a merged knob would have to handle.

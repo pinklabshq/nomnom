@@ -104,8 +104,8 @@ def quant_mxfp8(w):
     return vals.view(E, rows, K), (ex + 127).to(torch.uint8)
 
 
-def build(seed):
-    c = TEXT_CONFIG
+def build(seed, cfg):
+    c = cfg
     g = torch.Generator().manual_seed(seed)
     D, V, Vu = c["hidden_size"], c["vocab_size"], c["unpadded_vocab_size"]
     H, G, d, R = c["num_attention_heads"], c["num_key_value_heads"], c["head_dim"], c["d_rel"]
@@ -210,21 +210,25 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--out", required=True)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--window", type=int, default=TEXT_CONFIG["sliding_window_size"])
     ap.add_argument("--check", action=argparse.BooleanOptionalAction, default=True)
     a = ap.parse_args()
     torch.set_num_threads(1)
     os.makedirs(a.out, exist_ok=True)
+    text = dict(TEXT_CONFIG)
+    text["sliding_window_size"] = a.window
+    text["rel_extent"] = a.window
     cfg = {
         "dtype": "bfloat16",
         "architectures": ["Inkling2LoopForConditionalGeneration"],
         "model_type": "inkling2_loop",
         "eos_token_id": 200006,
-        "text_config": TEXT_CONFIG,
+        "text_config": text,
         "quantization_config": {"quant_method": "modelopt", "quant_algo": "NVFP4"},
     }
     with open(os.path.join(a.out, "config.json"), "w") as f:
         json.dump(cfg, f, indent=2)
-    sd = build(a.seed)
+    sd = build(a.seed, text)
     save_file(sd, os.path.join(a.out, "model.safetensors"), metadata={"format": "pt"})
     print(f"wrote {len(sd)} tensors to {a.out}")
     if a.check and not check_routing(a.out, a.seed):

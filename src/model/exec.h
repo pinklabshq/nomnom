@@ -99,6 +99,14 @@ typedef struct {
 int nn_exec_step_rows(
     nn_exec_model_t *m, const nn_exec_row_t *rows, int n, float *logits, int32_t *pick, char *err, size_t errlen);
 
+/* Restores the context to pos within the latest consecutive run of a multi-row step, [its first
+ * position, its end]. Conv states return to the last three inputs before pos, local KV ring rows the
+ * rejected rows overwrote return, the position and logits slot return, and global KV is truncated by
+ * the position. Only the first multi-row run of the latest multi-row step can roll back; any later
+ * multi-row step or use of the context invalidates it. Rolling back again to an earlier position of
+ * the same run is valid. NN_E_ARG when pos is outside the run or there is nothing to roll back. */
+int nn_exec_ctx_rollback(nn_exec_ctx_t *c, int64_t pos, char *err, size_t errlen);
+
 /* Test hook: with trace on, every token records h after each visit, f32 [n_visits][hidden], and
  * the router output of each visit, nn_route [n_visits] (gpu/abi.h). */
 int nn_exec_ctx_trace(nn_exec_ctx_t *c, int on);

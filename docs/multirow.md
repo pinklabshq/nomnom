@@ -133,4 +133,14 @@ Arithmetic sets a second floor. Decoding an NVFP4 weight takes about 5 ALU opera
 
 - q4 files only (NVFP4 dense weights and message gates; NVFP4 or MXFP8 experts and unembedding): native files keep bf16 dense weights, which `gemv_rows` does not read. `nn_exec_step_rows` refuses them with `NN_E_UNSUPPORTED`.
 - Every context of a step belongs to the model and has room for its rows; a context's rows are consecutive in the row list. All contexts of a model share one capacity.
-- On the GPU, only the greedy pick per row (`argmax_rows`); sampling reads the logits on the CPU. No rollback of rejected rows.
+- On the GPU, only the greedy pick per row (`argmax_rows`); sampling reads the logits on the CPU. Rollback is limited to the first consecutive run of the latest multi-row step (section 9).
+
+## 9. Rollback
+
+`nn_exec_ctx_rollback(c, pos)` undoes the rejected tail of one consecutive run. After a step runs rows `p .. p + k - 1` of `c`, any `pos = p + j` with `0 <= j <= k` is valid. Rolling back to `j` leaves the context as running only the accepted prefix `p .. p + j - 1` would have: the position and current logits slot, the conv input histories, and the local KV ring. Global KV needs no physical truncation because it is linear and the position bounds attention.
+
+The step keeps what rollback needs in one model buffer. `kv_rows`, `gemv_rows`'s attention-conv epilogue and `moe_sum_rows` write each row's bf16 conv inputs there, and before `kv_commit_rows` the `kv_ring_rows` kernel copies every ring row the run is about to overwrite. The executor also copies the run context's small conv-state buffer and pre-step logits on the CPU. Rollback copies the overwritten rows of positions `p + j .. p + k - 1` back with `kv_ring_rows`, then rebuilds each conv history on the CPU as the last three inputs of the pre-step state followed by the captured inputs of rows `0 .. j - 1`.
+
+For the local ring this saves the overwritten rows instead of deferring the commit. A deferred commit would be smaller on a rejection, but `nn_exec_step_rows` currently returns a committed context and the row staging scratch is reused by the next step; deferring it would need a separate accept/finalize call or another copy of the staged rows. The snapshot keeps the step's contract unchanged and costs one extra ring-row copy per row per local visit.
+
+Only the first run of two or more rows in a step can roll back, and only until another multi-row step or any use of that context. Rolling back again to an earlier position of the same run is valid. A run longer than the context's local ring cannot roll back, since two rows of it can overwrite the same ring row.
