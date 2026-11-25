@@ -1047,3 +1047,57 @@ The second run (first 60 items of each suite, all 9 needles) reproduced every re
 
 - An earlier run with lower limits (16 tokens for MMLU, 32 for needle, 768 for GSM8K and HumanEval, 1024 for IFEval) scored MMLU and needle 0%: the reasoning section used up every reply. The limits above replace them.
 - The tool-call suite is not in the battery: `nomnom serve` refuses requests that define tools.
+
+## 2026-11-25: routing statistics
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, 20-core GPU, macOS 27.2 |
+| Power | AC Power, `powermode 2` (a trace run; nothing timed) |
+| Commits | `295e536` (`perf-routes`): `build/routes_dump`, `tools/eval/routes.py` |
+| Model | `~/models/inkling-2-mini-q4.nnq` |
+| Method | `build/routes_dump <model> ~/models/evals/routes/short --text ~/models/evals/corpus/short.txt --tokens 28000 --window 2048` (every corpus token through the decode graph with the trace on, windows from an empty context; 18.1 ms per token), then `python3 tools/eval/routes.py ~/models/evals/routes/short --json ...` |
+
+Before pruning experts we need to know how the router spreads its weight. 27,918 tokens, 1,340,064 visits.
+
+### Weight profile
+
+Mean normalized weight of the k-th largest selected expert:
+
+| group | w1 | w2 | w3 | w4 | w5 | w6 | w7 | w8 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| all | 0.238 | 0.174 | 0.139 | 0.116 | 0.100 | 0.088 | 0.078 | 0.067 |
+| layers 0-5 | 0.299 | 0.192 | 0.134 | 0.103 | 0.084 | 0.072 | 0.063 | 0.055 |
+| loop pass 1 | 0.214 | 0.168 | 0.140 | 0.121 | 0.106 | 0.095 | 0.084 | 0.073 |
+| loop pass 2 | 0.213 | 0.168 | 0.140 | 0.121 | 0.106 | 0.095 | 0.084 | 0.074 |
+| loop pass 3 | 0.227 | 0.172 | 0.140 | 0.119 | 0.103 | 0.091 | 0.080 | 0.069 |
+| layers 18-23 | 0.294 | 0.187 | 0.136 | 0.107 | 0.087 | 0.074 | 0.063 | 0.053 |
+
+The top 6 hold 85.5% of the mass on average (10th percentile 80.9%), the top 7 93.3%. The loop layers spread their weight most evenly (w8 / w1 between 0.28 and 0.41 per layer); layers 0-5 and 18-23 are more peaked (0.18-0.27).
+
+### Pruning policies (counting only)
+
+| policy | experts kept per visit | mean dropped mass | p99 dropped | visits that drop |
+|---|---:|---:|---:|---:|
+| relative, w < 0.05 w1 | 7.97 | 0.05% | 1.7% | 1.3% |
+| relative, w < 0.1 w1 | 7.86 | 0.45% | 13.0% | 5.8% |
+| absolute, w < 0.05 | 7.63 | 1.4% | 15.3% | 18.9% |
+| relative, w < 0.2 w1 | 7.35 | 3.2% | 34.6% | 22.6% |
+| fixed top 7 | 7.00 | 6.7% | 10.4% | 100% |
+| mass ≥ 0.9 | 6.87 | 7.1% | 9.9% | 97.4% |
+| relative, w < 0.3 w1 | 6.54 | 9.1% | 50.5% | 46.8% |
+| absolute, w < 0.08 | 6.28 | 10.5% | 32.7% | 71.7% |
+| fixed top 6 | 6.00 | 14.5% | 21.4% | 100% |
+| mass ≥ 0.8 | 5.73 | 15.9% | 19.9% | 100% |
+
+One expert fewer per visit is 48 x 4.48 MB = 215 MB per token, about 0.83 ms at 260 GB/s.
+
+### Other findings
+
+- **The 8th choice is often a coin flip.** The sigmoid scores of the 8th and 9th ranked experts are within 0.01 in 41% of visits (63% in layers 0-5); mean gap 0.018 (ranked by s alone; the engine ranks by s + bias).
+- **Loop passes reuse experts.** For the same token and loop layer, pass 2 selects 4.84 of pass 1's 8 experts on average (Jaccard 0.46; passes 2-3 0.44, 1-3 0.34); layer 16 reuses most (5.9), layer 17 least (3.8). A prefetch of the next pass's experts would be right about 60% of the time.
+- **Co-selection is spread out.** Per layer, the most frequent 1% of expert pairs account for 10-18% of pair occurrences: an expert layout by co-selection (K9, already dropped) would not have found strong clusters.
+
+### Reading the result
+
+Weight-threshold policies prune little at small loss (relative 0.1 drops 0.14 experts per visit); the larger savings need fixed counts or mass prefixes that drop 7-16% of the routing weight. Their quality is the question for L2: the candidates to sweep are absolute 0.05, relative 0.2 and 0.3, top 7, mass 0.9, absolute 0.08, top 6 and mass 0.8, with and without renormalization.
