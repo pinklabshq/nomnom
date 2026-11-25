@@ -75,6 +75,14 @@ Lossy or unproven variants run as runtime switches, environment variables `NOMNO
 
 The `TOPK*` knobs act in the router of the decode graph and of prefill (`gpu/abi.h`, router); the dropped experts' weights are never read. `KV_FP8` acts in every kernel that writes a global visit's cache row, so all paths attend the same values. Multi-row steps refuse TOPK pruning and `KV_FP8`; speculative decoding uses plain decode steps while a TOPK* knob actually prunes or `KV_FP8` is on. `SPEC` is greedy-only: temperature or penalties use the ordinary sampled path, and tg generation with `SPEC=1` is a chain of synchronous steps rather than the pipelined greedy loop. The adaptive gate drafts only when `rate x n`, the expected accepted drafts, reaches `SPEC_MIN` and `1 + rate x n`, the expected emitted tokens, strictly exceeds `cost(n + 1)`; `rate` is the n-gram drafter's decayed acceptance rate for the matched suffix length. The default relative cost is the position-2000 table of the ledger entry "2026-11-25, multi-row step costs": decode at 16.7 ms, 1.35 at 2 rows, 2.2 at 4 and 2.95 at 8, linearly interpolated between those points. Verify steps, drafted and accepted tokens, and plain fallback steps are in `nn_stats_t`; text stats print their acceptance and bench JSON carries per-measured-rep arrays as `spec_steps`, `spec_drafted`, `spec_accepted` and `spec_plain_steps`. See `docs/multirow.md` §10.
 
+### 1.3 The scoreboard
+
+`bench/scoreboard.sh` runs the numbers this document describes in one pass and prints one table plus one JSON line: SB1 `tg128` and SB3 `pp512` from `nomnom bench`, SB2 the decoded step time and tok/s at position 12000 and SB5 the fraction of the byte floor at position 64 from `build/profile --bw 260`, SB4 TTFT on a 10000-token prompt, and the `tools/eval/kl.sh cmp` summary (mean KL, p99, same top-1, ΔNLL). It refuses to run off AC power or outside `powermode 2`, refuses a thermal or performance warning in `pmset -g therm` before the run and marks the run invalid on one after it (§2), and holds the GPU lock `~/.cache/nomnom/gpu.lock` (a directory with an `owner` file, as the other tools take it) so two runs cannot overlap. It exits non-zero when any measurement failed. `--quick` drops SB4 and the KL comparison; `--dry-run` prints the commands without running them. `NOMNOM_EXP_*` variables pass through and label the header.
+
+```bash
+bench/scoreboard.sh <model.nnq> [--quick] [--dry-run]
+```
+
 ## 2. Conditions
 
 Apple Silicon throughput depends on power state and temperature. Control these, and record them:
