@@ -383,6 +383,26 @@ A dispatch reaches about 215 GB/s at 2-4 MB and 260 GB/s only past 32 MB; at 4 M
 
 `sudo -n /usr/bin/powermetrics --samplers gpu_power -i 100 -n 120` during `nomnom bench <q4> --prompt-tokens 64 --decode 512 --reps 3`: 109 of 120 samples at 1,578 MHz (the top state), the rest at 338 MHz between runs. During `nomnom ppl`, whose GPU work alternates with CPU scoring, the GPU sat at 1,312 MHz with 98% residency.
 
+### 10.4 Weight decoders in a GEMV shape (H3)
+
+`build/aluprobe` (`bench/probes/aluprobe.m`): y = W x with K = 2304, 256-thread threadgroups, 2 rows per simdgroup, each lane decoding 32-weight chunks and accumulating f32 dot products against an f32 x. DRAM: at least 512 MB of codes and scales per format in one dispatch; cached: 64 dispatches' worth of rows reading one 2.3k x 2.3k matrix from the L2. `aluprobe --check` compares every format against a double-precision CPU decoder (all within 2e-8 of sum |w x|).
+
+| Format | bits/weight | DRAM GB/s | DRAM Gweights/s | cached Gweights/s |
+|---|---:|---:|---:|---:|
+| `nvfp4` (the engine's `q_rows_dot` decode) | 4.5 | 269.6 | 479 | 506 |
+| `lut4tg` (16-entry table, threadgroup memory) | 4.5 | 235.1 | 418 | 405 |
+| `lut4c` (16-entry table, constant memory) | 4.5 | 228.1 | 405 | 406 |
+| `u3` (3-bit uniform) | 3.5 | 172.7 | 395 | 394 |
+| `lut3tg` (8-entry table) | 3.5 | 192.3 | 440 | 436 |
+| `u2` (2-bit uniform) | 2.5 | 122.9 | 393 | 392 |
+| `vq4` (4-d codebook, 256 entries, threadgroup memory) | 2.5 | 146.7 | 469 | 470 |
+| `trellis2` (QTIP-style bitshift trellis, 1MAD code) | 2.5 | 60.8 | 194 | 194 |
+
+- NVFP4 decode is free at batch 1: it streams at DRAM speed. But this kernel shape reaches only about 500 Gweights/s even from the L2, so at 4.5 bits it sits at both limits at once. The engine's `moe_w13_act` agrees: 92% of the byte floor, about 427 Gweights/s.
+- Every lower-bit decoder here is bound by its own instructions, at or below NVFP4's weights per second: `u2` at 2.5 bits would be no faster than NVFP4. To stay bandwidth-bound a format must decode at 260 GB/s x 8 / bits: 594 Gweights/s at 3.5 bits, 832 at 2.5. Fewer bits pay only with a cheaper decode-and-dot inner loop (products in half, which e2m1 or small-code weights times bf16 activations allow exactly; several weights per instruction).
+- Best starting points for a low-bit format: the 4-d vector codebook (one table lookup yields four weights; 470 Gweights/s with f32 arithmetic) and the 3-bit table. The trellis code (about 10 integer operations per weight) is out.
+- The ALU-pipe part of the probe (FMA chains and co-issue mixes) is not valid: it reported 25.8 T FP32 FMA/s, six times the 4.04 T lane-operations/s of 20 cores x 128 lanes x 1.578 GHz, so the compiler folded the loop-invariant chains. Its numbers are not used.
+
 ## 11. Not found
 
 These were looked for and not found, or could not be fetched. They are not cited above.
