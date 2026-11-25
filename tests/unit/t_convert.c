@@ -523,7 +523,27 @@ int main(int argc, char **argv) {
         }
         nnq_close(f);
     }
-    int rc = run("'%s' convert '%s/hf' -o '%s/nu.nnq' --quant native --unembed nvfp4 2>/dev/null", bin, dir, dir);
+    CHECK(run("'%s' convert '%s/hf' -o '%s/proxydirect.nnq' --threads 4 --unembed-proxy >/dev/null", bin, dir, dir) ==
+              0,
+          "convert with --unembed-proxy succeeds");
+    CHECK(run("cp '%s/q4.nnq' '%s/q4.before.nnq'", dir, dir) == 0, "copy the q4 input before --add-proxy");
+    CHECK(run("'%s' convert --add-proxy '%s/q4.nnq' -o '%s/proxyadded.nnq' --threads 4 >/dev/null", bin, dir, dir) == 0,
+          "convert --add-proxy succeeds");
+    snprintf(path, sizeof path, "%s/q4.nnq", dir);
+    char before[1200], direct[1200], added[1200];
+    snprintf(before, sizeof before, "%s/q4.before.nnq", dir);
+    snprintf(direct, sizeof direct, "%s/proxydirect.nnq", dir);
+    snprintf(added, sizeof added, "%s/proxyadded.nnq", dir);
+    CHECK(same_file(path, before), "--add-proxy leaves its input byte-identical");
+    CHECK(same_file(direct, added), "--add-proxy output equals the --unembed-proxy conversion");
+    int rc = run("'%s' convert --add-proxy '%s/q4.nnq' -o '%s/apbad.nnq' --quant q4 2>/dev/null", bin, dir, dir);
+    CHECK(rc == 2 && count_named(dir, "apbad.nnq") == 0, "--add-proxy refuses --quant");
+    rc = run("'%s' convert --add-proxy '%s/q4.nnq' -o '%s/apbad.nnq' --unembed nvfp4 2>/dev/null", bin, dir, dir);
+    CHECK(rc == 2 && count_named(dir, "apbad.nnq") == 0, "--add-proxy refuses --unembed");
+    rc = run("'%s' convert --add-proxy '%s/q4.nnq' -o '%s/apbad.nnq' --unembed-proxy 2>/dev/null", bin, dir, dir);
+    CHECK(rc == 2 && count_named(dir, "apbad.nnq") == 0, "--add-proxy refuses --unembed-proxy");
+
+    rc = run("'%s' convert '%s/hf' -o '%s/nu.nnq' --quant native --unembed nvfp4 2>/dev/null", bin, dir, dir);
     CHECK(rc == 2 && count_named(dir, "nu.nnq") == 0, "--unembed with --quant native is refused");
 
     run("mkdir -p '%s/bad' && cp '%s/hf/config.json' '%s/bad/'", dir, dir, dir);

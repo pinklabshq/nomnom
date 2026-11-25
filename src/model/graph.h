@@ -30,6 +30,8 @@ typedef struct {
     id<MTLComputePipelineState> embed[2][2]; /* [NN_EMBED_*][row from the ids slot] */
     id<MTLComputePipelineState> rmsw, attn_res, attn_res_norm, msg_down, msg_out, msg_down_q, msg_out_q, qr, kv, qk, pv,
         out, attn_fused[2], router, argmax;
+    id<MTLComputePipelineState> upx, uproxy, utopk, utopk_merge, urerank;
+    int unembed_proxy;                         /* NOMNOM_EXP_UNEMBED_PROXY K, 0 off */
     id<MTLComputePipelineState> w13[2], w2[2]; /* NN_QFMT_*; w2 with the MLP conv epilogue */
     nn_router_args route;                      /* E, D, k, route_scale and the pruning knobs */
     int route_prune;                           /* router and experts built with NN_FC_ROUTE_PRUNE */
@@ -52,5 +54,11 @@ enum { NN_GRAPH_LOGITS = 1, NN_GRAPH_PICK = 2 };
  * passes 2 and 3 add the message gates. */
 void nn_graph_encode(
     id<MTLCommandBuffer> cb, const nn_pipes_t *p, const nn_weights_t *w, nn_ctx_bufs_t *c, int32_t id, int flags);
+
+/* Only the unembedding of an already computed final normed state: yfsnap slot `slot` into logits
+ * slot `slot`, with factor, bf16 rounding and softcap. Used when a greedy proxy step's full logits
+ * are requested after the fact. */
+void nn_graph_encode_unembed(
+    id<MTLCommandBuffer> cb, const nn_pipes_t *p, const nn_weights_t *w, nn_ctx_bufs_t *c, int slot);
 
 #endif /* NN_GRAPH_H */

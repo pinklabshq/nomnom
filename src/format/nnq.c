@@ -147,27 +147,27 @@ static int config_member(jl_cursor *c, const char *key, void *ctx, char *err, si
     return jl_skip_value(c) == 0 ? 0 : nn_fmt_fail(err, errlen, "config: malformed value for \"%s\"", key);
 }
 
-static const char *const FORMATS[] = {NULL, "bf16", "f32", "nvfp4", "mxfp8"};
+static const char *const FORMATS[] = {NULL, "bf16", "f32", "nvfp4", "mxfp8", "u2h"};
 
 static int format_parse(const char *name) {
-    for (int i = NNQ_BF16; i <= NNQ_MXFP8; i++)
+    for (int i = NNQ_BF16; i <= NNQ_U2H; i++)
         if (strcmp(FORMATS[i], name) == 0) return i;
     return 0;
 }
 
-const char *nnq_format_name(int format) { return format >= NNQ_BF16 && format <= NNQ_MXFP8 ? FORMATS[format] : "?"; }
+const char *nnq_format_name(int format) { return format >= NNQ_BF16 && format <= NNQ_U2H ? FORMATS[format] : "?"; }
 
 /* Byte sizes of a tensor's data and scales parts for its format and shape; -1 if the shape does not fit the format. */
 static int tensor_sizes(const nnq_tensor_t *t, uint64_t *data, uint64_t *scales) {
     *scales = 0;
     if (t->format == NNQ_BF16 || t->format == NNQ_F32)
         return st_shape_nbytes(t->format == NNQ_BF16 ? ST_BF16 : ST_F32, t->shape, t->ndim, data);
-    const uint64_t blk = t->format == NNQ_NVFP4 ? 16 : 32;
+    const uint64_t blk = t->format == NNQ_MXFP8 ? 32 : 16;
     uint64_t n;
     if (t->ndim != 2 || (uint64_t)t->shape[1] % blk ||
         __builtin_mul_overflow((uint64_t)t->shape[0], (uint64_t)t->shape[1], &n))
         return -1;
-    *data = t->format == NNQ_NVFP4 ? n / 2 : n;
+    *data = t->format == NNQ_NVFP4 ? n / 2 : t->format == NNQ_MXFP8 ? n : n / 4;
     *scales = n / blk;
     return 0;
 }
@@ -230,10 +230,12 @@ static int tensor_item(jl_cursor *c, size_t idx, void *ctx, char *err, size_t er
     if (jw_object(c, tensor_member, h, err, errlen) != 0) return -1;
     if ((h->seen & 15) != 15 || !(h->part_seen & 1))
         return nn_fmt_fail(err, errlen, "tensors[%zu] needs name, format, shape and a data part", idx);
-    const int quantized = t->format == NNQ_NVFP4 || t->format == NNQ_MXFP8;
+    const int quantized = t->format == NNQ_NVFP4 || t->format == NNQ_MXFP8 || t->format == NNQ_U2H;
     if (!!(h->part_seen & 2) != quantized || !!(h->seen & 16) != (t->format == NNQ_NVFP4))
         return nn_fmt_fail(err, errlen, "%s: %s takes %s scales part and %s factor", t->name,
                            nnq_format_name(t->format), quantized ? "a" : "no", t->format == NNQ_NVFP4 ? "a" : "no");
+    if (t->format == NNQ_U2H && (t->ndim != 2 || t->shape[1] % 32))
+        return nn_fmt_fail(err, errlen, "%s: u2h shape must be 2-D with K %% 32 == 0", t->name);
     uint64_t data, scales;
     if (tensor_sizes(t, &data, &scales) != 0 || data != t->data.nbytes || scales != t->scales.nbytes)
         return nn_fmt_fail(err, errlen, "%s: part sizes do not match its %s shape", t->name,

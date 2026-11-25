@@ -69,8 +69,9 @@ Lossy or unproven variants run as runtime switches, environment variables `NOMNO
 | `TOPK_MASS` | 0-1 | keep the fewest largest experts whose weights reach this fraction of the total |
 | `TOPK_RENORM` | 0, 1 | scale the kept weights back to the selected total |
 | `KV_FP8` | 0, 1 | store the global visits' K and V elements as their nearest e4m3 values, one byte instead of two (local rings stay bf16) |
+| `UNEMBED_PROXY` | 0-64 | greedy single-row decode scores the u2h proxy unembedding, exact-reranks this many candidate rows with NVFP4, and picks the argmax of the K candidates |
 
-The `TOPK*` knobs act in the router of the decode graph and of prefill (`gpu/abi.h`, router); the dropped experts' weights are never read. `KV_FP8` acts in every kernel that writes a global visit's cache row, so all paths attend the same values. Multi-row steps refuse both.
+The `TOPK*` knobs act in the router of the decode graph and of prefill (`gpu/abi.h`, router); the dropped experts' weights are never read. `KV_FP8` acts in every kernel that writes a global visit's cache row, so all paths attend the same values. `UNEMBED_PROXY` acts only where the decode graph needs the greedy pick and not the full logit row; sampling, perplexity, multi-row steps and the logits APIs use the exact full unembedding. It needs `unembed.proxy_u2h` in the model file (`docs/nnq-format.md` §5.1) and an NVFP4 unembedding, otherwise the open fails. Multi-row steps refuse the router and KV knobs.
 
 ## 2. Conditions
 

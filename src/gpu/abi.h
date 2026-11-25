@@ -276,6 +276,7 @@ enum nn_fc_quant {
     NN_FC_GEMVQ_ROUND = 66,   /* bool: as NN_FC_GEMV_ROUND, for gemv_nvfp4 / gemv_mxfp8 */
     NN_FC_GEMVQ_SOFTCAP = 67, /* bool: as NN_FC_GEMV_SOFTCAP */
     NN_FC_ROUTE_PRUNE = 68,   /* bool: router drops slots by nn_router_args; the experts skip them */
+    NN_FC_UPROXY_MUTATE = 69, /* bool: the experimental unembedding proxy kernels plant a bug */
 };
 enum { NN_QFMT_NVFP4 = 0, NN_QFMT_MXFP8 = 1 };
 #define NN_UE8M0_LIMIT 247
@@ -1033,5 +1034,74 @@ typedef struct {
     float ff[NN_GEMM_MAX_BATCH], fg[NN_GEMM_MAX_BATCH];
 } nn_msgot_args;
 NN_ABI_SIZE(nn_msgot_args, 80);
+
+/* ---- unembed_proxy_x, unembed_proxy, unembed_topk, unembed_topk_merge, unembed_rerank -------------
+ * The experimental greedy unembedding path. unembed_proxy_x rounds the final normed f32 state x [D]
+ * to half. unembed_proxy multiplies it by the u2h proxy [N, K]: 32 elements per chunk in two u32
+ * words, pair j of word k at bits 2j and 16+2j holding elements 16k+2j and 16k+2j+1, one e4m3
+ * scale per 16. Products and 16-element accumulation are in half as in bench/probes/aluprobe's u2h;
+ * the scaled chunk sums accumulate in f32. Grid: ceil(N / NN_UPROXY_ROWS_PER_TG) threadgroups of
+ * NN_UPROXY_TG threads, 2 rows per simdgroup.
+ * unembed_topk scans ceil(V / (NN_UTOPK_TG * NN_UTOPK_LOCAL)) contiguous slices, one threadgroup of
+ * NN_UTOPK_TG per slice. Every thread keeps its up to NN_UTOPK_LOCAL best; a bitonic sort orders the
+ * threadgroup and the best K are written at vals/ids + slice * NN_UTOPK_MAX_K, best first, ties to
+ * the lower id. unembed_topk_merge pairwise merges those sorted lists in place in one threadgroup
+ * and writes the final K. K <= NN_UTOPK_MAX_K; list rows stride NN_UTOPK_MAX_K.
+ * unembed_rerank evaluates the exact NVFP4 rows of the K candidate ids with q_rows_dot in the same
+ * lane, chunk and accumulation order as gemv_nvfp4, applies factor, bf16 rounding and softcap, and
+ * writes the K exact logits plus the argmax (lowest id on ties) to ring + ring_slot and copies x
+ * to snap for a possible later full unembedding. Grid: one threadgroup of NN_GEMVQ_TG threads. */
+enum { NN_UPX_BUF_X = 0, NN_UPX_BUF_Y = 1, NN_UPX_BUF_ARGS = 2 };
+typedef struct {
+    int32_t D, pad[3];
+} nn_upx_args;
+NN_ABI_SIZE(nn_upx_args, 16);
+#define NN_UPX_TG 256
+
+enum {
+    NN_UPROXY_BUF_CODES = 0,
+    NN_UPROXY_BUF_SCALES = 1,
+    NN_UPROXY_BUF_X = 2,
+    NN_UPROXY_BUF_Y = 3,
+    NN_UPROXY_BUF_ARGS = 4,
+};
+typedef struct {
+    int32_t N, K, pad[2];
+} nn_uproxy_args;
+NN_ABI_SIZE(nn_uproxy_args, 16);
+#define NN_UPROXY_TG 256
+#define NN_UPROXY_ROWS_PER_TG 16
+
+enum {
+    NN_UTOPK_BUF_LOGITS = 0,
+    NN_UTOPK_BUF_VALS = 1,
+    NN_UTOPK_BUF_IDS = 2,
+    NN_UTOPK_BUF_ARGS = 3,
+    NN_UTOPK_BUF_OUTV = 4,
+    NN_UTOPK_BUF_OUTI = 5,
+};
+typedef struct {
+    int32_t V, K, nslices, pad;
+} nn_utopk_args;
+NN_ABI_SIZE(nn_utopk_args, 16);
+#define NN_UTOPK_TG 256
+#define NN_UTOPK_LOCAL 8
+#define NN_UTOPK_MAX_K 64
+
+enum {
+    NN_URERANK_BUF_W = 0,
+    NN_URERANK_BUF_S = 1,
+    NN_URERANK_BUF_X = 2,
+    NN_URERANK_BUF_CIDS = 3,
+    NN_URERANK_BUF_EXACT = 4,
+    NN_URERANK_BUF_RING = 5,
+    NN_URERANK_BUF_SNAP = 6,
+    NN_URERANK_BUF_ARGS = 7,
+};
+typedef struct {
+    int32_t K, D, ring_slot, pad;
+    float factor, softcap;
+} nn_urerank_args;
+NN_ABI_SIZE(nn_urerank_args, 24);
 
 #endif /* NN_ABI_H */

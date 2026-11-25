@@ -80,6 +80,8 @@ typedef struct nn_weights {
     id residency;
     size_t bytes; /* wrapped file bytes */
     nn_wt_t embed, embed_norm, norm, unembed, out_query;
+    nn_wt_t unembed_proxy;
+    int has_unembed_proxy;
     nn_layer_wt_t layer[NN_LAYERS];
 } nn_weights_t;
 

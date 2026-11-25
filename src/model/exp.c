@@ -19,6 +19,7 @@ static const nn_exp_knob_t engine_knobs[] = {
     {"TOPK_MASS", NN_EXP_FLOAT, offsetof(nn_exp_t, topk_mass), 0, 1},
     {"TOPK_RENORM", NN_EXP_INT, offsetof(nn_exp_t, topk_renorm), 0, 1},
     {"KV_FP8", NN_EXP_INT, offsetof(nn_exp_t, kv_fp8), 0, 1},
+    {"UNEMBED_PROXY", NN_EXP_INT, offsetof(nn_exp_t, unembed_proxy), 0, 64},
     {0},
 };
 

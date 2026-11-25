@@ -55,6 +55,15 @@ int nn_exec_model_open(
     }
     int rc = nn_gpu_init(&m->gpu, err, errlen) == 0 ? NN_OK : NN_E_GPU;
     if (rc == NN_OK) rc = nn_weights_open(&m->w, m->gpu, path, max_chunk, err, errlen);
+    if (rc == NN_OK && m->exp.unembed_proxy) {
+        if (!m->w->has_unembed_proxy) {
+            snprintf(err, errlen, "NOMNOM_EXP_UNEMBED_PROXY needs tensor unembed.proxy_u2h in the model file");
+            rc = NN_E_FORMAT;
+        } else if (m->w->unembed.fmt != NNQ_NVFP4) {
+            snprintf(err, errlen, "NOMNOM_EXP_UNEMBED_PROXY needs an NVFP4 unembedding");
+            rc = NN_E_UNSUPPORTED;
+        }
+    }
     if (rc == NN_OK && m->exp.kv_fp8) m->w->dm.kv_esize = 1;
     if (rc == NN_OK) rc = nn_pipes_init(&m->pipes, m->gpu, &m->w->dm, &m->exp, err, errlen);
     if (rc == NN_OK) {
@@ -385,11 +394,26 @@ int nn_exec_greedy_submit(nn_exec_ctx_t *c, int32_t tok, char *err, size_t errle
             [bl copyFromBuffer:c->b.conv sourceOffset:0 toBuffer:c->snap destinationOffset:0 size:c->b.conv_bytes];
             [bl endEncoding];
         }
-        nn_graph_encode(cb, &m->pipes, m->w, &c->b, tok, NN_GRAPH_LOGITS | NN_GRAPH_PICK);
+        const int proxy = m->exp.unembed_proxy != 0;
+        nn_graph_encode(cb, &m->pipes, m->w, &c->b, tok, proxy ? NN_GRAPH_PICK : NN_GRAPH_LOGITS | NN_GRAPH_PICK);
         [cb commit];
         c->fly[c->nfly++] = cb;
     }
     return NN_OK;
+}
+
+int nn_exec_greedy_fill_logits(nn_exec_ctx_t *c, char *err, size_t errlen) {
+    if (!c->m->exp.unembed_proxy) return NN_OK;
+    if (c->failed) {
+        snprintf(err, errlen, "an earlier GPU failure left this context invalid; reset it");
+        return NN_E_GPU;
+    }
+    @autoreleasepool {
+        id<MTLCommandBuffer> cb = [c->m->gpu->queue commandBufferWithUnretainedReferences];
+        nn_graph_encode_unembed(cb, &c->m->pipes, c->m->w, &c->b, c->lslot);
+        [cb commit];
+        return check_cb(c, cb, err, errlen);
+    }
 }
 
 int nn_exec_greedy_wait(nn_exec_ctx_t *c, int32_t *next, char *err, size_t errlen) {
@@ -464,6 +488,7 @@ int nn_exec_step_rows(
         nn_exec_ctx_t *c = rows[0].c;
         if ((rc = nn_exec_greedy_submit(c, rows[0].tok, err, errlen)) == NN_OK)
             rc = nn_exec_greedy_wait(c, pick, err, errlen);
+        if (rc == NN_OK && logits && m->exp.unembed_proxy) rc = nn_exec_greedy_fill_logits(c, err, errlen);
         if (rc == NN_OK && logits) memcpy(logits, nn_exec_logits(c), (size_t)m->info.vocab * 4);
         return rc;
     }

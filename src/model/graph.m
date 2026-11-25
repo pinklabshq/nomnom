@@ -68,6 +68,14 @@ int nn_pipes_init(nn_pipes_t *p, nn_gpu_t *g, const nn_dims_t *dm, const nn_exp_
     nn_fc_t fr[1] = {{NN_FC_ROUTE_PRUNE, 1, 1}};
     PIPE(p->router, "router", fr, prune);
     PIPE(p->argmax, "argmax", NULL, 0);
+    p->unembed_proxy = x ? x->unembed_proxy : 0;
+    if (p->unembed_proxy) {
+        PIPE(p->upx, "unembed_proxy_x", NULL, 0);
+        PIPE(p->uproxy, "unembed_proxy", NULL, 0);
+        PIPE(p->utopk, "unembed_topk", NULL, 0);
+        PIPE(p->utopk_merge, "unembed_topk_merge", NULL, 0);
+        PIPE(p->urerank, "unembed_rerank", NULL, 0);
+    }
 
     static const char *const gemm_fn[3] = {"gemm_bf16", "gemm_nvfp4", "gemm_mxfp8"};
     nn_pf_pipes_t *pf = &p->pf;
@@ -496,6 +504,53 @@ static void trace(gx_t *x, int v) {
     x->e = [x->cb computeCommandEncoder];
 }
 
+static void proxy_pick(gx_t *x, size_t slot) {
+    const nn_arena_t *ar = x->ar;
+    const nn_dims_t *m = x->m;
+    const nn_wt_t *pw = &x->w->unembed_proxy;
+    const int32_t K = x->p->unembed_proxy;
+
+    nn_upx_args xa = {(int32_t)m->D, {0}};
+    arg_a(x, ar->yf, NN_UPX_BUF_X);
+    arg_a(x, ar->xh, NN_UPX_BUF_Y);
+    nn_set_bytes(x->e, &xa, sizeof xa, NN_UPX_BUF_ARGS);
+    nn_dispatch(x->e, x->p->upx, nn_cdiv(m->D, NN_UPX_TG), 1, 1, NN_UPX_TG);
+
+    nn_uproxy_args pa = {(int32_t)m->Vu, (int32_t)m->D, {0}};
+    nn_set_buf(x->e, pw->buf, pw->off, NN_UPROXY_BUF_CODES);
+    nn_set_buf(x->e, pw->sbuf, pw->soff, NN_UPROXY_BUF_SCALES);
+    arg_a(x, ar->xh, NN_UPROXY_BUF_X);
+    arg_a(x, ar->proxy_logits, NN_UPROXY_BUF_Y);
+    nn_set_bytes(x->e, &pa, sizeof pa, NN_UPROXY_BUF_ARGS);
+    nn_dispatch(x->e, x->p->uproxy, nn_cdiv(m->Vu, NN_UPROXY_ROWS_PER_TG), 1, 1, NN_UPROXY_TG);
+
+    const int32_t nslices = (int32_t)nn_cdiv(m->Vu, NN_UTOPK_TG * NN_UTOPK_LOCAL);
+    nn_utopk_args ta = {(int32_t)m->Vu, K, nslices, 0};
+    arg_a(x, ar->proxy_logits, NN_UTOPK_BUF_LOGITS);
+    arg_a(x, ar->topk_vals, NN_UTOPK_BUF_VALS);
+    arg_a(x, ar->topk_ids, NN_UTOPK_BUF_IDS);
+    nn_set_bytes(x->e, &ta, sizeof ta, NN_UTOPK_BUF_ARGS);
+    nn_dispatch(x->e, x->p->utopk, (NSUInteger)nslices, 1, 1, NN_UTOPK_TG);
+
+    arg_a(x, ar->topk_vals, NN_UTOPK_BUF_VALS);
+    arg_a(x, ar->topk_ids, NN_UTOPK_BUF_IDS);
+    arg_a(x, ar->cand_vals, NN_UTOPK_BUF_OUTV);
+    arg_a(x, ar->cand_ids, NN_UTOPK_BUF_OUTI);
+    nn_set_bytes(x->e, &ta, sizeof ta, NN_UTOPK_BUF_ARGS);
+    nn_dispatch(x->e, x->p->utopk_merge, 1, 1, 1, NN_UTOPK_TG);
+
+    nn_urerank_args ra = {K, (int32_t)m->D, (int32_t)slot, 0, x->w->unembed.factor, m->softcap};
+    arg_w(x, &x->w->unembed, NN_URERANK_BUF_W);
+    nn_set_buf(x->e, x->w->unembed.sbuf, x->w->unembed.soff, NN_URERANK_BUF_S);
+    arg_a(x, ar->yf, NN_URERANK_BUF_X);
+    arg_a(x, ar->cand_ids, NN_URERANK_BUF_CIDS);
+    arg_a(x, ar->cand_exact, NN_URERANK_BUF_EXACT);
+    arg_a(x, ar->ids, NN_URERANK_BUF_RING);
+    arg_a(x, ar->yfsnap + slot * (size_t)m->D * 4, NN_URERANK_BUF_SNAP);
+    nn_set_bytes(x->e, &ra, sizeof ra, NN_URERANK_BUF_ARGS);
+    nn_dispatch(x->e, x->p->urerank, 1, 1, 1, NN_GEMVQ_TG);
+}
+
 void nn_graph_encode(
     id<MTLCommandBuffer> cb, const nn_pipes_t *p, const nn_weights_t *w, nn_ctx_bufs_t *c, int32_t id, int flags) {
     gx_t x = {.cb = cb, .p = p, .w = w, .c = c, .m = &w->dm, .ar = &c->ar, .A = c->arena, .t = (int32_t)c->pos};
@@ -535,17 +590,33 @@ void nn_graph_encode(
         PROF(&x, NN_PG_ATTN_RES);
         attn_res(&x, 0, x.nb + 1, w->out_query.buf, w->out_query.off, 1, ar->yf, &w->norm);
         PROF(&x, NN_PG_UNEMBED);
-        nn_gemv(x.e, p, &w->unembed, c->arena, ar->yf, logits, w->dm.softcap, 1);
-        if (flags & NN_GRAPH_PICK) {
-            const nn_argmax_args aa = {(int32_t)w->dm.Vu, (int32_t)slot};
-            PROF(&x, NN_PG_ARGMAX);
-            arg_a(&x, logits, NN_ARGMAX_BUF_LOGITS);
-            arg_a(&x, ar->ids, NN_ARGMAX_BUF_RING);
-            arg_a(&x, ar->amax, NN_ARGMAX_BUF_PART);
-            nn_set_bytes(x.e, &aa, sizeof aa, NN_ARGMAX_BUF_ARGS);
-            nn_dispatch(x.e, p->argmax, NN_ARGMAX_TGS, 1, 1, NN_ARGMAX_TG);
+        const int use_proxy = (flags & NN_GRAPH_PICK) && !(flags & NN_GRAPH_LOGITS) && p->unembed_proxy &&
+                              w->has_unembed_proxy && w->unembed.fmt == NNQ_NVFP4;
+        if (use_proxy) {
+            proxy_pick(&x, slot);
+        } else {
+            nn_gemv(x.e, p, &w->unembed, c->arena, ar->yf, logits, w->dm.softcap, 1);
+            if (flags & NN_GRAPH_PICK) {
+                const nn_argmax_args aa = {(int32_t)w->dm.Vu, (int32_t)slot};
+                PROF(&x, NN_PG_ARGMAX);
+                arg_a(&x, logits, NN_ARGMAX_BUF_LOGITS);
+                arg_a(&x, ar->ids, NN_ARGMAX_BUF_RING);
+                arg_a(&x, ar->amax, NN_ARGMAX_BUF_PART);
+                nn_set_bytes(x.e, &aa, sizeof aa, NN_ARGMAX_BUF_ARGS);
+                nn_dispatch(x.e, p->argmax, NN_ARGMAX_TGS, 1, 1, NN_ARGMAX_TG);
+            }
         }
     }
     [x.e endEncoding];
     c->pos++;
+}
+
+void nn_graph_encode_unembed(
+    id<MTLCommandBuffer> cb, const nn_pipes_t *p, const nn_weights_t *w, nn_ctx_bufs_t *c, int slot) {
+    const size_t row = (size_t)w->dm.D * 4;
+    const size_t src = c->ar.yfsnap + (size_t)slot * row;
+    const size_t dst = c->ar.logits + (size_t)slot * (size_t)w->dm.Vu * 4;
+    id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+    nn_gemv(e, p, &w->unembed, c->arena, src, dst, w->dm.softcap, 1);
+    [e endEncoding];
 }

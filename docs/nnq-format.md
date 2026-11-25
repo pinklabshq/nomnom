@@ -79,18 +79,19 @@ Each entry is one dense tensor:
 | Key | Required | Value |
 |---|---|---|
 | `name` | yes | string, unique in the file |
-| `format` | yes | `"bf16"`, `"f32"`, `"nvfp4"` or `"mxfp8"` |
+| `format` | yes | `"bf16"`, `"f32"`, `"nvfp4"`, `"mxfp8"` or `"u2h"` |
 | `shape` | yes | array of up to `ST_MAX_DIMS` positive integers, row-major |
-| `parts` | yes | `{"data": [off, nbytes]}`, plus `"scales": [off, nbytes]` for `nvfp4` and `mxfp8` |
+| `parts` | yes | `{"data": [off, nbytes]}`, plus `"scales": [off, nbytes]` for `nvfp4`, `mxfp8` and `u2h` |
 | `factor` | `nvfp4` only | positive number, finite as f32 |
 
-A `scales` part on `bf16`/`f32`, or a missing one on `nvfp4`/`mxfp8`, is an error. So is a `factor` on anything but `nvfp4`, or a missing one on `nvfp4`. The writer prints `factor` with `%.9g`, which round-trips an f32.
+A `scales` part on `bf16`/`f32`, or a missing one on `nvfp4`/`mxfp8`/`u2h`, is an error. So is a `factor` on anything but `nvfp4`, or a missing one on `nvfp4`. The writer prints `factor` with `%.9g`, which round-trips an f32.
 
 Names are the checkpoint names without the `model.llm.` prefix (`docs/inkling2.md` §2), with three changes made by the converter:
 
 - `layers.{l}.attn.uq_fused` replaces `wq_du.weight`, `gate_attn.weight`, `wr_du.weight` and `attn_sink_proj.weight` of layer `l` (section 4.2).
 - `unembed.weight` keeps only its first `unpadded_vocab_size` rows: shape `[200058, 2304]`, not `[201024, 2304]` (`docs/inkling2.md` ambiguity 22).
 - `layers.{l}.mlp.experts.factor` is added for every NVFP4 expert layer (section 4.3). The checkpoint's `amax` and `outer_scale_denominator` tensors are not stored.
+- `unembed.proxy_u2h` is added only when asked (section 5.1).
 
 `model.visual.*` tensors are not converted.
 
@@ -158,6 +159,15 @@ The engine computes `factor * sum_blocks(e4m3(scale) * sum_block(e2m1 * x))`: th
 
 `w[r, c] = e4m3(value) * 2^(s - 127)`
 
+**u2h.** Shape must be 2-D with `K % 32 == 0`; the converter uses it only for `unembed.proxy_u2h`.
+
+- `data`: `N * K / 4` bytes, 2 bits per element. The 32 elements of a chunk are two 16-element blocks, four code bytes per block. In block `k` of the chunk, element pair `j` (`j = 0..7`) uses bits `2j` and `16+2j` of the block's little-endian u32 word for elements `2j` and `2j+1`: the even element's two code bits start at bit `2j`, the odd element's at bit `16+2j`. Codes 0, 1, 2 and 3 mean `-1.5`, `-0.5`, `0.5` and `1.5`.
+- `scales`: `N * K / 16` bytes. Byte `r * K/16 + c/16` is the e4m3fn scale of the 16-element block holding `(r, c)`.
+
+`w[r, c] = level(code) * e4m3(scale)`
+
+The payload is 8 code bytes plus 2 scale bytes per 32 elements, 2.5 bits per element. The layout and half-precision evaluation order are those of `bench/probes/aluprobe.metal` (`ap_chunk_h`, `AP_U2H`). u2h is an auxiliary approximation, not a weight format the model's matrix kernels read; `src/model/weights.m` binds it only for the experimental unembedding proxy.
+
 The reader checks `nbytes` of every part against these formulas and the shape.
 
 ### 4.2 Fused attention input projection
@@ -220,6 +230,26 @@ The unembedding is quantized from the checkpoint's bf16 rows with the same NVFP4
 Everything else is copied unchanged in both modes: the router weight (bf16) and bias (f32), every norm weight, the conv taps and `static_w`, the clip scales, the relative-bias bank and the AttnRes and message queries (f32). The router stays exact because its top-k selection is discontinuous; the rest is too small to matter for size (`apps/nomnom/convert.c`, `q4_nvfp4`).
 
 A matrix is quantized only if it is 2-D, `K` is a multiple of the block size (16 for NVFP4, 32 for MXFP8) and `K <= 8192` (`NN_QROW_MAX`). Every candidate in the real model qualifies.
+
+### 5.1 Optional unembedding proxy
+
+`--unembed-proxy` adds the dense tensor `unembed.proxy_u2h` to a q4 conversion whose unembedding is NVFP4:
+
+```bash
+nomnom convert <hf_dir> -o <out.nnq> --unembed-proxy
+```
+
+`--add-proxy` adds the same tensor to an existing q4 `.nnq` and writes a new file; the input is never modified:
+
+```bash
+nomnom convert --add-proxy <in.nnq> -o <out.nnq>
+```
+
+An MXFP8 unembedding cannot be proxied in place: re-convert the checkpoint with `--unembed nvfp4` first, then use `--add-proxy` (or pass `--unembed-proxy` during that conversion). At the real `[200058, 2304]` shape the proxy adds 144,041,760 bytes, about 144 MB.
+
+The proxy is computed from the dequantized NVFP4 `unembed.weight`, including its per-matrix factor, so its source values are exactly those the full NVFP4 unembedding multiplies. Each 16-element block takes the e4m3 scale with the lowest squared dequantization error among the representable scales considered from the block's critical values and their immediate e4m3 neighbours; each weight goes to the nearer of `±0.5s` and `±1.5s` by magnitude and sign. Ties in scale error take the lower scale byte. The tensor is u2h (section 4.1), shape equal to `unembed.weight`, 2.5 bits per element. It is auxiliary data: readers and engines that do not use the experimental proxy can ignore it, and files without it remain valid.
+
+`--unembed-proxy` is rejected with `--quant native` or `--unembed mxfp8`; `--add-proxy` rejects an input that is not q4, has no NVFP4 `unembed.weight`, or already has `unembed.proxy_u2h`. Input and output of `--add-proxy` must be different files.
 
 The q4 encoders are in `apps/nomnom/quant.c`:
 
@@ -289,7 +319,7 @@ That is 26 hashed regions. These numbers come from one conversion and change if 
 
 ## 9. Writing an independent reader
 
-`tools/ref/nnq.py` is a complete reader in about 150 lines. Its `Nnq` class parses the preamble and header and returns dense tensors (bf16 and f32 as stored, NVFP4 and MXFP8 dequantized) and expert matrices. `NnqCheckpoint` serves a `.nnq` to the Python reference model under the original checkpoint names. It skips the validation in section 7.
+`tools/ref/nnq.py` is a complete reader in about 150 lines. Its `Nnq` class parses the preamble and header and returns dense tensors (bf16 and f32 as stored, NVFP4, MXFP8 and u2h dequantized) and expert matrices. `NnqCheckpoint` serves a `.nnq` to the Python reference model under the original checkpoint names. It skips the validation in section 7.
 
 The minimum a reader needs:
 

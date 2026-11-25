@@ -19,6 +19,7 @@ enum { NN_CONV_K, NN_CONV_V, NN_CONV_ATTN, NN_CONV_MLP };
  * while the previous step's logits and picked token are still being read. */
 typedef struct {
     size_t S, emb, xa, xg, u, qg, k0, v0, dk, dv, q, lrel, o, x2, x2g, y, act, msgs, z, yf, logits, ids;
+    size_t yfsnap, xh, proxy_logits, topk_vals, topk_ids, cand_vals, cand_ids, cand_exact;
     size_t att_logits, att_stats, att_part, route, amax;
     size_t total;
 } nn_arena_t;
