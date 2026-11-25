@@ -7,9 +7,12 @@
 #include <time.h>
 
 #include "api/gen.h"
+#include "api/spec.h"
 #include "api/test_hooks.h"
 #include "gpu/abi.h"
 #include "model/exec.h"
+#include "sample/ngram.h"
+#include "sample/spec.h"
 #include "sample/sampler.h"
 #include "tok/chat_template.h"
 #include "tok/tokenizer.h"
@@ -18,6 +21,7 @@
 #define NN_CTX_MAX 32768
 
 _Static_assert(NN_BATCH_MAX == NN_ROWS_MAX, "a batch is one multi-row step");
+_Static_assert(NN_SPEC_MAX_ROWS == NN_ROWS_MAX, "a verify step emits at most its rows");
 
 static _Thread_local char g_err[1024];
 
@@ -486,6 +490,192 @@ int nn_gen_end(nn_gen_t *g, int rc) {
     return rc;
 }
 
+/* speculative verify is multi-row rollback capture's only user */
+static int spec_rows_capture(nn_exec_model_t *xm, const nn_exec_row_t *rows, int n, int32_t *pick) {
+    return nn_exec_step_rows_capture(xm, rows, n, NULL, pick, g_err, sizeof g_err);
+}
+
+static int spec_rows_rollback(nn_exec_ctx_t *x, int64_t pos) {
+    return nn_exec_ctx_rollback(x, pos, g_err, sizeof g_err);
+}
+
+typedef struct {
+    nn_spec_plan_t plan;
+    int64_t start; /* context position before the step */
+    int multirow;  /* the step is a consecutive multi-row verify that finish rolls back */
+} nn_spec_emit_t;
+
+struct nn_spec {
+    nn_ngram_t *gram;
+    int32_t *seed;
+    size_t n_seed;
+    int32_t *held;
+    size_t n_held, a_held;
+    int seeded, off;
+    int rows_off;
+};
+
+static void spec_seed(nn_spec_t *sp) {
+    if (!sp || sp->seeded || sp->off) return;
+    sp->seeded = 1;
+    if (nn_ngram_push(sp->gram, sp->seed, sp->n_seed) != 0 ||
+        (sp->n_held && nn_ngram_push(sp->gram, sp->held, sp->n_held) != 0))
+        sp->off = 1;
+    free(sp->held);
+    sp->held = NULL;
+    sp->n_held = sp->a_held = 0;
+}
+
+int nn_spec_new(nn_spec_t **out, nn_model_t *m, const int32_t *prompt, size_t n) {
+    *out = NULL;
+    if (!m || (!prompt && n)) return fail(NN_E_ARG, "nn_spec_new: NULL model or prompt");
+    if (!nn_exec_model_exp(m->x)->spec || nn_exp_prunes(nn_exec_model_exp(m->x)) || !nn_exec_model_rows_ok(m->x))
+        return NN_OK;
+    nn_spec_t *sp = calloc(1, sizeof *sp);
+    if (!sp) return fail(NN_E_IO, "out of memory");
+    sp->gram = nn_ngram_new(0, 0);
+    if (!sp->gram) {
+        free(sp);
+        return fail(NN_E_IO, "out of memory");
+    }
+    if (n) {
+        sp->seed = malloc(n * sizeof *sp->seed);
+        if (!sp->seed) {
+            nn_ngram_free(sp->gram);
+            free(sp);
+            return fail(NN_E_IO, "out of memory");
+        }
+        memcpy(sp->seed, prompt, n * sizeof *sp->seed);
+        sp->n_seed = n;
+    }
+    *out = sp;
+    return NN_OK;
+}
+
+void nn_spec_free(nn_spec_t *sp) {
+    if (!sp) return;
+    nn_ngram_free(sp->gram);
+    free(sp->held);
+    free(sp->seed);
+    free(sp);
+}
+
+void nn_spec_push(nn_spec_t *sp, int32_t id) {
+    if (!sp || sp->off) return;
+    if (!sp->seeded) {
+        if (sp->n_held == sp->a_held) {
+            const size_t cap = sp->a_held ? sp->a_held * 2 : 64;
+            int32_t *h = realloc(sp->held, cap * sizeof *h);
+            if (!h) {
+                sp->off = 1;
+                return;
+            }
+            sp->held = h;
+            sp->a_held = cap;
+        }
+        sp->held[sp->n_held++] = id;
+        return;
+    }
+    if (nn_ngram_push(sp->gram, &id, 1) != 0) sp->off = 1;
+}
+
+static int nn_spec_step(nn_spec_t *sp, nn_ctx_t *c, int32_t last, nn_spec_emit_t *out) {
+    if (!sp || !c || !out) return fail(NN_E_ARG, "nn_spec_step: NULL argument");
+    nn_exec_ctx_t *x = c->x;
+    nn_exec_model_t *xm = c->m->x;
+    spec_seed(sp);
+    const int64_t pos = nn_exec_ctx_pos(x), cap = nn_exec_ctx_capacity(x);
+    if (pos >= cap) return fail(NN_E_CTX, "nn_spec_step: the context is full");
+    *out = (nn_spec_emit_t){.start = pos};
+    drop_logits(c);
+
+    const nn_exp_t *exp = nn_exec_model_exp(xm);
+    int64_t max_rows = exp->spec_w;
+    const int64_t rb_max = nn_exec_ctx_rollback_max(x), room = cap - pos;
+    if (max_rows > rb_max) max_rows = rb_max;
+    if (max_rows > room) max_rows = room;
+    if (max_rows > NN_ROWS_MAX) max_rows = NN_ROWS_MAX;
+
+    int32_t drafts[NN_ROWS_MAX - 1], pick[NN_ROWS_MAX];
+    int mlen = 0, n = 0;
+    if (!sp->off && !sp->rows_off && max_rows >= 2 && !nn_exp_prunes(exp))
+        n = nn_ngram_draft(sp->gram, drafts, (int)max_rows - 1, &mlen);
+    if (n > 0 && !nn_spec_verify_pays(n + 1, n, nn_ngram_accept_rate(sp->gram, mlen), exp->spec_min)) n = 0;
+
+    if (n > 0) {
+        nn_exec_row_t rows[NN_ROWS_MAX];
+        rows[0] = (nn_exec_row_t){x, last};
+        for (int i = 0; i < n; i++) rows[i + 1] = (nn_exec_row_t){x, drafts[i]};
+        const int rc = spec_rows_capture(xm, rows, n + 1, pick);
+        if (rc == NN_OK) {
+            nn_spec_plan_greedy(&out->plan, drafts, n, pick);
+            out->multirow = 1;
+            c->st.spec_steps++;
+            c->st.spec_drafted += n;
+            c->st.spec_accepted += out->plan.accepted;
+            nn_ngram_record(sp->gram, mlen, n, out->plan.accepted);
+            return NN_OK;
+        }
+        if (rc != NN_E_UNSUPPORTED) return rc;
+        sp->rows_off = 1;
+    }
+
+    const int rc = nn_exec_run(x, &last, 1, NULL, g_err, sizeof g_err);
+    if (rc != NN_OK) return rc;
+    c->have_logits = 1;
+    out->plan.tok[0] = nn_argmax(nn_exec_logits(x), nn_exec_model_info(xm)->vocab);
+    out->plan.n = 1;
+    c->st.spec_plain++;
+    return NN_OK;
+}
+
+static int nn_spec_finish(nn_ctx_t *c, const nn_spec_emit_t *out, int emitted) {
+    if (!c || !out || emitted < 1 || emitted > out->plan.n)
+        return fail(NN_E_ARG, "nn_spec_finish: emitted count outside the step");
+    if (out->multirow) {
+        const int rc = spec_rows_rollback(c->x, out->start + emitted);
+        if (rc != NN_OK) return rc;
+    }
+    c->have_logits = 1;
+    c->st.gen_tokens += emitted;
+    return NN_OK;
+}
+
+int nn_spec_gen_step(nn_spec_t *sp, nn_ctx_t *c, nn_gen_t *g, int32_t last, int32_t *next, int *done) {
+    if (!sp || !c || !g || !next || !done) return fail(NN_E_ARG, "nn_spec_gen_step: NULL argument");
+    nn_spec_emit_t e;
+    int rc = nn_spec_step(sp, c, last, &e);
+    if (rc != NN_OK) return rc;
+    int emitted = 0, stop = 0;
+    while (emitted < e.plan.n) {
+        const int32_t id = e.plan.tok[emitted++];
+        rc = nn_gen_push(g, id, &stop);
+        if (rc == NN_OK) nn_spec_push(sp, id);
+        if (rc != NN_OK || stop) break;
+    }
+    const int frc = nn_spec_finish(c, &e, emitted);
+    if (rc == NN_OK) rc = frc;
+    if (rc != NN_OK) return rc;
+    *done = stop;
+    *next = e.plan.tok[emitted - 1];
+    return NN_OK;
+}
+
+static int generate_spec(nn_ctx_t *c, nn_gen_t *g, nn_spec_t *sp, double t0) {
+    int32_t last = nn_gen_pick(g, nn_logits(c));
+    c->st.ttft_ms = now_ms() - t0;
+    int done = 0;
+    int rc = nn_gen_push(g, last, &done);
+    if (rc == NN_OK) nn_spec_push(sp, last);
+    double td = -1;
+    if (rc == NN_OK && !done) {
+        td = now_ms();
+        while (rc == NN_OK && !done) rc = nn_spec_gen_step(sp, c, g, last, &last, &done);
+    }
+    if (td >= 0) c->st.decode_ms += now_ms() - td;
+    return rc;
+}
+
 /* Greedy runs pipelined: the GPU picks each next token itself. Token i (id) is already running when
  * a step is in flight; otherwise it is submitted here. Then the step after it is queued too, unless
  * generation ends at the token it would pick. */
@@ -501,7 +691,7 @@ static int greedy_next(nn_ctx_t *c, const nn_gen_params_t *p, int32_t i, int32_t
     }
     if ((!p->max_tokens || i + 2 < p->max_tokens) && nn_exec_ctx_pos(c->x) < nn_exec_ctx_capacity(c->x)) {
         rc = nn_exec_greedy_submit(c->x, -1, g_err, sizeof g_err);
-        *inflight += rc == NN_OK;
+        if (rc == NN_OK) (*inflight)++;
     }
     return rc;
 }
@@ -519,8 +709,20 @@ int nn_generate(nn_ctx_t *c, const int32_t *prompt, size_t n, const nn_gen_param
         nn_gen_free(g);
         return rc;
     }
-    /* with greedy steps in flight, a step queued past the token that ends generation is undone */
     const int sampled = nn_gen_sampled(g);
+    nn_spec_t *sp = NULL;
+    if (!sampled && (rc = nn_spec_new(&sp, c->m, prompt, n)) != NN_OK) {
+        nn_gen_free(g);
+        return rc;
+    }
+    if (sp) {
+        rc = generate_spec(c, g, sp, t0);
+        nn_spec_free(sp);
+        rc = nn_gen_end(g, rc);
+        nn_gen_free(g);
+        return rc;
+    }
+    /* with greedy steps in flight, a step queued past the token that ends generation is undone */
     int inflight = 0;
     double td = -1;
     for (int32_t i = 0; rc == NN_OK; i++) {
@@ -529,6 +731,7 @@ int nn_generate(nn_ctx_t *c, const int32_t *prompt, size_t n, const nn_gen_param
             inflight--;
             if ((rc = nn_exec_greedy_wait(c->x, &id, g_err, sizeof g_err)) != NN_OK) break;
             c->st.gen_tokens++;
+            if (nn_exec_model_exp(c->m->x)->spec) c->st.spec_plain++;
         } else {
             id = nn_gen_pick(g, nn_logits(c));
         }

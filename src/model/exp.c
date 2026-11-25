@@ -19,6 +19,9 @@ static const nn_exp_knob_t engine_knobs[] = {
     {"TOPK_MASS", NN_EXP_FLOAT, offsetof(nn_exp_t, topk_mass), 0, 1},
     {"TOPK_RENORM", NN_EXP_INT, offsetof(nn_exp_t, topk_renorm), 0, 1},
     {"KV_FP8", NN_EXP_INT, offsetof(nn_exp_t, kv_fp8), 0, 1},
+    {"SPEC", NN_EXP_INT, offsetof(nn_exp_t, spec), 0, 1},
+    {"SPEC_W", NN_EXP_INT, offsetof(nn_exp_t, spec_w), 2, 8},
+    {"SPEC_MIN", NN_EXP_FLOAT, offsetof(nn_exp_t, spec_min), 0, 16},
     {0},
 };
 
@@ -141,6 +144,8 @@ int nn_exp_rows_unsupported(const nn_exp_t *x) { return nn_exp_prunes(x) || (x &
 
 int nn_exp_load(nn_exp_t *out, char *err, size_t errlen) {
     memset(out, 0, sizeof *out);
+    out->spec_w = 4;
+    out->spec_min = 0.5f;
     return nn_exp_parse((const char *const *)environ, engine_knobs, out, out->desc, sizeof out->desc, err, errlen) < 0
                ? -1
                : 0;

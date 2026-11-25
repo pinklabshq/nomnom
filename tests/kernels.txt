@@ -51,5 +51,6 @@ moe_sum_rows        | nn_ref_sconv_res           | gpu/t_rows.m
 kv_rows             | nn_ref_kv_post             | gpu/t_rows.m
 attn_rows           | nn_ref_attn_out            | gpu/t_rows.m
 kv_commit_rows      | nn_ref_kv_post             | gpu/t_rows.m
+kv_ring_rows        | row copy and restore       | gpu/t_rows.m
 msg_gate_out_T      | nn_ref_msg_gate_out        | gpu/t_prefill_misc.m
 msg_gate_out_q_T    | nn_ref_msg_gate_out_q      | gpu/t_prefill_misc.m

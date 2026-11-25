@@ -64,6 +64,8 @@ static size_t conv_layout(const nn_dims_t *m, uint64_t off[][4]) {
     return top;
 }
 
+size_t nn_conv_bytes(const nn_dims_t *dm) { return conv_layout(dm, NULL); }
+
 size_t nn_ctx_bytes(const nn_dims_t *dm, int64_t ctx) {
     return arena_layout(dm, ctx).total + kv_layout(dm, ctx, NULL) + conv_layout(dm, NULL);
 }

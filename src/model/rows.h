@@ -26,9 +26,20 @@ typedef struct {
 
 nn_rows_layout_t nn_rows_layout(const nn_dims_t *m, int R);
 
+/* rollback capture: the bf16 conv inputs of every row, the pre-step conv-state buffer and logits,
+ * then the pre-step ring rows a local visit's staged rows overwrite. Conv slots are [row][C], ring
+ * rows [row][K | V][G][d]. */
+typedef struct {
+    size_t state, logits, ring, total;
+} nn_rollback_layout_t;
+
+nn_rollback_layout_t nn_rollback_layout(const nn_dims_t *m);
+size_t nn_rollback_conv_off(const nn_dims_t *m, int v, int slot);
+size_t nn_rollback_ring_off(const nn_dims_t *m, int v);
+
 /* the kernels of the step specialized for one R */
 typedef struct {
-    id<MTLComputePipelineState> pack, proj, wo, head, router, group, sum, kv, attn, commit;
+    id<MTLComputePipelineState> pack, proj, wo, head, router, group, sum, kv, attn, commit, ring;
     id<MTLComputePipelineState> w13[2][NN_MOE_CLASSES], w2[2][NN_MOE_CLASSES]; /* [NN_QFMT_*][tile class] */
     id<MTLComputePipelineState> attn_res_norm, msg_down, msg_out, argmax;
 } nn_rows_pipes_t;
@@ -53,6 +64,21 @@ void nn_rows_encode(id<MTLCommandBuffer> cb,
                     const int32_t *ids,
                     int R,
                     int pick,
-                    id<MTLBuffer> scratch);
+                    id<MTLBuffer> scratch,
+                    id<MTLBuffer> rollback,
+                    int rb_first,
+                    int rb_n);
+
+/* Encodes the restore half of kv_ring_rows for rows first .. first + n - 1 of a step of R rows, from
+ * the snapshot in rollback. rows[i] describes step row i (only those rows are read). */
+void nn_rows_restore_encode(id<MTLCommandBuffer> cb,
+                            const nn_rows_pipes_t *rp,
+                            const nn_weights_t *w,
+                            nn_ctx_bufs_t *c,
+                            const nn_row *rows,
+                            int R,
+                            int first,
+                            int n,
+                            id<MTLBuffer> rollback);
 
 #endif /* NN_ROWS_H */

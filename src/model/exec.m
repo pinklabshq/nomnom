@@ -25,6 +25,8 @@ struct nn_exec_model {
     int live;                              /* contexts not yet freed */
     nn_rows_pipes_t rows[NN_ROWS_MAX + 1]; /* built on a step's first use of R rows */
     id<MTLBuffer> rows_buf;                /* multi-row step scratch for NN_ROWS_MAX rows */
+    id<MTLBuffer> rb;                      /* rollback capture of the latest consecutive step */
+    struct nn_exec_ctx *rb_ctx;
     id<MTLBuffer> pf;   /* prefill scratch for chunks of pf_T tokens, sized for a request of pf_req */
     id<MTLBuffer> head; /* logits of NN_PF_HEAD_ROWS prompt rows */
     int pf_req, pf_T;
@@ -38,7 +40,17 @@ struct nn_exec_ctx {
     id<MTLCommandBuffer> fly[2]; /* greedy steps in flight, oldest first */
     int nfly, undoable;          /* undoable: the newest step in flight has its conv states in snap */
     id<MTLBuffer> snap;
+    int rb_valid, rb_R, rb_row0, rb_k, rb_lslot;
+    int64_t rb_pos;
 };
+
+/* bytes the weights and n contexts hold on the GPU, with the rollback capture reserved before its
+ * first use and the multi-row scratch once there are two contexts */
+static uint64_t resident_bytes(const nn_exec_model_t *m, int n) {
+    const nn_dims_t *dm = &m->w->dm;
+    return (uint64_t)m->w->bytes + (uint64_t)n * nn_ctx_bytes(dm, m->ctx) + nn_rollback_layout(dm).total +
+           (n > 1 ? nn_rows_layout(dm, NN_ROWS_MAX).total : 0);
+}
 
 int nn_exec_model_open(
     nn_exec_model_t **out, const char *path, int64_t ctx, size_t max_chunk, char *err, size_t errlen) {
@@ -59,7 +71,7 @@ int nn_exec_model_open(
     if (rc == NN_OK) rc = nn_pipes_init(&m->pipes, m->gpu, &m->w->dm, &m->exp, err, errlen);
     if (rc == NN_OK) {
         const nn_dims_t *dm = &m->w->dm;
-        const uint64_t need = (uint64_t)m->w->bytes + nn_ctx_bytes(dm, ctx);
+        const uint64_t need = resident_bytes(m, 1);
         const uint64_t have = m->gpu->dev.recommendedMaxWorkingSetSize;
         if (need > have) {
             snprintf(
@@ -83,6 +95,7 @@ void nn_exec_model_close(nn_exec_model_t *m) {
     if (!m) return;
     for (int r = 0; r <= NN_ROWS_MAX; r++) m->rows[r] = (nn_rows_pipes_t){0};
     m->rows_buf = nil;
+    m->rb = nil;
     m->pf = nil;
     m->head = nil;
     nn_pipes_free(&m->pipes);
@@ -99,13 +112,6 @@ const void *nn_exec_model_tok_blob(const nn_exec_model_t *m, size_t *len) {
     const nnq_file_t *f = m->w->f;
     *len = (size_t)f->tok_nbytes;
     return f->tok_nbytes ? f->map + f->tok_offset : NULL;
-}
-
-/* bytes the weights and n contexts hold on the GPU, with the multi-row scratch once there are two */
-static uint64_t resident_bytes(const nn_exec_model_t *m, int n) {
-    const nn_dims_t *dm = &m->w->dm;
-    return (uint64_t)m->w->bytes + (uint64_t)n * nn_ctx_bytes(dm, m->ctx) +
-           (n > 1 ? nn_rows_layout(dm, NN_ROWS_MAX).total : 0);
 }
 
 /* a context beyond the first must also leave room for a full prefill chunk's scratch */
@@ -153,9 +159,15 @@ static void drain(nn_exec_ctx_t *c) {
     c->nfly = 0;
 }
 
+static void rb_forget(nn_exec_ctx_t *c) {
+    c->rb_valid = 0;
+    if (c->m->rb_ctx == c) c->m->rb_ctx = NULL;
+}
+
 void nn_exec_ctx_free(nn_exec_ctx_t *c) {
     if (!c) return;
     drain(c);
+    rb_forget(c);
     nn_ctx_bufs_free(&c->b);
     c->snap = nil;
     c->m->live--;
@@ -164,12 +176,14 @@ void nn_exec_ctx_free(nn_exec_ctx_t *c) {
 
 void nn_exec_ctx_reset(nn_exec_ctx_t *c) {
     drain(c);
+    rb_forget(c);
     nn_ctx_bufs_reset(&c->b);
     c->failed = 0;
 }
 
 int64_t nn_exec_ctx_pos(const nn_exec_ctx_t *c) { return c->b.pos; }
 int64_t nn_exec_ctx_capacity(const nn_exec_ctx_t *c) { return c->b.ctx; }
+int64_t nn_exec_ctx_rollback_max(const nn_exec_ctx_t *c) { return nn_kv_rows(c->m->w->dm.W, c->b.ctx); }
 int64_t nn_exec_ctx_kv_bytes(const nn_exec_ctx_t *c) { return (int64_t)(c->b.kv_bytes + c->b.conv_bytes); }
 
 static int check_cb(nn_exec_ctx_t *c, id<MTLCommandBuffer> cb, char *err, size_t errlen) {
@@ -185,6 +199,7 @@ static int check_cb(nn_exec_ctx_t *c, id<MTLCommandBuffer> cb, char *err, size_t
 int nn_exec_ctx_copy(nn_exec_ctx_t *dst, nn_exec_ctx_t *src, char *err, size_t errlen) {
     drain(src);
     drain(dst);
+    rb_forget(dst);
     if (src->failed) {
         snprintf(err, errlen, "an earlier GPU failure left the source context invalid; reset it");
         return NN_E_GPU;
@@ -193,14 +208,21 @@ int nn_exec_ctx_copy(nn_exec_ctx_t *dst, nn_exec_ctx_t *src, char *err, size_t e
     @autoreleasepool {
         id<MTLCommandBuffer> cb = [dst->m->gpu->queue commandBufferWithUnretainedReferences];
         id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+        const size_t v = (size_t)src->m->info.vocab * 4;
         [bl copyFromBuffer:src->b.kv sourceOffset:0 toBuffer:dst->b.kv destinationOffset:0 size:src->b.kv_bytes];
         [bl copyFromBuffer:src->b.conv sourceOffset:0 toBuffer:dst->b.conv destinationOffset:0 size:src->b.conv_bytes];
+        [bl copyFromBuffer:src->b.arena
+                 sourceOffset:src->b.ar.logits
+                     toBuffer:dst->b.arena
+            destinationOffset:dst->b.ar.logits
+                         size:2 * v];
         [bl endEncoding];
         [cb commit];
         dst->failed = 0;
         rc = check_cb(dst, cb, err, errlen);
     }
     dst->b.pos = src->b.pos;
+    dst->lslot = src->lslot;
     return rc;
 }
 
@@ -208,6 +230,7 @@ int nn_exec_ctx_copy(nn_exec_ctx_t *dst, nn_exec_ctx_t *src, char *err, size_t e
 static int run_check(nn_exec_ctx_t *c, const int32_t *ids, size_t n, char *err, size_t errlen) {
     const nn_exec_model_t *m = c->m;
     drain(c);
+    rb_forget(c);
     if (c->failed) {
         snprintf(err, errlen, "an earlier GPU failure left this context invalid; reset it");
         return NN_E_GPU;
@@ -354,6 +377,7 @@ const float *nn_exec_logits(const nn_exec_ctx_t *c) {
 
 int nn_exec_greedy_submit(nn_exec_ctx_t *c, int32_t tok, char *err, size_t errlen) {
     const nn_exec_model_t *m = c->m;
+    rb_forget(c);
     if (c->failed) {
         snprintf(err, errlen, "an earlier GPU failure left this context invalid; reset it");
         return NN_E_GPU;
@@ -454,8 +478,14 @@ rows_check(nn_exec_model_t *m, const nn_exec_row_t *rows, int n, nn_ctx_bufs_t *
     return NN_OK;
 }
 
-int nn_exec_step_rows(
-    nn_exec_model_t *m, const nn_exec_row_t *rows, int n, float *logits, int32_t *pick, char *err, size_t errlen) {
+static int step_rows(nn_exec_model_t *m,
+                     const nn_exec_row_t *rows,
+                     int n,
+                     float *logits,
+                     int32_t *pick,
+                     int capture,
+                     char *err,
+                     size_t errlen) {
     nn_ctx_bufs_t *bufs[NN_ROWS_MAX];
     int rc = rows_check(m, rows, n, bufs, err, errlen);
     if (rc != NN_OK) return rc;
@@ -484,12 +514,55 @@ int nn_exec_step_rows(
             return NN_E_GPU;
         }
     }
+    int rb_row0 = -1, rb_k = 0;
+    nn_exec_ctx_t *rb_c = NULL;
+    for (int i = 0; i < n; i++) {
+        if (i && rows[i - 1].c == rows[i].c) continue;
+        int k = 1;
+        while (i + k < n && rows[i + k].c == rows[i].c) k++;
+        if (capture && k > 1 && rb_row0 < 0) {
+            rb_row0 = i;
+            rb_k = k;
+            rb_c = rows[i].c;
+        }
+    }
+    int64_t rb_pos = 0;
+    int rb_lslot = 0;
+    if (rb_c) {
+        if (!m->rb) {
+            const size_t bytes = nn_rollback_layout(&m->w->dm).total;
+            if (!(m->rb = nn_gpu_alloc(m->gpu, bytes, 0))) {
+                snprintf(err, errlen, "rollback capture (%zu bytes) could not be allocated", bytes);
+                return NN_E_GPU;
+            }
+        }
+        rb_pos = rb_c->b.pos;
+        rb_lslot = rb_c->lslot;
+    }
+    if (m->rb_ctx) rb_forget(m->rb_ctx);
     int32_t ids[NN_ROWS_MAX];
     for (int i = 0; i < n; i++) ids[i] = rows[i].tok;
     @autoreleasepool {
         /* every buffer the step binds is owned by the model or a context and outlives the wait */
         id<MTLCommandBuffer> cb = [m->gpu->queue commandBufferWithUnretainedReferences];
-        nn_rows_encode(cb, &m->pipes, &m->rows[n], m->w, bufs, ids, n, pick != NULL, m->rows_buf);
+        if (rb_c) {
+            const nn_rollback_layout_t rl = nn_rollback_layout(&m->w->dm);
+            const size_t v = (size_t)m->info.vocab * 4;
+            id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+            [bl copyFromBuffer:rb_c->b.conv
+                     sourceOffset:0
+                         toBuffer:m->rb
+                destinationOffset:rl.state
+                             size:rb_c->b.conv_bytes];
+            [bl copyFromBuffer:rb_c->b.arena
+                     sourceOffset:rb_c->b.ar.logits + (size_t)rb_lslot * v
+                         toBuffer:m->rb
+                destinationOffset:rl.logits
+                             size:v];
+            [bl endEncoding];
+        }
+        nn_rows_encode(cb, &m->pipes, &m->rows[n], m->w, bufs, ids, n, pick != NULL, m->rows_buf, rb_c ? m->rb : nil,
+                       rb_row0, rb_k);
         [cb commit];
         [cb waitUntilCompleted];
         for (int i = 0; i < n; i++) {
@@ -499,11 +572,140 @@ int nn_exec_step_rows(
             else c->failed = 1;
         }
     }
+    if (rc == NN_OK && rb_c) {
+        rb_c->rb_valid = 1;
+        rb_c->rb_R = n;
+        rb_c->rb_row0 = rb_row0;
+        rb_c->rb_k = rb_k;
+        rb_c->rb_pos = rb_pos;
+        rb_c->rb_lslot = rb_lslot;
+        m->rb_ctx = rb_c;
+    }
     const nn_rows_layout_t L = nn_rows_layout(&m->w->dm, n);
     if (rc == NN_OK && logits)
         memcpy(logits, (const uint8_t *)m->rows_buf.contents + L.logits, (size_t)n * (size_t)m->info.vocab * 4);
     if (rc == NN_OK && pick) memcpy(pick, (const uint8_t *)m->rows_buf.contents + L.pick, (size_t)n * 4);
     return rc;
+}
+
+int nn_exec_step_rows(
+    nn_exec_model_t *m, const nn_exec_row_t *rows, int n, float *logits, int32_t *pick, char *err, size_t errlen) {
+    return step_rows(m, rows, n, logits, pick, 0, err, errlen);
+}
+
+int nn_exec_step_rows_capture(
+    nn_exec_model_t *m, const nn_exec_row_t *rows, int n, float *logits, int32_t *pick, char *err, size_t errlen) {
+    return step_rows(m, rows, n, logits, pick, 1, err, errlen);
+}
+
+int nn_exec_model_rows_ok(nn_exec_model_t *m) {
+    return m && !nn_exp_rows_unsupported(&m->exp) && !nn_rows_unsupported(m->w);
+}
+
+static float rb_bf16(uint16_t x) {
+    const uint32_t u = (uint32_t)x << 16;
+    float f;
+    memcpy(&f, &u, 4);
+    return f;
+}
+
+int nn_exec_ctx_rollback(nn_exec_ctx_t *c, int64_t pos, char *err, size_t errlen) {
+    nn_exec_model_t *m = c->m;
+    drain(c);
+    if (c->failed) {
+        snprintf(err, errlen, "an earlier GPU failure left this context invalid; reset it");
+        return NN_E_GPU;
+    }
+    if (!c->rb_valid || m->rb_ctx != c) {
+        snprintf(err, errlen, "no consecutive multi-row step to roll back");
+        return NN_E_ARG;
+    }
+    const int64_t p0 = c->rb_pos, end = p0 + c->rb_k;
+    if (pos < p0 || pos > end) {
+        snprintf(err, errlen, "position %lld is outside the step's [%lld, %lld]", (long long)pos, (long long)p0,
+                 (long long)end);
+        return NN_E_ARG;
+    }
+    if (pos > c->b.pos) {
+        snprintf(err, errlen, "position %lld is ahead of the context's %lld", (long long)pos, (long long)c->b.pos);
+        return NN_E_ARG;
+    }
+    if (pos == c->b.pos) return NN_OK;
+    if ((int64_t)c->rb_k > nn_kv_rows(m->w->dm.W, c->b.ctx)) {
+        snprintf(err, errlen, "a run longer than the local KV ring cannot roll back");
+        return NN_E_UNSUPPORTED;
+    }
+    const int j = (int)(pos - p0);
+    int rc = NN_OK;
+    if (j < c->rb_k) {
+        nn_row rows[NN_ROWS_MAX] = {0};
+        for (int i = 0; i < c->rb_k; i++) {
+            const int r = c->rb_row0 + i;
+            rows[r] = (nn_row){c->b.kv.gpuAddress, c->b.conv.gpuAddress, (int32_t)(p0 + i), c->rb_row0, {0}};
+        }
+        @autoreleasepool {
+            id<MTLCommandBuffer> cb = [m->gpu->queue commandBufferWithUnretainedReferences];
+            nn_rows_restore_encode(cb, &m->rows[c->rb_R], m->w, &c->b, rows, c->rb_R, c->rb_row0 + j, c->rb_k - j,
+                                   m->rb);
+            [cb commit];
+            rc = check_cb(c, cb, err, errlen);
+        }
+        if (rc != NN_OK) return rc;
+    }
+
+    const uint8_t *cap = m->rb.contents;
+    const nn_rollback_layout_t rl = nn_rollback_layout(&m->w->dm);
+    uint8_t *conv = c->b.conv.contents;
+    for (int v = 0; v < NN_VISITS; v++)
+        for (int s = 0; s < 4; s++) {
+            const size_t C = s < 2 ? (size_t)(m->w->dm.G * m->w->dm.d) : (size_t)m->w->dm.D;
+            const uint16_t *in = (const uint16_t *)(cap + nn_rollback_conv_off(&m->w->dm, v, s));
+            const float *pre = (const float *)(cap + rl.state + c->b.conv_off[v][s]);
+            float *out = (float *)(conv + c->b.conv_off[v][s]);
+            for (size_t ch = 0; ch < C; ch++) {
+                float m3, m2, m1;
+                if (j >= 3) {
+                    const size_t base = (size_t)c->rb_row0 + (size_t)j;
+                    m3 = rb_bf16(in[(base - 3) * C + ch]);
+                    m2 = rb_bf16(in[(base - 2) * C + ch]);
+                    m1 = rb_bf16(in[(base - 1) * C + ch]);
+                } else {
+                    m3 = pre[ch];
+                    m2 = pre[C + ch];
+                    m1 = pre[2 * C + ch];
+                    for (int i = 0; i < j; i++) {
+                        const float x = rb_bf16(in[((size_t)c->rb_row0 + (size_t)i) * C + ch]);
+                        m3 = m2;
+                        m2 = m1;
+                        m1 = x;
+                    }
+                }
+                out[ch] = m3;
+                out[C + ch] = m2;
+                out[2 * C + ch] = m1;
+            }
+        }
+
+    const size_t V = (size_t)m->info.vocab;
+    int slot = c->rb_lslot;
+    const float *lg = (const float *)(cap + rl.logits);
+    if (j) {
+        const nn_rows_layout_t L = nn_rows_layout(&m->w->dm, c->rb_R);
+        slot = (int)((pos - 1) % 2);
+        lg = (const float *)((const uint8_t *)m->rows_buf.contents + L.logits + (size_t)(c->rb_row0 + j - 1) * V * 4);
+    }
+    memcpy((uint8_t *)c->b.arena.contents + c->b.ar.logits + (size_t)slot * V * 4, lg, V * 4);
+    c->lslot = slot;
+    c->b.pos = pos;
+    return NN_OK;
+}
+
+const struct nn_ctx_bufs *nn_exec_ctx_bufs(const nn_exec_ctx_t *c) { return &c->b; }
+
+const void *nn_exec_model_rb(const nn_exec_model_t *m, size_t *len) {
+    if (!m->rb) return NULL;
+    *len = m->rb.length;
+    return m->rb.contents;
 }
 
 int nn_exec_ctx_trace(nn_exec_ctx_t *c, int on) { return nn_ctx_bufs_trace(&c->b, c->m->gpu, &c->m->w->dm, on); }

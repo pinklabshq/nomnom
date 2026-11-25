@@ -23,7 +23,7 @@ typedef struct {
     size_t total;
 } nn_arena_t;
 
-typedef struct {
+typedef struct nn_ctx_bufs {
     int64_t ctx; /* positions; global visits keep one KV row per position */
     int64_t pos;
     nn_arena_t ar;
@@ -49,6 +49,8 @@ static inline int64_t nn_visit_kv_rows(const nn_dims_t *m, int v, int64_t ctx) {
     return nn_kv_rows(nn_layer_global(nn_visit_layer(v)) ? 0 : (int32_t)m->W, ctx);
 }
 
+/* bytes of the conv-state buffer (independent of ctx) */
+size_t nn_conv_bytes(const nn_dims_t *dm);
 /* bytes a context of ctx positions allocates */
 size_t nn_ctx_bytes(const nn_dims_t *dm, int64_t ctx);
 

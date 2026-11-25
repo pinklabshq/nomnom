@@ -108,9 +108,24 @@ int main(void) {
     {
         nn_exp_t out;
         char err[256] = "";
-        if (!any_exp_var())
-            CHECK(nn_exp_load(&out, err, sizeof err) == 0 && out.desc[0] == '\0',
-                  "load with no experiment set succeeds");
+        if (!any_exp_var()) {
+            CHECK(nn_exp_load(&out, err, sizeof err) == 0 && out.desc[0] == '\0' && out.spec == 0 && out.spec_w == 4 &&
+                      out.spec_min == 0.5f,
+                  "load with no experiment set succeeds with speculative decoding off");
+            CHECK(setenv("NOMNOM_EXP_SPEC", "1", 1) == 0 && setenv("NOMNOM_EXP_SPEC_W", "8", 1) == 0 &&
+                      setenv("NOMNOM_EXP_SPEC_MIN", "1.5", 1) == 0,
+                  "the speculative knobs can be set");
+            CHECK(nn_exp_load(&out, err, sizeof err) == 0 && out.spec == 1 && out.spec_w == 8 && out.spec_min == 1.5f &&
+                      strcmp(out.desc, "SPEC=1 SPEC_W=8 SPEC_MIN=1.5") == 0,
+                  "load reads the speculative knobs in table order");
+            CHECK(unsetenv("NOMNOM_EXP_SPEC_MIN") == 0 && setenv("NOMNOM_EXP_SPEC_W", "9", 1) == 0,
+                  "SPEC_W can be set above its range");
+            CHECK(nn_exp_load(&out, err, sizeof err) == -1 && strstr(err, "NOMNOM_EXP_SPEC_W") != NULL,
+                  "load refuses SPEC_W above 8");
+            CHECK(unsetenv("NOMNOM_EXP_SPEC") == 0 && unsetenv("NOMNOM_EXP_SPEC_W") == 0 &&
+                      unsetenv("NOMNOM_EXP_SPEC_MIN") == 0,
+                  "the speculative knobs can be unset");
+        }
         CHECK(setenv("NOMNOM_EXP_NOPE", "1", 1) == 0, "NOMNOM_EXP_NOPE can be set");
         CHECK(nn_exp_load(&out, err, sizeof err) == -1 && strstr(err, "NOMNOM_EXP_NOPE") != NULL,
               "load refuses an unknown experiment");

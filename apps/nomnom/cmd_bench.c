@@ -269,6 +269,8 @@ int cmd_bench(int argc, char **argv) {
     if (!json) printf("%s | %s | %.0f GB | macOS %s | %s\n", path, chip, mem / 1073741824.0, os, power);
 
     double pf[MAX_REPS + 1], de[MAX_REPS + 1], ttft[MAX_REPS + 1];
+    int64_t spec_steps[MAX_REPS + 1] = {0}, spec_drafted[MAX_REPS + 1] = {0};
+    int64_t spec_accepted[MAX_REPS + 1] = {0}, spec_plain[MAX_REPS + 1] = {0};
     nn_gen_params_t gp = {.ignore_eos = 1};
     int ret = 0;
     for (int r = 0; r <= reps && !ret; r++) {
@@ -286,6 +288,10 @@ int cmd_bench(int argc, char **argv) {
         if (!ret && nn_generate(c, ids, 1, &gp, NULL, NULL) != NN_OK) ret = 1;
         st = nn_stats(c);
         de[r] = (double)(st->gen_tokens - b.gen_tokens) / ((st->decode_ms - b.decode_ms) / 1e3);
+        spec_steps[r] = st->spec_steps - b.spec_steps;
+        spec_drafted[r] = st->spec_drafted - b.spec_drafted;
+        spec_accepted[r] = st->spec_accepted - b.spec_accepted;
+        spec_plain[r] = st->spec_plain - b.spec_plain;
         if (!ret && !json)
             printf("rep %d%s: pp%d %.1f tok/s | tg%d %.2f tok/s | ttft %.1f ms\n", r, r ? "" : " (warm-up)", pp, pf[r],
                    tg, de[r], ttft[r]);
@@ -293,15 +299,24 @@ int cmd_bench(int argc, char **argv) {
     if (ret) {
         fprintf(stderr, "bench: %s\n", nn_last_error());
     } else {
-        const double load_ms = nn_stats(c)->load_ms;
+        const nn_stats_t *st = nn_stats(c);
+        const double load_ms = st->load_ms;
         const double mpf = median(pf + 1, reps), mde = median(de + 1, reps), mtt = median(ttft + 1, reps);
-        if (json)
+        if (json) {
             printf("{\"model\":\"%s\",\"knobs\":\"%s\",\"chip\":\"%s\",\"mem_gb\":%.0f,\"macos\":\"%s\","
                    "\"power\":\"%s\",\"prompt_tokens\":%d,\"decode_tokens\":%d,\"reps\":%d,\"prefill_tps\":%.2f,"
-                   "\"decode_tps\":%.2f,\"ttft_ms\":%.2f,\"load_ms\":%.1f}\n",
+                   "\"decode_tps\":%.2f,\"ttft_ms\":%.2f,\"load_ms\":%.1f",
                    nn_model_family(m), nn_model_knobs(m), chip, mem / 1073741824.0, os, power, pp, tg, reps, mpf, mde,
                    mtt, load_ms);
-        else
+            const int64_t *v[4] = {spec_steps, spec_drafted, spec_accepted, spec_plain};
+            const char *key[4] = {"spec_steps", "spec_drafted", "spec_accepted", "spec_plain_steps"};
+            for (int k = 0; k < 4; k++) {
+                printf(",\"%s\":[", key[k]);
+                for (int r = 1; r <= reps; r++) printf("%s%lld", r == 1 ? "" : ",", (long long)v[k][r]);
+                printf("]");
+            }
+            printf("}\n");
+        } else
             printf("median of %d: pp%d %.1f tok/s | tg%d %.2f tok/s | ttft %.1f ms | load %.1f s\n", reps, pp, mpf, tg,
                    mde, mtt, load_ms / 1e3);
     }

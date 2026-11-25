@@ -899,12 +899,13 @@ enum {
     NN_GEMVR_BUF_CW,
     NN_GEMVR_BUF_ROWS,
     NN_GEMVR_BUF_BASE,
+    NN_GEMVR_BUF_CAP,
 };
 typedef struct {
     int32_t K, nseg, has_base;
     uint32_t conv_off;
     float softcap;
-    int32_t pad[3];
+    int32_t cap, pad[2];
     nn_seg s[NN_SEG_MAX];
 } nn_gemvr_args;
 NN_ABI_SIZE(nn_gemvr_args, 32 + 32 * NN_SEG_MAX);
@@ -960,11 +961,12 @@ enum {
     NN_MOER_BUF_ROWS = 9,
     NN_MOER_BUF_IDS = 10,
     NN_MOER_BUF_HDR = 11,
+    NN_MOER_BUF_CAP = 12,
 };
 typedef struct {
     int32_t D, I, k;
     uint32_t expert_stride, w13_off, w13_scale_off, w2_off, w2_scale_off, conv_off;
-    int32_t R, E, ncol13, ncol2, pad[3];
+    int32_t R, E, ncol13, ncol2, cap, pad[2];
 } nn_moer_args;
 NN_ABI_SIZE(nn_moer_args, 64);
 
@@ -996,6 +998,9 @@ enum {
     NN_KVR_BUF_ST = 6,
     NN_KVR_BUF_ARGS = 7,
     NN_KVR_BUF_ROWS = 8,
+    NN_KVR_BUF_CAPK = 9,
+    NN_KVR_BUF_CAPV = 10,
+    NN_KVR_BUF_RING = 11,
 };
 enum {
     NN_AR_BUF_QIN = 0,
@@ -1011,8 +1016,16 @@ typedef struct {
     int32_t R, H, G, X, window, crows, global, staged, tmax, nq;
     uint32_t kv_off, v_off, conv_off[2];
     float theta_qk, theta_rel, alpha, n_floor, eps, scale;
+    int32_t cap, pad[3];
 } nn_attnr_args;
-NN_ABI_SIZE(nn_attnr_args, 80);
+NN_ABI_SIZE(nn_attnr_args, 96);
+
+/* kv_ring_rows: rows first .. first + n - 1 between their ring rows and the snapshot rows at ST
+ * (indexed by step row), copy cache -> snapshot or, with restore, snapshot -> cache. */
+typedef struct {
+    int32_t first, n, restore, pad;
+} nn_ringr_args;
+NN_ABI_SIZE(nn_ringr_args, 16);
 
 #define NN_KVCR_TG 64
 

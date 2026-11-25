@@ -48,8 +48,8 @@ void nn_exec_ctx_reset(nn_exec_ctx_t *c);
 int64_t nn_exec_ctx_pos(const nn_exec_ctx_t *c);
 int64_t nn_exec_ctx_capacity(const nn_exec_ctx_t *c);
 int64_t nn_exec_ctx_kv_bytes(const nn_exec_ctx_t *c); /* KV cache plus conv states */
-/* Makes dst hold src's positions: KV caches, conv states and position, copied on the GPU (logits are
- * not). Both of one model, waits for any steps in flight. NN_E_GPU when src is invalid or the copy
+/* Makes dst hold src's positions: KV caches, conv states, logits slots and position, copied on the
+ * GPU. Both of one model, waits for any steps in flight. NN_E_GPU when src is invalid or the copy
  * fails, which leaves dst to be reset. */
 int nn_exec_ctx_copy(nn_exec_ctx_t *dst, nn_exec_ctx_t *src, char *err, size_t errlen);
 
@@ -98,7 +98,31 @@ typedef struct {
 } nn_exec_row_t;
 int nn_exec_step_rows(
     nn_exec_model_t *m, const nn_exec_row_t *rows, int n, float *logits, int32_t *pick, char *err, size_t errlen);
+/* nn_exec_step_rows, and the first consecutive run of two or more rows is captured for
+ * nn_exec_ctx_rollback. Plain steps do no rollback capture. */
+int nn_exec_step_rows_capture(
+    nn_exec_model_t *m, const nn_exec_row_t *rows, int n, float *logits, int32_t *pick, char *err, size_t errlen);
 
+/* nonzero when this file and the active knobs can run a multi-row step */
+int nn_exec_model_rows_ok(nn_exec_model_t *m);
+
+/* Restores the context to pos within the captured consecutive run of a multi-row step, [its first
+ * position, its end]. The conv histories and accepted rows' KV are those the original k-row step
+ * computed; rejected rows' local ring rows return, the position and logits slot return, and global
+ * KV is bounded by the position. Because an expert's entry count selects its reduction width class
+ * (1-2, 3-4, 5-8, and 9 or more entries), this is bit-identical to an independent j-row step only when
+ * removing rows j..k-1 crosses none of those class boundaries. Only the first multi-row run of the
+ * latest captured step can roll back; any later multi-row step or use of the context invalidates it.
+ * Rolling back again to an earlier position of the same run is valid. NN_E_ARG when pos is outside
+ * the run or there is nothing to roll back. */
+int nn_exec_ctx_rollback(nn_exec_ctx_t *c, int64_t pos, char *err, size_t errlen);
+/* longest consecutive run the context can roll back: its local KV ring rows */
+int64_t nn_exec_ctx_rollback_max(const nn_exec_ctx_t *c);
+
+/* Test hooks: the context's GPU buffers and the model's latest rollback capture, both owned by
+ * their objects. */
+const struct nn_ctx_bufs *nn_exec_ctx_bufs(const nn_exec_ctx_t *c);
+const void *nn_exec_model_rb(const nn_exec_model_t *m, size_t *len);
 /* Test hook: with trace on, every token records h after each visit, f32 [n_visits][hidden], and
  * the router output of each visit, nn_route [n_visits] (gpu/abi.h). */
 int nn_exec_ctx_trace(nn_exec_ctx_t *c, int on);
