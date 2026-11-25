@@ -1524,3 +1524,24 @@ P2, time to first token (ms), `SHORT_PREFILL` 0 / 64:
 - #76: within noise (+0.9%). With K5 and K6 this is the third measurement saying dispatch boundaries are cheap on this GPU; removing 56 of them buys nothing measurable. Not merged.
 - #77: no speedup for either variant, and both move ΔNLL outside the exact tier's ±0.05%. Killed. Its fast-path test tolerance (8%) also could not catch a dropped attention sink, noted on the branch.
 - P2: helps only up to ~16 tokens (-35 ms); at 32 and 64 tokens 16-row steps lose to the batched prefill. The plan's target (32 tokens in 60 ms) is not met. Not merged.
+
+## 2026-11-25: NVFP4 scale validation at open instead of in the inner loop (#75)
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, 20-core GPU, macOS 27.2 |
+| Power | AC Power, `powermode 2`; subagent test processes paused during the runs |
+| Commits | `d4ba3ff` (merged as `28331bb`) against `6530618` |
+| Model | `~/models/inkling-2-mini-q4.nnq` |
+| Method | `nomnom bench <model> --reps 3`, A B B A, two sessions |
+
+The NVFP4 scale decoders tested each e4m3 scale byte for the NaN codes 0x7F/0xFF on every 32 weights (6 ALU ops per chunk in `q_nv_scales`, plus the half and message-gate decoders). The loader now scans every NVFP4 and u2h scale byte once at open (8 bytes at a time, on worker threads, ~10-15 ms for 1.6 GB) and refuses a file with a NaN scale code; the in-kernel tests stay behind `NN_FC_Q_CHECK_NAN` for the unit tests that feed reserved codes. MXFP8 element codes keep their in-kernel test, since the loader does not scan element bytes. Outputs are bit-identical for every valid file.
+
+| session | A (`6530618`), tg128 | B (#75), tg128 |
+|---|---|---|
+| 1 | 58.40 (first run, warm-up), 64.59 | 65.47, 67.08 |
+| 2 | 65.21, 65.83 | 66.27, 67.07 |
+
+### Reading the result
+
+About +2% tg128, exact. pp512 drifted down within each session (605 to 490 tok/s) for both builds, the machine slowing under a load average of 7-8 from parallel builds, so the absolute numbers are a little low; the A B B A order keeps the comparison fair.
