@@ -1,6 +1,8 @@
 #include "model/weights.h"
 
+#include <pthread.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -91,6 +93,96 @@ static void fmt_shape(char *s, size_t n, int ndim, const int64_t *shape) {
     for (int i = 0; i < ndim && k > 0 && (size_t)k < n; i++)
         k += snprintf(s + k, n - (size_t)k, i ? ", %lld" : "%lld", (long long)shape[i]);
     if (k > 0 && (size_t)k < n) snprintf(s + k, n - (size_t)k, "]");
+}
+
+/* NVFP4 and u2h scales are e4m3fn, whose 0x7F and 0xFF codes are NaN. The scale decoders no longer
+ * test for them, so scan them here, 8 bytes at a time. */
+typedef struct {
+    const char *name;
+    char own_name[96];
+    const uint8_t *p;
+    uint64_t n;
+    size_t bad; /* first NaN byte, or SIZE_MAX */
+} scale_span_t;
+
+static size_t scan_scale_span(const uint8_t *p, uint64_t n) {
+    const uint64_t low7 = 0x7f7f7f7f7f7f7f7full, ones = 0x0101010101010101ull, high = 0x8080808080808080ull;
+    uint64_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        uint64_t v;
+        memcpy(&v, p + i, 8);
+        if (((v & low7) + ones) & high)
+            for (uint64_t j = i; j < i + 8; j++)
+                if ((p[j] & 0x7f) == 0x7f) return (size_t)j;
+    }
+    for (; i < n; i++)
+        if ((p[i] & 0x7f) == 0x7f) return (size_t)i;
+    return SIZE_MAX;
+}
+
+typedef struct {
+    scale_span_t *spans;
+    int n;
+    _Atomic int next;
+} scale_scan_t;
+
+static void *scale_scan_worker(void *arg) {
+    scale_scan_t *q = arg;
+    for (int i; (i = atomic_fetch_add(&q->next, 1)) < q->n;)
+        q->spans[i].bad = scan_scale_span(q->spans[i].p, q->spans[i].n);
+    return NULL;
+}
+
+static int verify_scales(nn_weights_t *w, char *err, size_t errlen) {
+    const nnq_file_t *f = w->f;
+    const int64_t E = f->cfg.n_routed_experts;
+    const size_t cap = (size_t)f->n_tensors + (size_t)f->cfg.num_hidden_layers * (size_t)E * 2;
+    scale_span_t *spans = calloc(cap ? cap : 1, sizeof *spans);
+    if (!spans) return fail(NN_E_IO, err, errlen, "out of memory");
+    int n = 0;
+    for (int i = 0; i < f->n_tensors; i++) {
+        const nnq_tensor_t *t = &f->tensors[i];
+        if ((t->format != NNQ_NVFP4 && t->format != NNQ_U2H) || !t->scales.nbytes) continue;
+        spans[n++] = (scale_span_t){.name = t->name, .p = nnq_scales(f, t), .n = t->scales.nbytes, .bad = SIZE_MAX};
+    }
+    for (int l = 0; l < f->cfg.num_hidden_layers; l++) {
+        const nnq_experts_t *x = nnq_experts(f, l);
+        if (!x || x->format != NNQ_NVFP4) continue;
+        for (int e = 0; e < E; e++) {
+            const uint8_t *b = nnq_expert_block(f, x, e);
+            scale_span_t *s = &spans[n++];
+            snprintf(s->own_name, sizeof s->own_name, "layers.%d.mlp.experts.%d.w13", l, e);
+            s->name = s->own_name;
+            s->p = b + x->w13_scales.off;
+            s->n = x->w13_scales.nbytes;
+            s->bad = SIZE_MAX;
+            s = &spans[n++];
+            snprintf(s->own_name, sizeof s->own_name, "layers.%d.mlp.experts.%d.w2", l, e);
+            s->name = s->own_name;
+            s->p = b + x->w2_scales.off;
+            s->n = x->w2_scales.nbytes;
+            s->bad = SIZE_MAX;
+        }
+    }
+    if (n) {
+        int threads = (int)sysconf(_SC_NPROCESSORS_ONLN);
+        if (threads > n) threads = n;
+        if (threads > 64) threads = 64;
+        scale_scan_t q = {.spans = spans, .n = n};
+        pthread_t th[64];
+        int started = 0;
+        for (; started < threads - 1; started++)
+            if (pthread_create(&th[started], NULL, scale_scan_worker, &q) != 0) break;
+        scale_scan_worker(&q);
+        for (int i = 0; i < started; i++) pthread_join(th[i], NULL);
+    }
+    int rc = 0;
+    for (int i = 0; i < n && rc == 0; i++)
+        if (spans[i].bad != SIZE_MAX)
+            rc = fail(NN_E_FORMAT, err, errlen, "tensor %s: e4m3 scale byte 0x%02x is a NaN code", spans[i].name,
+                      spans[i].p[spans[i].bad]);
+    free(spans);
+    return rc;
 }
 
 /* Resolves the tensor named by fmt..., which must have one of the formats in fmts and the shape
@@ -321,6 +413,7 @@ int nn_weights_open(nn_weights_t **out, nn_gpu_t *g, const char *path, size_t ma
     if (!w) return fail(NN_E_IO, err, errlen, "out of memory");
     int rc = nnq_open(&w->f, path, err, errlen);
     if (rc == NN_OK) rc = check_dims(&w->f->cfg, &w->dm, err, errlen);
+    if (rc == NN_OK) rc = verify_scales(w, err, errlen);
     if (rc == NN_OK) rc = wrap_regions(w, g, max_chunk, err, errlen);
     const int64_t D = w->dm.D;
     if (rc == NN_OK) rc = resolve(w, &w->embed, F_BF16 | F_NVFP4, 2, w->dm.V, D, 0, err, errlen, "embed.weight");

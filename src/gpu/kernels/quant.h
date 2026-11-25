@@ -11,11 +11,16 @@ constant uint q_nan_bits = 0x7fc00000u;
 constant bool fc_q_mutate [[function_constant(NN_FC_Q_MUTATE)]];
 constant bool q_mutate = is_function_constant_defined(fc_q_mutate) && fc_q_mutate;
 
+/* e4m3 0x7F/0xFF are NaN scale codes. The loader scans every NVFP4 and u2h scale at open, so only
+ * the scale decoders need the tests, and only unit tests that feed reserved codes turn them on. */
+constant bool fc_q_check_nan [[function_constant(NN_FC_Q_CHECK_NAN)]];
+constant bool q_check_nan = is_function_constant_defined(fc_q_check_nan) && fc_q_check_nan;
+
 /* e4m3fn -> f32, exact: bias 7, subnormals at exponent 0, no inf, 0x7F/0xFF NaN */
 static inline float q_e4m3(uint b) {
     const uint e = (b >> 3) & 15u, m = b & 7u;
     float v = e ? as_type<float>(((e + 120u) << 23) | (m << 20)) : float(m) * 0x1p-9f;
-    if ((b & 0x7fu) == 0x7fu) v = as_type<float>(q_nan_bits);
+    if (q_check_nan && (b & 0x7fu) == 0x7fu) v = as_type<float>(q_nan_bits);
     return (b & 0x80u) ? -v : v;
 }
 
@@ -76,7 +81,7 @@ static inline float4 q_e4m3x4(uint w) {
  * 0x7F/0xFF NaN */
 static inline half q_e4m3h(uint b) {
     const half v = as_type<half>((ushort)(((b & 0x7fu) << 7) | ((b & 0x80u) << 8))) * 256.0h;
-    return (b & 0x7fu) == 0x7fu ? as_type<half>((ushort)0x7e00) : v;
+    return q_check_nan && (b & 0x7fu) == 0x7fu ? as_type<half>((ushort)0x7e00) : v;
 }
 
 /* nonzero iff a byte of w is 0x7F or 0xFF */
@@ -86,8 +91,10 @@ static inline uint q_e4m3_nan(uint w) { return ((w & 0x7f7f7f7fu) + 0x01010101u)
 static inline float2 q_nv_scales(uint sb) {
     const uint v = (sb & 0xffu) | ((sb & 0xff00u) << 8);
     float2 s = float2(as_type<half2>(((v & 0x007f007fu) << 7) | ((v & 0x00800080u) << 8))) * 0x1p22f;
-    s.x = (v & 0x7fu) == 0x7fu ? as_type<float>(q_nan_bits) : s.x;
-    s.y = (v & 0x7f0000u) == 0x7f0000u ? as_type<float>(q_nan_bits) : s.y;
+    if (q_check_nan) {
+        s.x = (v & 0x7fu) == 0x7fu ? as_type<float>(q_nan_bits) : s.x;
+        s.y = (v & 0x7f0000u) == 0x7f0000u ? as_type<float>(q_nan_bits) : s.y;
+    }
     return s;
 }
 
