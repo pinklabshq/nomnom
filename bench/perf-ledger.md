@@ -1298,3 +1298,30 @@ Layers 6-17 run three times per token. With 2 passes the third pass (visits 30-4
 - Far outside every tier (turbo allows ΔNLL +1%): the checkpoint was trained with a fixed three-pass loop, and dropping a pass is not a quality knob.
 - As a self-drafter (S5) a 2-pass model costs about 36/48 of a step and agrees with the full model's top-1 on 70% of tokens, so its expected accepted length per draft step is too short to pay for the drafts. S5 stays open only for the fewer-experts variant.
 - The knob stays on `perf-passes` and is not merged: nothing ships with it, and its traces leave the skipped visits' rows stale (`bench/routes`, `bench/mtp/dump`, the profile census), which a merged knob would have to handle.
+
+## 2026-11-25: persistent-threads GEMV for q/k/v and wo (K5, killed)
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, 20-core GPU, macOS 27.2 |
+| Power | AC Power, `powermode 2`, no thermal or performance warning; every run started after 60 s without a test process and was repeated if one appeared |
+| Commits | `perf-gemv-persist` (not merged): `NN_FC_SEG_PERSIST`, knobs `NOMNOM_EXP_GEMV_PERSIST=1\|2\|3`, `NOMNOM_EXP_GEMV_TGS=n` |
+| Model | `~/models/inkling-2-mini-q4.nnq` |
+| Method | `build/profile <model> --bw 260 --pos 64,12000 --tokens 16 --warmup 4 --reps 3`, q4 and the three variants alternating, two rounds; then `--pos 64` with variant 2 at 80, 40 and 20 threadgroups between two q4 runs |
+
+The census put `wo` (4 MB per visit) at 67% of its byte floor, and a probe showed 2-8 MB dispatches ramp up slowly. The variants launch a fixed number of threadgroups (cores x 8 = 160 by default, capped at the tile count) that loop over the row tiles: (1) round-robin, (2) contiguous chunks, (3) an atomic work counter. Outputs are bit-identical to the current kernel (`t_gemv_seg`, 216 bitwise comparisons; `t_exec_tiny` passes with each variant).
+
+| setting | GPU ms at 64 | GPU ms at 12k | wo ms at 64 | q/k/v ms at 64 |
+|---|---|---|---|---|
+| q4 | 14.24, 14.42, 14.92, 14.35, 14.38, 14.40 | 17.49, 17.60, 17.63, 17.55 | 1.08-1.15 | 2.48-2.68 |
+| 1, 160 groups | 14.99, 14.60 | 17.57, 18.45 | 1.14-1.16 | 2.54-2.63 |
+| 2, 160 groups | 14.50, 14.85 | 17.60, 17.72 | 1.15-1.19 | 2.57-2.63 |
+| 3, 160 groups | 15.28, 14.80 | 17.66, 17.81 | 1.19 | 2.68 |
+| 2, 80 groups | 14.53 | | 1.17 | 2.53 |
+| 2, 40 groups | 14.88 | | 1.31 | 2.78 |
+| 2, 20 groups | 17.08 | | 1.94 | 4.33 |
+
+### Reading the result
+
+- No variant is faster; `wo` stays at about 65% of its floor (0.736 ms) and fewer threadgroups only lengthen it. The time it loses is at the dispatch boundary (the previous dispatch draining and the next ramping), which balancing the work inside one dispatch does not touch. Removing the boundary needs work that overlaps it: K6 (the device barrier costs 1.1-1.5 us, same day) is the route.
+- Not merged. The review also found that an aborted dispatch would leave variant 3's counter non-zero, which context reset would have to clear.
