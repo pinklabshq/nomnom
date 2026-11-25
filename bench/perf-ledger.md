@@ -1101,3 +1101,30 @@ One expert fewer per visit is 48 x 4.48 MB = 215 MB per token, about 0.83 ms at 
 ### Reading the result
 
 Weight-threshold policies prune little at small loss (relative 0.1 drops 0.14 experts per visit); the larger savings need fixed counts or mass prefixes that drop 7-16% of the routing weight. Their quality is the question for L2: the candidates to sweep are absolute 0.05, relative 0.2 and 0.3, top 7, mass 0.9, absolute 0.08, top 6 and mass 0.8, with and without renormalization.
+
+## 2026-11-25: AttnRes folding and batched message gates, upper bounds (K1, K2 killed)
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, 20-core GPU, macOS 27.2 |
+| Power | AC Power, `powermode 2`, no thermal or performance warning before or after (09:37-09:48) |
+| Commits | `614e70c` (`perf`) with throwaway changes in a scratch worktree (not committed): `K1_SKIP_A` / `K1_SKIP_B` skip the AttnRes (+ norm) dispatch of the attention input / MLP input of the 24 visits that have no message gates; `K2_SKIP_M` builds `msg_gate_down_q` to sum only the x half of K |
+| Method | `build/profile <model> --bw 260 --pos 64,2000 --tokens 16 --warmup 4 --reps 3` per setting, two rounds, each round base, A+B, K2, A, B, base |
+
+Folding AttnRes into its consumers (K1) and computing the message half of the gates once per pass (K2) were each estimated to save 0.15-1.0 ms per token. Before writing the kernels, these runs measure the most either could save: the skipped work gives wrong logits but the same dispatch pattern otherwise, and no fold or batching can beat not doing the work at all.
+
+### Results (GPU ms per token as shipped)
+
+| Setting | positions 68-99 | positions 2004-2035 |
+|---|---|---|
+| base (4 runs) | 15.513, 15.681, 15.321, 15.624 | 17.330, 17.452, 17.414, 17.472 |
+| skip AttnRes at both sites (47 dispatches) | 15.211, 15.130 | 16.982, 17.071 |
+| skip the attention-input site (23) | 15.436, 15.392 | 17.173, 17.329 |
+| skip the MLP-input site (24) | 15.480, 15.356 | 17.534, 17.287 |
+| down projection over the x half only (24 visits) | 15.751, 15.639 | 17.435, 17.275 |
+
+### Reading the result
+
+- **K1 killed.** Removing the 47 AttnRes dispatches of the first two sites saves 0.40 ms. A fold does not remove that work: each consumer threadgroup must still run AttnRes's chain of dependent phases (two passes over up to five sources, two reductions, a norm) before its first dot product. What a fold saves is the launch, about 0.4 us each in the decode stream (2026-11-24), and whatever of the prologue overlaps the consumer's weight loads. The router's GEMV is itself latency-bound, so the MLP site has nothing to overlap with (its whole dispatch is worth 0.02-0.15 ms here); the q/k/v site is worth 0.15-0.18 ms at most, of which a prologue that still sits in front of the dots keeps a fraction. The bar after the first two sites was 0.15 ms; the fold cannot reach it.
+- **K2 killed.** With the message half of `Down` skipped entirely, the message-gates group does not get faster: `msg_gate_down_q` is bound by its norm reduction, its K loop of about two iterations per thread and its final reduction, not by the half of K it would no longer read. A batched launch per pass would add work on top. The bar was 0.1 ms.
+- The skip-both setting is the nearest thing to an AttnRes cost in the shipped graph: 8.4 us per dispatch, close to the census's 8.3 us average for the group.
