@@ -18,10 +18,11 @@ static int64_t scale_bytes(int fmt, int64_t N, int64_t K) { return fmt == FMT_BF
 
 static id<MTLComputePipelineState> gemm_pipe(int fmt, int round, int softcap) {
     static const char *const fn[3] = {"gemm_nvfp4", "gemm_mxfp8", "gemm_bf16"};
-    nn_fc_t fc[3] = {{NN_FC_GEMM_ROUND, 1, round},
+    nn_fc_t fc[4] = {{NN_FC_GEMM_ROUND, 1, round},
                      {NN_FC_GEMM_SOFTCAP, 1, softcap},
-                     {NN_FC_PF_MUTATE, 0, g_mut == fmt + 1 ? NN_PFM_GEMM : NN_PFM_NONE}};
-    return gt_pipeline(fn[fmt], fc, 3);
+                     {NN_FC_PF_MUTATE, 0, g_mut == fmt + 1 ? NN_PFM_GEMM : NN_PFM_NONE},
+                     {NN_FC_Q_CHECK_NAN, 1, 1}};
+    return gt_pipeline(fn[fmt], fc, 4);
 }
 
 /* split-K partials and tile counters, shared by every launch; the counters must stay zero */

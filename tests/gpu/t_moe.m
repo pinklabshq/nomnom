@@ -27,14 +27,15 @@ static nn_route route_rand(int E, int k) {
 }
 
 static id<MTLComputePipelineState> moe_pipe(const char *fn, int fmt, int mutate) {
-    nn_fc_t fc[2] = {{NN_FC_QFMT, 0, fmt}, {NN_FC_Q_MUTATE, 1, mutate}};
-    return gt_pipeline(fn, fc, 2);
+    nn_fc_t fc[3] = {{NN_FC_QFMT, 0, fmt}, {NN_FC_Q_MUTATE, 1, mutate}, {NN_FC_Q_CHECK_NAN, 1, 1}};
+    return gt_pipeline(fn, fc, 3);
 }
 
 /* the same kernels with NN_FC_ROUTE_PRUNE: slots whose id is -1 are skipped */
 static id<MTLComputePipelineState> moe_pipe_prune(const char *fn, int fmt, int mutate) {
-    nn_fc_t fc[3] = {{NN_FC_QFMT, 0, fmt}, {NN_FC_Q_MUTATE, 1, mutate}, {NN_FC_ROUTE_PRUNE, 1, 1}};
-    return gt_pipeline(fn, fc, 3);
+    nn_fc_t fc[4] = {
+        {NN_FC_QFMT, 0, fmt}, {NN_FC_Q_MUTATE, 1, mutate}, {NN_FC_ROUTE_PRUNE, 1, 1}, {NN_FC_Q_CHECK_NAN, 1, 1}};
+    return gt_pipeline(fn, fc, 4);
 }
 
 /* encode_moe dispatches the NN_FC_ROUTE_PRUNE pipelines' smaller tiles while set */

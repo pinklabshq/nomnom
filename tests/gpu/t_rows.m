@@ -25,7 +25,8 @@ static id<MTLComputePipelineState> rows_pipe(const char *fn, int which, const nn
     nn_fc_t fc[8];
     memcpy(fc, fcs, (size_t)n * sizeof *fc);
     fc[n] = (nn_fc_t){NN_FC_ROWS_MUTATE, 1, mut == which};
-    return gt_pipeline(fn, fc, n + 1);
+    fc[n + 1] = (nn_fc_t){NN_FC_Q_CHECK_NAN, 1, 1};
+    return gt_pipeline(fn, fc, n + 2);
 }
 
 /* R rows in runs of the given lengths; run i is context i at position t0[i] */

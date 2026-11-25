@@ -269,7 +269,10 @@ NN_ABI_SIZE(nn_sconv_args, 12);
  * (values or scales) and ue8m0 255 produce NaN. ue8m0 >= NN_UE8M0_LIMIT (scales >= 2^120) is out of
  * range: the kernels decode it to inf, so zero codes give 0 * inf = NaN. The converter never writes
  * such a scale and the loader rejects one in a dense MXFP8 tensor; expert blocks, which native files
- * copy from the checkpoint, are not scanned. Function-constant indices 64.. belong here. */
+ * copy from the checkpoint, are not scanned. NVFP4 and u2h scales are instead always scanned at open
+ * (dense tensors and expert blocks), so the scale decoders skip their e4m3 NaN tests unless
+ * NN_FC_Q_CHECK_NAN asks for them (unit tests that feed reserved codes do). MXFP8 element codes are
+ * still tested in the loop. Function-constant indices 64.. belong here. */
 enum nn_fc_quant {
     NN_FC_QFMT = 64,          /* int, required: NN_QFMT_*, the expert format of moe_w13_act / moe_w2_acc */
     NN_FC_Q_MUTATE = 65,      /* bool, read by every kernel in this block */
@@ -277,6 +280,7 @@ enum nn_fc_quant {
     NN_FC_GEMVQ_SOFTCAP = 67, /* bool: as NN_FC_GEMV_SOFTCAP */
     NN_FC_ROUTE_PRUNE = 68,   /* bool: router drops slots by nn_router_args; the experts skip them */
     NN_FC_UPROXY_MUTATE = 69, /* bool: the experimental unembedding proxy kernels plant a bug */
+    NN_FC_Q_CHECK_NAN = 70,   /* bool: decode reserved e4m3 scale codes to NaN; off: the loader scanned them */
 };
 enum { NN_QFMT_NVFP4 = 0, NN_QFMT_MXFP8 = 1 };
 #define NN_UE8M0_LIMIT 247

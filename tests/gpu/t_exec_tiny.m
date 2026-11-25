@@ -1037,6 +1037,50 @@ static void run_file(const char *label, const char *nnq, const char *fxdir, int 
     free_fixture(&fx);
 }
 
+/* NVFP4 scales are e4m3fn; 0x7F and 0xFF are NaN codes that the scale decoders no longer test for,
+ * so the loader must refuse a file that has one. */
+static void run_nan_scale_reject(const char *nnq, int expert, uint8_t code) {
+    char err[512], patched[1200], cmd[2400], name[128] = "", nm[160];
+    nnq_file_t *f = NULL;
+    if (nnq_open(&f, nnq, err, sizeof err) != NN_OK) {
+        expect("NaN-scale file: nnq_open", 0, "%s", err);
+        return;
+    }
+    long off = -1;
+    if (expert) {
+        const nnq_experts_t *x = nnq_experts(f, 0);
+        if (x && x->format == NNQ_NVFP4) {
+            off = (long)(x->offset + x->w13_scales.off);
+            snprintf(name, sizeof name, "layers.0.mlp.experts.0.w13");
+        }
+    } else {
+        const nnq_tensor_t *t = nnq_find(f, "unembed.weight");
+        if (t && t->format == NNQ_NVFP4 && t->scales.nbytes) {
+            off = (long)t->scales.off;
+            snprintf(name, sizeof name, "unembed.weight");
+        }
+    }
+    nnq_close(f);
+
+    snprintf(patched, sizeof patched, "%s.nan-scale.nnq", nnq);
+    snprintf(cmd, sizeof cmd, "cp '%s' '%s'", nnq, patched);
+    FILE *fp = sh(cmd) ? NULL : fopen(patched, "r+b");
+    const int wrote = fp && fseek(fp, off, SEEK_SET) == 0 && fputc(code, fp) != EOF;
+    if (fp) fclose(fp);
+    if (!*name || !wrote) {
+        expect("NaN-scale file: patch a scale byte", 0, "no NVFP4 scales or write failed");
+        unlink(patched);
+        return;
+    }
+    nn_model_t *m = NULL;
+    const int rc = nn_model_open(patched, NULL, &m);
+    snprintf(nm, sizeof nm, "nn_model_open refuses a 0x%02x scale: %s", code, name);
+    expect(nm, rc == NN_E_FORMAT && !m && strstr(nn_last_error(), "NaN code") && strstr(nn_last_error(), name),
+           "rc %d: %s", rc, nn_last_error());
+    nn_model_close(m);
+    unlink(patched);
+}
+
 /* a q4 conversion with extra convert arguments; the q4 reference reads the converted file itself, so
  * its fixtures are keyed by its bytes. Nonzero when the fixtures cannot be made. */
 static int run_q4(const char *label,
@@ -1057,6 +1101,11 @@ static int run_q4(const char *label,
     snprintf(fxdir, sizeof fxdir, "%s/q4-%s-t%d-s%d-exact", base, hash, T_TOKENS, SEED);
     if (prepare_fixture(nnq, fxdir, 1) != 0) return 1;
     run_file(label, nnq, fxdir, 0, bench);
+    if (!*args) {
+        run_nan_scale_reject(nnq, 0, 0x7f);
+        run_nan_scale_reject(nnq, 0, 0xff);
+        run_nan_scale_reject(nnq, 1, 0x7f);
+    }
     return 0;
 }
 

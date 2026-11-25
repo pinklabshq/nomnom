@@ -10,6 +10,7 @@ constant constexpr int ap_NCH = ap_K / 32;
 /* quant.h's NVFP4 decode helpers, verbatim apart from the ap_ prefix */
 constant uint ap_nan_bits = 0x7fc00000u;
 
+/* this copied decoder is the checked baseline (NN_FC_Q_CHECK_NAN on) */
 static inline float ap_e4m3(uint b) {
     const uint e = (b >> 3) & 15u, m = b & 7u;
     float v = e ? as_type<float>(((e + 120u) << 23) | (m << 20)) : float(m) * 0x1p-9f;

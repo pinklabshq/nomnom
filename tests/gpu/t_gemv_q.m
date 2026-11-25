@@ -10,9 +10,11 @@ static int g_mut;
 static const char *fmt_name(int fmt) { return fmt == NN_QFMT_NVFP4 ? "nvfp4" : "mxfp8"; }
 
 static id<MTLComputePipelineState> gemvq_pipe(int fmt, int round, int softcap) {
-    nn_fc_t fc[3] = {
-        {NN_FC_GEMVQ_ROUND, 1, round}, {NN_FC_GEMVQ_SOFTCAP, 1, softcap}, {NN_FC_Q_MUTATE, 1, g_mut == fmt + 1}};
-    return gt_pipeline(fmt == NN_QFMT_NVFP4 ? "gemv_nvfp4" : "gemv_mxfp8", fc, 3);
+    nn_fc_t fc[4] = {{NN_FC_GEMVQ_ROUND, 1, round},
+                     {NN_FC_GEMVQ_SOFTCAP, 1, softcap},
+                     {NN_FC_Q_MUTATE, 1, g_mut == fmt + 1},
+                     {NN_FC_Q_CHECK_NAN, 1, 1}};
+    return gt_pipeline(fmt == NN_QFMT_NVFP4 ? "gemv_nvfp4" : "gemv_mxfp8", fc, 4);
 }
 
 static void encode_gemvq(id<MTLComputeCommandEncoder> enc,
