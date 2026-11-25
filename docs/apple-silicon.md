@@ -403,6 +403,38 @@ A dispatch reaches about 215 GB/s at 2-4 MB and 260 GB/s only past 32 MB; at 4 M
 - Best starting points for a low-bit format: the 4-d vector codebook (one table lookup yields four weights; 470 Gweights/s with f32 arithmetic) and the 3-bit table. The trellis code (about 10 integer operations per weight) is out.
 - The ALU-pipe part of the probe (FMA chains and co-issue mixes) is not valid: it reported 25.8 T FP32 FMA/s, six times the 4.04 T lane-operations/s of 20 cores x 128 lanes x 1.578 GHz, so the compiler folded the loop-invariant chains. Its numbers are not used.
 
+### 10.5 CPU, SLC and GPU interaction (H4)
+
+`build/slcprobe` (`bench/probes/slcprobe.m`), AC power, `powermode 2`, 2026-11-25.
+
+GPU read of a buffer (one dispatch, 320 x 256 threads), GB/s, right after the buffer was:
+
+| Size | read by a P-core (one word per 128-byte line) | evicted (512 MB of other reads) | read by the GPU |
+|---:|---:|---:|---:|
+| 2 MB | 155.3 | 182.4 | 322.6 |
+| 4 MB | 167.8 | 200.5 | 368.7 |
+| 8 MB | 186.2 | 233.8 | 376.3 |
+| 16 MB | 278.7 | 249.0 | 318.3 |
+| 32 MB | 305.2 | 250.7 | 255.4 |
+
+- Lines a CPU core just read make the GPU's read slower for buffers up to 8 MB and faster at 16-32 MB. A GPU re-read of a GPU-read buffer of up to 16 MB runs at SLC speed (318-376 GB/s).
+- Progress visibility: 64 dependent dispatches (about 18 us each), each ending with a relaxed device-scope atomic store to a shared, untracked buffer. A CPU thread spinning on the word saw 1-2 distinct values out of 64: the stores do not reach the CPU until the command buffer completes. `MTLSharedEvent` wakes a CPU waiting in `waitUntilSignaledValue:` 47 us (median; max 70) after the GPU's end time.
+- Interference: a 1 GiB GPU stream reads at 239 GB/s alone, 224 / 198 / 180 / 168 / 161 / 162 GB/s while 1 / 2 / 4 / 6 / 8 / 10 P-cores stream their own memory (32-101 GB/s in total). CPU traffic takes bandwidth from the GPU.
+
+### 10.6 Dispatch and barrier costs, Metal 3 and Metal 4 (H5)
+
+`build/dispatchprobe` (`bench/probes/dispatchprobe.m`), AC power, `powermode 2`, 2026-11-25.
+
+| Chain of 500 dependent dispatches | us per tiny dispatch (1 x 32 threads) | us per latency-bound dispatch (8 x 256 threads, about 28 us of work) |
+|---|---:|---:|
+| Metal 3, serial encoder | 1.22 | 27.59 |
+| Metal 3, concurrent encoder + `memoryBarrierWithScope:` | 1.39 | 28.75 |
+| Metal 4, `MTL4ComputeCommandEncoder` + intra-pass barrier | 1.22 | 27.59 |
+| Metal 4, no barrier (not a valid chain; the floor) | 0.16 | 5.52 |
+
+- A Metal 4 intra-pass barrier costs exactly what the serial encoder's implicit ordering costs.
+- Overlap: 200 pairs of an 8 MB stream and a latency-bound kernel, independent within a pair, barrier between pairs: 76.7 us per pair in Metal 3's concurrent encoder and 80.1 us in Metal 4, against 66.0 and 64.7 us for the two run separately. Run side by side they are slower than one after the other.
+
 ## 11. Not found
 
 These were looked for and not found, or could not be fetched. They are not cited above.

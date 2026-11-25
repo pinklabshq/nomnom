@@ -139,7 +139,7 @@ fmt:
 	clang-format -i $$(find src apps tests include bench -name '*.[chm]' ! -name unicode_tables.h)
 	clang-format -i --assume-filename=kernel.cpp $$(find src/gpu/kernels -name '*.metal')
 
-probes: $(BUILD)/membw $(BUILD)/gpuprobe $(BUILD)/mmaprobe $(BUILD)/cacheprobe $(BUILD)/gatherprobe $(BUILD)/aluprobe
+probes: $(BUILD)/membw $(BUILD)/gpuprobe $(BUILD)/mmaprobe $(BUILD)/cacheprobe $(BUILD)/gatherprobe $(BUILD)/aluprobe $(BUILD)/slcprobe $(BUILD)/dispatchprobe
 	$(BUILD)/membw
 	$(BUILD)/gpuprobe
 	$(BUILD)/mmaprobe
@@ -147,6 +147,8 @@ probes: $(BUILD)/membw $(BUILD)/gpuprobe $(BUILD)/mmaprobe $(BUILD)/cacheprobe $
 	$(BUILD)/gatherprobe
 	$(BUILD)/aluprobe --check
 	$(BUILD)/aluprobe
+	$(BUILD)/slcprobe
+	$(BUILD)/dispatchprobe
 
 $(BUILD)/membw: bench/probes/membw.c
 	@mkdir -p $(dir $@)
@@ -169,6 +171,14 @@ $(BUILD)/gatherprobe: bench/probes/gatherprobe.m
 	$(CC) -O2 $(WARN) $(OBJCFLAGS) $(FRAMEWORKS) $< -o $@
 
 $(BUILD)/aluprobe: bench/probes/aluprobe.m
+	@mkdir -p $(dir $@)
+	$(CC) -O2 $(WARN) $(OBJCFLAGS) $(FRAMEWORKS) $< -o $@
+
+$(BUILD)/slcprobe: bench/probes/slcprobe.m
+	@mkdir -p $(dir $@)
+	$(CC) -O2 $(WARN) $(OBJCFLAGS) $(FRAMEWORKS) $< -o $@
+
+$(BUILD)/dispatchprobe: bench/probes/dispatchprobe.m
 	@mkdir -p $(dir $@)
 	$(CC) -O2 $(WARN) $(OBJCFLAGS) $(FRAMEWORKS) $< -o $@
 
