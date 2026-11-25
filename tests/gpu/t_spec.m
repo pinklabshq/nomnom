@@ -204,7 +204,7 @@ static int drafting_prompt(nn_ctx_t *plain, int32_t *ids) {
 /* Repeats one greedy continuation of the random model until that repetition itself gives the n-gram
  * drafter an accepted draft. Returns the prompt length, or -1. */
 static int continuation_prompt(nn_ctx_t *plain, nn_ctx_t *spec, int32_t *ids, delta_t *ds) {
-    for (int attempt = 0; attempt < 16; attempt++) {
+    for (int attempt = 0; attempt < 48; attempt++) {
         int32_t seed[8];
         for (int i = 0; i < 8; i++) seed[i] = (int32_t)((attempt * 73 + i * 41 + 19) % 499 + 1);
         rec_t cont;

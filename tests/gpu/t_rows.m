@@ -455,8 +455,7 @@ static void case_moe(int fmt, const char *what, int64_t D, int64_t I, int E, int
         qsort(got, (size_t)cnt[c], 16, cmp_int4);
         ok &= (int)h->grid13[c][1] == cnt[c] && (int)h->grid2[c][1] == cnt[c] &&
               !memcmp(got, want_tiles[c], (size_t)cnt[c] * 16);
-        const uint32_t ncol2 = (uint32_t)(c == 0 ? 4 * ma.ncol2 : ma.ncol2);
-        ok &= h->grid13[c][0] == (uint32_t)ma.ncol13 && h->grid2[c][0] == ncol2 && h->grid13[c][2] == 1;
+        ok &= h->grid13[c][0] == (uint32_t)ma.ncol13 && h->grid2[c][0] == (uint32_t)ma.ncol2 && h->grid13[c][2] == 1;
         classes += cnt[c] > 0;
     }
     char nm[160];
@@ -480,8 +479,7 @@ static void case_moe(int fmt, const char *what, int64_t D, int64_t I, int E, int
             [e.enc dispatchThreadgroupsWithIndirectBuffer:hdr
                                      indirectBufferOffset:s ? offsetof(nn_moer_hdr, grid2[c])
                                                             : offsetof(nn_moer_hdr, grid13[c])
-                                    threadsPerThreadgroup:MTLSizeMake(s && c == 0 ? NN_MOEW2R_SMALL_TG : NN_MOE_TG,
-                                                                       1, 1)];
+                                    threadsPerThreadgroup:MTLSizeMake(NN_MOE_TG, 1, 1)];
         }
         gt_run_encoded(e);
     }
@@ -489,14 +487,13 @@ static void case_moe(int fmt, const char *what, int64_t D, int64_t I, int E, int
     float *v = malloc((size_t)D * 4), *va = malloc((size_t)D * 4), *ap = malloc((size_t)I * 4);
     for (int q = 0; q < nk; q++) {
         /* entry p at list position q, entry t of its expert's tile of n */
-        const int p = want_list[q], t = q - off[ids[p]], n = off[ids[p] + 1] - off[ids[p]];
+        const int p = want_list[q], t = q - off[ids[p]];
         const nn_ref_qmat w13 = gq_expert(&L, ids[p], 0), w2 = gq_expert(&L, ids[p], 1);
         const float *yr = y + (p / k) * D;
         for (int64_t i = 0; i < I; i++) {
             const uint32_t *aw = (const uint32_t *)act.contents + (off[ids[p]] + t / 2) * I + i;
             const uint32_t b = t % 2 ? *aw & 0xffff0000u : *aw << 16;
-            if (n > 4) memcpy(&ap[i], &b, 4);
-            else ap[i] = ((float *)act.contents)[q * I + i];
+            memcpy(&ap[i], &b, 4);
         }
         for (int64_t i = 0; i < I; i++, n13++) {
             double ag, au;

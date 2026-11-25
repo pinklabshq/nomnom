@@ -3,13 +3,10 @@
 #include "gpu/kernels/rows.h"
 #include "gpu/kernels/sconv.h"
 
-/* A threadgroup reads its rows of one expert once for every entry of the expert's tile. Small tiles
- * (rows_n <= 4) run the decode expert kernels' lanes per (row, entry): moe_w13_act's 8 lanes per row,
- * moe_w2_acc's 4 summing lanes with a loading partner; their cost grows with the entries. Larger tiles
- * run the simdgroup-matrix core, whose cost is that of 8 or 16 entries. */
-static_assert(NN_MOE_TG == 128 && NN_MOE_W13_ROWS_PER_TG == 32 && NN_MOEW2R_ROWS_PER_TG == 32 &&
-                  NN_MOE_W2_ROWS_PER_TG == 8 && NN_MOEW2R_SMALL_TG == 32,
-              "moe rows tiles");
+/* A threadgroup reads its rows of one expert once for every entry of the expert's tile. Small w13 tiles
+ * (rows_n <= 4) run moe_w13_act's 8 lanes per (row, entry), whose cost grows with the entries; larger w13
+ * tiles and every w2 tile run the simdgroup-matrix core, whose cost is that of 8 or 16 entries. */
+static_assert(NN_MOE_TG == 128 && NN_MOE_W13_ROWS_PER_TG == 32 && NN_MOEW2R_ROWS_PER_TG == 32, "moe rows tiles");
 
 /* router's logits (router.metal) for every row from one pass over W */
 kernel void router_rows(device const uint4 *w [[buffer(NN_ROUTERR_BUF_W)]],
@@ -106,39 +103,9 @@ static inline void mr_w13(device const uchar *w,
     for (int t = 0; t < NT; t++) {
         if (t >= n) continue;
         const float g = bf16_round(f * acc[t]), u = bf16_round(f * acc[NT + t]);
-        act[(long)(p0 + t) * a.I + i] = rows_mutate ? moe_act(u, g) : moe_act(g, u);
-    }
-}
-
-template <int NT>
-static inline void mr_w2(device const uchar *w,
-                         device const float *factor,
-                         device const int *list,
-                         int4 tl,
-                         device const float *act,
-                         device float *dout,
-                         constant nn_moer_args &a,
-                         uint2 tg,
-                         uint lane) {
-    const int e = tl.x, p0 = tl.y, n = min(tl.z, NT);
-    device const uchar *base = w + (ulong)e * a.expert_stride;
-    const uint sub = lane % 8;
-    const int first = (int)tg.x * NN_MOE_W2_ROWS_PER_TG + (int)(lane - sub) / 8 * 2;
-    uint xo[NT];
-#pragma clang loop unroll(full)
-    for (int t = 0; t < NT; t++) xo[t] = (uint)(p0 + min(t, n - 1)) * (uint)a.I / 4;
-    float acc[2 * NT];
-    mr_dot<4, 2, 2, NT>(base + a.w2_off, base + a.w2_scale_off, a.I, first, (device const float4 *)act, xo, n, sub,
-                        acc);
-
-    if (sub >= 2) return;
-    const float f = fc_rows_fmt == NN_QFMT_NVFP4 ? factor[e] : 1.0f;
-#pragma clang loop unroll(full)
-    for (int t = 0; t < NT; t++) {
-        if (t >= n) continue;
-        const float v = (sub ? acc[NT + t] : acc[t]) * f;
-        /* §6: each expert's down projection is a bf16 GEMM output before the f32 weighting */
-        dout[(long)list[p0 + t] * a.D + first + (int)sub] = rows_mutate ? v : bf16_round(v);
+        const float v = rows_mutate ? moe_act(u, g) : moe_act(g, u);
+        ((device ushort *)(act + (long)p0 * a.I))[2 * ((long)(t / 2) * a.I + i) + t % 2] =
+            (ushort)(as_type<uint>(v) >> 16);
     }
 }
 
@@ -253,9 +220,7 @@ kernel void moe_w2_rows(device const uchar *w [[buffer(NN_MOER_BUF_W)]],
                         uint sg [[simdgroup_index_in_threadgroup]],
                         uint lane [[thread_index_in_simdgroup]]) {
     const int4 tl = tiles[tg.y];
-    if (rows_n <= 2) mr_w2<2>(w, factor, list, tl, act, dout, a, tg, lane);
-    else if (rows_n <= 4) mr_w2<4>(w, factor, list, tl, act, dout, a, tg, lane);
-    else if (rows_n <= 8) mr_w2_mma<1>(w, factor, list, tl, act, dout, a, tg, sg, lane);
+    if (rows_n <= 8) mr_w2_mma<1>(w, factor, list, tl, act, dout, a, tg, sg, lane);
     else mr_w2_mma<2>(w, factor, list, tl, act, dout, a, tg, sg, lane);
 }
 
@@ -281,7 +246,8 @@ kernel void moe_group_rows(device const int *ids [[buffer(NN_MOER_BUF_IDS)]],
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if ((int)e < nk) {
         const int id = ids[e];
-        if (id >= 0 && id < a.E) atomic_fetch_or_explicit(&match[id * 4 + e / 32], 1u << (e % 32), memory_order_relaxed);
+        if (id >= 0 && id < a.E)
+            atomic_fetch_or_explicit(&match[id * 4 + e / 32], 1u << (e % 32), memory_order_relaxed);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     uint bits[4] = {0, 0, 0, 0};
@@ -314,7 +280,7 @@ kernel void moe_group_rows(device const int *ids [[buffer(NN_MOER_BUF_IDS)]],
     if (e >= NN_MOE_CLASSES) return;
     const uint nt = (uint)atomic_load_explicit(&ncls[e], memory_order_relaxed);
     hdr.grid13[e][0] = (uint)a.ncol13;
-    hdr.grid2[e][0] = (uint)(e == 0 ? 4 * a.ncol2 : a.ncol2);
+    hdr.grid2[e][0] = (uint)a.ncol2;
     hdr.grid13[e][1] = hdr.grid2[e][1] = nt;
     hdr.grid13[e][2] = hdr.grid2[e][2] = 1;
 }
