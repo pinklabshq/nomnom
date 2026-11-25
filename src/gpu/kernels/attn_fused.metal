@@ -120,7 +120,7 @@ kernel void attn_fused(device const float *qin [[buffer(NN_AF_BUF_QIN)]],
         const bool is_v = e >= d;
         const float y = kvy[is_v][e % d], ss = nrm[2 * af_g + is_v];
         const bfloat o =
-            bfloat(bf16_round(is_v ? y * precise::rsqrt(ss / (float)d + a.eps) : attn_clip(y, ss, a.theta_qk)));
+            bfloat(attn_kv_round(is_v ? y * precise::rsqrt(ss / (float)d + a.eps) : attn_clip(y, ss, a.theta_qk)));
         (is_v ? vc : kc)[((ulong)g * (uint)a.rows + (uint)a.row) * d + e % d] = o;
         ((threadgroup bfloat *)fresh[is_v])[e % d] = o;
     }
