@@ -38,6 +38,40 @@ static inline float attn_e4m3(float x) {
     return copysign(rint(a / q) * q, x);
 }
 
+/* the e4m3 code of an e4m3 value v (attn_e4m3); the cache stores it with NN_FC_KV_FP8 */
+static inline uint attn_e4m3_code(float v) {
+    const uint s = as_type<uint>(v) >> 24 & 0x80u;
+    const float a = fabs(v);
+    if (a < 0x1p-6f) return s | (uint)(a * 0x1p9f);
+    const uint b = as_type<uint>(a);
+    return s | ((b >> 23) - 120u) << 3 | (b >> 20 & 7u);
+}
+
+/* the bf16 bits of e4m3 code c, exactly */
+static inline uint attn_e4m3_bf16(uint c) {
+    const uint s = (c & 0x80u) << 8, e = c >> 3 & 15u, m = c & 7u;
+    return e ? s | (e + 120u) << 7 | m << 4 : s | as_type<uint>((float)m * 0x1p-9f) >> 16;
+}
+
+/* 8 cache elements, as 8 bf16 in a uint4 (element 2i in the low half of word i): from 16 bf16 bytes,
+ * or with NN_FC_KV_FP8 from 8 e4m3 bytes; e is the row's first element, part the 8-element piece */
+static inline uint4 attn_kv_load8(device const uchar *c, ulong e, uint part) {
+    if (!attn_kv_fp8) return ((device const uint4 *)(c + 2 * e))[part];
+    const uint2 w = ((device const uint2 *)(c + e))[part];
+    uint4 r;
+    for (uint i = 0; i < 4; i++) {
+        const uint x = i < 2 ? w.x >> 16 * i : w.y >> 16 * (i - 2);
+        r[i] = attn_e4m3_bf16(x & 0xffu) | attn_e4m3_bf16(x >> 8 & 0xffu) << 16;
+    }
+    return r;
+}
+
+/* stores element e of a cache half: the bf16 value v, or with NN_FC_KV_FP8 its e4m3 code */
+static inline void attn_kv_store(device uchar *c, ulong e, float v) {
+    if (attn_kv_fp8) c[e] = (uchar)attn_e4m3_code(v);
+    else ((device ushort *)c)[e] = (ushort)(as_type<uint>(v) >> 16);
+}
+
 /* a new K or V element as the cache holds it: bf16, and with NN_FC_KV_FP8 an e4m3 value */
 static inline float attn_kv_round(float x) {
     const float b = bf16_round(x);

@@ -6,8 +6,8 @@ constant bool af_mutate = is_function_constant_defined(fc_af_mutate) && fc_af_mu
 
 /* 8 dims (16 bytes) of row i, position s0 + i, of kv head g in a cache half */
 static inline uint4 af_row(device const bfloat *c, constant nn_af_args &a, uint g, int s0, int i, uint part) {
-    return ((device const uint4 *)(c + ((ulong)g * (uint)a.rows + (uint)attn_cache_row(s0 + i, a.window)) *
-                                           (uint)attn_head_d))[part];
+    return attn_kv_load8((device const uchar *)c,
+                         ((ulong)g * (uint)a.rows + (uint)attn_cache_row(s0 + i, a.window)) * (uint)attn_head_d, part);
 }
 
 /* 8 dims (16 bytes) of key or value i: the row of position s0 + i in the cache, or for the newest key
@@ -121,7 +121,7 @@ kernel void attn_fused(device const float *qin [[buffer(NN_AF_BUF_QIN)]],
         const float y = kvy[is_v][e % d], ss = nrm[2 * af_g + is_v];
         const bfloat o =
             bfloat(attn_kv_round(is_v ? y * precise::rsqrt(ss / (float)d + a.eps) : attn_clip(y, ss, a.theta_qk)));
-        (is_v ? vc : kc)[((ulong)g * (uint)a.rows + (uint)a.row) * d + e % d] = o;
+        attn_kv_store((device uchar *)(is_v ? vc : kc), ((ulong)g * (uint)a.rows + (uint)a.row) * d + e % d, float(o));
         ((threadgroup bfloat *)fresh[is_v])[e % d] = o;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);

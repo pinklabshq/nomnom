@@ -150,7 +150,19 @@ kernel void kv_commit(device const uint4 *kc [[buffer(NN_KVC_BUF_KC)]],
     const long row = attn_cache_row(s, pf_mutate == NN_PFM_KV_COMMIT && a.window ? a.window + 1 : a.window);
     device const uint4 *src = tg.z ? vc : kc;
     device uint4 *dst = tg.z ? v : k;
-    dst[((long)g * a.rows + row) * pr + part] = src[((long)g * a.crows + (s - a.t0)) * pr + part];
+    const uint4 x = src[((long)g * a.crows + (s - a.t0)) * pr + part];
+    const long at = ((long)g * a.rows + row) * pr + part;
+    if (!attn_kv_fp8) {
+        dst[at] = x;
+        return;
+    }
+    uint2 w = 0;
+    for (uint i = 0; i < 4; i++) {
+        const uint b = attn_e4m3_code(as_type<float>(x[i] << 16)) | attn_e4m3_code(as_type<float>(x[i] & 0xffff0000u))
+                                                                        << 8;
+        w[i / 2] |= b << 16 * (i % 2);
+    }
+    ((device uint2 *)dst)[at] = w;
 }
 
 /* ---- attn_prefill -----------------------------------------------------------------------------
@@ -185,7 +197,8 @@ static inline void ap_stage(device const uint4 *cache,
         if (s <= hi) {
             const long row =
                 s < a.t0 ? ((long)g * a.rows + attn_cache_row(s, a.window)) : ((long)g * a.crows + (s - a.t0));
-            v = (s < a.t0 ? cache : chunk)[row * pr + part];
+            v = s < a.t0 ? attn_kv_load8((device const uchar *)cache, (ulong)row * (uint)a.d, (uint)part)
+                         : chunk[row * pr + part];
         }
         *(threadgroup uint4 *)(dst + i * ld + 8 * part) = v;
     }
