@@ -131,8 +131,8 @@ case_kv(const char *what, int G, int d, int32_t window, int64_t max_ctx, int32_t
     free(got);
 }
 
-/* NN_FC_KV_FP8: the same inputs through kv_post with and without the constant; every element of the
- * rounded rows must be the e4m3 value nearest the unrounded bf16 element (the converter's encoder) */
+/* NN_FC_KV_FP8: the same inputs through kv_post with and without the constant; every element the fp8
+ * cache stores must be the e4m3 code nearest the unrounded bf16 element (the converter's encoder) */
 static void case_kv_fp8(const char *what, int G, int d, int steps) {
     const int C = G * d, rows = 16;
     const size_t half = nn_kv_half_bytes(G, d, rows);
@@ -174,20 +174,21 @@ static void case_kv_fp8(const char *what, int G, int d, int steps) {
             [dp.enc setBytes:&args length:sizeof args atIndex:NN_KV_BUF_ARGS];
             gt_run(dp, (NSUInteger)G, 2, (NSUInteger)d);
         }
-        const uint16_t *c0 = cache[0].contents, *c1 = cache[1].contents;
+        const uint16_t *c0 = cache[0].contents;
+        const uint8_t *c1 = cache[1].contents;
         for (int y = 0; y < 2; y++)
             for (int g = 0; g < G; g++) {
                 const size_t o = y * half / 2 + nn_kv_row_offset(g, args.row, d, rows) / 2;
+                const size_t o8 = y * half + nn_kv_row_offset(g, args.row, d, rows) / 2;
                 for (int i = 0; i < d; i++) {
-                    const float plain = nn_ref_bf16_to_f32(c0[o + (size_t)i]),
-                                r = nn_ref_bf16_to_f32(c1[o + (size_t)i]);
-                    same += r == (float)nn_e4m3_decode(nn_e4m3_encode(plain));
+                    const float plain = nn_ref_bf16_to_f32(c0[o + (size_t)i]);
+                    same += c1[o8 + (size_t)i] == nn_e4m3_encode(plain);
                     n++;
                 }
             }
     }
     char nm[128];
-    snprintf(nm, sizeof nm, "kv_post e4m3 %s: %lld of %lld elements = e4m3(bf16 element)", what, (long long)same,
+    snprintf(nm, sizeof nm, "kv_post e4m3 %s: %lld of %lld cache bytes = e4m3(bf16 element)", what, (long long)same,
              (long long)n);
     gt_expect(nm, same == n);
     for (int y = 0; y < 2; y++) free(w[y]);
