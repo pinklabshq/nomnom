@@ -26,10 +26,11 @@ typedef struct {
 
 nn_rows_layout_t nn_rows_layout(const nn_dims_t *m, int R);
 
-/* rollback capture: the bf16 conv inputs of every row and the pre-step ring rows a local visit's
- * staged rows overwrite. Conv slots are [row][C], ring rows [row][K | V][G][d]. */
+/* rollback capture: the bf16 conv inputs of every row, the pre-step conv-state buffer and logits,
+ * then the pre-step ring rows a local visit's staged rows overwrite. Conv slots are [row][C], ring
+ * rows [row][K | V][G][d]. */
 typedef struct {
-    size_t ring, total;
+    size_t state, logits, ring, total;
 } nn_rollback_layout_t;
 
 nn_rollback_layout_t nn_rollback_layout(const nn_dims_t *m);
@@ -64,7 +65,9 @@ void nn_rows_encode(id<MTLCommandBuffer> cb,
                     int R,
                     int pick,
                     id<MTLBuffer> scratch,
-                    id<MTLBuffer> rollback);
+                    id<MTLBuffer> rollback,
+                    int rb_first,
+                    int rb_n);
 
 /* Encodes the restore half of kv_ring_rows for rows first .. first + n - 1 of a step of R rows, from
  * the snapshot in rollback. rows[i] describes step row i (only those rows are read). */

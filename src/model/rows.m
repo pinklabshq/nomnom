@@ -62,6 +62,8 @@ nn_rollback_layout_t nn_rollback_layout(const nn_dims_t *m) {
     size_t top = 0;
     for (int v = 0; v < NN_VISITS; v++)
         for (int s = 0; s < 4; s++) (void)nn_take(&top, rb_conv_slot_bytes(m, s));
+    a.state = nn_take(&top, nn_conv_bytes(m));
+    a.logits = nn_take(&top, (size_t)m->Vu * 4);
     a.ring = top;
     const size_t bytes = (size_t)NN_ROWS_MAX * 2 * (size_t)(m->G * m->d) * 2;
     for (int v = 0; v < NN_VISITS; v++)
@@ -161,7 +163,7 @@ typedef struct {
     nn_ctx_bufs_t *const *c;
     nn_rows_layout_t L;
     id<MTLBuffer> X, rb;
-    int R, nb; /* |B|; h lives at S[nb] */
+    int R, rb_first, rb_n, nb; /* |B|; h lives at S[nb] */
     nn_row rows[NN_ROWS_MAX];
 } rx_t;
 
@@ -380,26 +382,26 @@ static void attention(rx_t *x, const nn_layer_wt_t *L, int v, const size_t u[3],
 
     const int32_t G = (int32_t)m->G, d = (int32_t)m->d, crows = (int32_t)nn_visit_kv_rows(m, v, c0->ctx);
     nn_attnr_args a = {x->R,
-                             (int32_t)m->H,
-                             G,
-                             (int32_t)m->X,
-                             L->global ? 0 : (int32_t)m->W,
-                             crows,
-                             L->global,
-                             !L->global,
-                             L->global ? NN_AF_MAX_KEYS : INT32_MAX,
-                             (int32_t)nq_cols(m),
-                             (uint32_t)c0->kv_off[v],
-                             (uint32_t)nn_kv_half_bytes(G, d, crows),
-                             {(uint32_t)c0->conv_off[v][NN_CONV_K], (uint32_t)c0->conv_off[v][NN_CONV_V]},
-                             m->th_qk,
-                             m->th_rel,
-                             m->alpha,
-                             (float)m->n0,
-                             m->eps,
-                             (float)(1.0 / sqrt((double)m->d)),
-                             0,
-                             {0}};
+                       (int32_t)m->H,
+                       G,
+                       (int32_t)m->X,
+                       L->global ? 0 : (int32_t)m->W,
+                       crows,
+                       L->global,
+                       !L->global,
+                       L->global ? NN_AF_MAX_KEYS : INT32_MAX,
+                       (int32_t)nq_cols(m),
+                       (uint32_t)c0->kv_off[v],
+                       (uint32_t)nn_kv_half_bytes(G, d, crows),
+                       {(uint32_t)c0->conv_off[v][NN_CONV_K], (uint32_t)c0->conv_off[v][NN_CONV_V]},
+                       m->th_qk,
+                       m->th_rel,
+                       m->alpha,
+                       (float)m->n0,
+                       m->eps,
+                       (float)(1.0 / sqrt((double)m->d)),
+                       0,
+                       {0}};
     a.cap = x->rb != nil;
     mark(x, NN_PG_ATTN);
     sx(x, P->k0, NN_KVR_BUF_XK);
@@ -432,7 +434,7 @@ static void attention(rx_t *x, const nn_layer_wt_t *L, int v, const size_t u[3],
     nn_dispatch(x->e, x->rp->attn, (NSUInteger)G, (NSUInteger)x->R, 1, NN_AF_TG);
     if (a.staged) {
         if (x->rb) {
-            const nn_ringr_args z = {0, x->R, 0, 0};
+            const nn_ringr_args z = {x->rb_first, x->rb_n, 0, 0};
             nn_set_buf(x->e, x->rb, nn_rollback_ring_off(m, v), NN_KVR_BUF_ST);
             nn_set_bytes(x->e, &a, sizeof a, NN_KVR_BUF_ARGS);
             set_rows(x, NN_KVR_BUF_ROWS);
@@ -477,20 +479,20 @@ static void moe(rx_t *x, const nn_layer_wt_t *L, int v) {
     nn_dispatch(x->e, x->p->pf.route, (NSUInteger)x->R, 1, 1, NN_ROUTER_TG);
 
     nn_moer_args ma = {(int32_t)m->D,
-                             (int32_t)m->I,
-                             k,
-                             L->stride,
-                             L->w13_off,
-                             L->w13_soff,
-                             L->w2_off,
-                             L->w2_soff,
-                             (uint32_t)x->c[0]->conv_off[v][NN_CONV_MLP],
-                             x->R,
-                             E,
-                             (int32_t)(2 * m->I / NN_MOE_W13_ROWS_PER_TG),
-                             (int32_t)(m->D / NN_MOEW2R_ROWS_PER_TG),
-                             0,
-                             {0}};
+                       (int32_t)m->I,
+                       k,
+                       L->stride,
+                       L->w13_off,
+                       L->w13_soff,
+                       L->w2_off,
+                       L->w2_soff,
+                       (uint32_t)x->c[0]->conv_off[v][NN_CONV_MLP],
+                       x->R,
+                       E,
+                       (int32_t)(2 * m->I / NN_MOE_W13_ROWS_PER_TG),
+                       (int32_t)(m->D / NN_MOEW2R_ROWS_PER_TG),
+                       0,
+                       {0}};
     mark(x, NN_PG_MOE_GROUP);
     sx(x, P->rids, NN_MOER_BUF_IDS);
     sx(x, P->hdr, NN_MOER_BUF_HDR);
@@ -588,7 +590,9 @@ void nn_rows_encode(id<MTLCommandBuffer> cb,
                     int R,
                     int pick,
                     id<MTLBuffer> scratch,
-                    id<MTLBuffer> rollback) {
+                    id<MTLBuffer> rollback,
+                    int rb_first,
+                    int rb_n) {
     rx_t x = {.cb = cb,
               .p = p,
               .rp = rp,
@@ -598,7 +602,9 @@ void nn_rows_encode(id<MTLCommandBuffer> cb,
               .L = nn_rows_layout(&w->dm, R),
               .X = scratch,
               .rb = rollback,
-              .R = R};
+              .R = R,
+              .rb_first = rb_first,
+              .rb_n = rb_n};
     const nn_rows_layout_t *P = &x.L;
     for (int r = 0; r < R; r++) {
         const int run = r && c[r] == c[r - 1] ? x.rows[r - 1].run : r;
