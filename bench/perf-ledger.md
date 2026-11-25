@@ -1478,3 +1478,20 @@ The unembedding (vocab 200,058 x 2304, NVFP4, 259 MB) is the largest single GEMV
 ### Reading the result
 
 About +2%, the proxy's bytes saved minus the top-K and rerank. Greedy output is exact when the true top-1 is in the proxy's top K; equality with the full head over long generations on the real model is still to be checked. Opt-in behind `NOMNOM_EXP_UNEMBED_PROXY` and a model file with the proxy tensor. With `NOMNOM_EXP_SPEC=1` the proxy is unused: verify steps and the speculative loop's plain steps need full logits.
+
+## 2026-11-25: entropy of the weight bytes (H10)
+
+| | |
+|---|---|
+| Method | `python3 tools/quant/entropy.py` over `~/models/inkling-2-mini-q4.nnq` (read-only), 512 rows per dense tensor, 4 experts per layer x 384 rows per matrix, all routers; 5 s on the CPU. Cross-checked with zstd -19 and xz -9e on raw byte ranges |
+
+| part | entropy | best case |
+|---|---|---|
+| NVFP4 codes, every class | 3.95-3.97 of 4 bits (order-1 and per-block tables add nothing; 93% of zero runs have length 1) | zstd/xz: 100.0% of the bytes |
+| e4m3 scale bytes | 3.5-4.0 of 8 bits (deltas worse: 4.0-4.5) | zstd/xz: 46-48% |
+| bf16 router | 10.7 of 16 bits | 9 MB per token |
+| total streamed per token | 2.78 GB, 4.91 Gweights | a perfect lossless coder: 4.14-4.18 bits per weight instead of 4.50, 211 MB (7.6%) less |
+
+### Reading the result
+
+Not worth a GPU decoder. The saving is 0.8 ms of the 10.7 ms the bytes take at 260 GB/s, but 4.91 Gweights at the measured 475-507 Gweights/s already need 9.7-10.3 ms of instruction issue, so even a free decoder could cut at most ~6%, and any per-weight decode work costs more than that. Only cheap packing tweaks (5-6-bit scale tables, coding the bf16 router) remain, both inside the instruction-limit noise.
