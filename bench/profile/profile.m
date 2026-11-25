@@ -571,7 +571,7 @@ int main(int argc, char **argv) {
             if (pfpos[i] + chunk > ctx) ctx = pfpos[i] + chunk;
         if (nn_exp_load(&p.exp, err, sizeof err) || nn_gpu_init(&p.g, err, sizeof err) ||
             nn_weights_open(&p.w, p.g, path, 0, err, sizeof err) ||
-            nn_pipes_init(&p.pipes, p.g, &p.w->dm, err, sizeof err) ||
+            nn_pipes_init(&p.pipes, p.g, &p.w->dm, &p.exp, err, sizeof err) ||
             nn_ctx_bufs_init(&p.c, p.g, &p.w->dm, ctx, err, sizeof err)) {
             fprintf(stderr, "profile: %s\n", err[0] ? err : "GPU init failed");
             return 1;
@@ -630,6 +630,7 @@ int main(int argc, char **argv) {
                path, p.tick, bw);
         printf("experimental knobs: %s\n\n", p.exp.desc[0] ? p.exp.desc : "none");
 
+        const int prunes = nn_exp_prunes(&p.exp);
         static step_t plain[MAX_RUNS], split[MAX_RUNS];
         double b[NN_PG_COUNT], f[NN_PG_COUNT], bsum[NN_PG_COUNT], fsum[NN_PG_COUNT];
         table_t t;
@@ -639,20 +640,32 @@ int main(int argc, char **argv) {
             int32_t first;
             synth_ids(&first, 1, 7);
             memset(bsum, 0, sizeof bsum);
+            double kept = (double)p.w->dm.k;
             for (int i = 0; i < warm + 2 * ntok; i++) {
                 const int m = i - warm;
                 step_t s;
                 const int64_t at = p.c.pos;
                 P.census = m == 1;
                 if (m == 1) P.nk = 0, memset(P.gn, 0, sizeof P.gn);
+                const int traced = prunes && m == -1;
+                if (traced && nn_ctx_bufs_trace(&p.c, p.g, &p.w->dm, 1) != NN_OK) return 1;
                 if (decode_step(&p, i ? -1 : first, m >= 0 && (m & 1), &s)) return 1;
                 P.census = 0;
+                if (traced) {
+                    const nn_route *rt = p.c.trace_route.contents;
+                    int n = 0;
+                    for (int v = 0; v < NN_VISITS; v++)
+                        for (int j = 0; j < p.w->dm.k; j++) n += rt[v].ids[j] >= 0;
+                    kept = (double)n / NN_VISITS;
+                    nn_ctx_bufs_trace(&p.c, p.g, &p.w->dm, 0);
+                    p.c.trace_h = p.c.trace_route = p.c.trace_ph = p.c.trace_pr = nil;
+                }
                 if (m < 0) continue;
                 if (m & 1) split[m / 2] = s;
                 else plain[m / 2] = s;
                 if (m & 1) {
                     const int32_t t1 = (int32_t)at;
-                    count(p.w, &t1, 1, 0, (double)p.w->dm.k, 1, b, f);
+                    count(p.w, &t1, 1, 0, kept, 1, b, f);
                     for (int g = 0; g < NN_PG_COUNT; g++) bsum[g] += b[g] / ntok;
                 }
             }
@@ -660,6 +673,7 @@ int main(int argc, char **argv) {
             printf("## Decode, positions %d-%d (median of %d tokens, greedy)\n\n", pos[k] + warm,
                    pos[k] + warm + 2 * ntok - 1, ntok);
             print_table(&t, bsum, f, bw, 1);
+            if (prunes) printf("Experts read per visit (traced warm-up step): %.2f of %d.\n\n", kept, (int)p.w->dm.k);
             print_census(p.g, &t);
             if (k == 0) dec_ms = t.gpu;
         }
