@@ -1545,3 +1545,17 @@ The NVFP4 scale decoders tested each e4m3 scale byte for the NaN codes 0x7F/0xFF
 ### Reading the result
 
 About +2% tg128, exact. pp512 drifted down within each session (605 to 490 tok/s) for both builds, the machine slowing under a load average of 7-8 from parallel builds, so the absolute numbers are a little low; the A B B A order keeps the comparison fair.
+
+## 2026-11-25: task accuracy with speculative decoding on
+
+| | |
+|---|---|
+| Commits | `6530618` (speculation as merged in `00f9293`) |
+| Method | `nomnom serve <model> --ctx 32768 --parallel 1` with `NOMNOM_EXP_SPEC=0` and then `NOMNOM_EXP_SPEC=1 NOMNOM_EXP_SPEC_W=4`; `tools/eval/run_evals.py --suites gsm8k,humaneval --limit 100` (greedy) |
+
+| suite | speculation off | speculation on |
+|---|---:|---:|
+| GSM8K (100) | 97.0% | 98.0% |
+| HumanEval (100) | 84.0% | 82.0% |
+
+Both differences are one or two items, inside the sampling error at n = 100 (about ±3.7 points for HumanEval). Speculative output differs from plain greedy (multi-row numerics, entry "greedy speculative decoding"), but task accuracy does not move beyond noise. `NOMNOM_EXP_ROWS_EXACT=1` makes the rows bit-identical on the tiny models but not yet on the real model (3 of 5 workloads still differ) and costs most of the speculative gain (copy 83 → 57.7 tok/s against 56.3 plain), so it stays off.
