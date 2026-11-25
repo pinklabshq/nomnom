@@ -93,6 +93,9 @@ size_t nn_rollback_ring_off(const nn_dims_t *m, int v) {
     return 0;
 }
 
+/* the tile-size classes a step of R rows can fill: <= 4, <= 8 or <= 16 entries */
+static int rows_moe_classes(int R) { return R > 8 ? NN_MOE_CLASSES : R > 4 ? 2 : 1; }
+
 int nn_rows_pipes_init(nn_rows_pipes_t *p, nn_gpu_t *g, const nn_weights_t *w, int R, char *err, size_t errlen) {
     const nn_dims_t *dm = &w->dm;
     const char *bad = NULL;
@@ -111,8 +114,8 @@ int nn_rows_pipes_init(nn_rows_pipes_t *p, nn_gpu_t *g, const nn_weights_t *w, i
     PIPE(p->head, "gemv_rows", fhead, 3);
     PIPE(p->router, "router_rows", &rows, 1);
     for (int f = 0; f < 2; f++)
-        for (int c = 0; c < NN_MOE_CLASSES && 1 << c < R; c++) {
-            const nn_fc_t fx[2] = {{NN_FC_ROWS, 0, 2 << c}, {NN_FC_ROWS_FMT, 0, f}};
+        for (int c = 0; c < rows_moe_classes(R); c++) {
+            const nn_fc_t fx[2] = {{NN_FC_ROWS, 0, 4 << c}, {NN_FC_ROWS_FMT, 0, f}};
             PIPE(p->w13[f][c], "moe_w13_rows", fx, 2);
             PIPE(p->w2[f][c], "moe_w2_rows", fx, 2);
         }
@@ -513,14 +516,15 @@ static void moe(rx_t *x, const nn_layer_wt_t *L, int v) {
         sx(x, s ? P->act : P->y, NN_MOER_BUF_X);
         sx(x, s ? P->dout : P->act, NN_MOER_BUF_OUT);
         nn_set_bytes(x->e, &ma, sizeof ma, NN_MOER_BUF_ARGS);
-        for (int c = 0; c < NN_MOE_CLASSES && 1 << c < x->R; c++) {
+        for (int c = 0; c < rows_moe_classes(x->R); c++) {
             sx(x, P->tiles + (size_t)c * NN_ROUTER_MAX_E * 16, NN_MOER_BUF_TILES);
             [x->e setComputePipelineState:s ? x->rp->w2[L->xfmt][c] : x->rp->w13[L->xfmt][c]];
+            const NSUInteger tg = s && c == 0 ? NN_MOEW2R_SMALL_TG : NN_MOE_TG;
             [x->e dispatchThreadgroupsWithIndirectBuffer:x->X
                                     indirectBufferOffset:P->hdr +
                                                          (s ? offsetof(nn_moer_hdr, grid2[c])
                                                             : offsetof(nn_moer_hdr, grid13[c]))threadsPerThreadgroup
-                                                        :MTLSizeMake(NN_MOE_TG, 1, 1)];
+                                                        :MTLSizeMake(tg, 1, 1)];
         }
     }
     sx(x, P->dout, NN_MOER_BUF_X);

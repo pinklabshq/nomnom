@@ -113,7 +113,7 @@ int nn_exec_model_rows_ok(nn_exec_model_t *m);
  * position, its end]. The conv histories and accepted rows' KV are those the original k-row step
  * computed; rejected rows' local ring rows return, the position and logits slot return, and global
  * KV is bounded by the position. Because an expert's entry count selects its reduction width class
- * (1-2, 3-4, 5-8, and 9 or more entries), this is bit-identical to an independent j-row step only when
+ * (up to 4, 5-8, and 9 or more entries), this is bit-identical to an independent j-row step only when
  * removing rows j..k-1 crosses none of those class boundaries. Only the first multi-row run of the
  * latest captured step can roll back; any later multi-row step or use of the context invalidates it.
  * Rolling back again to an earlier position of the same run is valid. NN_E_ARG when pos is outside

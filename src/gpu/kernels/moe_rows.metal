@@ -7,7 +7,9 @@
  * (rows_n <= 4) run the decode expert kernels' lanes per (row, entry): moe_w13_act's 8 lanes per row,
  * moe_w2_acc's 4 summing lanes with a loading partner; their cost grows with the entries. Larger tiles
  * run the simdgroup-matrix core, whose cost is that of 8 or 16 entries. */
-static_assert(NN_MOE_TG == 128 && NN_MOE_W13_ROWS_PER_TG == 32 && NN_MOEW2R_ROWS_PER_TG == 32, "moe rows tiles");
+static_assert(NN_MOE_TG == 128 && NN_MOE_W13_ROWS_PER_TG == 32 && NN_MOEW2R_ROWS_PER_TG == 32 &&
+                  NN_MOE_W2_ROWS_PER_TG == 8 && NN_MOEW2R_SMALL_TG == 32,
+              "moe rows tiles");
 
 /* router's logits (router.metal) for every row from one pass over W */
 kernel void router_rows(device const uint4 *w [[buffer(NN_ROUTERR_BUF_W)]],
@@ -88,7 +90,7 @@ static inline void mr_w13(device const uchar *w,
     const int e = tl.x, p0 = tl.y, n = min(tl.z, NT);
     device const uchar *base = w + (ulong)e * a.expert_stride;
     const uint sub = lane % 8;
-    const int first = (int)tg.y * NN_MOE_W13_ROWS_PER_TG + (int)(sg * 32 + lane - sub) / 8 * 2;
+    const int first = (int)tg.x * NN_MOE_W13_ROWS_PER_TG + (int)(sg * 32 + lane - sub) / 8 * 2;
     uint xo[NT];
 #pragma clang loop unroll(full)
     for (int t = 0; t < NT; t++) xo[t] = (uint)(list[p0 + min(t, n - 1)] / a.k) * (uint)a.D / 4;
@@ -117,12 +119,11 @@ static inline void mr_w2(device const uchar *w,
                          device float *dout,
                          constant nn_moer_args &a,
                          uint2 tg,
-                         uint sg,
                          uint lane) {
     const int e = tl.x, p0 = tl.y, n = min(tl.z, NT);
     device const uchar *base = w + (ulong)e * a.expert_stride;
     const uint sub = lane % 8;
-    const int first = (int)tg.y * NN_MOEW2R_ROWS_PER_TG + (int)sg * 8 + (int)(lane - sub) / 8 * 2;
+    const int first = (int)tg.x * NN_MOE_W2_ROWS_PER_TG + (int)(lane - sub) / 8 * 2;
     uint xo[NT];
 #pragma clang loop unroll(full)
     for (int t = 0; t < NT; t++) xo[t] = (uint)(p0 + min(t, n - 1)) * (uint)a.I / 4;
@@ -173,7 +174,7 @@ static inline void mr_w13_mma(device const uchar *w,
                               uint lane) {
     const int e = tl.x, p0 = tl.y, n = tl.z;
     device const uchar *base = w + (ulong)e * a.expert_stride;
-    const int n0 = (int)tg.y * NN_MOE_W13_ROWS_PER_TG + (int)sg * 8;
+    const int n0 = (int)tg.x * NN_MOE_W13_ROWS_PER_TG + (int)sg * 8;
     const auto xrow = [&](int t) { return y + (long)(list[p0 + min(t, n - 1)] / a.k) * a.D; };
     simdgroup_float8x8 acc[TB];
     mr_mma<TB, false>(base + a.w13_off, base + a.w13_scale_off, a.D, n0, xrow, lane, acc);
@@ -208,7 +209,7 @@ static inline void mr_w2_mma(device const uchar *w,
                              uint lane) {
     const int e = tl.x, p0 = tl.y, n = tl.z;
     device const uchar *base = w + (ulong)e * a.expert_stride;
-    const int n0 = (int)tg.y * NN_MOEW2R_ROWS_PER_TG + (int)sg * 8;
+    const int n0 = (int)tg.x * NN_MOEW2R_ROWS_PER_TG + (int)sg * 8;
     device const uint *ap = (device const uint *)act + (long)p0 * a.I;
     const auto xpair = [&](int p) { return ap + (long)min(p, (n - 1) / 2) * a.I; };
     simdgroup_float8x8 acc[TB];
@@ -234,7 +235,7 @@ kernel void moe_w13_rows(device const uchar *w [[buffer(NN_MOER_BUF_W)]],
                          uint sg [[simdgroup_index_in_threadgroup]],
                          uint lane [[thread_index_in_simdgroup]]) {
     threadgroup float stage[NN_MOE_TG / 32][8][NN_ROWS_MAX];
-    const int4 tl = tiles[tg.x];
+    const int4 tl = tiles[tg.y];
     if (rows_n <= 2) mr_w13<2>(w, factor, list, tl, y, act, a, tg, sg, lane);
     else if (rows_n <= 4) mr_w13<4>(w, factor, list, tl, y, act, a, tg, sg, lane);
     else if (rows_n <= 8) mr_w13_mma<1>(w, factor, list, tl, y, act, a, stage[sg], tg, sg, lane);
@@ -251,9 +252,9 @@ kernel void moe_w2_rows(device const uchar *w [[buffer(NN_MOER_BUF_W)]],
                         uint2 tg [[threadgroup_position_in_grid]],
                         uint sg [[simdgroup_index_in_threadgroup]],
                         uint lane [[thread_index_in_simdgroup]]) {
-    const int4 tl = tiles[tg.x];
-    if (rows_n <= 2) mr_w2<2>(w, factor, list, tl, act, dout, a, tg, sg, lane);
-    else if (rows_n <= 4) mr_w2<4>(w, factor, list, tl, act, dout, a, tg, sg, lane);
+    const int4 tl = tiles[tg.y];
+    if (rows_n <= 2) mr_w2<2>(w, factor, list, tl, act, dout, a, tg, lane);
+    else if (rows_n <= 4) mr_w2<4>(w, factor, list, tl, act, dout, a, tg, lane);
     else if (rows_n <= 8) mr_w2_mma<1>(w, factor, list, tl, act, dout, a, tg, sg, lane);
     else mr_w2_mma<2>(w, factor, list, tl, act, dout, a, tg, sg, lane);
 }
@@ -268,15 +269,27 @@ kernel void moe_group_rows(device const int *ids [[buffer(NN_MOER_BUF_IDS)]],
                            uint e [[thread_index_in_threadgroup]],
                            uint sg [[simdgroup_index_in_threadgroup]],
                            uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup int sgsum[NN_ROUTER_MAX_E / 32], tg_ids[NN_ROWS_MAX * NN_MOE_MAX_K];
+    threadgroup int sgsum[NN_ROUTER_MAX_E / 32];
+    threadgroup atomic_uint match[NN_ROUTER_MAX_E * 4];
     threadgroup atomic_int ncls[NN_MOE_CLASSES];
     const int nk = a.R * a.k;
-    for (int p = (int)e; p < nk; p += NN_ROUTER_MAX_E) tg_ids[p] = ids[p];
+    for (uint i = e; i < NN_ROUTER_MAX_E * 4; i += NN_ROUTER_MAX_E)
+        atomic_store_explicit(&match[i], 0u, memory_order_relaxed);
     if (e < NN_MOE_CLASSES) atomic_store_explicit(&ncls[e], 0, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    if ((int)e < nk) {
+        const int id = ids[e];
+        atomic_fetch_or_explicit(&match[id * 4 + e / 32], 1u << (e % 32), memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint bits[4] = {0, 0, 0, 0};
     int n = 0;
-    if ((int)e < a.E)
-        for (int p = 0; p < nk; p++) n += tg_ids[p] == (int)e;
+    if ((int)e < a.E) {
+        for (int i = 0; i < 4; i++) {
+            bits[i] = atomic_load_explicit(&match[e * 4 + i], memory_order_relaxed);
+            n += popcount(bits[i]);
+        }
+    }
     const int pre = simd_prefix_exclusive_sum(n);
     if (lane == 31) sgsum[sg] = pre + n;
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -284,18 +297,23 @@ kernel void moe_group_rows(device const int *ids [[buffer(NN_MOER_BUF_IDS)]],
     for (uint i = 0; i < sg; i++) off += sgsum[i];
     if (n) {
         int at = off;
-        for (int p = 0; p < nk; p++)
-            if (tg_ids[p] == (int)e) list[at++] = p;
-        const int c = n <= 2 ? 0 : n <= 4 ? 1 : n <= 8 ? 2 : 3;
+        for (int i = 0; i < 4; i++) {
+            uint b = bits[i];
+            while (b) {
+                list[at++] = i * 32 + (int)ctz(b);
+                b &= b - 1;
+            }
+        }
+        const int c = n <= 4 ? 0 : n <= 8 ? 1 : 2;
         const int slot = atomic_fetch_add_explicit(&ncls[c], 1, memory_order_relaxed);
         tiles[c * NN_ROUTER_MAX_E + slot] = int4((int)e, off, rows_mutate ? max(n - 1, 1) : n, 0);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (e >= NN_MOE_CLASSES) return;
     const uint nt = (uint)atomic_load_explicit(&ncls[e], memory_order_relaxed);
-    hdr.grid13[e][0] = hdr.grid2[e][0] = nt;
-    hdr.grid13[e][1] = (uint)a.ncol13;
-    hdr.grid2[e][1] = (uint)a.ncol2;
+    hdr.grid13[e][0] = (uint)a.ncol13;
+    hdr.grid2[e][0] = (uint)(e == 0 ? 4 * a.ncol2 : a.ncol2);
+    hdr.grid13[e][1] = hdr.grid2[e][1] = nt;
     hdr.grid13[e][2] = hdr.grid2[e][2] = 1;
 }
 
