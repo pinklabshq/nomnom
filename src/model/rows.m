@@ -52,6 +52,45 @@ nn_rows_layout_t nn_rows_layout(const nn_dims_t *m, int R) {
     return a;
 }
 
+static size_t rb_conv_slot_bytes(const nn_dims_t *m, int slot) {
+    const size_t C = slot < 2 ? (size_t)(m->G * m->d) : (size_t)m->D;
+    return (size_t)NN_ROWS_MAX * C * 2;
+}
+
+nn_rollback_layout_t nn_rollback_layout(const nn_dims_t *m) {
+    nn_rollback_layout_t a = {0};
+    size_t top = 0;
+    for (int v = 0; v < NN_VISITS; v++)
+        for (int s = 0; s < 4; s++) (void)nn_take(&top, rb_conv_slot_bytes(m, s));
+    a.ring = top;
+    const size_t bytes = (size_t)NN_ROWS_MAX * 2 * (size_t)(m->G * m->d) * 2;
+    for (int v = 0; v < NN_VISITS; v++)
+        if (!nn_layer_global(nn_visit_layer(v))) (void)nn_take(&top, bytes);
+    a.total = top;
+    return a;
+}
+
+size_t nn_rollback_conv_off(const nn_dims_t *m, int v, int slot) {
+    size_t top = 0;
+    for (int vv = 0; vv < NN_VISITS; vv++)
+        for (int ss = 0; ss < 4; ss++) {
+            const size_t at = nn_take(&top, rb_conv_slot_bytes(m, ss));
+            if (vv == v && ss == slot) return at;
+        }
+    return 0;
+}
+
+size_t nn_rollback_ring_off(const nn_dims_t *m, int v) {
+    size_t top = nn_rollback_layout(m).ring;
+    const size_t bytes = (size_t)NN_ROWS_MAX * 2 * (size_t)(m->G * m->d) * 2;
+    for (int vv = 0; vv < NN_VISITS; vv++) {
+        if (nn_layer_global(nn_visit_layer(vv))) continue;
+        const size_t at = nn_take(&top, bytes);
+        if (vv == v) return at;
+    }
+    return 0;
+}
+
 int nn_rows_pipes_init(nn_rows_pipes_t *p, nn_gpu_t *g, const nn_weights_t *w, int R, char *err, size_t errlen) {
     const nn_dims_t *dm = &w->dm;
     const char *bad = NULL;
@@ -81,6 +120,7 @@ int nn_rows_pipes_init(nn_rows_pipes_t *p, nn_gpu_t *g, const nn_weights_t *w, i
     PIPE(p->kv, "kv_rows", fd, 1);
     PIPE(p->attn, "attn_rows", fd, 2);
     PIPE(p->commit, "kv_commit_rows", fd, 1);
+    PIPE(p->ring, "kv_ring_rows", fd, 1);
     const nn_fc_t fn = {NN_FC_ATTN_RES_NORM, 1, 1}, fm = {NN_FC_MSG_ROWS, 1, 1};
     PIPE(p->attn_res_norm, "attn_res_T", &fn, 1);
     PIPE(p->msg_down, "msg_gate_down_q", &fm, 1);
@@ -120,7 +160,7 @@ typedef struct {
     const nn_dims_t *m;
     nn_ctx_bufs_t *const *c;
     nn_rows_layout_t L;
-    id<MTLBuffer> X;
+    id<MTLBuffer> X, rb;
     int R, nb; /* |B|; h lives at S[nb] */
     nn_row rows[NN_ROWS_MAX];
 } rx_t;
@@ -180,9 +220,14 @@ static void gemv_rows(rx_t *x,
                       int64_t K,
                       float softcap,
                       int has_base,
-                      uint64_t conv_off) {
-    nn_gemvr_args a = {
-        .K = (int32_t)K, .nseg = n, .has_base = has_base, .conv_off = (uint32_t)conv_off, .softcap = softcap};
+                      uint64_t conv_off,
+                      size_t cap_off) {
+    nn_gemvr_args a = {.K = (int32_t)K,
+                       .nseg = n,
+                       .has_base = has_base,
+                       .conv_off = (uint32_t)conv_off,
+                       .softcap = softcap,
+                       .cap = cap_off != 0};
     int tiles = 0;
     for (int i = 0; i < NN_SEG_MAX; i++) {
         const nn_wt_t *t = in[i < n ? i : 0].t;
@@ -194,6 +239,7 @@ static void gemv_rows(rx_t *x,
     }
     sx(x, 0, NN_GEMVR_BUF_X);
     sx(x, 0, NN_GEMVR_BUF_Y);
+    nn_set_buf(x->e, cap_off && x->rb ? x->rb : x->X, cap_off, NN_GEMVR_BUF_CAP);
     nn_set_bytes(x->e, &a, sizeof a, NN_GEMVR_BUF_ARGS);
     nn_dispatch(x->e, ps, (NSUInteger)tiles, 1, 1, NN_GEMVR_TG);
 }
@@ -330,10 +376,10 @@ static void attention(rx_t *x, const nn_layer_wt_t *L, int v, const size_t u[3],
                            {&L->v_dyn, up[2], P->dv}};
     mark(x, NN_PG_PROJ);
     pack(x, u[0], sl, P->up, m->D, u[1] == u[0] ? 1 : 3);
-    gemv_rows(x, x->rp->proj, in, L->global ? 5 : 3, m->D, 0, 0, 0);
+    gemv_rows(x, x->rp->proj, in, L->global ? 5 : 3, m->D, 0, 0, 0, 0);
 
     const int32_t G = (int32_t)m->G, d = (int32_t)m->d, crows = (int32_t)nn_visit_kv_rows(m, v, c0->ctx);
-    const nn_attnr_args a = {x->R,
+    nn_attnr_args a = {x->R,
                              (int32_t)m->H,
                              G,
                              (int32_t)m->X,
@@ -351,7 +397,10 @@ static void attention(rx_t *x, const nn_layer_wt_t *L, int v, const size_t u[3],
                              m->alpha,
                              (float)m->n0,
                              m->eps,
-                             (float)(1.0 / sqrt((double)m->d))};
+                             (float)(1.0 / sqrt((double)m->d)),
+                             0,
+                             {0}};
+    a.cap = x->rb != nil;
     mark(x, NN_PG_ATTN);
     sx(x, P->k0, NN_KVR_BUF_XK);
     sx(x, P->v0, NN_KVR_BUF_XV);
@@ -360,6 +409,8 @@ static void attention(rx_t *x, const nn_layer_wt_t *L, int v, const size_t u[3],
     sx(x, P->dk, NN_KVR_BUF_DK);
     sx(x, P->dv, NN_KVR_BUF_DV);
     sx(x, P->kst, NN_KVR_BUF_ST);
+    nn_set_buf(x->e, x->rb ? x->rb : x->X, x->rb ? nn_rollback_conv_off(m, v, NN_CONV_K) : 0, NN_KVR_BUF_CAPK);
+    nn_set_buf(x->e, x->rb ? x->rb : x->X, x->rb ? nn_rollback_conv_off(m, v, NN_CONV_V) : 0, NN_KVR_BUF_CAPV);
     nn_set_bytes(x->e, &a, sizeof a, NN_KVR_BUF_ARGS);
     set_rows(x, NN_KVR_BUF_ROWS);
     nn_dispatch(x->e, x->rp->kv, (NSUInteger)G, 2, (NSUInteger)x->R, (NSUInteger)d);
@@ -380,6 +431,14 @@ static void attention(rx_t *x, const nn_layer_wt_t *L, int v, const size_t u[3],
     set_rows(x, NN_AR_BUF_ROWS);
     nn_dispatch(x->e, x->rp->attn, (NSUInteger)G, (NSUInteger)x->R, 1, NN_AF_TG);
     if (a.staged) {
+        if (x->rb) {
+            const nn_ringr_args z = {0, x->R, 0, 0};
+            nn_set_buf(x->e, x->rb, nn_rollback_ring_off(m, v), NN_KVR_BUF_ST);
+            nn_set_bytes(x->e, &a, sizeof a, NN_KVR_BUF_ARGS);
+            set_rows(x, NN_KVR_BUF_ROWS);
+            nn_set_bytes(x->e, &z, sizeof z, NN_KVR_BUF_RING);
+            nn_dispatch(x->e, x->rp->ring, nn_cdiv(G * d / 8, NN_KVCR_TG), 2, (NSUInteger)x->R, NN_KVCR_TG);
+        }
         sx(x, P->kst, NN_KVR_BUF_ST);
         nn_set_bytes(x->e, &a, sizeof a, NN_KVR_BUF_ARGS);
         set_rows(x, NN_KVR_BUF_ROWS);
@@ -392,7 +451,8 @@ static void attention(rx_t *x, const nn_layer_wt_t *L, int v, const size_t u[3],
     sw(x, &L->attn_sconv, NN_GEMVR_BUF_CW);
     set_rows(x, NN_GEMVR_BUF_ROWS);
     sx(x, S(x, x->nb), NN_GEMVR_BUF_BASE);
-    gemv_rows(x, x->rp->wo, &wo, 1, m->H * m->d, 0, !bd, c0->conv_off[v][NN_CONV_ATTN]);
+    gemv_rows(x, x->rp->wo, &wo, 1, m->H * m->d, 0, !bd, c0->conv_off[v][NN_CONV_ATTN],
+              x->rb ? nn_rollback_conv_off(m, v, NN_CONV_ATTN) : 0);
 }
 
 /* §3.4 and L10-L11 for every row: logits, selection, one tile per distinct expert, the two expert
@@ -416,7 +476,7 @@ static void moe(rx_t *x, const nn_layer_wt_t *L, int v) {
     nn_set_bytes(x->e, &rs, sizeof rs, NN_ROUTET_BUF_ARGS);
     nn_dispatch(x->e, x->p->pf.route, (NSUInteger)x->R, 1, 1, NN_ROUTER_TG);
 
-    const nn_moer_args ma = {(int32_t)m->D,
+    nn_moer_args ma = {(int32_t)m->D,
                              (int32_t)m->I,
                              k,
                              L->stride,
@@ -429,6 +489,7 @@ static void moe(rx_t *x, const nn_layer_wt_t *L, int v) {
                              E,
                              (int32_t)(2 * m->I / NN_MOE_W13_ROWS_PER_TG),
                              (int32_t)(m->D / NN_MOEW2R_ROWS_PER_TG),
+                             0,
                              {0}};
     mark(x, NN_PG_MOE_GROUP);
     sx(x, P->rids, NN_MOER_BUF_IDS);
@@ -465,6 +526,8 @@ static void moe(rx_t *x, const nn_layer_wt_t *L, int v) {
     sw(x, &L->mlp_sconv, NN_MOER_BUF_CW);
     set_rows(x, NN_MOER_BUF_ROWS);
     sx(x, S(x, x->nb), NN_MOER_BUF_OUT);
+    ma.cap = x->rb != nil;
+    nn_set_buf(x->e, x->rb ? x->rb : x->X, x->rb ? nn_rollback_conv_off(m, v, NN_CONV_MLP) : 0, NN_MOER_BUF_CAP);
     nn_set_bytes(x->e, &ma, sizeof ma, NN_MOER_BUF_ARGS);
     nn_dispatch(x->e, x->rp->sum, nn_cdiv(m->D, NN_MOESR_TG), 1, 1, NN_MOESR_TG);
 }
@@ -524,9 +587,18 @@ void nn_rows_encode(id<MTLCommandBuffer> cb,
                     const int32_t *ids,
                     int R,
                     int pick,
-                    id<MTLBuffer> scratch) {
-    rx_t x = {
-        .cb = cb, .p = p, .rp = rp, .w = w, .m = &w->dm, .c = c, .L = nn_rows_layout(&w->dm, R), .X = scratch, .R = R};
+                    id<MTLBuffer> scratch,
+                    id<MTLBuffer> rollback) {
+    rx_t x = {.cb = cb,
+              .p = p,
+              .rp = rp,
+              .w = w,
+              .m = &w->dm,
+              .c = c,
+              .L = nn_rows_layout(&w->dm, R),
+              .X = scratch,
+              .rb = rollback,
+              .R = R};
     const nn_rows_layout_t *P = &x.L;
     for (int r = 0; r < R; r++) {
         const int run = r && c[r] == c[r - 1] ? x.rows[r - 1].run : r;
@@ -564,7 +636,7 @@ void nn_rows_encode(id<MTLCommandBuffer> cb,
     const gr_in_t head = {&w->unembed, P->yfp, P->logits};
     mark(&x, NN_PG_UNEMBED);
     pack(&x, P->yf, 0, P->yfp, w->dm.D, 1);
-    gemv_rows(&x, rp->head, &head, 1, w->dm.D, w->dm.softcap, 0, 0);
+    gemv_rows(&x, rp->head, &head, 1, w->dm.D, w->dm.softcap, 0, 0, 0);
     if (pick) {
         const nn_argmax_args aa = {(int32_t)w->dm.Vu, 0};
         mark(&x, NN_PG_ARGMAX);
@@ -589,4 +661,51 @@ void nn_rows_encode(id<MTLCommandBuffer> cb,
         c[r]->pos = x.rows[r].t + 1;
     }
     [b endEncoding];
+}
+
+void nn_rows_restore_encode(id<MTLCommandBuffer> cb,
+                            const nn_rows_pipes_t *rp,
+                            const nn_weights_t *w,
+                            nn_ctx_bufs_t *c,
+                            const nn_row *rows,
+                            int R,
+                            int first,
+                            int n,
+                            id<MTLBuffer> rollback) {
+    const nn_dims_t *m = &w->dm;
+    id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+    [e useResource:c->kv usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+    const nn_ringr_args z = {first, n, 1, 0};
+    for (int v = 0; v < NN_VISITS; v++) {
+        const nn_layer_wt_t *L = &w->layer[nn_visit_layer(v)];
+        if (L->global) continue;
+        const int32_t G = (int32_t)m->G, d = (int32_t)m->d, crows = (int32_t)nn_visit_kv_rows(m, v, c->ctx);
+        const nn_attnr_args a = {R,
+                                 (int32_t)m->H,
+                                 G,
+                                 (int32_t)m->X,
+                                 (int32_t)m->W,
+                                 crows,
+                                 0,
+                                 1,
+                                 INT32_MAX,
+                                 (int32_t)nq_cols(m),
+                                 (uint32_t)c->kv_off[v],
+                                 (uint32_t)nn_kv_half_bytes(G, d, crows),
+                                 {(uint32_t)c->conv_off[v][NN_CONV_K], (uint32_t)c->conv_off[v][NN_CONV_V]},
+                                 m->th_qk,
+                                 m->th_rel,
+                                 m->alpha,
+                                 (float)m->n0,
+                                 m->eps,
+                                 (float)(1.0 / sqrt((double)m->d)),
+                                 0,
+                                 {0}};
+        nn_set_buf(e, rollback, nn_rollback_ring_off(m, v), NN_KVR_BUF_ST);
+        nn_set_bytes(e, &a, sizeof a, NN_KVR_BUF_ARGS);
+        nn_set_bytes(e, rows, (NSUInteger)R * sizeof(nn_row), NN_KVR_BUF_ROWS);
+        nn_set_bytes(e, &z, sizeof z, NN_KVR_BUF_RING);
+        nn_dispatch(e, rp->ring, nn_cdiv(G * d / 8, NN_KVCR_TG), 2, (NSUInteger)R, NN_KVCR_TG);
+    }
+    [e endEncoding];
 }

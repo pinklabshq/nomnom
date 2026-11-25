@@ -23,6 +23,8 @@ kernel void kv_rows(device const float *xk [[buffer(NN_KVR_BUF_XK)]],
                     device bfloat *st [[buffer(NN_KVR_BUF_ST)]],
                     constant nn_attnr_args &a [[buffer(NN_KVR_BUF_ARGS)]],
                     constant nn_row *rows [[buffer(NN_KVR_BUF_ROWS)]],
+                    device bfloat *capk [[buffer(NN_KVR_BUF_CAPK)]],
+                    device bfloat *capv [[buffer(NN_KVR_BUF_CAPV)]],
                     uint3 tg [[threadgroup_position_in_grid]],
                     uint ti [[thread_index_in_threadgroup]],
                     uint sg [[simdgroup_index_in_threadgroup]],
@@ -40,8 +42,10 @@ kernel void kv_rows(device const float *xk [[buffer(NN_KVR_BUF_XK)]],
     rows_hist h;
     h.begin(rows_state(rows, r0, soff), C, c);
     int r = r0;
-    for (; r < a.R && rows[r].run == r0 && rows[r].t < a.tmax; r++) {
+    for (; r < a.R && rows[r].run == r0 && (a.cap || rows[r].t < a.tmax); r++) {
         const float xt = x[(uint)r * C + c];
+        if (a.cap) (is_v ? capv : capk)[(uint)r * C + c] = bfloat(xt);
+        if (rows[r].t >= a.tmax) continue;
         float y;
         if (a.global) {
             device const float *dr = dl + (uint)r * (uint)a.G * 4 + g * 4;
@@ -168,4 +172,25 @@ kernel void kv_commit_rows(device bfloat *st [[buffer(NN_KVR_BUF_ST)]],
     device uint4 *dst =
         (device uint4 *)(ar_cache(rows, a, r, is_v) + ((ulong)g * (uint)a.crows + row) * (uint)attn_head_d);
     dst[part] = ((device const uint4 *)ar_staged(st, a, r, is_v, g))[part];
+}
+
+/* rows first .. first + n - 1 between their cache ring rows and the snapshot rows indexed by step row */
+kernel void kv_ring_rows(device bfloat *snap [[buffer(NN_KVR_BUF_ST)]],
+                         constant nn_attnr_args &a [[buffer(NN_KVR_BUF_ARGS)]],
+                         constant nn_row *rows [[buffer(NN_KVR_BUF_ROWS)]],
+                         constant nn_ringr_args &z [[buffer(NN_KVR_BUF_RING)]],
+                         uint3 tg [[threadgroup_position_in_grid]],
+                         uint ti [[thread_index_in_threadgroup]]) {
+    const int r = (int)tg.z;
+    if (r < z.first || r >= z.first + z.n) return;
+    const bool is_v = tg.y == 1;
+    const uint d8 = (uint)attn_head_d / 8, e = tg.x * NN_KVCR_TG + ti;
+    if (e >= (uint)a.G * d8) return;
+    const uint g = e / d8, part = e % d8;
+    const uint row = (uint)attn_cache_row(rows[r].t + (rows_mutate ? 1 : 0), a.window);
+    device uint4 *cache =
+        (device uint4 *)(ar_cache(rows, a, r, is_v) + ((ulong)g * (uint)a.crows + row) * (uint)attn_head_d);
+    device uint4 *shot = (device uint4 *)(snap + (((ulong)r * 2 + (is_v ? 1 : 0)) * (uint)a.G + g) * (uint)attn_head_d);
+    if (z.restore) cache[part] = shot[part];
+    else shot[part] = cache[part];
 }

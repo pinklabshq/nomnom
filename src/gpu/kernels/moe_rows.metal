@@ -306,6 +306,7 @@ kernel void moe_sum_rows(device const float *dout [[buffer(NN_MOER_BUF_X)]],
                          device const bfloat4 *cw [[buffer(NN_MOER_BUF_CW)]],
                          constant nn_row *rows [[buffer(NN_MOER_BUF_ROWS)]],
                          device float *out [[buffer(NN_MOER_BUF_OUT)]],
+                         device bfloat *cap [[buffer(NN_MOER_BUF_CAP)]],
                          constant nn_moer_args &a [[buffer(NN_MOER_BUF_ARGS)]],
                          uint c [[thread_position_in_grid]]) {
     const uint D = (uint)a.D, k = (uint)a.k;
@@ -316,6 +317,7 @@ kernel void moe_sum_rows(device const float *dout [[buffer(NN_MOER_BUF_X)]],
         float o = 0;
         for (uint j = 0; j < k; j++) o += rw[(uint)t * k + j] * dout[((uint)t * k + j) * D + c];
         o = bf16_round(o);
+        if (a.cap) cap[(uint)t * D + c] = bfloat(o);
         if (rows[t].run == t || rows_mutate) h.begin(rows_state(rows, t, a.conv_off), D, c);
         /* L10-L11 as sconv_res with round 1: h = bf16(r + SConv(m)) */
         const float x1 = sconv_p7(wc, h.m3, h.m2, h.m1, o, o);

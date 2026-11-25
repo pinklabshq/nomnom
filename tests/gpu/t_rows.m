@@ -16,7 +16,7 @@
 #include "gpu/quant_test.h"
 #include "ref/ref_attn.h"
 
-enum { M_NONE, M_PACK, M_GEMV, M_ROUTER, M_GROUP, M_W13, M_W2, M_SUM, M_KV, M_ATTN, M_COMMIT, M_COUNT };
+enum { M_NONE, M_PACK, M_GEMV, M_ROUTER, M_GROUP, M_W13, M_W2, M_SUM, M_KV, M_ATTN, M_COMMIT, M_RING, M_COUNT };
 
 static int mut;
 
@@ -133,6 +133,7 @@ static void gemv_launch(id<MTLComputePipelineState> p,
     }
     [d.enc setBuffer:xb offset:0 atIndex:NN_GEMVR_BUF_X];
     [d.enc setBuffer:out offset:0 atIndex:NN_GEMVR_BUF_Y];
+    [d.enc setBuffer:xb offset:0 atIndex:NN_GEMVR_BUF_CAP];
     [d.enc setBytes:a length:sizeof *a atIndex:NN_GEMVR_BUF_ARGS];
     if (cw) {
         [d.enc setBuffer:cw offset:0 atIndex:NN_GEMVR_BUF_CW];
@@ -223,6 +224,72 @@ static void case_gemv(int fmt, int R, int64_t K, const int64_t *Ns, int nseg, fl
     free(want);
     free(cw);
     free(x);
+}
+
+/* kv_ring_rows copy and restore over rows crossing the tiny ring's wrap; restore rows 1..R-2 only */
+static void case_ring(void) {
+    const int R = 6, G = 2, d = 32, window = 8, crows = 8;
+    const size_t half = (size_t)G * crows * d * 2, bytes = 2 * half, elems = bytes / 2;
+    id<MTLBuffer> kv = gt_buf(NULL, bytes), snap = gt_buf(NULL, (size_t)R * 2 * G * d * 2);
+    uint16_t *orig = malloc(bytes), *junk = malloc(bytes), *want = malloc(bytes);
+    gt_fill_bf16(kv.contents, (int64_t)elems, 3.0f);
+    memcpy(orig, kv.contents, bytes);
+    for (size_t i = 0; i < elems; i++) junk[i] = nn_ref_f32_to_bf16(9.0f + (float)(i % 17));
+
+    nn_row rows[NN_ROWS_MAX] = {0};
+    for (int r = 0; r < R; r++) rows[r] = (nn_row){kv.gpuAddress, 0, 3 + r, 0, {0}};
+    nn_attnr_args a = {0};
+    a.R = R;
+    a.G = G;
+    a.window = window;
+    a.crows = crows;
+    a.v_off = (uint32_t)half;
+    nn_fc_t fd[1] = {{NN_FC_HEAD_D, 0, d}};
+    id<MTLComputePipelineState> pipe = rows_pipe("kv_ring_rows", M_RING, fd, 1);
+    for (int restore = 0; restore < 2; restore++) {
+        const nn_ringr_args z = {restore, restore ? R - 2 : R, restore, 0};
+        id<MTLCommandBuffer> cb = [gt_gpu->queue commandBuffer];
+        id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+        [e useResource:kv usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+        [e setComputePipelineState:pipe];
+        [e setBuffer:snap offset:0 atIndex:NN_KVR_BUF_ST];
+        [e setBytes:&a length:sizeof a atIndex:NN_KVR_BUF_ARGS];
+        [e setBytes:rows length:(NSUInteger)R * sizeof(nn_row) atIndex:NN_KVR_BUF_ROWS];
+        [e setBytes:&z length:sizeof z atIndex:NN_KVR_BUF_RING];
+        [e dispatchThreadgroups:MTLSizeMake((NSUInteger)(G * d / 8 + NN_KVCR_TG - 1) / NN_KVCR_TG, 2, (NSUInteger)R)
+            threadsPerThreadgroup:MTLSizeMake(NN_KVCR_TG, 1, 1)];
+        [e endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        gt_expect("kv_ring_rows command buffer", cb.status == MTLCommandBufferStatusCompleted);
+        if (!restore) memcpy(kv.contents, junk, bytes);
+    }
+
+    const uint16_t *sp = snap.contents;
+    int ok = 1;
+    for (int r = 0; r < R; r++)
+        for (int y = 0; y < 2; y++)
+            for (int g = 0; g < G; g++) {
+                const size_t row = (size_t)nn_kv_row(3 + r, window);
+                const uint16_t *cp = orig + y * half / 2 + ((size_t)g * crows + row) * d;
+                const uint16_t *rp = sp + (((size_t)r * 2 + y) * G + g) * d;
+                ok &= !memcmp(cp, rp, (size_t)d * 2);
+            }
+    gt_expect("kv_ring_rows saves each overwritten ring row", ok);
+
+    memcpy(want, junk, bytes);
+    for (int r = 1; r < R - 1; r++)
+        for (int y = 0; y < 2; y++)
+            for (int g = 0; g < G; g++) {
+                const size_t row = (size_t)nn_kv_row(3 + r, window);
+                uint16_t *cp = want + y * half / 2 + ((size_t)g * crows + row) * d;
+                const uint16_t *rp = orig + y * half / 2 + ((size_t)g * crows + row) * d;
+                memcpy(cp, rp, (size_t)d * 2);
+            }
+    gt_expect("kv_ring_rows restores exactly the rejected rows", !memcmp(kv.contents, want, bytes));
+    free(orig);
+    free(junk);
+    free(want);
 }
 
 /* gemv_rows' NVFP4 decode, exhaustively: row r holds code r % 16 in column 0 (zeros elsewhere) under
@@ -353,6 +420,7 @@ static void case_moe(int fmt, const char *what, int64_t D, int64_t I, int E, int
                              E,
                              (int32_t)(2 * I / NN_MOE_W13_ROWS_PER_TG),
                              (int32_t)(D / NN_MOEW2R_ROWS_PER_TG),
+                             0,
                              {0}};
     gt_dispatch_t d = gt_begin(rows_pipe("moe_group_rows", M_GROUP, NULL, 0));
     [d.enc setBuffer:idb offset:0 atIndex:NN_MOER_BUF_IDS];
@@ -643,7 +711,9 @@ static void case_attn(const char *what,
                               GT_ALPHA,
                               n_floor,
                               GT_EPS,
-                              scale};
+                              scale,
+                              0,
+                              {0}};
     id<MTLCommandBuffer> cb = [gt_gpu->queue commandBuffer];
     id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
     for (int i = 0; i < nrun; i++) {
@@ -658,6 +728,8 @@ static void case_attn(const char *what,
     [e setBuffer:db[0] offset:0 atIndex:NN_KVR_BUF_DK];
     [e setBuffer:db[1] offset:0 atIndex:NN_KVR_BUF_DV];
     [e setBuffer:stg offset:0 atIndex:NN_KVR_BUF_ST];
+    [e setBuffer:stg offset:0 atIndex:NN_KVR_BUF_CAPK];
+    [e setBuffer:stg offset:0 atIndex:NN_KVR_BUF_CAPV];
     [e setBytes:&aa length:sizeof aa atIndex:NN_KVR_BUF_ARGS];
     [e setBytes:rs.rows length:(NSUInteger)R * sizeof(nn_row) atIndex:NN_KVR_BUF_ROWS];
     [e dispatchThreadgroups:MTLSizeMake((NSUInteger)G, 2, (NSUInteger)R)
@@ -794,15 +866,17 @@ static int suite(int m) {
     case_pack(16, 2304, 3);
     case_pack(7, 3072, 1);
     case_pack(1, 192, 2);
+    case_ring();
     case_decoders();
     return gt_fails;
 }
 
 int main(int argc, char **argv) {
     gt_init(argc, argv);
-    const int muts[M_COUNT - 1] = {M_PACK, M_GEMV, M_ROUTER, M_GROUP, M_W13, M_W2, M_SUM, M_KV, M_ATTN, M_COMMIT};
-    const char *const what[M_COUNT - 1] = {"rows_pack",    "gemv_rows",     "router_rows",  "moe_group_rows",
-                                           "moe_w13_rows", "moe_w2_rows",   "moe_sum_rows", "kv_rows",
-                                           "attn_rows",    "kv_commit_rows"};
+    const int muts[M_COUNT - 1] = {M_PACK, M_GEMV, M_ROUTER, M_GROUP,  M_W13, M_W2,
+                                   M_SUM,  M_KV,   M_ATTN,   M_COMMIT, M_RING};
+    const char *const what[M_COUNT - 1] = {"rows_pack",    "gemv_rows",      "router_rows",  "moe_group_rows",
+                                           "moe_w13_rows", "moe_w2_rows",    "moe_sum_rows", "kv_rows",
+                                           "attn_rows",    "kv_commit_rows", "kv_ring_rows"};
     return gt_suites("t_rows", suite, M_NONE, M_COUNT - 1, muts, what);
 }
