@@ -1362,3 +1362,41 @@ The row variants of `msg_gate_down_q` and `msg_gate_out_q` now loop over the row
 
 - Reading the gate weights once is slower: the gates run at 10-17% of their byte floor, so they are latency-bound, not bandwidth-bound. The old variant spread the rows over grid z, R times as many threadgroups working in parallel; the new one runs the rows one after another inside each threadgroup. Fewer bytes, longer critical path. Not merged; the code stays on `perf-rows`.
 - The gap to the 26 ms target at R = 4 is spread across the step (experts and attention grow with distinct experts: 15.2 per visit at R = 4 against 8 at R = 1); no single group explains it.
+
+## 2026-11-25: fp8 KV cache (L3)
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, 20-core GPU, macOS 27.2 |
+| Power | quality: AC Power, `powermode 2`; speed: AC Power, `powermode 2`, no thermal or performance warning, runs started after 60 s without a test process and repeated if one appeared |
+| Commits | `perf-kv8`: first all-visit version `d14e340`; global visits only `093d513` (timed), rebased as `90ce9fb`; `make check` passes (34 tests, no surviving mutants) |
+| Model | `~/models/inkling-2-mini-q4.nnq` |
+| Method | Quality: `NOMNOM_EXP_KV_FP8=1 tools/eval/kl.sh cmp <model> decode long` against the q4 references. Speed: `build/profile <model> --bw 260 --pos 64,12000,30000 --tokens 16 --warmup 4 --reps 3`, q4 and the knob alternating A B B A, two rounds |
+
+K is clip-normalized and V RMS-normalized per head, so their ranges are bounded and e4m3 without per-row scales holds them. With `NOMNOM_EXP_KV_FP8=1` the writers (`attn_fused`, `kv_post`, `kv_commit`, prefill) store K and V rows as e4m3 bytes and the readers widen them through half2 bit operations; the cache bytes match the converter's e4m3 encoder (`t_qkv_post`). Only the 8 global visits use it: the local visits' window is 1024 keys, too short for the bytes saved to pay for the widening.
+
+### Quality
+
+| path | mean KL | p99 KL | same top-1 | ΔNLL | tier |
+|---|---:|---:|---:|---:|---|
+| decode, 27,904 rows, ctx 2048 (global visits) | 0.0118 | 0.138 | 97.47% | -0.024% | exact |
+| long, 33,255 rows, ctx 16384 (global visits) | 0.0041 | 0.032 | 97.19% | -0.021% | exact |
+| decode, all visits (`d14e340`) | 0.0156 | | | +0.26% | turbo |
+
+### Speed, global visits only
+
+| | GPU ms at 64 | at 12k | at 30k |
+|---|---|---|---|
+| q4 | 14.98, 15.41, 14.35, 14.34 | 18.05, 17.89, 17.35, 17.25 | 20.39, 19.64, 20.13, 19.89 |
+| `KV_FP8=1` | 15.07, 14.81, 14.76, 14.37 | 17.95, 18.39, 17.24, 17.23 | 20.78, 19.86, 19.37, 19.33 |
+
+At 30k positions the medians are 20.01 and 19.62 ms, and the cleaner second round 20.01 against 19.35 ms (about 50.0 to 51.7 tok/s); at 64 and 12k positions the difference is below the run-to-run spread.
+
+### What did not help
+
+- All visits in fp8 (`d14e340`): local attention got 0.43 ms slower at 12k from the widening, against 0.13 ms saved in the global split-K kernels, and its KL falls to the turbo tier by ΔNLL.
+- Widening one byte at a time: slower than the half2 bit trick (`(w & 0x80) << 8 | (w & 0x7f) << 7` per half, times 256).
+
+### Reading the result
+
+Exact tier and 2-3% faster past 30k positions, neutral below. It stays an opt-in knob, as every lossy setting does; long-context runs should turn it on.
