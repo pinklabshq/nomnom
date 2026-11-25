@@ -937,14 +937,12 @@ NN_ABI_SIZE(nn_routerr_args, 8);
  *   Up to 4 entries a tile runs the decode kernels' lanes and order per entry (q_rows_dot), beyond it
  *   the simdgroup-matrix core (mmr.h).
  * moe_w13_rows: the activation as moe_w13_act of entry p = r k + j, the tile's entry t (at list
- *   position q = off_e + t), y f32 [R, D]. act is [R k, I] by list position: f32 at act[q I + i] in tiles
- *   of up to 4 entries; beyond, bf16 row pairs, entries 2 m and 2 m + 1 of the tile in the low and high
- *   half of the 4-byte word (off_e + m) I + i.
+ *   position q = off_e + t), y f32 [R, D]. act holds bf16 row pairs by list position: entries 2 m and
+ *   2 m + 1 of the tile in the low and high half of the 4-byte word (off_e + m) I + i.
  *   Grid: indirect, (2I / NN_MOE_W13_ROWS_PER_TG, tiles) threadgroups of NN_MOE_TG threads.
- * moe_w2_rows: dout[p, c] = bf16(f_e W2[c, :] . act of p) for c < D; f32 [R k, D]. Tiles of up to 4
- *   entries use moe_w2_acc's 8 output rows per threadgroup, one simdgroup; larger tiles use
- *   NN_MOEW2R_ROWS_PER_TG rows and NN_MOE_TG threads.
- *   Grid: indirect, (D / rows-per-threadgroup, tiles).
+ * moe_w2_rows: dout[p, c] = bf16(f_e W2[c, :] . act of p) for c < D; f32 [R k, D]; NN_MOEW2R_ROWS_PER_TG
+ *   rows per threadgroup.
+ *   Grid: indirect, (D / NN_MOEW2R_ROWS_PER_TG, tiles) threadgroups of NN_MOE_TG threads.
  * moe_sum_rows: m = bf16(sum_j w[r, j] dout[r k + j]) in slot order, then the MLP conv per row (state at
  *   rows[r].conv + conv_off) and h = bf16(base + SConv(m)) to OUT[r D ..] (may alias BASE).
  *   Grid: ceil(D / NN_MOESR_TG) threadgroups of NN_MOESR_TG threads.
@@ -978,7 +976,6 @@ typedef struct {
 NN_ABI_SIZE(nn_moer_args, 64);
 
 #define NN_MOEW2R_ROWS_PER_TG 32
-#define NN_MOEW2R_SMALL_TG 32
 #define NN_MOESR_TG 256
 
 /* ---- kv_rows, attn_rows, kv_commit_rows (§3.3 A1-A8 for R rows) ------------------------------------

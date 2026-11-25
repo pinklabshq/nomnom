@@ -519,7 +519,7 @@ static void moe(rx_t *x, const nn_layer_wt_t *L, int v) {
         for (int c = 0; c < rows_moe_classes(x->R); c++) {
             sx(x, P->tiles + (size_t)c * NN_ROUTER_MAX_E * 16, NN_MOER_BUF_TILES);
             [x->e setComputePipelineState:s ? x->rp->w2[L->xfmt][c] : x->rp->w13[L->xfmt][c]];
-            const NSUInteger tg = s && c == 0 ? NN_MOEW2R_SMALL_TG : NN_MOE_TG;
+            const NSUInteger tg = NN_MOE_TG;
             [x->e dispatchThreadgroupsWithIndirectBuffer:x->X
                                     indirectBufferOffset:P->hdr +
                                                          (s ? offsetof(nn_moer_hdr, grid2[c])
