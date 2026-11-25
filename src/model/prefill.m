@@ -268,7 +268,7 @@ static void attention(px_t *x, const nn_layer_wt_t *L, int v, const size_t u[3],
     nn_dispatch(x->e, x->pp->kv, (NSUInteger)G, 2, nn_cdiv(T, NN_KVT_TOK), (NSUInteger)d);
 
     const int32_t window = L->global ? 0 : (int32_t)m->W, rows = (int32_t)nn_visit_kv_rows(m, v, x->c->ctx);
-    const size_t kv = x->c->kv_off[v], half = nn_kv_half_bytes(G, d, rows);
+    const size_t kv = x->c->kv_off[v], half = nn_kv_half_bytes_e(G, d, rows, m->kv_esize);
     const nn_apf_args aa = {d,
                             H,
                             (int32_t)m->X,

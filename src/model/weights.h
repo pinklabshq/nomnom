@@ -39,6 +39,7 @@ static inline int nn_layer_global(int l) { return (l + 1) % NN_BLOCK == 0; }
 typedef struct {
     int64_t D, H, G, d, R, X, W, n0, E, k, I, V, Vu, rank, eos;
     float eps, th_qk, th_rel, alpha, route_scale, softcap;
+    int32_t kv_esize; /* bytes per KV cache element: 2 (bf16), 1 with NOMNOM_EXP_KV_FP8; 0 reads as 2 */
 } nn_dims_t;
 
 /* One tensor: data (and scales) at byte offsets into chunk buffers. 1-D tensors have cols 1. */

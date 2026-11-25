@@ -55,6 +55,7 @@ int nn_exec_model_open(
     }
     int rc = nn_gpu_init(&m->gpu, err, errlen) == 0 ? NN_OK : NN_E_GPU;
     if (rc == NN_OK) rc = nn_weights_open(&m->w, m->gpu, path, max_chunk, err, errlen);
+    if (rc == NN_OK && m->exp.kv_fp8) m->w->dm.kv_esize = 1;
     if (rc == NN_OK) rc = nn_pipes_init(&m->pipes, m->gpu, &m->w->dm, &m->exp, err, errlen);
     if (rc == NN_OK) {
         const nn_dims_t *dm = &m->w->dm;

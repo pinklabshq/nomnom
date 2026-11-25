@@ -46,7 +46,8 @@ static nn_arena_t arena_layout(const nn_dims_t *m, int64_t ctx) {
 static size_t kv_layout(const nn_dims_t *m, int64_t ctx, uint64_t *off) {
     size_t top = 0;
     for (int v = 0; v < NN_VISITS; v++) {
-        const size_t at = nn_take(&top, nn_kv_visit_bytes((int32_t)m->G, (int32_t)m->d, nn_visit_kv_rows(m, v, ctx)));
+        const size_t at =
+            nn_take(&top, nn_kv_visit_bytes_e((int32_t)m->G, (int32_t)m->d, nn_visit_kv_rows(m, v, ctx), m->kv_esize));
         if (off) off[v] = at;
     }
     return top;
