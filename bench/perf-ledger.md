@@ -975,3 +975,42 @@ Before more kernel work, what the memory system and the ALUs allow at batch 1. F
 - The gather probe's single-dispatch column re-reads the same region across repetitions and hits the L2 and SLC below about 16 MB; only the ten-distinct-regions column is used.
 
 Not done in this round: H4 (CPU, SLC and GPU interaction), H5 (Metal 4 barriers), H6 beyond the clock sample, H7 (counters), H8-H12; they follow in the plan's order.
+
+## 2026-11-25: quality of the MLX and llama.cpp 4-bit builds, and the quality tiers
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, 20-core GPU, macOS 27.2 |
+| Power | AC Power, `powermode 2` (quality runs, nothing timed) |
+| Commits | `1ed1ef0` (`perf-evals`): `tools/eval/mlx_ppl.py`, `tools/eval/llama_kl.py`; tiers in `f116952` |
+| Models | q4 reference `~/models/inkling-2-mini-q4.nnq`; MLX `mlx-community/Inkling-2-Mini-4bit` (`~/models/inkling-2-mini-mlx-4bit`, 4 shards, 16 GB, mlx-lm 0.32.3.dev28 from PR 2086); llama.cpp `ggml-org/Inkling-2-Mini-GGUF` IQ4_NL (`~/models/inkling-2-mini-gguf/Inkling-2-Mini-IQ4_NL.gguf`, 17,627,940,768 B), llama.cpp `1f8baae` |
+| Method | Against the q4 prefill reference (`~/models/evals/ref-q4-99b0ca2/prefill`, `short.txt`, windows of 2048, top 1024 per row). MLX: `~/src/mlx-pr2086/bin/python tools/eval/mlx_ppl.py --model ~/models/inkling-2-mini-mlx-4bit --ref .../prefill`, one forward pass per window on the reference's own token ids. llama.cpp: `llama-perplexity -m <gguf> -f short.txt -c 2048 -b 512 -ub 512 -ngl 99 --kl-divergence-base FILE` with `iogpu.wired_limit_mb=21504` (`sudo -n`, restored to 0 by a trap; at the default limit the 1.6 GB all-logits buffer does not fit beside the 17.6 GB model), then `python3 tools/eval/llama_kl.py --logits FILE --ref .../prefill` |
+
+Before setting quality budgets we need to know how far the 4-bit builds we compare against sit from q4.
+
+### Results
+
+| Build | rows | mean KL | median | p99 | p99.9 | max | same top-1 | NLL | ΔNLL vs q4 | top-1 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| q4, decode path vs the prefill reference | 27,904 | 0.0112 | 0.00073 | 0.122 | 1.62 | 9.44 | 97.41% | 1.39143 | +0.005% | 71.40% |
+| MLX 4-bit | 27,904 | 0.0521 | 0.00875 | 0.602 | 3.44 | 10.11 | 93.24% | 1.39350 | +0.149% | 71.48% |
+| llama.cpp IQ4_NL (second half of each window; chat windows excluded) | 11,253 | 0.0241 | 0.00306 | 0.240 | 0.789 | 4.51 | 95.08% | 1.01679 | -0.688% | 75.79% |
+
+- MLX's tokenizer gives the reference's ids for the whole corpus; it scores the same 27,904 rows. It is 0.15% worse than q4 by NLL and about five times the reorder-noise KL away.
+- llama.cpp tokenizes the special-token strings of the chat conversations as plain text (14 chunks against our 13 windows), so its last two corpus windows and the partial one do not line up and are skipped; and `llama-perplexity` only writes the second half of each window. On the 11,253 rows that match, IQ4_NL (5.3 bits per parameter against q4's 4.5) is 0.69% better than q4 by NLL; its reference NLL on those rows is 1.02384, lower than the corpus mean because the chat windows are out.
+- So q4 sits between the two: better than MLX's 4-bit build by 0.15% NLL, worse than llama.cpp's IQ4_NL by 0.7%. A "faster at equal quality" claim against MLX holds for q4 and for anything within MLX's +0.15%.
+
+### Tiers (`docs/benchmarking.md` §7.3)
+
+| Tier | mean KL | p99 KL | same top-1 | ΔNLL | evals |
+|---|---:|---:|---:|---:|---|
+| exact | 0, or ≤ 0.015 for a change that only reorders f32 sums | ≤ 0.15 | ≥ 97% | within ±0.05% | unchanged |
+| balanced | ≤ 0.03 | ≤ 0.35 | ≥ 95% | ≤ +0.15% | within run-to-run noise or 1 point per suite |
+| turbo | ≤ 0.08 | ≤ 1.0 | ≥ 92% | ≤ +1.0% | at most 2 points down per suite |
+
+The plan's proposal had an exact bound of 0.002 (below what two correct paths show between themselves), and NLL budgets of +1% and +3% (looser than the gap to MLX). The exact tier is set on the measured reorder noise, balanced keeps the NLL within MLX 4-bit's own gap, and turbo allows about MLX's KL distance from q4.
+
+### Not done
+
+- Q3's evals through `mlx_lm.server`: at MLX's 25 tok/s a full battery takes about four hours; not run. Turbo's "never below MLX's eval scores" rule is replaced by "at most 2 points down per suite" until it is.
+- KL of llama.cpp on the chat windows: needs llama.cpp to parse special tokens in the scored text, which `llama-perplexity` does not.
