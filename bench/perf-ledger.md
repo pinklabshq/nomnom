@@ -894,3 +894,52 @@ The mean NLL agrees to 0.005%, but the KL is heavy-tailed: a reordered sum flips
 ### Not done
 
 The `toolcall` eval suite is blocked: `nomnom serve` refuses requests that define tools (`--ignore-tools` only drops them), so there is no tool-call output to score. Adding tool calling is server work, out of scope until after the demo.
+
+## 2026-11-25: baseline and dispatch census
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, 20-core GPU, macOS 27.2 |
+| Power | AC Power, `powermode 2`, no thermal or performance warning (`pmset -g therm`) before or after |
+| Commits | `7912d22` (`perf`; decode and prefill code as at `99b0ca2`), profiler census `5248acf` (`perf-census`); `make check` passes (68 tests, 20 of 20 mutants killed) |
+| Model | `~/models/inkling-2-mini-q4.nnq` (q4, NVFP4 unembedding) |
+| Method | `nomnom bench <model> --reps 3` twice; `build/profile <model> --bw 260 --pos 64,4000,12000 --tokens 16 --warmup 4 --reps 3`; `nomnom bench <model> --prompt-tokens 10000 --decode 8 --reps 1` twice; all under the GPU lock, 05:19-05:22 |
+
+The reference every later task compares to. `build/profile` now counts the dispatches of one split decode step per position, by group and by pipeline (kernel name and function constants).
+
+### Scoreboard
+
+| ID | Metric | Value |
+|---|---|---|
+| SB1 | tg128 | 64.67, 64.62 tok/s (medians of 3) |
+| SB2 | decode at 12k positions, GPU as shipped | 18.71 ms, 53.5 tok/s |
+| SB3 | pp512 | 576.4, 575.2 tok/s |
+| SB4 | 10k-prompt TTFT | 19.52, 19.52 s (512.3 tok/s) |
+| SB5 | byte floor / shipped GPU time at position 64 | 10.73 / 15.60 ms = 68.8% |
+
+Shipped GPU time at positions 68-99 is 15.60 ms, against a best of 14.86 ms on 2026-11-24 (`99b0ca2`, same code, best of three rounds). A `powermetrics` sample during `nomnom bench --decode 512` (100 ms interval, 120 samples) shows 109 samples at 1,578 MHz, the top GPU state, and the rest idle at 338 MHz: decode runs at full clock, and the difference is run-to-run spread, which later comparisons handle by alternating builds.
+
+### Dispatches per token
+
+543 at position 64, 575 past 1,024 positions (the 8 global visits switch from `attn_fused` to five split-K kernels).
+
+| Group | dispatches | ms/token at 64 | us per dispatch | floor / ms |
+|---|---:|---:|---:|---:|
+| attn_res (+norm): `attn_res` 98, `rmsnorm_w` 57 | 155 | 1.283 | 8.3 | 1% |
+| message gates: `msg_gate_down_q`, `msg_gate_out_q` | 96 | 0.707 | 7.4 | 17% |
+| q/k/v projections: `gemv_seg_nvfp4` | 48 | 2.497 | 52.0 | 83% |
+| attention: `attn_fused` | 48 | 0.919 | 19.1 | 8% |
+| wo + conv: `gemv_seg_nvfp4` | 48 | 1.092 | 22.8 | 67% |
+| router | 48 | 0.461 | 9.6 | 24% |
+| moe w13 + act | 48 | 4.785 | 99.7 | 92% |
+| moe w2 + acc | 48 | 2.655 | 55.3 | 83% |
+| unembed + softcap | 1 | 1.021 | 1021 | 98% |
+| embed + norm, argmax | 3 | 0.018 | | |
+
+At 12k positions local attention costs 2.068 ms (40 dispatches, 51.7 us each) and the split-K global attention 1.858 ms (40 dispatches).
+
+### Reading the result
+
+- The latency-bound groups (AttnRes and its norms, message gates, router, local attention) take 3.37 ms per token at position 64 and 4.5 ms at 12k for 23 MB of reads. AttnRes alone is 155 dispatches at about 8 us each, the largest single target (K1).
+- The streaming groups run at 83-98% of the 260 GB/s floor except `wo` (67%, a 4 MB matrix per visit) and the message gates and router (small matrices).
+- The prefill chunk at position 0 is 887.8 ms (576.7 tok/s), with the expert GEMMs at 5.4-5.6 TFLOP/s.
