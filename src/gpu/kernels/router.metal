@@ -58,10 +58,30 @@ kernel void router(device const uint4 *w [[buffer(NN_ROUTER_BUF_W)]],
     const float st = live ? precise::divide(1.0f, 1.0f + precise::exp(-rt->z[tid])) : 0.0f;
     const float vt = live ? st + bias[tid] : -FLT_MAX;
     const int slot = route_select(st, vt, a.k, q_mutate, pm, pi, pc, ssel, tid, sg, lane);
-    if (slot >= 0) rt->ids[slot] = (int)tid;
+    if (!route_prune) {
+        if (slot >= 0) rt->ids[slot] = (int)tid;
+        if (tid == 0) {
+            const float den = route_denom(ssel, a.k);
+            for (int j = 0; j < a.k; j++) rt->w[j] = precise::divide(ssel[j], den) * a.route_scale;
+            atomic_store_explicit((device atomic_uint *)&rt->done, 0u, memory_order_relaxed);
+        }
+        return;
+    }
+    threadgroup float wsel[NN_MOE_MAX_K];
+    threadgroup uint keep;
     if (tid == 0) {
         const float den = route_denom(ssel, a.k);
-        for (int j = 0; j < a.k; j++) rt->w[j] = precise::divide(ssel[j], den) * a.route_scale;
+        for (int j = 0; j < a.k; j++) wsel[j] = precise::divide(ssel[j], den) * a.route_scale;
+        keep = route_keep(wsel, a.k, a.keep_k, a.min_rel, a.min_abs, a.mass);
+        float tot = 0, kt = 0;
+        for (int j = 0; j < a.k; j++) {
+            tot += wsel[j];
+            kt += keep >> j & 1u ? wsel[j] : 0.0f;
+        }
+        const float sc = a.renorm ? precise::divide(tot, kt) : 1.0f;
+        for (int j = 0; j < a.k; j++) rt->w[j] = keep >> j & 1u ? wsel[j] * sc : 0.0f;
         atomic_store_explicit((device atomic_uint *)&rt->done, 0u, memory_order_relaxed);
     }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (slot >= 0) rt->ids[slot] = keep >> slot & 1u ? (int)tid : -1;
 }

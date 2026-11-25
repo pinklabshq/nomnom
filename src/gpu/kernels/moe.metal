@@ -50,6 +50,7 @@ kernel void moe_w13_act(device const uchar *w [[buffer(NN_MOE_BUF_W)]],
                         uint sg [[simdgroup_index_in_threadgroup]],
                         uint lane [[thread_index_in_simdgroup]]) {
     const int j = (int)tg.y, e = route.ids[j];
+    if (route_prune && e < 0) return;
     device const uchar *base = w + (ulong)e * a.expert_stride;
     const uint sub = lane % moe_w13_lpr;
     const int first = (int)tg.x * NN_MOE_W13_ROWS_PER_TG + (int)(sg * 32 + lane - sub) / moe_w13_lpr * moe_w13_rl;
@@ -89,7 +90,7 @@ kernel void moe_w2_acc(device const uchar *w [[buffer(NN_MOE_BUF_W)]],
     const int local = (int)(lane - sub) / moe_w2_group * moe_w2_rl;
     const int first = (int)tg * NN_MOE_W2_ROWS_PER_TG + local;
     const int j = (int)sg;
-    if (j < a.k) {
+    if (j < a.k && !(route_prune && route.ids[j] < 0)) {
         const int e = route.ids[j];
         device const uchar *base = w + (ulong)e * a.expert_stride;
         float acc[moe_w2_rl];
@@ -107,7 +108,8 @@ kernel void moe_w2_acc(device const uchar *w [[buffer(NN_MOE_BUF_W)]],
     const int row = (int)tg * NN_MOE_W2_ROWS_PER_TG + (int)tid;
     if (tid >= (uint)NN_MOE_W2_ROWS_PER_TG) return;
     float o = 0;
-    for (int j = 0; j < a.k; j++) o += route.w[j] * part[j][tid];
+    for (int j = 0; j < a.k; j++)
+        if (!(route_prune && route.ids[j] < 0)) o += route.w[j] * part[j][tid];
     o = bf16_round(o);
     if (moe_sconv) {
         /* L10-L11 as sconv_res with round 1: h = bf16(r + SConv(m)) */
