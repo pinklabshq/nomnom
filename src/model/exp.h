@@ -30,10 +30,17 @@ int nn_exp_parse(const char *const *envp,
                  char *err,
                  size_t errlen);
 
-/* The engine's knobs. Fields are added here as experiments land; desc lists the ones set. */
+/* The engine's knobs; desc lists the ones set. TOPK*: the router keeps fewer experts per visit
+ * (gpu/abi.h, router: TOPK is keep_k, TOPK_MIN_W min_rel, TOPK_MIN_ABS min_abs, TOPK_MASS mass,
+ * TOPK_RENORM renorm). */
 typedef struct {
+    int topk, topk_renorm;
+    float topk_min_w, topk_min_abs, topk_mass;
     char desc[256];
 } nn_exp_t;
+
+/* nonzero when any TOPK* knob changes the routing */
+int nn_exp_prunes(const nn_exp_t *x);
 
 /* nn_exp_parse over the process environment (extern char **environ) and the engine's knob table,
  * into *out after zeroing it. 0, or -1 with err set. */

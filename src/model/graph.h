@@ -7,8 +7,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "gpu/abi.h"
 #include "gpu/device.h"
 #include "model/ctx.h"
+#include "model/exp.h"
 #include "model/weights.h"
 
 /* the batched prefill kernels (model/prefill.h) */
@@ -28,11 +30,13 @@ typedef struct {
     id<MTLComputePipelineState> rmsw, attn_res, attn_res_norm, msg_down, msg_out, msg_down_q, msg_out_q, qr, kv, qk, pv,
         out, attn_fused, router, argmax;
     id<MTLComputePipelineState> w13[2], w2[2]; /* NN_QFMT_*; w2 with the MLP conv epilogue */
+    nn_router_args route;                      /* E, D, k, route_scale and the pruning knobs */
     nn_pf_pipes_t pf;
 } nn_pipes_t;
 
-/* NN_OK, or NN_E_GPU naming the kernel that failed to build */
-int nn_pipes_init(nn_pipes_t *p, nn_gpu_t *g, const nn_dims_t *dm, char *err, size_t errlen);
+/* NN_OK, or NN_E_GPU naming the kernel that failed to build. x (may be NULL) are the experimental
+ * knobs: the TOPK* ones build the router and experts with NN_FC_ROUTE_PRUNE. */
+int nn_pipes_init(nn_pipes_t *p, nn_gpu_t *g, const nn_dims_t *dm, const nn_exp_t *x, char *err, size_t errlen);
 void nn_pipes_free(nn_pipes_t *p);
 
 enum { NN_GRAPH_LOGITS = 1, NN_GRAPH_PICK = 2 };

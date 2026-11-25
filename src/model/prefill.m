@@ -323,7 +323,9 @@ static void moe(px_t *x, const nn_layer_wt_t *L, int v, size_t yo) {
     PROF(x, NN_PG_ROUTER);
     gemm_run(x, &rg);
 
-    const nn_routet_args ra = {E, k, E, m->route_scale};
+    const nn_router_args *rp = &x->p->route;
+    const nn_routet_args ra = {E,           k,           E,        m->route_scale, rp->keep_k,
+                               rp->min_rel, rp->min_abs, rp->mass, rp->renorm,     {0}};
     sx(x, P->zr, NN_ROUTET_BUF_Z);
     sw(x, &L->router_b, NN_ROUTET_BUF_BIAS);
     sx(x, P->rids, NN_ROUTET_BUF_IDS);
@@ -382,6 +384,7 @@ static void moe(px_t *x, const nn_layer_wt_t *L, int v, size_t yo) {
     const size_t mo = P->xa + 2 * slot(x);
     sx(x, P->dout, NN_MOET_BUF_X);
     sx(x, P->rw, NN_MOET_BUF_RW);
+    sx(x, P->rids, NN_MOET_BUF_IDS);
     sx(x, mo, NN_MOET_BUF_OUT);
     nn_dispatch(x->e, x->pp->sum, nn_cdiv(m->D / 4, NN_MOE_SUM_TG), (NSUInteger)T, 1, NN_MOE_SUM_TG);
     sconv(x, mo, &L->mlp_sconv, v, NN_CONV_MLP, 1, 1);

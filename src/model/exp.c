@@ -1,6 +1,7 @@
 #include "model/exp.h"
 
 #include <errno.h>
+#include <stddef.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -11,7 +12,14 @@ extern char **environ;
 #define EXP_PREFIX "NOMNOM_EXP_"
 #define EXP_PREFIX_LEN (sizeof EXP_PREFIX - 1)
 
-static const nn_exp_knob_t engine_knobs[] = {{0}};
+static const nn_exp_knob_t engine_knobs[] = {
+    {"TOPK", NN_EXP_INT, offsetof(nn_exp_t, topk), 1, 8},
+    {"TOPK_MIN_W", NN_EXP_FLOAT, offsetof(nn_exp_t, topk_min_w), 0, 1},
+    {"TOPK_MIN_ABS", NN_EXP_FLOAT, offsetof(nn_exp_t, topk_min_abs), 0, 1},
+    {"TOPK_MASS", NN_EXP_FLOAT, offsetof(nn_exp_t, topk_mass), 0, 1},
+    {"TOPK_RENORM", NN_EXP_INT, offsetof(nn_exp_t, topk_renorm), 0, 1},
+    {0},
+};
 
 static int is_exp_var(const char *s) { return strncmp(s, EXP_PREFIX, EXP_PREFIX_LEN) == 0; }
 
@@ -122,6 +130,10 @@ int nn_exp_parse(const char *const *envp,
         }
     }
     return count;
+}
+
+int nn_exp_prunes(const nn_exp_t *x) {
+    return x && ((x->topk > 0 && x->topk < 8) || x->topk_min_w > 0 || x->topk_min_abs > 0 || x->topk_mass > 0);
 }
 
 int nn_exp_load(nn_exp_t *out, char *err, size_t errlen) {
