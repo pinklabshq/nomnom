@@ -68,7 +68,7 @@ Lossy or unproven variants run as runtime switches, environment variables `NOMNO
 | `TOPK_MIN_ABS` | 0-1 | drop an expert whose weight is below this fraction of the selected total |
 | `TOPK_MASS` | 0-1 | keep the fewest largest experts whose weights reach this fraction of the total |
 | `TOPK_RENORM` | 0, 1 | scale the kept weights back to the selected total |
-| `KV_FP8` | 0, 1 | round every new K and V element to the nearest e4m3 value (storage stays bf16) |
+| `KV_FP8` | 0, 1 | store every K and V element as its nearest e4m3 value, one byte instead of two |
 
 The `TOPK*` knobs act in the router of the decode graph and of prefill (`gpu/abi.h`, router); the dropped experts' weights are never read. `KV_FP8` acts in every kernel that writes a cache row, so all paths attend the same values. Multi-row steps refuse both.
 
