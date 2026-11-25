@@ -14,6 +14,7 @@ enum {
     F_F32 = 1 << NNQ_F32,
     F_NVFP4 = 1 << NNQ_NVFP4,
     F_MXFP8 = 1 << NNQ_MXFP8,
+    F_U2H = 1 << NNQ_U2H,
     F_GEMV = F_BF16 | F_NVFP4 | F_MXFP8,
     F_SEG = F_BF16 | F_NVFP4, /* the gemv_seg formats: attention projections */
 };
@@ -326,6 +327,10 @@ int nn_weights_open(nn_weights_t **out, nn_gpu_t *g, const char *path, size_t ma
     if (rc == NN_OK) rc = resolve(w, &w->embed_norm, F_BF16, 1, D, 0, 0, err, errlen, "embed_norm.weight");
     if (rc == NN_OK) rc = resolve(w, &w->norm, F_BF16, 1, D, 0, 0, err, errlen, "norm.weight");
     if (rc == NN_OK) rc = resolve(w, &w->unembed, F_GEMV, 2, w->dm.Vu, D, 0, err, errlen, "unembed.weight");
+    if (rc == NN_OK && nnq_find(w->f, "unembed.proxy_u2h")) {
+        rc = resolve(w, &w->unembed_proxy, F_U2H, 2, w->dm.Vu, D, 0, err, errlen, "unembed.proxy_u2h");
+        w->has_unembed_proxy = rc == NN_OK;
+    }
     if (rc == NN_OK) rc = resolve(w, &w->out_query, F_F32, 1, D, 0, 0, err, errlen, "attn_res.output_query");
     if (rc == NN_OK) rc = load_msgq(w, g, err, errlen);
     for (int l = 0; rc == NN_OK && l < NN_LAYERS; l++) rc = load_layer(w, l, err, errlen);

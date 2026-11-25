@@ -149,3 +149,115 @@ void nn_mxfp8_rows(const nn_qmat_t *m, int64_t r0, int64_t r1, uint8_t *vals, ui
             scales[r * (K / 32) + b] = nn_mxfp8_block(row + 32 * b, vals + r * K + 32 * b);
     }
 }
+
+/* u2h encodes one 16-element block as levels +-0.5s and +-1.5s, s e4m3. For a fixed scale the
+ * nearest level of |w| is 0.5s when |w| < s and 1.5s otherwise, so the squared error is piecewise
+ * quadratic with breaks at the sorted magnitudes. The best representable scale is found from the
+ * interval optima and those breaks, then quantized to e4m3; the immediate e4m3 neighbours cover a
+ * critical value falling between representable scales. */
+typedef struct {
+    double a[16], ps[17], sumsq;
+} u2h_sort_t;
+
+static int u2h_small(const u2h_sort_t *q, double s) {
+    int lo = 0, hi = 16;
+    while (lo < hi) {
+        const int mid = lo + (hi - lo) / 2;
+        if (q->a[mid] < s) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo;
+}
+
+static double u2h_err(const u2h_sort_t *q, double s) {
+    const int m = u2h_small(q, s);
+    const double ss = q->ps[m], sl = q->ps[16] - ss;
+    return q->sumsq - s * (ss + 3.0 * sl) + s * s * (0.25 * m + 2.25 * (16 - m));
+}
+
+static void u2h_scale_candidates(const u2h_sort_t *q, double *out, int *n) {
+    for (int i = 0; i < 16; i++)
+        if (q->a[i] > 0) out[(*n)++] = q->a[i];
+    for (int m = 0; m <= 16; m++) {
+        const double ss = q->ps[m], sl = q->ps[16] - ss;
+        const double den = 0.25 * m + 2.25 * (16 - m);
+        if (!den) continue;
+        const double s = (0.5 * ss + 1.5 * sl) / den;
+        const double lo = m ? q->a[m - 1] : 0, hi = m < 16 ? q->a[m] : INFINITY;
+        if (s > lo && s <= hi) out[(*n)++] = s;
+    }
+}
+
+static uint8_t nn_u2h_block(const double *w, uint8_t *codes) {
+    u2h_sort_t q = {.ps = {0}, .sumsq = 0};
+    double amax = 0;
+    for (int i = 0; i < 16; i++) {
+        q.a[i] = fabs(w[i]);
+        amax = fmax(amax, q.a[i]);
+        q.sumsq += w[i] * w[i];
+    }
+    memset(codes, 0, 4);
+    if (amax == 0) return 0;
+    for (int i = 1; i < 16; i++) {
+        const double v = q.a[i];
+        int j = i;
+        for (; j > 0 && q.a[j - 1] > v; j--) q.a[j] = q.a[j - 1];
+        q.a[j] = v;
+    }
+    for (int i = 0; i < 16; i++) q.ps[i + 1] = q.ps[i] + q.a[i];
+
+    double crit[40];
+    int nc = 0;
+    u2h_scale_candidates(&q, crit, &nc);
+    uint8_t tried[128] = {0};
+    uint8_t best_b = 0;
+    double best = INFINITY;
+    for (int i = 0; i < nc; i++) {
+        if (!isfinite(crit[i]) || crit[i] <= 0) continue;
+        const int b0 = nn_e4m3_encode(crit[i]);
+        for (int d = -1; d <= 1; d++) {
+            const int b = b0 + d;
+            if (b < 0 || b > 0x7e || tried[b]) continue;
+            tried[b] = 1;
+            const double s = nn_e4m3_decode((uint8_t)b);
+            const double e = u2h_err(&q, s);
+            if (e < best - 1e-12 * (q.sumsq + 1e-300) ||
+                (fabs(e - best) <= 1e-12 * (q.sumsq + 1e-300) && (!best_b || b < best_b))) {
+                best = e;
+                best_b = (uint8_t)b;
+            }
+        }
+    }
+    const double s = nn_e4m3_decode(best_b);
+    for (int i = 0; i < 16; i++) {
+        const int high = fabs(w[i]) >= s;
+        const uint8_t c = (uint8_t)(signbit(w[i]) ? (high ? 0 : 1) : (high ? 3 : 2));
+        const int bit = 2 * (i / 2) + 16 * (i % 2);
+        for (int k = 0; k < 2; k++)
+            if ((c >> k) & 1) codes[(bit + k) / 8] |= (uint8_t)(1u << ((bit + k) % 8));
+    }
+    return best_b;
+}
+
+void nn_u2h_from_nvfp4_rows(const uint8_t *codes,
+                            const uint8_t *scales,
+                            float factor,
+                            int64_t K,
+                            int64_t r0,
+                            int64_t r1,
+                            uint8_t *ucodes,
+                            uint8_t *uscales) {
+    for (int64_t r = r0; r < r1; r++) {
+        const uint8_t *cp = codes + r * (K / 2), *sp = scales + r * (K / 16);
+        uint8_t *up = ucodes + r * (K / 4), *us = uscales + r * (K / 16);
+        for (int64_t b = 0; b < K / 16; b++) {
+            double w[16];
+            for (int i = 0; i < 16; i++) {
+                const uint8_t byte = cp[8 * b + i / 2];
+                const uint8_t code = i & 1 ? byte >> 4 : byte & 15;
+                w[i] = nn_e2m1_decode(code) * nn_e4m3_decode(sp[b]) * (double)factor;
+            }
+            us[b] = nn_u2h_block(w, up + 4 * b);
+        }
+    }
+}

@@ -198,6 +198,85 @@ static void test_nvfp4_blocks(void) {
     }
 }
 
+static double u2h_sse(const double *w, double s) {
+    double e = 0;
+    for (int i = 0; i < 16; i++) {
+        const double q = fabs(w[i]) < s ? 0.5 * s : 1.5 * s;
+        const double d = fabs(w[i]) - q;
+        e += d * d;
+    }
+    return e;
+}
+
+static int u2h_code_at(const uint8_t *codes, int i) {
+    const int bit = 2 * (i / 2) + 16 * (i % 2);
+    return ((codes[bit / 8] >> (bit % 8)) & 1) | (((codes[(bit + 1) / 8] >> ((bit + 1) % 8)) & 1) << 1);
+}
+
+/* Brute force every finite non-negative e4m3 scale. The production search may use its documented tie tolerance,
+ * so the scale byte itself is not required bit for bit; its error must tie the true minimum. */
+static void test_u2h_blocks(void) {
+    int scale_ok = 1, codes_ok = 1, zero_ok = 1;
+    double ratio_sum = 0, worst_ratio = 0;
+    for (int t = 0; t < 30000; t++) {
+        double w[16];
+        const double mag = ldexp(1 + urand(), (int)(urand() * 60) - 35);
+        for (int i = 0; i < 16; i++) w[i] = t % 11 == 0 ? 0 : t % 11 == 1 && i ? mag * 1e-4 * grand() : mag * grand();
+        if (t % 11 == 2) w[t & 15] = -0.0;
+        uint8_t packed[4] = {0};
+        const uint8_t sb = nn_u2h_block(w, packed);
+        double amax = 0;
+        for (int i = 0; i < 16; i++) amax = fmax(amax, fabs(w[i]));
+        if (!amax) {
+            zero_ok &= sb == 0 && !packed[0] && !packed[1] && !packed[2] && !packed[3];
+            continue;
+        }
+        double best = INFINITY;
+        for (int b = 0; b <= 0x7e; b++) best = fmin(best, u2h_sse(w, nn_ref_e4m3((uint8_t)b)));
+        const double gote = u2h_sse(w, nn_ref_e4m3(sb));
+        scale_ok &= sb <= 0x7e && gote <= best + 1e-12 * (best + 1e-300);
+        const double s = nn_ref_e4m3(sb);
+        for (int i = 0; i < 16; i++) {
+            const int high = fabs(w[i]) >= s;
+            const int want = signbit(w[i]) ? (high ? 0 : 1) : (high ? 3 : 2);
+            codes_ok &= u2h_code_at(packed, i) == want;
+        }
+        const double base = u2h_sse(w, nn_ref_e4m3(slow_e4m3(amax / 1.5)));
+        if (base > 0) {
+            ratio_sum += gote / base;
+            worst_ratio = fmax(worst_ratio, gote / base);
+        }
+    }
+    CHECK(zero_ok, "u2h all-zero blocks take scale and codes zero");
+    CHECK(scale_ok, "u2h blocks: e4m3 scale ties the brute-force minimum squared error");
+    CHECK(codes_ok, "u2h blocks: 2-bit codes use the probe bit layout and nearest signed level");
+    printf("  u2h random blocks: squared error / nearest amax-scale error mean %.4f, worst %.4f\n", ratio_sum / 30000,
+           worst_ratio);
+}
+
+static void test_u2h_rows(void) {
+    enum { K = 64, N = 3 };
+    uint8_t codes[N * K / 2] = {0}, scales[N * K / 16], uc[N * K / 4], us[N * K / 16];
+    for (int i = 0; i < N * K / 2; i++) codes[i] = (uint8_t)(i * 37 + 11);
+    for (int i = 0; i < N * K / 16; i++) scales[i] = (uint8_t)(0x20 + 3 * i);
+    const float factor = 3.1e-4f;
+    nn_u2h_from_nvfp4_rows(codes, scales, factor, K, 0, N, uc, us);
+    int ok = 1;
+    for (int r = 0; r < N; r++)
+        for (int b = 0; b < K / 16; b++) {
+            double w[16];
+            for (int i = 0; i < 16; i++) {
+                const uint8_t byte = codes[r * K / 2 + 8 * b + i / 2];
+                const uint8_t code = i & 1 ? byte >> 4 : byte & 15;
+                w[i] = nn_ref_e2m1(code) * nn_ref_e4m3(scales[r * K / 16 + b]) * factor;
+            }
+            uint8_t one[4] = {0};
+            const uint8_t sb = nn_u2h_block(w, one);
+            ok &= us[r * K / 16 + b] == sb && !memcmp(uc + r * K / 4 + 4 * b, one, 4);
+        }
+    CHECK(ok, "u2h rows dequantize the exact NVFP4 values and keep row/block strides");
+}
+
 static void test_mxfp8_blocks(void) {
     int ok = 1, bound_ok = 1;
     double max_rel = 0;
@@ -294,6 +373,8 @@ int main(void) {
     test_scalar();
     test_nvfp4_blocks();
     test_mxfp8_blocks();
+    test_u2h_blocks();
+    test_u2h_rows();
     test_matrices();
     printf("%s\n", g_fail ? "FAILED" : "all passed");
     return g_fail ? 1 : 0;

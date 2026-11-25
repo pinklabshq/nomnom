@@ -16,11 +16,12 @@
  * Experts at 32768. */
 #define FILE_LEN 65536u
 #define DENSE_OFF 16384ull
-#define DENSE_LEN 1538ull
+#define DENSE_LEN 2176ull
 #define QUANT_TENSORS                                                                                                  \
     ",{\"name\":\"w.q\",\"format\":\"nvfp4\",\"shape\":[4,32],\"parts\":{\"data\":[17152,64],\"scales\":[17408,8]},"   \
     "\"factor\":0.5},"                                                                                                 \
-    "{\"name\":\"w.m\",\"format\":\"mxfp8\",\"shape\":[2,32],\"parts\":{\"data\":[17664,64],\"scales\":[17920,2]}}"
+    "{\"name\":\"w.m\",\"format\":\"mxfp8\",\"shape\":[2,32],\"parts\":{\"data\":[17664,64],\"scales\":[17920,2]}},"   \
+    "{\"name\":\"w.u\",\"format\":\"u2h\",\"shape\":[2,32],\"parts\":{\"data\":[18176,16],\"scales\":[18432,4]}}"
 #define X_OFF 32768ull
 #define X_STRIDE 16384ull
 
@@ -89,7 +90,7 @@ static void build(const spec_t *s) {
         "\"parts\":{\"data\":[16896,16]}}%s],\n"
         "\"experts\":{\"layers\":[{\"layer\":0,\"format\":\"%s\",\"offset\":32768,\"stride\":%llu,"
         "\"w13_codes\":[0,1024],\"w13_scales\":[1024,128],\"w2_codes\":[1280,512],\"w2_scales\":[%llu,64]%s}%s]%s},\n"
-        "\"sha256\":[{\"offset\":%llu,\"nbytes\":1538,\"hex\":\"%s\"},{\"offset\":32768,\"nbytes\":32768,\"hex\":\"%"
+        "\"sha256\":[{\"offset\":%llu,\"nbytes\":2176,\"hex\":\"%s\"},{\"offset\":32768,\"nbytes\":32768,\"hex\":\"%"
         "s\"}]}%s",
         s->quant, s->tokenizer, s->drop_config_key ? "" : "\"num_hidden_layers\":1,", s->config_extra,
         (unsigned long long)s->embed_off, s->tensors_extra, s->format, (unsigned long long)s->x_stride,
@@ -150,6 +151,10 @@ int main(void) {
                   "nvfp4 tensor: data, scales and factor");
             CHECK(m && m->format == NNQ_MXFP8 && m->data.nbytes == 64 && m->scales.nbytes == 2,
                   "mxfp8 tensor: data and scales");
+            const nnq_tensor_t *u = nnq_find(f, "w.u");
+            CHECK(u && u->format == NNQ_U2H && u->ndim == 2 && u->shape[0] == 2 && u->shape[1] == 32 &&
+                      u->data.nbytes == 16 && u->scales.nbytes == 4 && nnq_scales(f, u) == f->map + 18432,
+                  "u2h tensor: data and scales");
             CHECK(f->quant == NNQ_QUANT_NATIVE, "quant is native");
             CHECK(t && nnq_data(f, t) == f->map + DENSE_OFF && ((const uint8_t *)nnq_data(f, t))[3] == 22,
                   "tensor data points into the map");
@@ -188,7 +193,7 @@ int main(void) {
            "header_len leaving no room for the header sha256");
     REJECT(s.trailing = "x", "trailing bytes", "trailing bytes after the header object");
     REJECT(s.embed_off = (1ull << 63) - 256, "outside every hashed region", "tensor offset near INT64_MAX");
-    REJECT(s.embed_off = DENSE_OFF + 1280, "outside every hashed region", "tensor running past its region");
+    REJECT(s.embed_off = DENSE_OFF + 1792, "outside every hashed region", "tensor running past its region");
     REJECT(s.embed_off = DENSE_OFF + 16, "not 256-byte aligned", "tensor not 256-byte aligned");
     REJECT((s.dense_region_off = s.embed_off = DENSE_OFF + 256), "region [16640,", "misaligned region");
     REJECT((s.dense_region_off = s.embed_off = 0), "region [0,", "region overlapping the header");
@@ -238,6 +243,18 @@ int main(void) {
     REJECT(s.tensors_extra = ",{\"name\":\"w.q\",\"format\":\"nvfp4\",\"shape\":[4,24],"
                              "\"parts\":{\"data\":[17152,48],\"scales\":[17408,6]},\"factor\":1}",
            "part sizes do not match", "nvfp4 K not a multiple of 16");
+    REJECT(s.tensors_extra = ",{\"name\":\"w.u\",\"format\":\"u2h\",\"shape\":[2,24],"
+                             "\"parts\":{\"data\":[18176,12],\"scales\":[18432,3]}}",
+           "u2h shape must be 2-D with K % 32 == 0", "u2h K not a multiple of 32");
+    REJECT(s.tensors_extra = ",{\"name\":\"w.u\",\"format\":\"u2h\",\"shape\":[2,32],"
+                             "\"parts\":{\"data\":[18176,16]}}",
+           "takes a scales part", "u2h missing scales");
+    REJECT(s.tensors_extra = ",{\"name\":\"w.u\",\"format\":\"u2h\",\"shape\":[2,32],"
+                             "\"parts\":{\"data\":[18176,16],\"scales\":[18432,8]}}",
+           "part sizes do not match", "u2h wrong scales size");
+    REJECT(s.tensors_extra = ",{\"name\":\"w.u\",\"format\":\"u2h\",\"shape\":[2,32],"
+                             "\"parts\":{\"data\":[18176,15],\"scales\":[18432,4]}}",
+           "part sizes do not match", "u2h wrong data size");
     REJECT(s.tensors_extra = ",{\"name\":\"w.q\",\"format\":\"nvfp4\",\"shape\":[4,32],"
                              "\"parts\":{\"data\":[17152,64],\"scales\":[17400,8]},\"factor\":1}",
            "part 1 is not 256-byte aligned", "misaligned scales part");

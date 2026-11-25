@@ -1,6 +1,9 @@
-/* nomnom convert <hf_dir> -o <out.nnq> [--quant q4|native] [--unembed nvfp4|mxfp8] [--threads N]
+/* nomnom convert <hf_dir> -o <out.nnq> [--quant q4|native] [--unembed nvfp4|mxfp8] [--unembed-proxy]
+ *        [--threads N]
+ * nomnom convert --add-proxy <in.nnq> -o <out.nnq> [--threads N]
  * q4 (default): dense GEMV weights, the unembedding and the MXFP8 expert layers become NVFP4
- * (--unembed mxfp8 keeps an MXFP8 unembedding); native keeps the checkpoint's encodings. */
+ * (--unembed mxfp8 keeps an MXFP8 unembedding); native keeps the checkpoint's encodings.
+ * --unembed-proxy adds unembed.proxy_u2h, a 2-bit half-decode proxy of the NVFP4 unembedding. */
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
@@ -462,7 +465,7 @@ typedef struct {
 
 typedef struct {
     int layer, format;
-    uint64_t offset, stride;
+    uint64_t offset, stride, src_stride;
     nnq_span_t span[4];
     const uint8_t *src[4];
     char factors[NAME_MAX_LEN];
@@ -494,7 +497,7 @@ typedef struct {
 
 typedef struct {
     nnq_config_t cfg;
-    int q4, unembed_fmt;
+    int q4, unembed_fmt, proxy;
     qtask_t *qt;
     int n_qt;
     dense_t *dense;
@@ -644,7 +647,7 @@ static int requant_experts(plan_t *pl, xlayer_t *xl) {
 static int build_plan(plan_t *pl, const wants_t *w, const src_t *s) {
     const nnq_config_t *c = &pl->cfg;
     const int64_t E = c->n_routed_experts;
-    pl->dense = calloc((size_t)w->n + (size_t)c->num_hidden_layers, sizeof *pl->dense);
+    pl->dense = calloc((size_t)w->n + (size_t)c->num_hidden_layers + 1, sizeof *pl->dense);
     pl->xl = calloc((size_t)c->num_hidden_layers, sizeof *pl->xl);
     pl->regions = calloc((size_t)c->num_hidden_layers + 2, sizeof *pl->regions);
     pl->qt = calloc((size_t)w->n + (size_t)c->num_hidden_layers * 2 * (size_t)E, sizeof *pl->qt);
@@ -811,6 +814,76 @@ static int quantize_all(plan_t *pl, int n_threads) {
     return rc;
 }
 
+typedef struct {
+    const uint8_t *codes, *scales;
+    uint8_t *ucodes, *uscales;
+    float factor;
+    int64_t N, K, rows_per;
+    _Atomic int64_t next;
+} u2h_pool_t;
+
+static void *u2h_worker(void *arg) {
+    u2h_pool_t *p = arg;
+    for (int64_t r; (r = atomic_fetch_add(&p->next, p->rows_per)) < p->N;) {
+        const int64_t r1 = r + p->rows_per < p->N ? r + p->rows_per : p->N;
+        nn_u2h_from_nvfp4_rows(p->codes, p->scales, p->factor, p->K, r, r1, p->ucodes, p->uscales);
+    }
+    return NULL;
+}
+
+static int u2h_quantize(const uint8_t *codes,
+                        const uint8_t *scales,
+                        float factor,
+                        int64_t N,
+                        int64_t K,
+                        uint8_t *ucodes,
+                        uint8_t *uscales,
+                        int n_threads) {
+    u2h_pool_t p = {codes, scales, ucodes, uscales, factor, N, K, 32, 0};
+    pthread_t th[256];
+    int started = 0;
+    for (; started < n_threads - 1 && started < 256; started++)
+        if (pthread_create(&th[started], NULL, u2h_worker, &p) != 0) break;
+    u2h_worker(&p);
+    for (int i = 0; i < started; i++) pthread_join(th[i], NULL);
+    return 0;
+}
+
+/* Adds unembed.proxy_u2h after the unembedding's NVFP4 pass, so its source values are exactly the
+ * values the full unembedding kernel multiplies. */
+static int add_proxy_dense(plan_t *pl, const dense_t *src, int n_threads) {
+    if (src->format != NNQ_NVFP4 || src->ndim != 2) {
+        fprintf(stderr, "convert: unembed.proxy_u2h needs an NVFP4 unembed.weight\n");
+        return -1;
+    }
+    const uint64_t N = (uint64_t)src->shape[0], K = (uint64_t)src->shape[1];
+    if (K % 32) {
+        fprintf(stderr, "convert: unembed.proxy_u2h needs a multiple of 32 columns\n");
+        return -1;
+    }
+    dense_t *d = &pl->dense[pl->n_dense++];
+    memset(d, 0, sizeof *d);
+    snprintf(d->name, sizeof d->name, "unembed.proxy_u2h");
+    d->format = NNQ_U2H;
+    d->ndim = 2;
+    d->shape[0] = src->shape[0];
+    d->shape[1] = src->shape[1];
+    const uint64_t nd = N * K / 4, ns = N * K / 16;
+    if (!(d->qbuf = malloc(nd + ns))) return oom();
+    add_data(d, d->qbuf, nd);
+    d->part[1].src[d->part[1].n_src++] = (part_t){d->qbuf + nd, ns};
+    d->part[1].out.nbytes = ns;
+    const uint8_t *codes = src->qbuf ? src->qbuf : src->part[0].src[0].p;
+    const uint8_t *scales = src->qbuf ? src->qbuf + N * K / 2 : src->part[1].src[0].p;
+    return u2h_quantize(codes, scales, src->factor, (int64_t)N, (int64_t)K, d->qbuf, d->qbuf + nd, n_threads);
+}
+
+static dense_t *find_dense(plan_t *pl, const char *name) {
+    for (int i = 0; i < pl->n_dense; i++)
+        if (strcmp(pl->dense[i].name, name) == 0) return &pl->dense[i];
+    return NULL;
+}
+
 static void layout(plan_t *pl, uint64_t data_start) {
     uint64_t off = data_start;
     for (int i = 0; i < pl->n_dense; i++)
@@ -949,7 +1022,9 @@ static int write_expert_block(writer_t *w, const xlayer_t *x, int64_t e) {
     const uint64_t block = x->offset + (uint64_t)e * x->stride;
     for (int k = 0; k < 4; k++) {
         skip_to(w, block + x->span[k].off);
-        if (put(w, x->src[k] + (uint64_t)e * x->span[k].nbytes, x->span[k].nbytes) != 0) return -1;
+        if (put(w, x->src[k] + (uint64_t)e * (x->src_stride ? x->src_stride : x->span[k].nbytes), x->span[k].nbytes) !=
+            0)
+            return -1;
     }
     skip_to(w, block + x->stride);
     return 0;
@@ -1086,6 +1161,129 @@ static int publish(const char *tmp, const char *out) {
     return 0;
 }
 
+static void free_plan(plan_t *pl);
+
+static int dense_data_first(const void *aa, const void *bb) {
+    const dense_t *a = aa, *b = bb;
+    return (a->part[0].out.off > b->part[0].out.off) - (a->part[0].out.off < b->part[0].out.off);
+}
+
+static int copy_plan_from_nnq(plan_t *pl, const nnq_file_t *f) {
+    pl->cfg = f->cfg;
+    pl->q4 = f->quant == NNQ_QUANT_Q4;
+    pl->proxy = 1;
+    const int64_t L = f->cfg.num_hidden_layers;
+    pl->dense = calloc((size_t)f->n_tensors + 1, sizeof *pl->dense);
+    pl->xl = calloc((size_t)L, sizeof *pl->xl);
+    pl->regions = calloc((size_t)L + 2, sizeof *pl->regions);
+    if (!pl->dense || !pl->xl || !pl->regions) return oom();
+    for (int i = 0; i < f->n_tensors; i++) {
+        const nnq_tensor_t *t = &f->tensors[i];
+        if (strcmp(t->name, "unembed.proxy_u2h") == 0) {
+            fprintf(stderr, "convert: input already has unembed.proxy_u2h\n");
+            return -1;
+        }
+        dense_t *d = &pl->dense[pl->n_dense++];
+        memset(d, 0, sizeof *d);
+        snprintf(d->name, sizeof d->name, "%s", t->name);
+        d->format = t->format;
+        d->ndim = t->ndim;
+        memcpy(d->shape, t->shape, sizeof d->shape);
+        d->factor = t->factor;
+        d->part[0].src[d->part[0].n_src++] = (part_t){nnq_data(f, t), t->data.nbytes};
+        d->part[0].out = t->data;
+        if (t->scales.nbytes) {
+            d->part[1].src[d->part[1].n_src++] = (part_t){nnq_scales(f, t), t->scales.nbytes};
+            d->part[1].out = t->scales;
+        }
+    }
+    qsort(pl->dense, (size_t)pl->n_dense, sizeof *pl->dense, dense_data_first);
+    for (int64_t l = 0; l < L; l++) {
+        const nnq_experts_t *xe = nnq_experts(f, (int)l);
+        if (!xe) {
+            fprintf(stderr, "convert: input lacks expert layer %lld\n", (long long)l);
+            return -1;
+        }
+        xlayer_t *x = &pl->xl[pl->n_xl++];
+        memset(x, 0, sizeof *x);
+        x->layer = (int)l;
+        x->format = xe->format;
+        x->stride = xe->stride;
+        x->src_stride = xe->stride;
+        const nnq_span_t *sp[4] = {&xe->w13_codes, &xe->w13_scales, &xe->w2_codes, &xe->w2_scales};
+        for (int k = 0; k < 4; k++) {
+            x->span[k] = *sp[k];
+            x->src[k] = f->map + xe->offset + sp[k]->off;
+        }
+        if (xe->factors) snprintf(x->factors, sizeof x->factors, "%s", xe->factors->name);
+    }
+    pl->tok = f->tok_nbytes ? f->map + f->tok_offset : NULL;
+    pl->tok_len = f->tok_nbytes;
+    return 0;
+}
+
+static int same_file(const char *a, const char *b) {
+    struct stat sa, sb;
+    return stat(a, &sa) == 0 && stat(b, &sb) == 0 && sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino;
+}
+
+static int convert_add_proxy(const char *in, const char *out, int n_threads) {
+    if (same_file(in, out) || strcmp(in, out) == 0) {
+        fprintf(stderr, "convert: --add-proxy writes a new file; input and output must differ\n");
+        return 2;
+    }
+    char err[1024], tmp[4096];
+    nnq_file_t *f = NULL;
+    if (nnq_open(&f, in, err, sizeof err) != NN_OK) {
+        fprintf(stderr, "convert: %s\n", err);
+        return 1;
+    }
+    int rc = 1;
+    plan_t pl = {0};
+    sb_t hdr = {0};
+    do {
+        if (f->quant != NNQ_QUANT_Q4) {
+            fprintf(stderr, "convert: --add-proxy expects a q4 .nnq input\n");
+            break;
+        }
+        if (copy_plan_from_nnq(&pl, f) != 0) break;
+        dense_t *src = find_dense(&pl, "unembed.weight");
+        if (!src) {
+            fprintf(stderr, "convert: input lacks unembed.weight\n");
+            break;
+        }
+        const double tq = now_s();
+        if (add_proxy_dense(&pl, src, n_threads) != 0) break;
+        printf("quantized unembed.proxy_u2h in %.2f s\n", now_s() - tq);
+        uint64_t data_start = NNQ_REGION_ALIGN;
+        int layout_bad = 0;
+        for (int iter = 0;; iter++) {
+            layout(&pl, data_start);
+            render_header(&pl, &hdr);
+            const uint64_t need = align_up(NNQ_PREAMBLE + hdr.n + NNQ_HEADER_SHA, NNQ_REGION_ALIGN);
+            if (hdr.oom || iter == 8) {
+                fprintf(stderr, "convert: cannot lay out the header\n");
+                layout_bad = 1;
+                break;
+            }
+            if (need <= data_start) break;
+            data_start = need;
+        }
+        if (layout_bad) break;
+        if (create_temp(out, tmp, sizeof tmp, &pl.fd) != 0) break;
+        if (write_all(&pl, &hdr, tmp, n_threads) != 0 || publish(tmp, out) != 0) {
+            unlink(tmp);
+            break;
+        }
+        printf("wrote %s (q4 + unembed proxy): %.2f GB\n", out, pl.file_size / 1e9);
+        rc = 0;
+    } while (0);
+    free(hdr.p);
+    free_plan(&pl);
+    nnq_close(f);
+    return rc;
+}
+
 static void free_plan(plan_t *pl) {
     for (int i = 0; pl->dense && i < pl->n_dense; i++) {
         free(pl->dense[i].owned);
@@ -1099,13 +1297,15 @@ static void free_plan(plan_t *pl) {
 }
 
 int cmd_convert(int argc, char **argv) {
-    const char *dir = NULL, *out = NULL, *quant = "q4", *unembed = NULL;
-    int n_threads = (int)sysconf(_SC_NPROCESSORS_ONLN), bad = 0;
+    const char *dir = NULL, *out = NULL, *quant = "q4", *unembed = NULL, *proxy_in = NULL;
+    int proxy = 0, has_quant = 0, n_threads = (int)sysconf(_SC_NPROCESSORS_ONLN), bad = 0;
     for (int i = 0; i < argc && !bad; i++) {
         const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
         if (strcmp(a, "-o") == 0 && v) out = argv[++i];
-        else if (strcmp(a, "--quant") == 0 && v) quant = argv[++i];
+        else if (strcmp(a, "--quant") == 0 && v) quant = argv[++i], has_quant = 1;
         else if (strcmp(a, "--unembed") == 0 && v) unembed = argv[++i];
+        else if (strcmp(a, "--unembed-proxy") == 0) proxy = 1;
+        else if (strcmp(a, "--add-proxy") == 0 && v) proxy_in = argv[++i];
         else if (strcmp(a, "--threads") == 0 && v) bad = cli_i32(a, argv[++i], 1, 1024, &n_threads);
         else if (a[0] != '-' && !dir) dir = a;
         else {
@@ -1125,16 +1325,31 @@ int cmd_convert(int argc, char **argv) {
         fprintf(stderr, "--unembed applies to --quant q4 only\n");
         bad = 1;
     }
-    if (!bad && (!dir || !out)) fprintf(stderr, "missing %s\n", !dir ? "<hf_dir>" : "-o <out.nnq>");
-    if (bad || !dir || !out) {
-        fprintf(
-            stderr,
-            "usage: nomnom convert <hf_dir> -o <out.nnq> [--quant q4|native] [--unembed nvfp4|mxfp8] [--threads N]\n");
+    if (!bad && proxy && (strcmp(quant, "q4") != 0 || (unembed && strcmp(unembed, "mxfp8") == 0))) {
+        fprintf(stderr, "--unembed-proxy applies to --quant q4 with an NVFP4 unembedding only\n");
+        bad = 1;
+    }
+    if (!bad && proxy_in && dir) {
+        fprintf(stderr, "--add-proxy takes no checkpoint directory\n");
+        bad = 1;
+    }
+    if (!bad && proxy_in && (has_quant || unembed || proxy)) {
+        fprintf(stderr, "--add-proxy takes neither --quant, --unembed nor --unembed-proxy\n");
+        bad = 1;
+    }
+    if (!bad && !proxy_in && (!dir || !out)) fprintf(stderr, "missing %s\n", !dir ? "<hf_dir>" : "-o <out.nnq>");
+    if (!bad && proxy_in && !out) fprintf(stderr, "missing -o <out.nnq>\n");
+    if (bad || (!proxy_in && (!dir || !out)) || (proxy_in && !out)) {
+        fprintf(stderr, "usage: nomnom convert <hf_dir> -o <out.nnq> [--quant q4|native] [--unembed nvfp4|mxfp8] "
+                        "[--unembed-proxy] [--threads N]\n"
+                        "       nomnom convert --add-proxy <in.nnq> -o <out.nnq> [--threads N]\n");
         return 2;
     }
+    if (proxy_in) return convert_add_proxy(proxy_in, out, n_threads);
     const double t0 = now_s();
     plan_t pl = {.q4 = strcmp(quant, "q4") == 0,
-                 .unembed_fmt = unembed && strcmp(unembed, "mxfp8") == 0 ? NNQ_MXFP8 : NNQ_NVFP4};
+                 .unembed_fmt = unembed && strcmp(unembed, "mxfp8") == 0 ? NNQ_MXFP8 : NNQ_NVFP4,
+                 .proxy = proxy};
     src_t src;
     wants_t w = {0};
     sb_t hdr = {0};
@@ -1153,6 +1368,7 @@ int cmd_convert(int argc, char **argv) {
     const double tq = now_s();
     if (quantize_all(&pl, n_threads) != 0) goto done;
     if (pl.n_qt) printf("quantized %d matrices in %.2f s\n", pl.n_qt, now_s() - tq);
+    if (pl.proxy && add_proxy_dense(&pl, find_dense(&pl, "unembed.weight"), n_threads) != 0) goto done;
     uint64_t data_start = NNQ_REGION_ALIGN;
     for (int iter = 0;; iter++) {
         layout(&pl, data_start);

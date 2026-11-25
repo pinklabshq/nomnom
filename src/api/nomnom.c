@@ -52,7 +52,7 @@ struct nn_ctx {
     float *rows; /* every row of the last prefill that asked for them */
     size_t n_rows, rows_cap;
     int64_t last_row; /* prompt row whose logits nn_logits holds, -1 after a decode step */
-    int have_logits;
+    int have_logits, lazy_logits;
 };
 
 int nn_model_open(const char *path, const nn_open_opts_t *opts, nn_model_t **out) {
@@ -140,6 +140,7 @@ int64_t nn_ctx_pos(const nn_ctx_t *c) { return c ? nn_exec_ctx_pos(c->x) : 0; }
 
 static void drop_logits(nn_ctx_t *c) {
     c->have_logits = 0;
+    c->lazy_logits = 0;
     c->n_rows = 0;
     c->last_row = -1;
 }
@@ -253,12 +254,19 @@ int nn_decode_step(nn_ctx_t *c, int32_t id) {
     return rc;
 }
 
-const float *nn_logits(nn_ctx_t *c) { return c && c->have_logits ? nn_exec_logits(c->x) : NULL; }
+const float *nn_logits(nn_ctx_t *c) {
+    if (!c || !c->have_logits) return NULL;
+    if (c->lazy_logits) {
+        if (nn_exec_greedy_fill_logits(c->x, g_err, sizeof g_err) != NN_OK) return NULL;
+        c->lazy_logits = 0;
+    }
+    return nn_exec_logits(c->x);
+}
 
 const float *nn_logits_row(nn_ctx_t *c, size_t row) {
     if (!c || !c->have_logits) return NULL;
     if (row < c->n_rows) return c->rows + row * (size_t)nn_exec_model_info(c->m->x)->vocab;
-    return (int64_t)row == c->last_row ? nn_exec_logits(c->x) : NULL;
+    return (int64_t)row == c->last_row ? nn_logits(c) : NULL;
 }
 
 const nn_stats_t *nn_stats(nn_ctx_t *c) {
@@ -295,6 +303,7 @@ int nn_step_batch(nn_model_t *m, nn_ctx_t *const *ctxs, const int32_t *ids, int 
         drop_logits(c);
         if (rc != NN_OK) continue;
         c->have_logits = 1;
+        c->lazy_logits = next && n == 1 && nn_exec_model_exp(m->x)->unembed_proxy != 0;
         c->st.gen_tokens++;
         c->st.decode_ms += dt;
     }
@@ -687,6 +696,7 @@ static int greedy_next(nn_ctx_t *c, const nn_gen_params_t *p, int32_t i, int32_t
         drop_logits(c);
         if ((rc = nn_exec_greedy_submit(c->x, id, g_err, sizeof g_err)) != NN_OK) return rc;
         c->have_logits = 1;
+        c->lazy_logits = nn_exec_model_exp(c->m->x)->unembed_proxy != 0;
         *inflight = 1;
     }
     if ((!p->max_tokens || i + 2 < p->max_tokens) && nn_exec_ctx_pos(c->x) < nn_exec_ctx_capacity(c->x)) {

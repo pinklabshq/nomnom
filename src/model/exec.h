@@ -81,6 +81,9 @@ int nn_exec_prefill(nn_exec_ctx_t *c, const int32_t *ids, size_t n, int chunk, f
 int nn_exec_greedy_submit(nn_exec_ctx_t *c, int32_t tok, char *err, size_t errlen);
 int nn_exec_greedy_wait(nn_exec_ctx_t *c, int32_t *next, char *err, size_t errlen);
 int nn_exec_greedy_cancel(nn_exec_ctx_t *c, char *err, size_t errlen);
+/* Fills the logits of the last completed greedy step from its saved final state with the full
+ * unembedding. Used only under NOMNOM_EXP_UNEMBED_PROXY, whose steps themselves compute just the pick. */
+int nn_exec_greedy_fill_logits(nn_exec_ctx_t *c, char *err, size_t errlen);
 
 /* One decode step over n rows (1 <= n <= NN_ROWS_MAX), each a token of a context of m at that context's
  * next position, in one pass over the weights (docs/multirow.md). A context may contribute several

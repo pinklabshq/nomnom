@@ -181,7 +181,21 @@ One launch handles up to 4 gates (q, k, v, or mlp) of a layer: gate `g` is threa
 
 `argmax` splits the logits into `NN_ARGMAX_TGS` contiguous slices, one threadgroup each; the threadgroup that finishes last, found with a device-scope counter as in the router, reduces the slices' results. A single threadgroup reading the whole vocabulary took longer than that handoff. The result does not depend on the reduction order: (larger value, then lower index) is a total order.
 
-### 2.8 Multi-row decode (`docs/multirow.md`)
+### 2.8 Experimental unembedding proxy
+
+These kernels run only for a greedy single-row decode pick with `NOMNOM_EXP_UNEMBED_PROXY` and a model file containing `unembed.proxy_u2h` (`docs/nnq-format.md` §5.1). Full-logit paths use `gemv_nvfp4` and `argmax` instead.
+
+| Kernel | File | Decode graph | Computes |
+|---|---|---|---|
+| `unembed_proxy_x` | `unembed_proxy.metal` | experimental | the final normed f32 state converted exactly to half |
+| `unembed_proxy` | `unembed_proxy.metal` | experimental | proxy logits `U x`, `U` u2h; 2-bit products and 16-element block sums in half, scaled chunk sums in f32 |
+| `unembed_topk` | `unembed_proxy.metal` | experimental | the best K proxy logits of one vocabulary slice, ties to the lower id |
+| `unembed_topk_merge` | `unembed_proxy.metal` | experimental | pairwise merges of the sorted slice lists into the final K candidate ids |
+| `unembed_rerank` | `unembed_proxy.metal` | experimental | exact NVFP4 logits of the K candidates, softcap, the argmax of the K candidates, and a snapshot of the exact f32 state |
+
+`unembed_rerank` uses the same `q_rows_dot` instantiation as `gemv_nvfp4`, applies the factor, bf16 rounding and softcap in the same order, and uses the same lowest-id tie rule, so a candidate's exact logit is bit-identical to that row of the full unembedding. The proxy decides only which rows are candidates.
+
+### 2.9 Multi-row decode (`docs/multirow.md`)
 
 One step over R <= 16 rows, each a token of a context at its next position. The step also runs `embed_gather_T`, `rmsnorm_w`, `attn_res_T` (with `NN_FC_ATTN_RES_NORM`, the fused norm of `attn_res`), `msg_gate_down_q` and `msg_gate_out_q` (with `NN_FC_MSG_ROWS`, one row per grid z), `route_T`, and the decode split attention for global-visit rows past 1024 keys.
 

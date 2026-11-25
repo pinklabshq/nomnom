@@ -13,6 +13,8 @@
  *   nvfp4       [N, K]: "data" e2m1 codes (N*K/2, even element in the low
  *               nibble), "scales" F8_E4M3 per 16 along K (N*K/16), "factor"
  *   mxfp8       [N, K]: "data" F8_E4M3 (N*K), "scales" ue8m0 per 32 along K (N*K/32)
+ *   u2h         [N, K]: "data" 2-bit codes (N*K/4, 32-element chunks in the
+ *               half-decode layout), "scales" F8_E4M3 per 16 along K (N*K/16)
  *
  * Expert layer l holds n_routed_experts blocks of `stride` bytes (a 16 KiB
  * multiple), block e at offset + e * stride. A block is w13 codes | w13 scales
@@ -59,7 +61,7 @@ extern const int nnq_n_config_fields;
 /* Range checks shared by the reader and the converter. 0, or -1 with err set. */
 int nnq_config_check(const nnq_config_t *c, char *err, size_t errlen);
 
-enum { NNQ_BF16 = 1, NNQ_F32, NNQ_NVFP4, NNQ_MXFP8 };
+enum { NNQ_BF16 = 1, NNQ_F32, NNQ_NVFP4, NNQ_MXFP8, NNQ_U2H };
 enum { NNQ_QUANT_NATIVE = 1, NNQ_QUANT_Q4 };
 
 const char *nnq_format_name(int format);

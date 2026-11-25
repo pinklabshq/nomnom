@@ -58,6 +58,10 @@ class Nnq:
             codes = self._bytes(data, r0 * K // 2, (r1 - r0) * K // 2).reshape(r1 - r0, K // 2)
             scales = self._bytes(t["parts"]["scales"], r0 * K // 16, (r1 - r0) * K // 16).reshape(r1 - r0, K // 16)
             return nvfp4_dequant(codes, scales, torch.tensor(t["factor"], dtype=torch.float32), dtype)
+        if fmt == "u2h":
+            codes = self._bytes(data, r0 * K // 4, (r1 - r0) * K // 4).reshape(r1 - r0, K // 32, 2, 4)
+            scales = self._bytes(t["parts"]["scales"], r0 * K // 16, (r1 - r0) * K // 16).reshape(r1 - r0, K // 16)
+            return u2h_dequant(codes, scales, dtype)
         vals = self._bytes(data, r0 * K, (r1 - r0) * K).reshape(r1 - r0, K)
         scales = self._bytes(t["parts"]["scales"], r0 * K // 32, (r1 - r0) * K // 32).reshape(r1 - r0, K // 32)
         return mxfp8_dequant(vals, scales, dtype)
@@ -83,6 +87,22 @@ def nvfp4_dequant(codes, scales, f, dtype):
     vals = E2M1[torch.stack([c & 15, c >> 4], -1)].reshape(c.shape[0], -1).to(dtype)
     vals = vals.view(*scales.shape, 16) * scales.view(torch.float8_e4m3fn).to(dtype)[..., None]
     return (vals * f.to(dtype)).reshape(c.shape[0], -1)
+
+
+def u2h_dequant(codes, scales, dtype):
+    """u2h rows [N, K]: chunk c is two little-endian u32 words. In word k, bits 2j and
+    16+2j are elements 16k+2j and 16k+2j+1; codes are +-1.5, +-0.5 as 0..3, scaled by
+    one e4m3 byte per 16 elements."""
+    w = codes.view(torch.uint32).to(torch.int64)  # [N, K/32, 2]
+    bits = torch.arange(16, dtype=torch.int64)
+    pos = 2 * (bits // 2) + 16 * (bits % 2)
+    level = torch.tensor((-1.5, -0.5, 0.5, 1.5))
+    vals = []
+    for k in range(2):
+        c = (w[:, :, k, None] >> pos) & 3
+        vals.append(level[c])
+    v = torch.stack(vals, dim=2).reshape(codes.shape[0], -1, 16)
+    return (v.to(dtype) * scales.view(torch.float8_e4m3fn).to(dtype)[:, :, None]).reshape(codes.shape[0], -1)
 
 
 def mxfp8_dequant(vals, scales, dtype):

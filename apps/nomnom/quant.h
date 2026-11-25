@@ -56,4 +56,16 @@ float nn_nvfp4_factor(double amax);
 void nn_nvfp4_rows(const nn_qmat_t *m, float f, int64_t r0, int64_t r1, uint8_t *codes, uint8_t *scales);
 void nn_mxfp8_rows(const nn_qmat_t *m, int64_t r0, int64_t r1, uint8_t *vals, uint8_t *scales);
 
+/* Rows [r0, r1) of an NVFP4 matrix as u2h: 2-bit codes in the probe layout (8 bytes per 32
+ * elements) and one e4m3 scale per 16. Each block takes the e4m3 scale with the lowest squared
+ * dequantization error. */
+void nn_u2h_from_nvfp4_rows(const uint8_t *codes,
+                            const uint8_t *scales,
+                            float factor,
+                            int64_t K,
+                            int64_t r0,
+                            int64_t r1,
+                            uint8_t *ucodes,
+                            uint8_t *uscales);
+
 #endif

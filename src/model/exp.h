@@ -36,7 +36,7 @@ int nn_exp_parse(const char *const *envp,
  * SPEC: greedy prompt-lookup speculative decoding, SPEC_W rows per verify step, SPEC_MIN the adaptive
  * gate's minimum expected accepted drafts. */
 typedef struct {
-    int topk, topk_renorm, kv_fp8;
+    int topk, topk_renorm, kv_fp8, unembed_proxy;
     float topk_min_w, topk_min_abs, topk_mass;
     int spec, spec_w;
     float spec_min;
