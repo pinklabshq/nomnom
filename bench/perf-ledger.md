@@ -1457,3 +1457,24 @@ Step 1 (same day, AC) measured a device barrier at 1.1-1.5 us. Step 2 fused the 
 ### Reading the result
 
 No gain. Five dispatch boundaries per visit are replaced by five device barriers and a stage schedule on ~52 groups instead of the full GPU; together with the persistent-threads GEMV result (K5) this says the dispatch boundaries cost less than assumed on this GPU, and the small stages do not get faster by sharing a kernel. The plan's step 3 needed one visit to save at least 25% of its non-streaming time; it saves nothing, so the megakernel line stops here. The review's open items (occupancy probe using the real kernel's register footprint, a barrier after the gate-down tile loop, clearing the control slots on context copy) are noted on the branch for anyone who revisits it.
+
+## 2026-11-25: 2-bit proxy unembedding with exact rerank (L4)
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, 20-core GPU, macOS 27.2 |
+| Power | Battery Power, `powermode 1` (allowed by the user for A/B; A and B back to back in one power state, ratios only) |
+| Commits | `be65359` |
+| Models | `~/models/inkling-2-mini-q4.nnq` (A); `~/models/inkling-2-mini-q4-proxy.nnq` (B, 14.85 GB: the q4 file plus `unembed.proxy_u2h`, made with `nomnom convert --add-proxy`) |
+| Method | `nomnom bench <model> --reps 3`, A then `NOMNOM_EXP_UNEMBED_PROXY=16` B, two pairs |
+
+The unembedding (vocab 200,058 x 2304, NVFP4, 259 MB) is the largest single GEMV, about 1.0 ms per token. The proxy is a 2-bit copy of the dequantized NVFP4 head (2.5 bpw with e4m3 scales per 16, 144 MB). For greedy single-row decode steps a half-precision proxy GEMV, a two-stage top-K and an exact NVFP4 rerank of the K candidates (bit-identical to the full unembedding for those ids) give the pick; every path that needs logits uses the full unembedding, and `nn_logits()` stays exact through a snapshot of the final state. Offline the proxy finds the true top-1 among its top 16 for every token of the evaluation text (entry "unembedding-proxy recall").
+
+| pair | A, tg128 | B, tg128 |
+|---|---|---|
+| 1 | 44.78 | 45.99 (+2.7%) |
+| 2 | 45.07 | 45.76 (+1.5%) |
+
+### Reading the result
+
+About +2%, the proxy's bytes saved minus the top-K and rerank. Greedy output is exact when the true top-1 is in the proxy's top K; equality with the full head over long generations on the real model is still to be checked. Opt-in behind `NOMNOM_EXP_UNEMBED_PROXY` and a model file with the proxy tensor. With `NOMNOM_EXP_SPEC=1` the proxy is unused: verify steps and the speculative loop's plain steps need full logits.
