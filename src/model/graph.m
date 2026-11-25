@@ -55,11 +55,15 @@ int nn_pipes_init(nn_pipes_t *p, nn_gpu_t *g, const nn_dims_t *dm, const nn_exp_
     PIPE(p->msg_out_q, "msg_gate_out_q", NULL, 0);
     nn_fc_t fd[2] = {{NN_FC_HEAD_D, 0, (int32_t)dm->d}, {NN_FC_REL_R, 0, (int32_t)dm->R}};
     PIPE(p->qr, "qr_post", fd, 2);
-    PIPE(p->kv, "kv_post", fd, 1);
+    nn_fc_t fk[3] = {{NN_FC_HEAD_D, 0, (int32_t)dm->d}, {NN_FC_KV_FP8, 1, 1}, {NN_FC_REL_R, 0, (int32_t)dm->R}};
+    const int kv8 = x && x->kv_fp8;
+    if (kv8) PIPE(p->kv, "kv_post", fk, 2);
+    else PIPE(p->kv, "kv_post", fd, 1);
     PIPE(p->qk, "attn_dec_qk", fd, 1);
     PIPE(p->pv, "attn_dec_pv", fd, 1);
     PIPE(p->out, "attn_dec_out", fd, 1);
-    PIPE(p->attn_fused, "attn_fused", fd, 2);
+    nn_fc_t fa[3] = {{NN_FC_HEAD_D, 0, (int32_t)dm->d}, {NN_FC_REL_R, 0, (int32_t)dm->R}, {NN_FC_KV_FP8, 1, 1}};
+    PIPE(p->attn_fused, "attn_fused", fa, kv8 ? 3 : 2);
     nn_fc_t fr[1] = {{NN_FC_ROUTE_PRUNE, 1, 1}};
     PIPE(p->router, "router", fr, prune);
     PIPE(p->argmax, "argmax", NULL, 0);
@@ -84,7 +88,8 @@ int nn_pipes_init(nn_pipes_t *p, nn_gpu_t *g, const nn_dims_t *dm, const nn_exp_
     PIPE(pf->sum, "moe_sum", fr, prune);
     PIPE(pf->qr, "qr_post_T", NULL, 0);
     PIPE(pf->lrel, "lrel_T", NULL, 0);
-    PIPE(pf->kv, "kv_post_T", NULL, 0);
+    nn_fc_t fk8[1] = {{NN_FC_KV_FP8, 1, 1}};
+    PIPE(pf->kv, "kv_post_T", fk8, kv8);
     for (int st = 0; st < 2; st++) {
         nn_fc_t fs[1] = {{NN_FC_APF_STORE, 1, st}};
         PIPE(pf->attn[st], "attn_prefill", fs, 1);

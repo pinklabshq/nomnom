@@ -466,8 +466,8 @@ int nn_exec_step_rows(
         if (rc == NN_OK && logits) memcpy(logits, nn_exec_logits(c), (size_t)m->info.vocab * 4);
         return rc;
     }
-    if (nn_exp_prunes(&m->exp)) {
-        snprintf(err, errlen, "multi-row steps do not apply the NOMNOM_EXP_TOPK* knobs");
+    if (nn_exp_rows_unsupported(&m->exp)) {
+        snprintf(err, errlen, "multi-row steps do not apply the NOMNOM_EXP_TOPK* or KV_FP8 knobs");
         return NN_E_UNSUPPORTED;
     }
     const char *why = nn_rows_unsupported(m->w);
