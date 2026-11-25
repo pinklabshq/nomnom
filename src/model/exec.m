@@ -55,6 +55,7 @@ int nn_exec_model_open(
     }
     int rc = nn_gpu_init(&m->gpu, err, errlen) == 0 ? NN_OK : NN_E_GPU;
     if (rc == NN_OK) rc = nn_weights_open(&m->w, m->gpu, path, max_chunk, err, errlen);
+    if (rc == NN_OK && m->exp.kv_fp8) m->w->dm.kv_esize = 1;
     if (rc == NN_OK) rc = nn_pipes_init(&m->pipes, m->gpu, &m->w->dm, &m->exp, err, errlen);
     if (rc == NN_OK) {
         const nn_dims_t *dm = &m->w->dm;
@@ -466,8 +467,8 @@ int nn_exec_step_rows(
         if (rc == NN_OK && logits) memcpy(logits, nn_exec_logits(c), (size_t)m->info.vocab * 4);
         return rc;
     }
-    if (nn_exp_prunes(&m->exp)) {
-        snprintf(err, errlen, "multi-row steps do not apply the NOMNOM_EXP_TOPK* knobs");
+    if (nn_exp_rows_unsupported(&m->exp)) {
+        snprintf(err, errlen, "multi-row steps do not apply the NOMNOM_EXP_TOPK* or KV_FP8 knobs");
         return NN_E_UNSUPPORTED;
     }
     const char *why = nn_rows_unsupported(m->w);

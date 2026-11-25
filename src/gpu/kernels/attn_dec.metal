@@ -15,10 +15,10 @@ static inline int ad_first_key(constant nn_attn_args &a) {
     return attn_first_key(a.t, attn_qk_mutate && a.window ? a.window + 1 : a.window);
 }
 
-/* cache row of position s in kv head g, in uint4 (8 x bf16) units */
-static inline device const uint4 *ad_row(device const bfloat *c, constant nn_attn_args &a, uint g, int s) {
-    return (device const uint4 *)(c +
-                                  ((ulong)g * (uint)a.rows + (uint)attn_cache_row(s, a.window)) * (uint)attn_head_d);
+/* 8 elements (part) of the cache row of position s in kv head g, as 8 bf16 */
+static inline uint4 ad_row(device const bfloat *c, constant nn_attn_args &a, uint g, int s, uint part) {
+    return attn_kv_load8((device const uchar *)c,
+                         ((ulong)g * (uint)a.rows + (uint)attn_cache_row(s, a.window)) * (uint)attn_head_d, part);
 }
 
 /* Logits and softmax are two passes because the reference rounds the normalized probabilities to
@@ -56,7 +56,7 @@ kernel void attn_dec_qk(device const float4 *q [[buffer(NN_ATTN_BUF_Q)]],
         float bias[ad_u];
         for (uint u = 0; u < ad_u; u++) {
             const int i = base + (int)(u * kps + lane / L), dist = a.t - (s0 + i);
-            kr[u] = i < i1 ? ad_row(kc, a, g, s0 + i)[part] : uint4(0);
+            kr[u] = i < i1 ? ad_row(kc, a, g, s0 + i, part) : uint4(0);
             /* M:268-270: no bias (0, not masked) at distance >= X */
             bias[u] = owner && i < i1 && dist < a.X ? lrel[hq * (uint)a.X + (uint)dist] : 0.0f;
         }
@@ -163,7 +163,7 @@ kernel void attn_dec_pv(device const bfloat *vc [[buffer(NN_ATTN_BUF_V)]],
             uint4 vr[ad_u];
             for (uint u = 0; u < ad_u; u++) {
                 const int i = base + (int)(j0 + u * kps + lane / L);
-                vr[u] = i < i1 ? ad_row(vc, a, g, s0 + i)[part] : uint4(0);
+                vr[u] = i < i1 ? ad_row(vc, a, g, s0 + i, part) : uint4(0);
             }
             for (uint u = 0; u < ad_u; u++) {
                 float4 v0, v1;

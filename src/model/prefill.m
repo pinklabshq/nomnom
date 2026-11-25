@@ -265,10 +265,10 @@ static void attention(px_t *x, const nn_layer_wt_t *L, int v, const size_t u[3],
     sx(x, P->kc, NN_KV_BUF_K);
     sx(x, P->vc, NN_KV_BUF_V);
     nn_set_bytes(x->e, &ka, sizeof ka, NN_KV_BUF_ARGS);
-    nn_dispatch(x->e, x->pp->kv, (NSUInteger)G, 2, nn_cdiv(T, NN_KVT_TOK), (NSUInteger)d);
+    nn_dispatch(x->e, x->pp->kv[L->global], (NSUInteger)G, 2, nn_cdiv(T, NN_KVT_TOK), (NSUInteger)d);
 
     const int32_t window = L->global ? 0 : (int32_t)m->W, rows = (int32_t)nn_visit_kv_rows(m, v, x->c->ctx);
-    const size_t kv = x->c->kv_off[v], half = nn_kv_half_bytes(G, d, rows);
+    const size_t kv = x->c->kv_off[v], half = nn_kv_half_bytes_e(G, d, rows, nn_visit_kv_esize(m, v));
     const nn_apf_args aa = {d,
                             H,
                             (int32_t)m->X,
@@ -302,8 +302,8 @@ static void attention(px_t *x, const nn_layer_wt_t *L, int v, const size_t u[3],
     nn_set_buf(x->e, x->c->kv, kv, NN_KVC_BUF_K);
     nn_set_buf(x->e, x->c->kv, kv + half, NN_KVC_BUF_V);
     nn_set_bytes(x->e, &ca, sizeof ca, NN_KVC_BUF_ARGS);
-    nn_dispatch(x->e, x->pp->commit, nn_cdiv((int64_t)(T < rows ? T : rows) * d / 8, NN_KVC_TG), (NSUInteger)G, 2,
-                NN_KVC_TG);
+    nn_dispatch(x->e, x->pp->commit[L->global], nn_cdiv((int64_t)(T < rows ? T : rows) * d / 8, NN_KVC_TG),
+                (NSUInteger)G, 2, NN_KVC_TG);
 
     /* L5-L6: a = wo o (bf16), r = [h +] SConv(a); a takes xa slot 0, dead since the projections */
     PROF(x, NN_PG_WO);
