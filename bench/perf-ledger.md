@@ -1436,3 +1436,24 @@ Plain against plain and speculative against speculative produce identical text o
 ### Reading the result
 
 The first change that moves tg128 substantially: 66.7 to 86.5 tok/s on the bench (3.4x MLX's 25.2, 3.2x llama.cpp's 27.1), +46% on copy-heavy work. Opt-in behind `NOMNOM_EXP_SPEC`.
+
+## 2026-11-25: MLP-half megakernel (K6 step 2, killed)
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, 20-core GPU, macOS 27.2 |
+| Power | Battery Power, `powermode 1` (allowed by the user for A/B; A and B back to back in one power state, so only the ratios are compared) |
+| Commits | `perf-mega-mlp` (not merged): `mega_mlp` kernel, `NOMNOM_EXP_MEGA_MLP=1` |
+| Model | `~/models/inkling-2-mini-q4.nnq` |
+| Method | `nomnom bench <model> --reps 3`, knob off then on, two pairs |
+
+Step 1 (same day, AC) measured a device barrier at 1.1-1.5 us. Step 2 fused the latency-bound stages of the MLP half of every local loop visit (MLP AttnRes, both message-gate projections, rmsnorm, router and top-k) into one persistent kernel of about 52 co-resident threadgroups separated by device barriers, bit-identical to the current dispatches (decode logits memcmp-equal on the tiny models).
+
+| pair | off, tg128 | on, tg128 |
+|---|---|---|
+| 1 | 45.37 | 45.17 |
+| 2 | 45.29 | 40.94 (prefill 7% slower in the same run, so partly noise) |
+
+### Reading the result
+
+No gain. Five dispatch boundaries per visit are replaced by five device barriers and a stage schedule on ~52 groups instead of the full GPU; together with the persistent-threads GEMV result (K5) this says the dispatch boundaries cost less than assumed on this GPU, and the small stages do not get faster by sharing a kernel. The plan's step 3 needed one visit to save at least 25% of its non-streaming time; it saves nothing, so the megakernel line stops here. The review's open items (occupancy probe using the real kernel's register footprint, a barrier after the gate-down tile loop, clearing the control slots on context copy) are noted on the branch for anyone who revisits it.
