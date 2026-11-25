@@ -103,6 +103,9 @@ int nn_exec_step_rows(
 int nn_exec_step_rows_capture(
     nn_exec_model_t *m, const nn_exec_row_t *rows, int n, float *logits, int32_t *pick, char *err, size_t errlen);
 
+/* nonzero when this file and the active knobs can run a multi-row step */
+int nn_exec_model_rows_ok(nn_exec_model_t *m);
+
 /* Restores the context to pos within the captured consecutive run of a multi-row step, [its first
  * position, its end]. The conv histories and accepted rows' KV are those the original k-row step
  * computed; rejected rows' local ring rows return, the position and logits slot return, and global
@@ -113,6 +116,8 @@ int nn_exec_step_rows_capture(
  * Rolling back again to an earlier position of the same run is valid. NN_E_ARG when pos is outside
  * the run or there is nothing to roll back. */
 int nn_exec_ctx_rollback(nn_exec_ctx_t *c, int64_t pos, char *err, size_t errlen);
+/* longest consecutive run the context can roll back: its local KV ring rows */
+int64_t nn_exec_ctx_rollback_max(const nn_exec_ctx_t *c);
 
 /* Test hooks: the context's GPU buffers and the model's latest rollback capture, both owned by
  * their objects. */

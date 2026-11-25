@@ -211,6 +211,7 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--window", type=int, default=TEXT_CONFIG["sliding_window_size"])
+    ap.add_argument("--zero-unembed", action="store_true")
     ap.add_argument("--check", action=argparse.BooleanOptionalAction, default=True)
     a = ap.parse_args()
     torch.set_num_threads(1)
@@ -229,6 +230,8 @@ def main():
     with open(os.path.join(a.out, "config.json"), "w") as f:
         json.dump(cfg, f, indent=2)
     sd = build(a.seed, text)
+    if a.zero_unembed:
+        sd["model.llm.unembed.weight"] = torch.zeros_like(sd["model.llm.unembed.weight"])
     save_file(sd, os.path.join(a.out, "model.safetensors"), metadata={"format": "pt"})
     print(f"wrote {len(sd)} tensors to {a.out}")
     if a.check and not check_routing(a.out, a.seed):

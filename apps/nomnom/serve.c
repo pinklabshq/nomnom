@@ -25,6 +25,7 @@
 #include <unistd.h>
 
 #include "api/gen.h"
+#include "api/spec.h"
 #include "cli.h"
 #include "http.h"
 
@@ -62,6 +63,7 @@ typedef struct job {
     /* the scheduler's, until the job is done */
     nn_gen_params_t gp;
     nn_gen_t *g;
+    nn_spec_t *spec;
     char *rendered;
     int32_t *ids;
     size_t n_ids, fed, cached; /* prompt tokens, those prefilled, those a cached prompt gave */
@@ -69,6 +71,8 @@ typedef struct job {
     int32_t tok;               /* runs at the next step */
     reply_parts_t parts;
     int64_t n_tokens; /* sampled, EOS excluded */
+    int64_t spec_steps, spec_drafted, spec_accepted;
+    int spec_on;
     int32_t last;
     http_buf_t content, reasoning;
     /* under s->mu */
@@ -189,6 +193,8 @@ static void finish(server_t *s, job_t *j, int code, int rc, const char *msg) {
     if (rc != NN_OK && rc != NN_E_CTX && !code && !msg) msg = nn_last_error();
     nn_gen_free(j->g);
     j->g = NULL;
+    nn_spec_free(j->spec);
+    j->spec = NULL;
     const int length =
         rc == NN_E_CTX || (j->gp.max_tokens && j->n_tokens >= j->gp.max_tokens && !nn_model_eos(s->m, j->last));
     pthread_mutex_lock(&s->mu);
@@ -327,6 +333,14 @@ static void start(server_t *s, job_t *j) {
         finish(s, j, grc == NN_E_IO ? 500 : 400, grc, nn_last_error());
         return;
     }
+    if (!nn_gen_sampled(j->g)) {
+        const int src = nn_spec_new(&j->spec, s->m, j->ids, j->n_ids);
+        j->spec_on = j->spec != NULL;
+        if (src != NN_OK) {
+            finish(s, j, src == NN_E_IO ? 500 : 400, src, nn_last_error());
+            return;
+        }
+    }
     j->parts = s->parts;
     place(s, j);
     pthread_mutex_lock(&s->mu);
@@ -347,6 +361,7 @@ static void take(server_t *s, job_t *j, int32_t id) {
         finish(s, j, 0, NN_E_CTX, NULL);
         return;
     }
+    nn_spec_push(j->spec, id);
     j->tok = id;
 }
 
@@ -381,6 +396,28 @@ static void prefill(server_t *s) {
     }
 }
 
+/* one speculative or plain step for a job running alone */
+static void step_spec(server_t *s, job_t *j) {
+    nn_ctx_t *c = s->pool[j->at];
+    int32_t next = j->tok;
+    int done = 0;
+    const nn_stats_t before = *nn_stats(c);
+    const int rc = nn_spec_gen_step(j->spec, c, j->g, j->tok, &next, &done);
+    const nn_stats_t after = *nn_stats(c);
+    j->spec_steps += after.spec_steps - before.spec_steps;
+    j->spec_drafted += after.spec_drafted - before.spec_drafted;
+    j->spec_accepted += after.spec_accepted - before.spec_accepted;
+    if (rc != NN_OK || done) {
+        finish(s, j, 0, rc, NULL);
+        return;
+    }
+    if (nn_ctx_pos(c) >= s->ctx) {
+        finish(s, j, 0, NN_E_CTX, NULL);
+        return;
+    }
+    j->tok = next;
+}
+
 /* one decode step for the n jobs in slots at[] */
 static void step_some(server_t *s, const int *at, int n) {
     nn_ctx_t *ctxs[NN_BATCH_MAX];
@@ -390,6 +427,10 @@ static void step_some(server_t *s, const int *at, int n) {
         ctxs[r] = s->pool[at[r]];
         jobs[r] = s->slot[at[r]];
         ids[r] = jobs[r]->tok;
+    }
+    if (n == 1 && jobs[0]->spec) {
+        step_spec(s, jobs[0]);
+        return;
     }
     const int rc = nn_step_batch(s->m, ctxs, ids, n, next);
     if (rc == NN_E_UNSUPPORTED && n > 1) {
@@ -511,9 +552,13 @@ static void handle_gen(server_t *s, int fd, const http_req_t *rq, int chat) {
         free(out.p);
     }
     const int rc = j->rc;
-    fprintf(stderr, "%s %s: %zu prompt (%zu cached) + %lld generated tokens in %.0f ms (%s)\n", rq->method, rq->path,
+    char spec[96] = "";
+    if (j->spec_on)
+        snprintf(spec, sizeof spec, "; spec %lld steps, %lld/%lld accepted", (long long)j->spec_steps,
+                 (long long)j->spec_accepted, (long long)j->spec_drafted);
+    fprintf(stderr, "%s %s: %zu prompt (%zu cached) + %lld generated tokens in %.0f ms (%s)%s\n", rq->method, rq->path,
             j->n_ids, j->cached, (long long)j->n_tokens, (now_s() - j->t0) * 1e3,
-            rc == NN_OK || rc == NN_E_CTX ? j->finish : j->err);
+            rc == NN_OK || rc == NN_E_CTX ? j->finish : j->err, spec);
     if (gone) goto done;
     if (j->content.oom || j->reasoning.oom || j->out.oom || (rc != NN_OK && rc != NN_E_CTX)) {
         const char *msg = rc != NN_OK && rc != NN_E_CTX ? j->err : "out of memory";
@@ -567,6 +612,7 @@ done:
     free(j->content.p);
     free(j->reasoning.p);
     free(j->out.p);
+    nn_spec_free(j->spec);
     free(j->ids);
     free(j->rendered);
     http_gen_req_free(&j->r);

@@ -72,6 +72,10 @@ typedef struct {
     int64_t weights_bytes;     /* mapped artifact size */
     int64_t kv_reserved_bytes; /* GPU memory the context holds for its KV caches and conv states */
     int64_t pos;               /* same as nn_ctx_pos */
+    int64_t spec_steps;        /* speculative verify steps run with NOMNOM_EXP_SPEC */
+    int64_t spec_drafted;      /* draft tokens those steps verified */
+    int64_t spec_accepted;     /* leading draft tokens the model picked */
+    int64_t spec_plain;        /* plain decode steps taken instead while the knob is on */
 } nn_stats_t;
 
 typedef struct {

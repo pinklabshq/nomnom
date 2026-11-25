@@ -183,6 +183,7 @@ void nn_exec_ctx_reset(nn_exec_ctx_t *c) {
 
 int64_t nn_exec_ctx_pos(const nn_exec_ctx_t *c) { return c->b.pos; }
 int64_t nn_exec_ctx_capacity(const nn_exec_ctx_t *c) { return c->b.ctx; }
+int64_t nn_exec_ctx_rollback_max(const nn_exec_ctx_t *c) { return nn_kv_rows(c->m->w->dm.W, c->b.ctx); }
 int64_t nn_exec_ctx_kv_bytes(const nn_exec_ctx_t *c) { return (int64_t)(c->b.kv_bytes + c->b.conv_bytes); }
 
 static int check_cb(nn_exec_ctx_t *c, id<MTLCommandBuffer> cb, char *err, size_t errlen) {
@@ -595,6 +596,10 @@ int nn_exec_step_rows(
 int nn_exec_step_rows_capture(
     nn_exec_model_t *m, const nn_exec_row_t *rows, int n, float *logits, int32_t *pick, char *err, size_t errlen) {
     return step_rows(m, rows, n, logits, pick, 1, err, errlen);
+}
+
+int nn_exec_model_rows_ok(nn_exec_model_t *m) {
+    return m && !nn_exp_rows_unsupported(&m->exp) && !nn_rows_unsupported(m->w);
 }
 
 static float rb_bf16(uint16_t x) {

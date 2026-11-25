@@ -69,8 +69,11 @@ Lossy or unproven variants run as runtime switches, environment variables `NOMNO
 | `TOPK_MASS` | 0-1 | keep the fewest largest experts whose weights reach this fraction of the total |
 | `TOPK_RENORM` | 0, 1 | scale the kept weights back to the selected total |
 | `KV_FP8` | 0, 1 | store the global visits' K and V elements as their nearest e4m3 values, one byte instead of two (local rings stay bf16) |
+| `SPEC` | 0, 1 | greedy prompt-lookup speculative decoding (default 0) |
+| `SPEC_W` | 2-8 | maximum rows in one verify step (default 4) |
+| `SPEC_MIN` | 0-16 | minimum expected accepted drafts for a verify step (default 0.5) |
 
-The `TOPK*` knobs act in the router of the decode graph and of prefill (`gpu/abi.h`, router); the dropped experts' weights are never read. `KV_FP8` acts in every kernel that writes a global visit's cache row, so all paths attend the same values. Multi-row steps refuse both.
+The `TOPK*` knobs act in the router of the decode graph and of prefill (`gpu/abi.h`, router); the dropped experts' weights are never read. `KV_FP8` acts in every kernel that writes a global visit's cache row, so all paths attend the same values. Multi-row steps refuse TOPK pruning and `KV_FP8`; speculative decoding uses plain decode steps while a TOPK* knob actually prunes or `KV_FP8` is on. `SPEC` is greedy-only: temperature or penalties use the ordinary sampled path, and tg generation with `SPEC=1` is a chain of synchronous steps rather than the pipelined greedy loop. The adaptive gate drafts only when `rate x n`, the expected accepted drafts, reaches `SPEC_MIN` and `1 + rate x n`, the expected emitted tokens, strictly exceeds `cost(n + 1)`; `rate` is the n-gram drafter's decayed acceptance rate for the matched suffix length. The default relative cost is the position-2000 table of the ledger entry "2026-11-25, multi-row step costs": decode at 16.7 ms, 1.35 at 2 rows, 2.2 at 4 and 2.95 at 8, linearly interpolated between those points. Verify steps, drafted and accepted tokens, and plain fallback steps are in `nn_stats_t`; text stats print their acceptance and bench JSON carries per-measured-rep arrays as `spec_steps`, `spec_drafted`, `spec_accepted` and `spec_plain_steps`. See `docs/multirow.md` §10.
 
 ## 2. Conditions
 
@@ -203,6 +206,10 @@ For nomnom, start from the `--json` line of `nomnom bench`:
 | `prefill_tps`, `decode_tps` | medians, tokens per second |
 | `ttft_ms` | median time to first token |
 | `load_ms` | `nn_model_open` time |
+| `spec_steps` | speculative verify steps of each measured rep, as an array |
+| `spec_drafted` | drafted tokens of each measured rep, as an array |
+| `spec_accepted` | accepted draft tokens of each measured rep, as an array |
+| `spec_plain_steps` | plain decode steps of each measured rep, as an array |
 
 A result without the command, the revision and the power state is not a result.
 

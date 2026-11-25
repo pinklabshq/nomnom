@@ -146,6 +146,12 @@ void print_stats(const nn_stats_t *st) {
             "kv %.1f MB | weights %.1f MB | load %.1f ms | rss %.0f MB\n",
             (long long)st->prompt_tokens, st->prefill_ms, pf, (long long)st->gen_tokens, st->decode_ms, de, st->ttft_ms,
             st->kv_reserved_bytes / 1e6, st->weights_bytes / 1e6, st->load_ms, rss_mb());
+    if (st->spec_steps || st->spec_plain) {
+        const double acc = st->spec_drafted ? 100.0 * st->spec_accepted / st->spec_drafted : 0;
+        fprintf(stderr, "spec: %lld verify steps, %lld/%lld drafts accepted (%.1f%%), %lld plain steps\n",
+                (long long)st->spec_steps, (long long)st->spec_accepted, (long long)st->spec_drafted, acc,
+                (long long)st->spec_plain);
+    }
 }
 
 static int32_t special_id(nn_model_t *m, const char *text) {
