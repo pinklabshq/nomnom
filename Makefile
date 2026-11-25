@@ -10,6 +10,7 @@
 #   make probes    build and run the hardware probes in bench/probes
 #   make profile   build $(BUILD)/profile, the per-kernel-group GPU profiler (bench/profile)
 #   make mtp-dump  build $(BUILD)/mtp_dump, the MTP drafter feature capture (bench/mtp)
+#   make routes-dump build $(BUILD)/routes_dump, the router's choices on a text (bench/routes)
 #   make clean     remove $(BUILD)
 #
 # BUILD selects the output directory, so configurations never share objects.
@@ -54,7 +55,7 @@ GEN_OBJS += $(OBJ)/gen/metallib.o
 CFLAGS   += -DNN_HAVE_METALLIB
 endif
 
-.PHONY: all test debug asan mutate check fmt probes profile mtp-dump clean
+.PHONY: all test debug asan mutate check fmt probes profile mtp-dump routes-dump clean
 .DEFAULT_GOAL := all
 
 all: $(BUILD)/nomnom $(LIB)
@@ -194,8 +195,13 @@ $(BUILD)/mtp_dump: $(OBJ)/bench/mtp/dump.o $(LIB)
 
 mtp-dump: $(BUILD)/mtp_dump
 
+$(BUILD)/routes_dump: $(OBJ)/bench/routes/routes.o $(LIB)
+	$(CC) $(LDFLAGS) $^ $(FRAMEWORKS) -o $@
+
+routes-dump: $(BUILD)/routes_dump
+
 clean:
 	rm -rf $(BUILD)
 
 -include $(LIB_OBJS:.o=.d) $(GEN_OBJS:.o=.d) $(CLI_OBJS:.o=.d) $(REF_OBJS:.o=.d) $(TEST_OBJS:.o=.d) \
-	$(PROF_OBJS:.o=.d) $(OBJ)/bench/profile/profile.d $(OBJ)/bench/mtp/dump.d
+	$(PROF_OBJS:.o=.d) $(OBJ)/bench/profile/profile.d $(OBJ)/bench/mtp/dump.d $(OBJ)/bench/routes/routes.d
