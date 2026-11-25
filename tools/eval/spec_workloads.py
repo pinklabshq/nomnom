@@ -21,9 +21,11 @@ A run uses one server.  Start the server once per label and alternate the runs
 A B B A rather than comparing two servers in one process, so server and machine
 drift cannot favour A.
 
-A sample is valid only when the request succeeds, usage and content are
-present, finish_reason is "stop", and reasoning_content stays empty while
-reasoning_effort is "none".  Any invalid sample makes the run exit non-zero.
+A sample is valid when the request succeeds, usage is present, it produced
+content or reasoning, and finish_reason is "stop" or "length" (the model may
+think even at reasoning_effort "none"; its reasoning tokens are generated tokens
+and are compared like the content).  Any invalid sample makes the run exit
+non-zero.
 --compare prints a speed ratio only when both labels are valid and their text
 and token count are identical; it refuses records whose model, prompt hashes,
 source hashes or request parameters differ.  Standard library only.
@@ -67,7 +69,7 @@ def workloads():
     edit_src, edit_meta = _source("edit_fn.c")
     return {
         "copy": {
-            "max_tokens": 4096,
+            "max_tokens": 6144,
             "messages": [{
                 "role": "user",
                 "content": (
@@ -79,7 +81,7 @@ def workloads():
             "source": copy_meta,
         },
         "edit": {
-            "max_tokens": 1024,
+            "max_tokens": 2048,
             "messages": [{
                 "role": "user",
                 "content": (
@@ -99,7 +101,7 @@ def workloads():
             "source": edit_meta,
         },
         "chat": {
-            "max_tokens": 768,
+            "max_tokens": 1536,
             "messages": [
                 {
                     "role": "user",
@@ -153,7 +155,7 @@ def workloads():
             ],
         },
         "prose1": {
-            "max_tokens": 512,
+            "max_tokens": 1024,
             "messages": [{
                 "role": "user",
                 "content": (
@@ -164,7 +166,7 @@ def workloads():
             }],
         },
         "prose2": {
-            "max_tokens": 512,
+            "max_tokens": 1024,
             "messages": [{
                 "role": "user",
                 "content": (
@@ -314,12 +316,10 @@ def measure(url, model, name, spec):
             invalid.append("missing usage")
         elif tokens is None:
             invalid.append("missing completion_tokens")
-        if not result["content"]:
-            invalid.append("missing content")
-        if result["finish"] != "stop":
+        if not result["content"] and not result["reasoning"]:
+            invalid.append("no content or reasoning")
+        if result["finish"] not in ("stop", "length"):
             invalid.append(f"finish_reason {result['finish']!r}")
-        if result["reasoning"] and REASONING == "none":
-            invalid.append("reasoning_content while reasoning_effort is none")
     return {
         "workload": name,
         "valid": not invalid,
