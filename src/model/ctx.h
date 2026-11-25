@@ -39,6 +39,12 @@ typedef struct nn_ctx_bufs {
 } nn_ctx_bufs_t;
 
 /* KV rows per kv head of visit v (gpu/kv_layout.h nn_kv_rows) */
+/* bytes per KV element of visit v: global visits take the dims' kv_esize (1 with NOMNOM_EXP_KV_FP8),
+ * local visits, whose rings stay small, keep bf16 */
+static inline int32_t nn_visit_kv_esize(const nn_dims_t *m, int v) {
+    return nn_layer_global(nn_visit_layer(v)) && m->kv_esize == 1 ? 1 : 2;
+}
+
 static inline int64_t nn_visit_kv_rows(const nn_dims_t *m, int v, int64_t ctx) {
     return nn_kv_rows(nn_layer_global(nn_visit_layer(v)) ? 0 : (int32_t)m->W, ctx);
 }

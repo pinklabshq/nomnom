@@ -91,7 +91,7 @@ int nn_exec_greedy_cancel(nn_exec_ctx_t *c, char *err, size_t errlen);
  * lowest id). One row runs the decode graph. Waits for the GPU. NN_E_ARG for a bad row list or id,
  * NN_E_CTX when a context cannot hold its rows (nothing runs in either case), NN_E_UNSUPPORTED for a
  * file the multi-row kernels cannot read (q4 files only) or for more than one row with a NOMNOM_EXP_TOPK*
- * knob set, NN_E_GPU as nn_exec_run. */
+ * or KV_FP8 knob set, NN_E_GPU as nn_exec_run. */
 typedef struct {
     nn_exec_ctx_t *c;
     int32_t tok;

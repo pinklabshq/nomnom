@@ -1298,3 +1298,105 @@ Layers 6-17 run three times per token. With 2 passes the third pass (visits 30-4
 - Far outside every tier (turbo allows ΔNLL +1%): the checkpoint was trained with a fixed three-pass loop, and dropping a pass is not a quality knob.
 - As a self-drafter (S5) a 2-pass model costs about 36/48 of a step and agrees with the full model's top-1 on 70% of tokens, so its expected accepted length per draft step is too short to pay for the drafts. S5 stays open only for the fewer-experts variant.
 - The knob stays on `perf-passes` and is not merged: nothing ships with it, and its traces leave the skipped visits' rows stale (`bench/routes`, `bench/mtp/dump`, the profile census), which a merged knob would have to handle.
+
+## 2026-11-25: persistent-threads GEMV for q/k/v and wo (K5, killed)
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, 20-core GPU, macOS 27.2 |
+| Power | AC Power, `powermode 2`, no thermal or performance warning; every run started after 60 s without a test process and was repeated if one appeared |
+| Commits | `perf-gemv-persist` (not merged): `NN_FC_SEG_PERSIST`, knobs `NOMNOM_EXP_GEMV_PERSIST=1\|2\|3`, `NOMNOM_EXP_GEMV_TGS=n` |
+| Model | `~/models/inkling-2-mini-q4.nnq` |
+| Method | `build/profile <model> --bw 260 --pos 64,12000 --tokens 16 --warmup 4 --reps 3`, q4 and the three variants alternating, two rounds; then `--pos 64` with variant 2 at 80, 40 and 20 threadgroups between two q4 runs |
+
+The census put `wo` (4 MB per visit) at 67% of its byte floor, and a probe showed 2-8 MB dispatches ramp up slowly. The variants launch a fixed number of threadgroups (cores x 8 = 160 by default, capped at the tile count) that loop over the row tiles: (1) round-robin, (2) contiguous chunks, (3) an atomic work counter. Outputs are bit-identical to the current kernel (`t_gemv_seg`, 216 bitwise comparisons; `t_exec_tiny` passes with each variant).
+
+| setting | GPU ms at 64 | GPU ms at 12k | wo ms at 64 | q/k/v ms at 64 |
+|---|---|---|---|---|
+| q4 | 14.24, 14.42, 14.92, 14.35, 14.38, 14.40 | 17.49, 17.60, 17.63, 17.55 | 1.08-1.15 | 2.48-2.68 |
+| 1, 160 groups | 14.99, 14.60 | 17.57, 18.45 | 1.14-1.16 | 2.54-2.63 |
+| 2, 160 groups | 14.50, 14.85 | 17.60, 17.72 | 1.15-1.19 | 2.57-2.63 |
+| 3, 160 groups | 15.28, 14.80 | 17.66, 17.81 | 1.19 | 2.68 |
+| 2, 80 groups | 14.53 | | 1.17 | 2.53 |
+| 2, 40 groups | 14.88 | | 1.31 | 2.78 |
+| 2, 20 groups | 17.08 | | 1.94 | 4.33 |
+
+### Reading the result
+
+- No variant is faster; `wo` stays at about 65% of its floor (0.736 ms) and fewer threadgroups only lengthen it. The time it loses is at the dispatch boundary (the previous dispatch draining and the next ramping), which balancing the work inside one dispatch does not touch. Removing the boundary needs work that overlaps it: K6 (the device barrier costs 1.1-1.5 us, same day) is the route.
+- Not merged. The review also found that an aborted dispatch would leave variant 3's counter non-zero, which context reset would have to clear.
+
+## 2026-11-25: multi-row step costs and shared message-gate weights (S1)
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, 20-core GPU, macOS 27.2 |
+| Power | AC Power, `powermode 2`, no thermal or performance warning; runs started after 60 s without a test process and repeated if one appeared |
+| Commits | `26ba9e2` (`perf`, A), `dd39213` (`perf-rows`, not merged, B) |
+| Model | `~/models/inkling-2-mini-q4.nnq` |
+| Method | `build/profile <model> --bw 260 --pos 2000 --rows 2,4,8 --text ~/models/evals/corpus/short.txt --tokens 16 --warmup 4 --reps 3`, A B B A twice |
+
+### Step cost against decode (A, consecutive rows of one sequence)
+
+Decode at position 2000: 16.67 ms (15.91 in a B run).
+
+| R | GPU ms per step | x decode | message gates ms |
+|---:|---|---:|---|
+| 2 | 22.42, 22.55, 22.60, 22.92 | 1.35 | 0.844-0.865 |
+| 4 | 36.52, 36.54, 37.10, 38.06 | 2.2 | 1.249-1.285 |
+| 8 | 48.65, 49.04, 50.11, 50.72 | 2.95 | 2.070-2.091 |
+
+A verify step of R rows pays for itself when it accepts at least that many tokens: about 1.4 of 2, 2.2 of 4, 3 of 8. This is the `T(R)` table speculative decoding (S3) uses. R = 4 is at 36.5 ms against the plan's target of 26 ms (75% of its floor).
+
+### Shared message-gate weights (B)
+
+The row variants of `msg_gate_down_q` and `msg_gate_out_q` now loop over the rows inside one threadgroup and read each weight word once per step (R = 4: 127 MB of gate weights per step down to 32 MB), bit-identical to the single-row kernel.
+
+| R | message gates A | message gates B | step A | step B |
+|---:|---|---|---|---|
+| 2 | 0.844-0.865 | 0.998-1.020 | 22.42-22.92 | 22.52-23.37 |
+| 4 | 1.249-1.285 | 1.619-1.638 | 36.52-38.06 | 36.77-38.08 |
+| 8 | 2.070-2.091 | 2.811-2.924 | 48.65-50.72 | 49.72-50.76 |
+
+### What did not help, and why
+
+- Reading the gate weights once is slower: the gates run at 10-17% of their byte floor, so they are latency-bound, not bandwidth-bound. The old variant spread the rows over grid z, R times as many threadgroups working in parallel; the new one runs the rows one after another inside each threadgroup. Fewer bytes, longer critical path. Not merged; the code stays on `perf-rows`.
+- The gap to the 26 ms target at R = 4 is spread across the step (experts and attention grow with distinct experts: 15.2 per visit at R = 4 against 8 at R = 1); no single group explains it.
+
+## 2026-11-25: fp8 KV cache (L3)
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, 20-core GPU, macOS 27.2 |
+| Power | quality: AC Power, `powermode 2`; speed: AC Power, `powermode 2`, no thermal or performance warning, runs started after 60 s without a test process and repeated if one appeared |
+| Commits | `perf-kv8`: first all-visit version `d14e340`; global visits only `093d513` (timed), rebased as `90ce9fb`; `make check` passes (34 tests, no surviving mutants) |
+| Model | `~/models/inkling-2-mini-q4.nnq` |
+| Method | Quality: `NOMNOM_EXP_KV_FP8=1 tools/eval/kl.sh cmp <model> decode long` against the q4 references. Speed: `build/profile <model> --bw 260 --pos 64,12000,30000 --tokens 16 --warmup 4 --reps 3`, q4 and the knob alternating A B B A, two rounds |
+
+K is clip-normalized and V RMS-normalized per head, so their ranges are bounded and e4m3 without per-row scales holds them. With `NOMNOM_EXP_KV_FP8=1` the writers (`attn_fused`, `kv_post`, `kv_commit`, prefill) store K and V rows as e4m3 bytes and the readers widen them through half2 bit operations; the cache bytes match the converter's e4m3 encoder (`t_qkv_post`). Only the 8 global visits use it: the local visits' window is 1024 keys, too short for the bytes saved to pay for the widening.
+
+### Quality
+
+| path | mean KL | p99 KL | same top-1 | ΔNLL | tier |
+|---|---:|---:|---:|---:|---|
+| decode, 27,904 rows, ctx 2048 (global visits) | 0.0118 | 0.138 | 97.47% | -0.024% | exact |
+| long, 33,255 rows, ctx 16384 (global visits) | 0.0041 | 0.032 | 97.19% | -0.021% | exact |
+| decode, all visits (`d14e340`) | 0.0156 | | | +0.26% | turbo |
+
+### Speed, global visits only
+
+| | GPU ms at 64 | at 12k | at 30k |
+|---|---|---|---|
+| q4 | 14.98, 15.41, 14.35, 14.34 | 18.05, 17.89, 17.35, 17.25 | 20.39, 19.64, 20.13, 19.89 |
+| `KV_FP8=1` | 15.07, 14.81, 14.76, 14.37 | 17.95, 18.39, 17.24, 17.23 | 20.78, 19.86, 19.37, 19.33 |
+
+At 30k positions the medians are 20.01 and 19.62 ms, and the cleaner second round 20.01 against 19.35 ms (about 50.0 to 51.7 tok/s); at 64 and 12k positions the difference is below the run-to-run spread.
+
+### What did not help
+
+- All visits in fp8 (`d14e340`): local attention got 0.43 ms slower at 12k from the widening, against 0.13 ms saved in the global split-K kernels, and its KL falls to the turbo tier by ΔNLL.
+- Widening one byte at a time: slower than the half2 bit trick (`(w & 0x80) << 8 | (w & 0x7f) << 7` per half, times 256).
+
+### Reading the result
+
+Exact tier and 2-3% faster past 30k positions, neutral below. It stays an opt-in knob, as every lossy setting does; long-context runs should turn it on.

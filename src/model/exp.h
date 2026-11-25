@@ -32,15 +32,17 @@ int nn_exp_parse(const char *const *envp,
 
 /* The engine's knobs; desc lists the ones set. TOPK*: the router keeps fewer experts per visit
  * (gpu/abi.h, router: TOPK is keep_k, TOPK_MIN_W min_rel, TOPK_MIN_ABS min_abs, TOPK_MASS mass,
- * TOPK_RENORM renorm). */
+ * TOPK_RENORM renorm). KV_FP8: new K and V elements take e4m3 values (gpu/abi.h NN_FC_KV_FP8). */
 typedef struct {
-    int topk, topk_renorm;
+    int topk, topk_renorm, kv_fp8;
     float topk_min_w, topk_min_abs, topk_mass;
     char desc[256];
 } nn_exp_t;
 
 /* nonzero when any TOPK* knob changes the routing */
 int nn_exp_prunes(const nn_exp_t *x);
+/* nonzero when a knob changes what the multi-row kernels would have to compute */
+int nn_exp_rows_unsupported(const nn_exp_t *x);
 
 /* nn_exp_parse over the process environment (extern char **environ) and the engine's knob table,
  * into *out after zeroing it. 0, or -1 with err set. */

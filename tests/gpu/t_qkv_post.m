@@ -1,3 +1,5 @@
+#include "../../apps/nomnom/quant.c"
+
 #include "gpu/gpu_test.h"
 #include "gpu/kv_layout.h"
 #include "ref/ref_attn.h"
@@ -129,6 +131,69 @@ case_kv(const char *what, int G, int d, int32_t window, int64_t max_ctx, int32_t
     free(got);
 }
 
+/* NN_FC_KV_FP8: the same inputs through kv_post with and without the constant; every element the fp8
+ * cache stores must be the e4m3 code nearest the unrounded bf16 element (the converter's encoder) */
+static void case_kv_fp8(const char *what, int G, int d, int steps) {
+    const int C = G * d, rows = 16;
+    const size_t half = nn_kv_half_bytes(G, d, rows);
+    uint16_t *w[2];
+    id<MTLBuffer> wb[2], sb[2][2], xb[2], db[2], cache[2];
+    for (int y = 0; y < 2; y++) {
+        w[y] = malloc((size_t)C * 8);
+        gt_fill_bf16(w[y], (int64_t)C * 4, 0.7f);
+        wb[y] = gt_buf(w[y], (size_t)C * 8);
+        xb[y] = gt_buf(NULL, (size_t)C * 4);
+        db[y] = gt_buf(NULL, (size_t)G * 16);
+        for (int v = 0; v < 2; v++) sb[v][y] = gt_buf(NULL, (size_t)C * 12);
+    }
+    for (int v = 0; v < 2; v++) cache[v] = gt_buf(NULL, 2 * half);
+    id<MTLComputePipelineState> p[2];
+    nn_fc_t fc[3] = {{NN_FC_KV_MUTATE, 1, 0}, {NN_FC_HEAD_D, 0, d}, {NN_FC_KV_FP8, 1, 1}};
+    p[0] = gt_pipeline("kv_post", fc, 2);
+    p[1] = gt_pipeline("kv_post", fc, 3);
+    int64_t n = 0, same = 0;
+    for (int st = 0; st < steps; st++) {
+        for (int y = 0; y < 2; y++) {
+            float *x = xb[y].contents, *dl = db[y].contents;
+            for (int c = 0; c < C; c++) x[c] = nn_ref_bf16_round(gt_frand() * 4.0f * gt_head_mult(c / d));
+            for (int i = 0; i < G * 4; i++) dl[i] = nn_ref_bf16_round(gt_frand() * 0.5f);
+        }
+        const nn_kv_args args = {G, rows, st % rows, st & 1, GT_THETA_QK, GT_EPS};
+        for (int v = 0; v < 2; v++) {
+            gt_dispatch_t dp = gt_begin(p[v]);
+            [dp.enc setBuffer:xb[0] offset:0 atIndex:NN_KV_BUF_XK];
+            [dp.enc setBuffer:xb[1] offset:0 atIndex:NN_KV_BUF_XV];
+            [dp.enc setBuffer:wb[0] offset:0 atIndex:NN_KV_BUF_WK];
+            [dp.enc setBuffer:wb[1] offset:0 atIndex:NN_KV_BUF_WV];
+            [dp.enc setBuffer:db[0] offset:0 atIndex:NN_KV_BUF_DK];
+            [dp.enc setBuffer:db[1] offset:0 atIndex:NN_KV_BUF_DV];
+            [dp.enc setBuffer:sb[v][0] offset:0 atIndex:NN_KV_BUF_SK];
+            [dp.enc setBuffer:sb[v][1] offset:0 atIndex:NN_KV_BUF_SV];
+            [dp.enc setBuffer:cache[v] offset:0 atIndex:NN_KV_BUF_K];
+            [dp.enc setBuffer:cache[v] offset:half atIndex:NN_KV_BUF_V];
+            [dp.enc setBytes:&args length:sizeof args atIndex:NN_KV_BUF_ARGS];
+            gt_run(dp, (NSUInteger)G, 2, (NSUInteger)d);
+        }
+        const uint16_t *c0 = cache[0].contents;
+        const uint8_t *c1 = cache[1].contents;
+        for (int y = 0; y < 2; y++)
+            for (int g = 0; g < G; g++) {
+                const size_t o = y * half / 2 + nn_kv_row_offset(g, args.row, d, rows) / 2;
+                const size_t o8 = y * half + nn_kv_row_offset(g, args.row, d, rows) / 2;
+                for (int i = 0; i < d; i++) {
+                    const float plain = nn_ref_bf16_to_f32(c0[o + (size_t)i]);
+                    same += c1[o8 + (size_t)i] == nn_e4m3_encode(plain);
+                    n++;
+                }
+            }
+    }
+    char nm[128];
+    snprintf(nm, sizeof nm, "kv_post e4m3 %s: %lld of %lld cache bytes = e4m3(bf16 element)", what, (long long)same,
+             (long long)n);
+    gt_expect(nm, same == n);
+    for (int y = 0; y < 2; y++) free(w[y]);
+}
+
 static int suite(int mut) {
     gt_fails = 0;
     /* Inkling-2-Mini: H 24, d 128, R 16, X 1024, n_floor 8192 */
@@ -144,6 +209,10 @@ static int suite(int mut) {
     case_kv("real global", 8, 128, 0, 64, 0, 5, 1, mut);
     case_kv("tiny local", 2, 32, 8, 64, 0, 12, 0, mut);
     case_kv("tiny global", 2, 32, 0, 16, 0, 6, 1, mut);
+    if (mut == MUT_NONE) {
+        case_kv_fp8("real", 8, 128, 6);
+        case_kv_fp8("tiny", 2, 32, 6);
+    }
     return gt_fails;
 }
 

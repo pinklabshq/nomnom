@@ -68,7 +68,7 @@ kernel void kv_rows(device const float *xk [[buffer(NN_KVR_BUF_XK)]],
         threadgroup_barrier(mem_flags::mem_threadgroup);
         const float ss = nrm;
         const bfloat o =
-            bfloat(bf16_round(is_v ? y * precise::rsqrt(ss / (float)d + a.eps) : attn_clip(y, ss, a.theta_qk)));
+            bfloat(attn_kv_round(is_v ? y * precise::rsqrt(ss / (float)d + a.eps) : attn_clip(y, ss, a.theta_qk)));
         if (a.staged) ar_staged(st, a, r, is_v, g)[ti] = o;
         else
             ar_cache(rows, a, r,

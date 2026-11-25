@@ -145,6 +145,7 @@ enum nn_fc_attn {
     NN_FC_SCONV_MUTATE = 37,    /* bool */
     NN_FC_HEAD_D = 38,          /* int: d, required by qr_post, kv_post, attn_dec_* and attn_fused */
     NN_FC_REL_R = 39,           /* int: R, required by qr_post and attn_fused */
+    NN_FC_KV_FP8 = 40,          /* bool (experimental, lossy): K and V rows rounded to e4m3 values */
 };
 
 /* ---- qr_post (A1, A5) ----------------------------------------------------
