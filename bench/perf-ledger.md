@@ -1630,3 +1630,28 @@ At R = 2..8 most expert tiles hold one to four rows (~2 rows per expert at R = 4
 ### Reading the result
 
 A 4-row verify step is 9% cheaper and the speculative bench 3.8% faster (92.7 tok/s, 3.7x MLX's 25.2). `w2` is still at about half its floor in rows and 79% in decode; that is the next target.
+
+## 2026-11-26: expert row kernels, round two (not merged)
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, 20-core GPU, macOS 27.2; AC Power, `powermode 2`; subagent tests paused |
+| Commits | `perf-expert-rows-2` against `main` `1714930` |
+| Method | `build/profile <model> --bw 260 --pos 2000 --rows 2,4,8 --text short.txt --tokens 16 --warmup 4 --reps 3`; `NOMNOM_EXP_SPEC=1 NOMNOM_EXP_SPEC_W=4 nomnom bench <model> --reps 3`, A B B A |
+
+Three changes on top of round one: small `w13` tiles in 8-row single-simdgroup threadgroups (288 per expert instead of 72), small `w2` tiles with one output row per group of 4 lanes and no loading partner, and for R <= 4 a fused `w2` kernel doing the weighted slot sum, MLP conv and residual itself (no `dout` round trip, no `moe_sum_rows`). Bit-identical to round one in the tests.
+
+| rows | step ms, `main` / round two | w13 ms | w2 ms (% of floor) |
+|---:|---|---|---|
+| 2 | 23.04 / 24.07 | 7.22 / 7.06 | 4.55 (65%) / 5.86 (50%) |
+| 4 | 34.54 / 36.25 | 12.41 / 12.35 | 8.33 (50%) / 10.44 (40%) |
+| 8 | 46.79 / 49.83 | 17.54 / 18.05 | 10.76 (56%) / 12.90 (46%) |
+
+`SPEC=1` bench tg128: `main` 90.60, 90.33; round two 88.38, 88.41.
+
+### What did not help
+
+- The paired loader that round two removed was worth more than its shuffles: without it each lane waits on its own loads and `w2` slows by 20-29%.
+- The fused weighted sum serializes all tiles of a channel block inside one threadgroup; at R <= 4 that costs more than the `dout` traffic it saves (~0.6 MB per visit).
+- The finer `w13` split is neutral.
+Not merged; `main` keeps round one (speculative bench 90.5 tok/s in this session).
