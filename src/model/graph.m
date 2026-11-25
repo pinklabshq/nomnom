@@ -11,6 +11,7 @@
 
 int nn_pipes_init(nn_pipes_t *p, nn_gpu_t *g, const nn_dims_t *dm, const nn_exp_t *x, char *err, size_t errlen) {
     const int prune = nn_exp_prunes(x);
+    p->route_prune = prune;
     p->route = (nn_router_args){(int32_t)dm->E, (int32_t)dm->D, (int32_t)dm->k, dm->route_scale, 0, 0, 0, 0, 0, {0}};
     if (prune)
         p->route = (nn_router_args){(int32_t)dm->E, (int32_t)dm->D,  (int32_t)dm->k, dm->route_scale, x->topk,
@@ -406,7 +407,9 @@ static void moe(gx_t *x, const nn_layer_wt_t *L, int v) {
     arg_a(x, ar->y, NN_MOE_BUF_X);
     arg_a(x, ar->act, NN_MOE_BUF_OUT);
     nn_set_bytes(x->e, &ma, sizeof ma, NN_MOE_BUF_ARGS);
-    nn_dispatch(x->e, x->p->w13[L->xfmt], nn_cdiv(2 * m->I, NN_MOE_W13_ROWS_PER_TG), (NSUInteger)m->k, 1, NN_MOE_TG);
+    const int pr = x->p->route_prune;
+    nn_dispatch(x->e, x->p->w13[L->xfmt], nn_cdiv(2 * m->I, pr ? NN_MOE_W13_PRUNE_ROWS_PER_TG : NN_MOE_W13_ROWS_PER_TG),
+                (NSUInteger)m->k, 1, pr ? NN_MOE_PRUNE_TG : NN_MOE_TG);
 #ifdef NN_PROFILE
     /* w2 reuses w13's bindings, which a new encoder does not have */
     PROF(x, NN_PG_W2);

@@ -355,6 +355,11 @@ NN_ABI_SIZE(nn_moe_args, 32);
 #define NN_MOE_W13_ROWS_PER_TG 32
 #define NN_MOE_W2_TG 256
 #define NN_MOE_W2_ROWS_PER_TG 8
+/* with NN_FC_ROUTE_PRUNE fewer experts remain, so w13 runs threadgroups of NN_MOE_PRUNE_TG threads and
+ * NN_MOE_W13_PRUNE_ROWS_PER_TG rows to give the GPU more of them; each row keeps its lanes and
+ * summation order */
+#define NN_MOE_PRUNE_TG 64
+#define NN_MOE_W13_PRUNE_ROWS_PER_TG 16
 
 /* ---- gemv_nvfp4, gemv_mxfp8 ---------------------------------------------------
  * y[i] = epilogue(W[row0 + i, :] . x) for i < N, x f32 [K], y f32 [N]; epilogue as gemv_bf16:

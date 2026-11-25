@@ -20,6 +20,7 @@ static_assert(moe_w2_rl <= moe_w2_lpr, "rows finish on summing lanes");
 static_assert(NN_MOE_W2_TG / 32 == NN_MOE_MAX_K, "one simdgroup per slot");
 static_assert(NN_MOE_W2_TG >= NN_MOE_W2_ROWS_PER_TG, "w2 sum");
 static_assert(moe_w13_rl % 2 == 0, "a lane holds whole gate/up pairs");
+static_assert(NN_MOE_W13_PRUNE_ROWS_PER_TG == NN_MOE_PRUNE_TG / 32 * (32 / moe_w13_lpr) * moe_w13_rl, "w13 tile");
 
 template <int LPR, int R, int P>
 static inline void moe_dot(device const uchar *codes,
@@ -53,7 +54,8 @@ kernel void moe_w13_act(device const uchar *w [[buffer(NN_MOE_BUF_W)]],
     if (route_prune && e < 0) return;
     device const uchar *base = w + (ulong)e * a.expert_stride;
     const uint sub = lane % moe_w13_lpr;
-    const int first = (int)tg.x * NN_MOE_W13_ROWS_PER_TG + (int)(sg * 32 + lane - sub) / moe_w13_lpr * moe_w13_rl;
+    const int rpt = route_prune ? NN_MOE_W13_PRUNE_ROWS_PER_TG : NN_MOE_W13_ROWS_PER_TG;
+    const int first = (int)tg.x * rpt + (int)(sg * 32 + lane - sub) / moe_w13_lpr * moe_w13_rl;
     float acc[moe_w13_rl];
     moe_dot<moe_w13_lpr, moe_w13_rl, 1>(base + a.w13_off, base + a.w13_scale_off, a.D, first, y, sub, acc);
 

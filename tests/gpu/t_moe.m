@@ -37,6 +37,9 @@ static id<MTLComputePipelineState> moe_pipe_prune(const char *fn, int fmt, int m
     return gt_pipeline(fn, fc, 3);
 }
 
+/* encode_moe dispatches the NN_FC_ROUTE_PRUNE pipelines' smaller tiles while set */
+static int g_prune_tiles;
+
 static void encode_moe(id<MTLComputeCommandEncoder> enc,
                        const gq_layer_t *L,
                        id<MTLBuffer> route,
@@ -53,15 +56,15 @@ static void encode_moe(id<MTLComputeCommandEncoder> enc,
     [enc setBuffer:y offset:0 atIndex:NN_MOE_BUF_X];
     [enc setBuffer:act offset:0 atIndex:NN_MOE_BUF_OUT];
     [enc setBytes:&L->args length:sizeof L->args atIndex:NN_MOE_BUF_ARGS];
-    [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(2 * L->I + NN_MOE_W13_ROWS_PER_TG - 1) / NN_MOE_W13_ROWS_PER_TG,
-                                          (NSUInteger)L->k, 1)
-        threadsPerThreadgroup:MTLSizeMake(NN_MOE_TG, 1, 1)];
+    const NSUInteger r13 = g_prune_tiles ? NN_MOE_W13_PRUNE_ROWS_PER_TG : NN_MOE_W13_ROWS_PER_TG;
+    [enc dispatchThreadgroups:MTLSizeMake(((NSUInteger)(2 * L->I) + r13 - 1) / r13, (NSUInteger)L->k, 1)
+        threadsPerThreadgroup:MTLSizeMake(g_prune_tiles ? NN_MOE_PRUNE_TG : NN_MOE_TG, 1, 1)];
     if (!p2) return;
     [enc setComputePipelineState:p2];
     [enc setBuffer:L->f2 offset:0 atIndex:NN_MOE_BUF_FACTOR];
     [enc setBuffer:act offset:0 atIndex:NN_MOE_BUF_X];
     [enc setBuffer:out offset:0 atIndex:NN_MOE_BUF_OUT];
-    [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(L->D + NN_MOE_W2_ROWS_PER_TG - 1) / NN_MOE_W2_ROWS_PER_TG, 1, 1)
+    [enc dispatchThreadgroups:MTLSizeMake(((NSUInteger)L->D + NN_MOE_W2_ROWS_PER_TG - 1) / NN_MOE_W2_ROWS_PER_TG, 1, 1)
         threadsPerThreadgroup:MTLSizeMake(NN_MOE_W2_TG, 1, 1)];
 }
 
@@ -221,8 +224,10 @@ static void case_pruned(int fmt, const char *what, int64_t D, int64_t I, int E, 
         for (int64_t i = k * I; i < k * I + PAD; i++) a[i] = SENTINEL;
         for (int64_t i = 0; i < D + PAD; i++) o[i] = SENTINEL;
         gt_dispatch_t d = gt_begin(moe_pipe_prune("moe_w13_act", fmt, mut == MUT_W13));
+        g_prune_tiles = 1;
         encode_moe(d.enc, &L, rb, 0, yb, act, out, moe_pipe_prune("moe_w13_act", fmt, mut == MUT_W13),
                    moe_pipe_prune("moe_w2_acc", fmt, mut == MUT_W2));
+        g_prune_tiles = 0;
         gt_run_encoded(d);
 
         int untouched = 1;
@@ -280,8 +285,10 @@ static void case_prune_identity(int fmt, const char *what, int64_t D, int64_t I,
     float *p1 = a1.contents, *p2 = a2.contents;
     for (int64_t i = 0; i < k * I; i++) p1[i] = p2[i] = NAN;
     gt_dispatch_t d = gt_begin(moe_pipe_prune("moe_w13_act", fmt, mut == MUT_W13));
+    g_prune_tiles = 1;
     encode_moe(d.enc, &L, rb, 0, yb, a1, o1, moe_pipe_prune("moe_w13_act", fmt, mut == MUT_W13),
                moe_pipe_prune("moe_w2_acc", fmt, mut == MUT_W2));
+    g_prune_tiles = 0;
     gt_run_encoded(d);
     d = gt_begin(moe_pipe("moe_w13_act", fmt, mut == MUT_W13));
     encode_moe(d.enc, &L, rb, 0, yb, a2, o2, moe_pipe("moe_w13_act", fmt, mut == MUT_W13),

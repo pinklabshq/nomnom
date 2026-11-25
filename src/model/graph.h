@@ -31,6 +31,7 @@ typedef struct {
         out, attn_fused, router, argmax;
     id<MTLComputePipelineState> w13[2], w2[2]; /* NN_QFMT_*; w2 with the MLP conv epilogue */
     nn_router_args route;                      /* E, D, k, route_scale and the pruning knobs */
+    int route_prune;                           /* router and experts built with NN_FC_ROUTE_PRUNE */
     nn_pf_pipes_t pf;
 } nn_pipes_t;
 
