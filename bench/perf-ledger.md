@@ -1014,3 +1014,36 @@ The plan's proposal had an exact bound of 0.002 (below what two correct paths sh
 
 - Q3's evals through `mlx_lm.server`: at MLX's 25 tok/s a full battery takes about four hours; not run. Turbo's "never below MLX's eval scores" rule is replaced by "at most 2 points down per suite" until it is.
 - KL of llama.cpp on the chat windows: needs llama.cpp to parse special tokens in the scored text, which `llama-perplexity` does not.
+
+## 2026-11-25: task evals, q4 baseline
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, 20-core GPU, macOS 27.2 |
+| Power | AC Power, `powermode 2` (not a speed measurement) |
+| Commits | engine `614e70c` (`perf`); harness `2478d0c` (`perf-evals`) |
+| Model | `~/models/inkling-2-mini-q4.nnq` |
+| Method | `build/nomnom serve <model> --port 8091 --ctx 32768 --parallel 1`, then `.venv/bin/python tools/eval/run_evals.py --url http://127.0.0.1:8091 --suites gsm8k,humaneval,mmlu,ifeval,needle --label q4-614e70c-run1`; a second run with `--limit 60` to check determinism |
+
+The battery that catches reasoning and code damage KL can understate (`docs/benchmarking.md` §7.2). Greedy decoding, one request at a time, `reasoning_effort` none.
+
+### Baseline
+
+| Suite | items | accuracy | replies cut at `max_tokens` (all scored wrong) | wall s |
+|---|---:|---:|---:|---:|
+| GSM8K (first 200) | 200 | 96.0% | 4 of 1536 | 1141 |
+| HumanEval | 164 | 87.8% | 9 of 2048 | 1900 |
+| MMLU (500, seed 1234) | 500 | 73.4% | 113 of 512 | 2255 |
+| IFEval (100) | 100 | 88.0% | 11 of 2048 | 1513 |
+| needle (4k/12k/30k x 10/50/90%) | 9 | 8 / 9 | 1 of 512 (12k, depth 10) | 336 |
+
+About two hours per full run. Even at `reasoning_effort` none the model opens most replies with reasoning; MMLU's 512-token limit cuts 23% of its replies, so its score understates the model's MMLU accuracy. The battery compares builds under the same limits, which is its purpose; raising MMLU to 2048 would add about 40 minutes per run.
+
+### Determinism
+
+The second run (first 60 items of each suite, all 9 needles) reproduced every reply of the first run character for character: 249 of 249 identical texts and scores. Run-to-run noise is zero; differences between builds come only from their numerics, and a single reordered sum can flip a greedy continuation, so a comparison reports the items that flipped in each direction (`run_evals.py --compare`) as well as the scores.
+
+### Limits found while building it
+
+- An earlier run with lower limits (16 tokens for MMLU, 32 for needle, 768 for GSM8K and HumanEval, 1024 for IFEval) scored MMLU and needle 0%: the reasoning section used up every reply. The limits above replace them.
+- The tool-call suite is not in the battery: `nomnom serve` refuses requests that define tools.
