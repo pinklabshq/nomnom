@@ -1495,3 +1495,32 @@ About +2%, the proxy's bytes saved minus the top-K and rerank. Greedy output is 
 ### Reading the result
 
 Not worth a GPU decoder. The saving is 0.8 ms of the 10.7 ms the bytes take at 260 GB/s, but 4.91 Gweights at the measured 475-507 Gweights/s already need 9.7-10.3 ms of instruction issue, so even a free decoder could cut at most ~6%, and any per-weight decode work costs more than that. Only cheap packing tweaks (5-6-bit scale tables, coding the bf16 router) remain, both inside the instruction-limit noise.
+
+## 2026-11-25: fused message-gate norm (#76), fast decode attention (#77), short-prompt prefill (P2)
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, 20-core GPU, macOS 27.2 |
+| Power | AC Power, `powermode 2`; subagent test processes paused (SIGSTOP) during every measurement |
+| Commits | branches `perf-msg-norm`, `perf-attn-fast`, `perf-short-prefill` (not merged), on `5c442e5` |
+| Method | `nomnom bench <model> --reps 3`, knob off / on alternating; P2 with `--prompt-tokens n --decode 8 --reps 5`; #77 quality with `NOMNOM_EXP_ATTN_FAST=v tools/eval/kl.sh cmp <model> decode` |
+
+| change | off, tg128 | on, tg128 | quality |
+|---|---|---|---|
+| #76 `MSG_NORM=1` (56 fewer dispatches, bit-identical) | 67.14, 66.03 | 66.55, 67.83 | bit-identical |
+| #77 `ATTN_FAST=1` (fast exp/reciprocal, one bf16 round of the logit) | 67.54, 64.39 | 65.57, 66.28 | KL 0.0117, p99 0.123, top-1 97.31%, ΔNLL -0.187% |
+| #77 `ATTN_FAST=2` (plus one-pass online softmax, 4 fewer barriers) | | 66.61, 66.39 | KL 0.0123, p99 0.118, top-1 97.44%, ΔNLL -0.085% |
+
+P2, time to first token (ms), `SHORT_PREFILL` 0 / 64:
+
+| prompt | off | on |
+|---|---|---|
+| 16 | 106.8, 107.4 | 72.2, 71.6 |
+| 32 | 132.2, 133.5 | 138.8, 138.0 |
+| 64 | 170.4, 171.8 | 268.5, 265.3 |
+
+### Reading the result
+
+- #76: within noise (+0.9%). With K5 and K6 this is the third measurement saying dispatch boundaries are cheap on this GPU; removing 56 of them buys nothing measurable. Not merged.
+- #77: no speedup for either variant, and both move ΔNLL outside the exact tier's ±0.05%. Killed. Its fast-path test tolerance (8%) also could not catch a dropped attention sink, noted on the branch.
+- P2: helps only up to ~16 tokens (-35 ms); at 32 and 64 tokens 16-row steps lose to the batched prefill. The plan's target (32 tokens in 60 ms) is not met. Not merged.
