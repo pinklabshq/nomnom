@@ -61,6 +61,16 @@ Prompts are windows of the `--text` files, stream i from file `i mod count` at i
 
 Lossy or unproven variants run as runtime switches, environment variables `NOMNOM_EXP_<NAME>=<value>` read once when the model opens (`src/model/exp.h`). Every knob is off by default, and with none set the engine runs as built. An unknown name or a malformed or out-of-range value fails the open, so a typo cannot silently measure the baseline. `nomnom bench`, `ppl` and `run` print the active knobs on stderr, `--json` records them as `"knobs"`, and `build/profile` prints them under its header. A knob that wins becomes a real option and its variable goes away.
 
+| Knob | Values | Effect |
+|---|---|---|
+| `TOPK` | 1-8 | keep at most this many of the router's 8 experts per visit |
+| `TOPK_MIN_W` | 0-1 | drop an expert whose weight is below this fraction of the visit's largest |
+| `TOPK_MIN_ABS` | 0-1 | drop an expert whose weight is below this fraction of the selected total |
+| `TOPK_MASS` | 0-1 | keep the fewest largest experts whose weights reach this fraction of the total |
+| `TOPK_RENORM` | 0, 1 | scale the kept weights back to the selected total |
+
+The `TOPK*` knobs act in the router of the decode graph and of prefill (`gpu/abi.h`, router); the dropped experts' weights are never read. Multi-row steps refuse them.
+
 ## 2. Conditions
 
 Apple Silicon throughput depends on power state and temperature. Control these, and record them:
