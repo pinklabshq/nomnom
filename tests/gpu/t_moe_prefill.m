@@ -48,7 +48,7 @@ encode_moe(id<MTLComputeCommandEncoder> enc, const layer_t *L, run_t *R, int ind
     }
     if (last < 2) return;
 
-    const nn_routet_args ra = {E, k, E, 8.0f};
+    const nn_routet_args ra = {.E = E, .k = k, .ldz = E, .route_scale = 8.0f};
     if (first <= 2) {
         [enc setComputePipelineState:mt_pipe("route_T", L->x.fmt, mut)];
         [enc setBuffer:R->z offset:0 atIndex:NN_ROUTET_BUF_Z];

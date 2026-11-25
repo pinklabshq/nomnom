@@ -9,7 +9,13 @@
 #include "model/prof.h"
 #include "nomnom/nomnom.h"
 
-int nn_pipes_init(nn_pipes_t *p, nn_gpu_t *g, const nn_dims_t *dm, char *err, size_t errlen) {
+int nn_pipes_init(nn_pipes_t *p, nn_gpu_t *g, const nn_dims_t *dm, const nn_exp_t *x, char *err, size_t errlen) {
+    const int prune = nn_exp_prunes(x);
+    p->route_prune = prune;
+    p->route = (nn_router_args){(int32_t)dm->E, (int32_t)dm->D, (int32_t)dm->k, dm->route_scale, 0, 0, 0, 0, 0, {0}};
+    if (prune)
+        p->route = (nn_router_args){(int32_t)dm->E, (int32_t)dm->D,  (int32_t)dm->k, dm->route_scale, x->topk,
+                                    x->topk_min_w,  x->topk_min_abs, x->topk_mass,   x->topk_renorm,  {0}};
     static const char *const gemv_fn[3] = {"gemv_bf16", "gemv_nvfp4", "gemv_mxfp8"};
     static const char *const seg_fn[2] = {"gemv_seg_bf16", "gemv_seg_nvfp4"};
     const char *bad = NULL;
@@ -33,9 +39,11 @@ int nn_pipes_init(nn_pipes_t *p, nn_gpu_t *g, const nn_dims_t *dm, char *err, si
             nn_fc_t fe[2] = {{NN_FC_EMBED_FMT, 0, f}, {NN_FC_EMBED_ID, 1, byid}};
             PIPE(p->embed[f][byid], "embed_gather", fe, 2);
         }
-        nn_fc_t fq[2] = {{NN_FC_QFMT, 0, f}, {NN_FC_MOE_SCONV, 1, 1}};
-        PIPE(p->w13[f], "moe_w13_act", fq, 1);
-        PIPE(p->w2[f], "moe_w2_acc", fq, 2);
+        nn_fc_t fq[3] = {{NN_FC_QFMT, 0, f}, {NN_FC_ROUTE_PRUNE, 1, 1}, {NN_FC_MOE_SCONV, 1, 1}};
+        nn_fc_t fq2[2] = {{NN_FC_QFMT, 0, f}, {NN_FC_MOE_SCONV, 1, 1}};
+        PIPE(p->w13[f], "moe_w13_act", fq, prune ? 2 : 1);
+        if (prune) PIPE(p->w2[f], "moe_w2_acc", fq, 3);
+        else PIPE(p->w2[f], "moe_w2_acc", fq2, 2);
     }
     nn_fc_t fn[1] = {{NN_FC_ATTN_RES_NORM, 1, 1}};
     PIPE(p->rmsw, "rmsnorm_w", NULL, 0);
@@ -52,7 +60,8 @@ int nn_pipes_init(nn_pipes_t *p, nn_gpu_t *g, const nn_dims_t *dm, char *err, si
     PIPE(p->pv, "attn_dec_pv", fd, 1);
     PIPE(p->out, "attn_dec_out", fd, 1);
     PIPE(p->attn_fused, "attn_fused", fd, 2);
-    PIPE(p->router, "router", NULL, 0);
+    nn_fc_t fr[1] = {{NN_FC_ROUTE_PRUNE, 1, 1}};
+    PIPE(p->router, "router", fr, prune);
     PIPE(p->argmax, "argmax", NULL, 0);
 
     static const char *const gemm_fn[3] = {"gemm_bf16", "gemm_nvfp4", "gemm_mxfp8"};
@@ -70,9 +79,9 @@ int nn_pipes_init(nn_pipes_t *p, nn_gpu_t *g, const nn_dims_t *dm, char *err, si
         nn_fc_t fe[1] = {{NN_FC_PF_EMBED_FMT, 0, f}};
         PIPE(pf->embed[f], "embed_gather_T", fe, 1);
     }
-    PIPE(pf->route, "route_T", NULL, 0);
-    PIPE(pf->group, "moe_group", NULL, 0);
-    PIPE(pf->sum, "moe_sum", NULL, 0);
+    PIPE(pf->route, "route_T", fr, prune);
+    PIPE(pf->group, "moe_group", fr, prune);
+    PIPE(pf->sum, "moe_sum", fr, prune);
     PIPE(pf->qr, "qr_post_T", NULL, 0);
     PIPE(pf->lrel, "lrel_T", NULL, 0);
     PIPE(pf->kv, "kv_post_T", NULL, 0);
@@ -377,7 +386,7 @@ static void attention(gx_t *x, const nn_layer_wt_t *L, int v, const size_t u[3],
 static void moe(gx_t *x, const nn_layer_wt_t *L, int v) {
     const nn_dims_t *m = x->m;
     const nn_arena_t *ar = x->ar;
-    const nn_router_args ra = {(int32_t)m->E, (int32_t)m->D, (int32_t)m->k, m->route_scale};
+    const nn_router_args ra = x->p->route;
     PROF(x, NN_PG_ROUTER);
     arg_w(x, &L->router_w, NN_ROUTER_BUF_W);
     arg_w(x, &L->router_b, NN_ROUTER_BUF_BIAS);
@@ -398,7 +407,9 @@ static void moe(gx_t *x, const nn_layer_wt_t *L, int v) {
     arg_a(x, ar->y, NN_MOE_BUF_X);
     arg_a(x, ar->act, NN_MOE_BUF_OUT);
     nn_set_bytes(x->e, &ma, sizeof ma, NN_MOE_BUF_ARGS);
-    nn_dispatch(x->e, x->p->w13[L->xfmt], nn_cdiv(2 * m->I, NN_MOE_W13_ROWS_PER_TG), (NSUInteger)m->k, 1, NN_MOE_TG);
+    const int pr = x->p->route_prune;
+    nn_dispatch(x->e, x->p->w13[L->xfmt], nn_cdiv(2 * m->I, pr ? NN_MOE_W13_PRUNE_ROWS_PER_TG : NN_MOE_W13_ROWS_PER_TG),
+                (NSUInteger)m->k, 1, pr ? NN_MOE_PRUNE_TG : NN_MOE_TG);
 #ifdef NN_PROFILE
     /* w2 reuses w13's bindings, which a new encoder does not have */
     PROF(x, NN_PG_W2);

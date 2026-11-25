@@ -30,7 +30,7 @@ The parity target is the HF reference in bf16 (`docs/inkling2.md` §6). The engi
   |---|---|
   | 0-6 | dense GEMV, RMSNorm, AttnRes, message gates |
   | 32-39 | decode attention, short conv |
-  | 64-67 | quantized weights: router, experts, quantized GEMV |
+  | 64-68 | quantized weights: router, experts, quantized GEMV |
   | 96-98 | embedding, quantized message gates |
   | 128-133 | prefill |
   | 160-165 | fused decode |

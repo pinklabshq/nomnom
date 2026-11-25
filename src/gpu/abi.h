@@ -274,6 +274,7 @@ enum nn_fc_quant {
     NN_FC_Q_MUTATE = 65,      /* bool, read by every kernel in this block */
     NN_FC_GEMVQ_ROUND = 66,   /* bool: as NN_FC_GEMV_ROUND, for gemv_nvfp4 / gemv_mxfp8 */
     NN_FC_GEMVQ_SOFTCAP = 67, /* bool: as NN_FC_GEMV_SOFTCAP */
+    NN_FC_ROUTE_PRUNE = 68,   /* bool: router drops slots by nn_router_args; the experts skip them */
 };
 enum { NN_QFMT_NVFP4 = 0, NN_QFMT_MXFP8 = 1 };
 #define NN_UE8M0_LIMIT 247
@@ -298,7 +299,13 @@ NN_ABI_SIZE(nn_route, 592);
  * z = W y (W bf16 [E, D]), s = sigmoid(z), ids = top-k of s + bias (ties: lower id wins),
  * w_e = route_scale * s_e / (sum_ids s + 1e-20). k <= E <= NN_ROUTER_MAX_E, k <= NN_MOE_MAX_K,
  * D % 8 == 0. Grid: ceil(E / NN_ROUTER_ROWS_PER_TG) threadgroups of NN_ROUTER_TG threads; the
- * last threadgroup to finish selects. */
+ * last threadgroup to finish selects.
+ * NN_FC_ROUTE_PRUNE (experimental, lossy): after selection, slots are ranked by weight (ties: lower
+ * slot) and the first always kept; rank r > 0 is kept while r < keep_k (0: no limit), its weight is
+ * at least min_rel times the first's and at least min_abs of the selected total, and the kept mass
+ * before it is below mass (0: no limit). A dropped slot gets id -1 and weight 0; with renorm the kept
+ * weights are scaled to the selected total. moe_w13_act and moe_w2_acc built with the same constant
+ * skip slots with id -1. */
 enum {
     NN_ROUTER_BUF_W = 0,
     NN_ROUTER_BUF_BIAS = 1,
@@ -309,8 +316,11 @@ enum {
 typedef struct {
     int32_t E, D, k;
     float route_scale;
+    int32_t keep_k;
+    float min_rel, min_abs, mass;
+    int32_t renorm, pad[3];
 } nn_router_args;
-NN_ABI_SIZE(nn_router_args, 16);
+NN_ABI_SIZE(nn_router_args, 48);
 
 #define NN_ROUTER_TG 128
 #define NN_ROUTER_ROWS_PER_TG (NN_ROUTER_TG / 32)
@@ -345,6 +355,11 @@ NN_ABI_SIZE(nn_moe_args, 32);
 #define NN_MOE_W13_ROWS_PER_TG 32
 #define NN_MOE_W2_TG 256
 #define NN_MOE_W2_ROWS_PER_TG 8
+/* with NN_FC_ROUTE_PRUNE fewer experts remain, so w13 runs threadgroups of NN_MOE_PRUNE_TG threads and
+ * NN_MOE_W13_PRUNE_ROWS_PER_TG rows to give the GPU more of them; each row keeps its lanes and
+ * summation order */
+#define NN_MOE_PRUNE_TG 64
+#define NN_MOE_W13_PRUNE_ROWS_PER_TG 16
 
 /* ---- gemv_nvfp4, gemv_mxfp8 ---------------------------------------------------
  * y[i] = epilogue(W[row0 + i, :] . x) for i < N, x f32 [K], y f32 [N]; epilogue as gemv_bf16:
@@ -604,8 +619,11 @@ enum {
 typedef struct {
     int32_t E, k, ldz;
     float route_scale;
+    int32_t keep_k; /* NN_FC_ROUTE_PRUNE: as nn_router_args; moe_group and moe_sum skip ids of -1 */
+    float min_rel, min_abs, mass;
+    int32_t renorm, pad[3];
 } nn_routet_args;
-NN_ABI_SIZE(nn_routet_args, 16);
+NN_ABI_SIZE(nn_routet_args, 48);
 
 /* ---- moe_group: the token lists of each expert --------------------------------------------------
  * Entry p = t k + j is slot j of token t. From ids [T, k]: off int32 [E + 1] (off[e] = entries routed
@@ -665,7 +683,8 @@ enum {
     NN_MOET_BUF_X = 5,
     NN_MOET_BUF_OUT = 6,
     NN_MOET_BUF_ARGS = 7,
-    NN_MOET_BUF_RW = 8, /* moe_sum: the route weights */
+    NN_MOET_BUF_RW = 8,  /* moe_sum: the route weights */
+    NN_MOET_BUF_IDS = 9, /* moe_sum with NN_FC_ROUTE_PRUNE: the route ids */
 };
 typedef struct {
     int32_t D, I, k, ldx, ldo;

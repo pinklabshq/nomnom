@@ -31,6 +31,15 @@ static id<MTLComputePipelineState> moe_pipe(const char *fn, int fmt, int mutate)
     return gt_pipeline(fn, fc, 2);
 }
 
+/* the same kernels with NN_FC_ROUTE_PRUNE: slots whose id is -1 are skipped */
+static id<MTLComputePipelineState> moe_pipe_prune(const char *fn, int fmt, int mutate) {
+    nn_fc_t fc[3] = {{NN_FC_QFMT, 0, fmt}, {NN_FC_Q_MUTATE, 1, mutate}, {NN_FC_ROUTE_PRUNE, 1, 1}};
+    return gt_pipeline(fn, fc, 3);
+}
+
+/* encode_moe dispatches the NN_FC_ROUTE_PRUNE pipelines' smaller tiles while set */
+static int g_prune_tiles;
+
 static void encode_moe(id<MTLComputeCommandEncoder> enc,
                        const gq_layer_t *L,
                        id<MTLBuffer> route,
@@ -47,15 +56,15 @@ static void encode_moe(id<MTLComputeCommandEncoder> enc,
     [enc setBuffer:y offset:0 atIndex:NN_MOE_BUF_X];
     [enc setBuffer:act offset:0 atIndex:NN_MOE_BUF_OUT];
     [enc setBytes:&L->args length:sizeof L->args atIndex:NN_MOE_BUF_ARGS];
-    [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(2 * L->I + NN_MOE_W13_ROWS_PER_TG - 1) / NN_MOE_W13_ROWS_PER_TG,
-                                          (NSUInteger)L->k, 1)
-        threadsPerThreadgroup:MTLSizeMake(NN_MOE_TG, 1, 1)];
+    const NSUInteger r13 = g_prune_tiles ? NN_MOE_W13_PRUNE_ROWS_PER_TG : NN_MOE_W13_ROWS_PER_TG;
+    [enc dispatchThreadgroups:MTLSizeMake(((NSUInteger)(2 * L->I) + r13 - 1) / r13, (NSUInteger)L->k, 1)
+        threadsPerThreadgroup:MTLSizeMake(g_prune_tiles ? NN_MOE_PRUNE_TG : NN_MOE_TG, 1, 1)];
     if (!p2) return;
     [enc setComputePipelineState:p2];
     [enc setBuffer:L->f2 offset:0 atIndex:NN_MOE_BUF_FACTOR];
     [enc setBuffer:act offset:0 atIndex:NN_MOE_BUF_X];
     [enc setBuffer:out offset:0 atIndex:NN_MOE_BUF_OUT];
-    [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(L->D + NN_MOE_W2_ROWS_PER_TG - 1) / NN_MOE_W2_ROWS_PER_TG, 1, 1)
+    [enc dispatchThreadgroups:MTLSizeMake(((NSUInteger)L->D + NN_MOE_W2_ROWS_PER_TG - 1) / NN_MOE_W2_ROWS_PER_TG, 1, 1)
         threadsPerThreadgroup:MTLSizeMake(NN_MOE_W2_TG, 1, 1)];
 }
 
@@ -140,7 +149,7 @@ static void case_moe(int fmt, const char *what, int64_t D, int64_t I, int E, int
         float *bias = malloc((size_t)E * 4);
         gt_fill_bf16(rw, E * D, 0.05f);
         for (int e = 0; e < E; e++) bias[e] = 0.1f * gt_frand();
-        const nn_router_args ra = {E, (int32_t)D, k, 8.0f};
+        const nn_router_args ra = {.E = E, .D = (int32_t)D, .k = k, .route_scale = 8.0f};
         nn_fc_t fc[1] = {{NN_FC_Q_MUTATE, 1, 0}};
         [d.enc setComputePipelineState:gt_pipeline("router", fc, 1)];
         [d.enc setBuffer:gt_buf(rw, (size_t)(E * D) * 2) offset:0 atIndex:NN_ROUTER_BUF_W];
@@ -183,6 +192,114 @@ static void case_moe(int fmt, const char *what, int64_t D, int64_t I, int E, int
     for (int64_t i = D; i < D + PAD; i++) clean &= o[i] == SENTINEL;
     snprintf(nm, sizeof nm, "moe %s %s writes only act[0..kI), out[0..D)", fn, what);
     gt_expect(nm, clean);
+    free(y);
+}
+
+/* The NN_FC_ROUTE_PRUNE experts: a route with 2 or 3 slots marked dropped (id -1, weight 0) must
+ * leave those slots' act rows untouched (act starts all NaN, so any read would poison the output)
+ * and produce exactly the route of the kept slots: check_act / check_out on the compacted route and
+ * on the kept act rows, which the GPU wrote. Slots 0, the middle and the last are dropped in turn. */
+static void case_pruned(int fmt, const char *what, int64_t D, int64_t I, int E, int k, int mut) {
+    gq_layer_t L = gq_layer_new(fmt, D, I, E, k);
+    float *y = gt_fill_act(D, 1.0f);
+    id<MTLBuffer> yb = gt_buf(y, (size_t)D * 4);
+    const char *fn = fmt == NN_QFMT_NVFP4 ? "nvfp4" : "mxfp8";
+    const int drop[3][3] = {{0, 1, -1}, {k - 2, k - 1, -1}, {0, k / 2, k - 1}};
+    char nm[176];
+    for (int run = 0; run < 3; run++) {
+        nn_route r0 = route_rand(E, k);
+        int is_drop[NN_MOE_MAX_K] = {0}, nd = 0;
+        char dl[24] = "";
+        for (int t = 0; t < 3 && drop[run][t] >= 0; t++) {
+            is_drop[drop[run][t]] = 1;
+            snprintf(dl + strlen(dl), sizeof dl - strlen(dl), t ? ",%d" : "%d", drop[run][t]);
+            nd++;
+        }
+        for (int j = 0; j < k; j++)
+            if (is_drop[j]) r0.ids[j] = -1, r0.w[j] = 0;
+        id<MTLBuffer> rb = gt_buf(&r0, sizeof r0);
+        id<MTLBuffer> act = gt_buf(NULL, (size_t)(k * I + PAD) * 4), out = gt_buf(NULL, (size_t)(D + PAD) * 4);
+        float *a = act.contents, *o = out.contents;
+        for (int64_t i = 0; i < k * I; i++) a[i] = NAN;
+        for (int64_t i = k * I; i < k * I + PAD; i++) a[i] = SENTINEL;
+        for (int64_t i = 0; i < D + PAD; i++) o[i] = SENTINEL;
+        gt_dispatch_t d = gt_begin(moe_pipe_prune("moe_w13_act", fmt, mut == MUT_W13));
+        g_prune_tiles = 1;
+        encode_moe(d.enc, &L, rb, 0, yb, act, out, moe_pipe_prune("moe_w13_act", fmt, mut == MUT_W13),
+                   moe_pipe_prune("moe_w2_acc", fmt, mut == MUT_W2));
+        g_prune_tiles = 0;
+        gt_run_encoded(d);
+
+        int untouched = 1;
+        for (int j = 0; j < k; j++)
+            if (is_drop[j])
+                for (int64_t i = 0; i < I; i++) untouched &= a[j * I + i] != a[j * I + i];
+        snprintf(nm, sizeof nm, "moe %s pruned %s drop %d {%s}: dropped act rows never written", fn, what, nd, dl);
+        gt_expect(nm, untouched);
+
+        /* the same route without the dropped slots, with the act rows the GPU wrote for them */
+        nn_route kr;
+        memset(&kr, 0, sizeof kr);
+        float *cact = malloc((size_t)(k * I) * 4);
+        int nk = 0;
+        for (int j = 0; j < k; j++)
+            if (!is_drop[j]) {
+                kr.ids[nk] = r0.ids[j];
+                kr.w[nk] = r0.w[j];
+                memcpy(cact + nk * I, a + j * I, (size_t)I * 4);
+                nk++;
+            }
+        gq_layer_t Lk = L;
+        Lk.k = nk;
+        int64_t flips, bad = check_act(&Lk, &kr, y, cact, &flips);
+        snprintf(nm, sizeof nm, "moe_w13_act %s pruned %s kept=%d D=%lld I=%lld k=%d", fn, what, nk, (long long)D,
+                 (long long)I, k);
+        report(nm, bad, flips, nk * I);
+        bad = check_out(&Lk, &kr, cact, o, &flips);
+        snprintf(nm, sizeof nm, "moe_w2_acc %s pruned %s kept=%d D=%lld I=%lld", fn, what, nk, (long long)D,
+                 (long long)I);
+        report(nm, bad, flips, D);
+        int nan = 0;
+        for (int64_t r = 0; r < D; r++) nan |= o[r] != o[r];
+        snprintf(nm, sizeof nm, "moe %s pruned %s drop %d {%s}: no NaN in out", fn, what, nd, dl);
+        gt_expect(nm, !nan);
+        int clean = 1;
+        for (int64_t i = k * I; i < k * I + PAD; i++) clean &= a[i] == SENTINEL;
+        for (int64_t i = D; i < D + PAD; i++) clean &= o[i] == SENTINEL;
+        snprintf(nm, sizeof nm, "moe %s pruned %s writes only act[0..kI), out[0..D)", fn, what);
+        gt_expect(nm, clean);
+        free(cact);
+    }
+    free(y);
+}
+
+/* No dropped slot: the prune pipelines must be the plain pipelines, act and out bit for bit. */
+static void case_prune_identity(int fmt, const char *what, int64_t D, int64_t I, int E, int k, int mut) {
+    gq_layer_t L = gq_layer_new(fmt, D, I, E, k);
+    float *y = gt_fill_act(D, 1.0f);
+    id<MTLBuffer> yb = gt_buf(y, (size_t)D * 4);
+    nn_route r0 = route_rand(E, k);
+    id<MTLBuffer> rb = gt_buf(&r0, sizeof r0);
+    id<MTLBuffer> a1 = gt_buf(NULL, (size_t)(k * I) * 4), a2 = gt_buf(NULL, (size_t)(k * I) * 4);
+    id<MTLBuffer> o1 = gt_buf(NULL, (size_t)D * 4), o2 = gt_buf(NULL, (size_t)D * 4);
+    float *p1 = a1.contents, *p2 = a2.contents;
+    for (int64_t i = 0; i < k * I; i++) p1[i] = p2[i] = NAN;
+    gt_dispatch_t d = gt_begin(moe_pipe_prune("moe_w13_act", fmt, mut == MUT_W13));
+    g_prune_tiles = 1;
+    encode_moe(d.enc, &L, rb, 0, yb, a1, o1, moe_pipe_prune("moe_w13_act", fmt, mut == MUT_W13),
+               moe_pipe_prune("moe_w2_acc", fmt, mut == MUT_W2));
+    g_prune_tiles = 0;
+    gt_run_encoded(d);
+    d = gt_begin(moe_pipe("moe_w13_act", fmt, mut == MUT_W13));
+    encode_moe(d.enc, &L, rb, 0, yb, a2, o2, moe_pipe("moe_w13_act", fmt, mut == MUT_W13),
+               moe_pipe("moe_w2_acc", fmt, mut == MUT_W2));
+    gt_run_encoded(d);
+    const int same = memcmp(a1.contents, a2.contents, (size_t)(k * I) * 4) == 0 &&
+                     memcmp(o1.contents, o2.contents, (size_t)D * 4) == 0;
+    char nm[176];
+    snprintf(nm, sizeof nm, "moe %s prune neutral %s: act, out = pipeline without the constant",
+             fmt == NN_QFMT_NVFP4 ? "nvfp4" : "mxfp8", what);
+    gt_expect(nm, same);
     free(y);
 }
 
@@ -289,6 +406,9 @@ static int suite(int mut) {
         case_moe(fmt, "tiny routed", 256, 64, 16, 4, 1, mut);
         case_moe(fmt, "uneven chunks", 288, 96, 20, 5, 0, mut);
         case_moe(fmt, "half-paired chunks", 256, 192, 16, 8, 0, mut);
+        case_pruned(fmt, "real", 2304, 1152, 128, 8, mut);
+        case_pruned(fmt, "tiny", 256, 64, 16, 4, mut);
+        case_prune_identity(fmt, "real", 2304, 1152, 128, 8, mut);
         if (mut == MUT_NONE) {
             if (fmt == NN_QFMT_NVFP4) case_decode();
             case_sconv(fmt, "real", 2304, 1152, 128, 8);

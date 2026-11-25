@@ -283,7 +283,7 @@ static void case_router(int R, int E, int64_t D) {
         nn_ref_gemv_bf16(w, y + t * D, E, D, z, za);
         snprintf(nm, sizeof nm, "router_rows R=%d E=%d D=%lld row %d", R, E, (long long)D, t);
         gt_check_dot(nm, (float *)zb.contents + t * E, z, za, E, 0, 0, GT_GEMV_TOL);
-        const nn_router_args ra = {E, (int32_t)D, 1, 1.0f};
+        const nn_router_args ra = {.E = E, .D = (int32_t)D, .k = 1, .route_scale = 1.0f};
         d = gt_begin(gt_pipeline("router", NULL, 0));
         [d.enc setBuffer:wb offset:0 atIndex:NN_ROUTER_BUF_W];
         [d.enc setBuffer:bb offset:0 atIndex:NN_ROUTER_BUF_BIAS];

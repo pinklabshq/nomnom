@@ -66,6 +66,28 @@ static inline float route_denom(threadgroup const float *ssel, int k) {
     return sum + 1e-20f;
 }
 
+constant bool fc_route_prune [[function_constant(NN_FC_ROUTE_PRUNE)]];
+constant bool route_prune = is_function_constant_defined(fc_route_prune) && fc_route_prune;
+
+/* NN_FC_ROUTE_PRUNE: the slots of the k weights w to keep, as a bit mask (gpu/abi.h, router) */
+static inline uint route_keep(threadgroup const float *w, int k, int keep_k, float min_rel, float min_abs, float mass) {
+    float tot = 0;
+    for (int j = 0; j < k; j++) tot += w[j];
+    uint kept = 0;
+    float have = 0, top = 0;
+    for (int r = 0; r < k; r++) {
+        int b = -1;
+        for (int j = 0; j < k; j++)
+            if (!(kept >> j & 1u) && !(b >= 0 && w[j] <= w[b])) b = j;
+        const float wn = precise::divide(w[b], tot);
+        if (r == 0) top = wn;
+        else if ((keep_k > 0 && r >= keep_k) || wn < min_rel * top || wn < min_abs || (mass > 0 && have >= mass)) break;
+        kept |= 1u << b;
+        have += wn;
+    }
+    return kept;
+}
+
 /* M4, §6: the expert GEMM outputs g, u are bf16; the activation runs in f32 on them and rounds
  * (M:768-771) */
 static inline float moe_act(float g, float u) {
