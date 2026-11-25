@@ -392,16 +392,17 @@ static void route_rows(int R, int E, int k, int32_t *ids, float *w) {
     }
 }
 
-static int tile_class(int n) { return n <= 2 ? 0 : n <= 4 ? 1 : n <= 8 ? 2 : 3; }
+static int tile_class(int n) { return n <= 4 ? 0 : n <= 8 ? 1 : 2; }
 
 static int cmp_int4(const void *a, const void *b) { return ((const int32_t *)a)[0] - ((const int32_t *)b)[0]; }
 
-static void case_moe(int fmt, const char *what, int64_t D, int64_t I, int E, int k, int R) {
+static void case_moe(int fmt, const char *what, int64_t D, int64_t I, int E, int k, int R, const int32_t *fix) {
     gq_layer_t L = gq_layer_new(fmt, D, I, E, k);
     int32_t ids[NN_ROWS_MAX * NN_MOE_MAX_K];
     float rw[NN_ROWS_MAX * NN_MOE_MAX_K];
     route_rows(R, E, k, ids, rw);
     const int nk = R * k;
+    if (fix) memcpy(ids, fix, (size_t)nk * 4);
     float *y = gt_fill_act(R * D, 2.0f);
     id<MTLBuffer> idb = gt_buf(ids, (size_t)nk * 4), rwb = gt_buf(rw, (size_t)nk * 4),
                   yb = gt_buf(y, (size_t)(R * D) * 4);
@@ -452,9 +453,10 @@ static void case_moe(int fmt, const char *what, int64_t D, int64_t I, int E, int
         int32_t got[NN_ROUTER_MAX_E][4];
         memcpy(got, (int32_t *)tiles.contents + c * NN_ROUTER_MAX_E * 4, (size_t)cnt[c] * 16);
         qsort(got, (size_t)cnt[c], 16, cmp_int4);
-        ok &= (int)h->grid13[c][0] == cnt[c] && (int)h->grid2[c][0] == cnt[c] &&
+        ok &= (int)h->grid13[c][1] == cnt[c] && (int)h->grid2[c][1] == cnt[c] &&
               !memcmp(got, want_tiles[c], (size_t)cnt[c] * 16);
-        ok &= h->grid13[c][1] == (uint32_t)ma.ncol13 && h->grid2[c][1] == (uint32_t)ma.ncol2 && h->grid13[c][2] == 1;
+        const uint32_t ncol2 = (uint32_t)(c == 0 ? 4 * ma.ncol2 : ma.ncol2);
+        ok &= h->grid13[c][0] == (uint32_t)ma.ncol13 && h->grid2[c][0] == ncol2 && h->grid13[c][2] == 1;
         classes += cnt[c] > 0;
     }
     char nm[160];
@@ -466,7 +468,7 @@ static void case_moe(int fmt, const char *what, int64_t D, int64_t I, int E, int
         gt_dispatch_t e = gt_begin(rows_pipe(s ? "moe_w2_rows" : "moe_w13_rows", s ? M_W2 : M_W13,
                                              (nn_fc_t[]){{NN_FC_ROWS, 0, 2}, {NN_FC_ROWS_FMT, 0, fmt}}, 2));
         for (int c = 0; c < NN_MOE_CLASSES; c++) {
-            const nn_fc_t fc[2] = {{NN_FC_ROWS, 0, 2 << c}, {NN_FC_ROWS_FMT, 0, fmt}};
+            const nn_fc_t fc[2] = {{NN_FC_ROWS, 0, 4 << c}, {NN_FC_ROWS_FMT, 0, fmt}};
             [e.enc setComputePipelineState:rows_pipe(s ? "moe_w2_rows" : "moe_w13_rows", s ? M_W2 : M_W13, fc, 2)];
             [e.enc setBuffer:L.blk offset:0 atIndex:NN_MOER_BUF_W];
             [e.enc setBuffer:s ? L.f2 : L.f13 offset:0 atIndex:NN_MOER_BUF_FACTOR];
@@ -478,7 +480,8 @@ static void case_moe(int fmt, const char *what, int64_t D, int64_t I, int E, int
             [e.enc dispatchThreadgroupsWithIndirectBuffer:hdr
                                      indirectBufferOffset:s ? offsetof(nn_moer_hdr, grid2[c])
                                                             : offsetof(nn_moer_hdr, grid13[c])
-                                    threadsPerThreadgroup:MTLSizeMake(NN_MOE_TG, 1, 1)];
+                                    threadsPerThreadgroup:MTLSizeMake(s && c == 0 ? NN_MOEW2R_SMALL_TG : NN_MOE_TG,
+                                                                       1, 1)];
         }
         gt_run_encoded(e);
     }
@@ -558,6 +561,29 @@ static void case_moe(int fmt, const char *what, int64_t D, int64_t I, int E, int
     free(v);
     free(va);
     free(y);
+}
+
+/* expert 0 in n rows, the rest singleton: tile size n exactly */
+static void case_moe_tile(int fmt, int n) {
+    int32_t ids[NN_ROWS_MAX];
+    for (int r = 0; r < NN_ROWS_MAX; r++) ids[r] = r < n ? 0 : 1 + (r - n) % 15;
+    char what[32];
+    snprintf(what, sizeof what, "tile n=%d", n);
+    case_moe(fmt, what, 256, 64, 16, 1, NN_ROWS_MAX, ids);
+}
+
+/* tiles of 4, 7 and 12 entries plus singleton fillers: every size class in one step */
+static void case_moe_mixed(int fmt) {
+    int32_t ids[NN_ROWS_MAX * 4];
+    int e = 3;
+    for (int r = 0; r < NN_ROWS_MAX; r++) {
+        int j = 0;
+        if (r < 4) ids[r * 4 + j++] = 0;
+        if (r < 7) ids[r * 4 + j++] = 1;
+        if (r < 12) ids[r * 4 + j++] = 2;
+        while (j < 4) ids[r * 4 + j++] = e++;
+    }
+    case_moe(fmt, "mixed classes", 256, 64, 64, 4, NN_ROWS_MAX, ids);
 }
 
 /* ---- kv_rows, attn_rows, kv_commit_rows --------------------------------------------------------- */
@@ -851,10 +877,12 @@ static int suite(int m) {
     case_router(3, 128, 2304);
     case_router(16, 20, 288);
     for (int fmt = NN_QFMT_NVFP4; fmt <= NN_QFMT_MXFP8; fmt++) {
-        case_moe(fmt, "real", 2304, 1152, 128, 8, 16);
-        case_moe(fmt, "real", 2304, 1152, 128, 8, 5);
-        case_moe(fmt, "tiny", 256, 64, 16, 4, 16);
-        case_moe(fmt, "tiny", 256, 64, 16, 4, 7);
+        case_moe(fmt, "real", 2304, 1152, 128, 8, 16, NULL);
+        case_moe(fmt, "real", 2304, 1152, 128, 8, 5, NULL);
+        case_moe(fmt, "tiny", 256, 64, 16, 4, 16, NULL);
+        case_moe(fmt, "tiny", 256, 64, 16, 4, 7, NULL);
+        for (int n = 1; n <= NN_ROWS_MAX; n++) case_moe_tile(fmt, n);
+        case_moe_mixed(fmt);
     }
     /* Inkling-2-Mini (H 24, G 8, d 128, R 16, X = W = 1024) and the tiny model (H 6, G 2, d 32, X = W = 8):
      * runs across the ring's wrap, a run longer than the tiny ring, global visits with a row left to the
