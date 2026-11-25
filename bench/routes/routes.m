@@ -5,7 +5,8 @@
  * the CLI.
  *
  * Writes <out>_ids.npy int32 [N][48][k], <out>_w.npy f32 [N][48][k], <out>_z.npy f32 [N][48][E] and
- * <out>_meta.json {"text", "tokens", "window", "visit_layer"}. */
+ * <out>_meta.json {"text", "tokens", "window", "visit_layer"}; with --y also <out>_y.npy f32 [N][D], the
+ * final normed state each token's logits come from, and <out>_ids_tok.npy int32 [N], the tokens. */
 #import <Foundation/Foundation.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -20,7 +21,7 @@
 
 static int usage(void) {
     fprintf(stderr,
-            "usage: routes_dump <model.nnq> <out_prefix> --text FILE [--tokens N (3000)] [--window N (2048)]\n");
+            "usage: routes_dump <model.nnq> <out_prefix> --text FILE [--tokens N (3000)] [--window N (2048)] [--y]\n");
     return 2;
 }
 
@@ -62,7 +63,12 @@ int main(int argc, char **argv) {
     if (argc < 5) return usage();
     const char *model = argv[1], *out = argv[2], *text_path = NULL;
     long ntok = 3000, window = 2048;
+    int want_y = 0;
     for (int i = 3; i < argc; i++) {
+        if (!strcmp(argv[i], "--y")) {
+            want_y = 1;
+            continue;
+        }
         if (i + 1 >= argc) return usage();
         if (!strcmp(argv[i], "--text")) text_path = argv[++i];
         else if (!strcmp(argv[i], "--tokens")) ntok = strtol(argv[++i], NULL, 10);
@@ -95,8 +101,10 @@ int main(int argc, char **argv) {
     }
     const size_t V = NN_VISITS, K = NN_MOE_MAX_K, E = NN_ROUTER_MAX_E;
     int32_t *rids = malloc(n * V * K * sizeof *rids);
+    const size_t D = (size_t)nn_exec_model_info(nn_model_exec(m))->hidden;
     float *rw = malloc(n * V * K * sizeof *rw), *rz = malloc(n * V * E * sizeof *rz);
-    if (!rids || !rw || !rz) {
+    float *ry = want_y ? malloc(n * D * sizeof *ry) : NULL;
+    if (!rids || !rw || !rz || (want_y && !ry)) {
         fprintf(stderr, "routes_dump: out of memory\n");
         return 1;
     }
@@ -109,6 +117,7 @@ int main(int argc, char **argv) {
             return 1;
         }
         const nn_route *r = nn_exec_trace_route(x);
+        if (ry) memcpy(ry + i * D, nn_exec_trace_y(x), D * sizeof *ry);
         for (size_t v = 0; v < V; v++) {
             memcpy(rids + (i * V + v) * K, r[v].ids, K * sizeof *rids);
             memcpy(rw + (i * V + v) * K, r[v].w, K * sizeof *rw);
@@ -125,6 +134,13 @@ int main(int argc, char **argv) {
     rc |= write_npy(path, "<f4", ks, 3, rw, n * V * K * sizeof *rw);
     snprintf(path, sizeof path, "%s_z.npy", out);
     rc |= write_npy(path, "<f4", es, 3, rz, n * V * E * sizeof *rz);
+    if (ry) {
+        const size_t ys[2] = {n, D}, ts[1] = {n};
+        snprintf(path, sizeof path, "%s_y.npy", out);
+        rc |= write_npy(path, "<f4", ys, 2, ry, n * D * sizeof *ry);
+        snprintf(path, sizeof path, "%s_ids_tok.npy", out);
+        rc |= write_npy(path, "<i4", ts, 1, ids, n * sizeof *ids);
+    }
     snprintf(path, sizeof path, "%s_meta.json", out);
     FILE *f = fopen(path, "w");
     if (f) {
@@ -142,6 +158,7 @@ int main(int argc, char **argv) {
     free(rids);
     free(rw);
     free(rz);
+    free(ry);
     nn_ctx_free(c);
     nn_model_close(m);
     return 0;
