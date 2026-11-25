@@ -943,3 +943,35 @@ At 12k positions local attention costs 2.068 ms (40 dispatches, 51.7 us each) an
 - The latency-bound groups (AttnRes and its norms, message gates, router, local attention) take 3.37 ms per token at position 64 and 4.5 ms at 12k for 23 MB of reads. AttnRes alone is 155 dispatches at about 8 us each, the largest single target (K1).
 - The streaming groups run at 83-98% of the 260 GB/s floor except `wo` (67%, a 4 MB matrix per visit) and the message gates and router (small matrices).
 - The prefill chunk at position 0 is 887.8 ms (576.7 tok/s), with the expert GEMMs at 5.4-5.6 TFLOP/s.
+
+## 2026-11-25: hardware probes (cache, access pattern, weight decoders)
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, 20-core GPU, macOS 27.2 |
+| Power | AC Power, `powermode 2`, no thermal or performance warning before or after |
+| Commits | `be846c1` (`perf-hw-probes`) |
+| Method | `build/cacheprobe`, `build/gatherprobe`, `build/aluprobe --check` then `build/aluprobe`, each alone under the GPU lock; `powermetrics --samplers gpu_power -i 100` during `nomnom bench` |
+
+Before more kernel work, what the memory system and the ALUs allow at batch 1. Full tables and the published facts they test are in `docs/apple-silicon.md` (§10 measured, §1-8 published with citations).
+
+### Results
+
+- **Caches.** A first level of about 180 KB per core (58 ns), far beyond the published 8 KB L1, consistent with Dynamic Caching; a GPU L2 of about 6-8 MB (110-180 ns, 1.4-2.2 TB/s); the SLC between 8 and about 24 MB (731 GB/s at 8 MB down to 284 at 22.6 MB); DRAM at 254-266 GB/s and 340 ns, 453 ns at 512 MB.
+- **Scattered expert-sized chunks cost nothing.** 16 x 4.48 MB chunks at random 16 KB-aligned offsets across 12.9 GB: 0.97x the time of the same bytes back to back; 2.99 MB chunks 1.00x; chunk start alignment (16 KB, +4 KB, +256 B) no effect. One 1 GiB stream: 266.9 GB/s.
+- **Dispatch ramp.** Ten dispatches on distinct regions in one command buffer: 92 GB/s at 0.26 MB each, 221 at 1 MB, 214-215 at 2-4 MB, 247 at 16.8 MB, 260 from 32 MB. A 4 MB dispatch loses about 3.4 us to the ramp.
+- **Clock.** Decode runs at 1,578 MHz, the top state.
+- **Weight decode.** In a GEMV of K = 2304 (2 rows per simdgroup), NVFP4 streams at 269.6 GB/s from DRAM (479 Gweights/s) and reaches only 506 Gweights/s from the L2: at 4.5 bits it is at the bandwidth and the instruction limit together. Every lower-bit decoder tried is instruction-bound below that: 3-bit uniform 395, 3-bit table 440, 2-bit uniform 393, 4-d vector codebook at 2.5 bits 469, bitshift trellis (QTIP 1MAD) 194 Gweights/s.
+
+### Decisions
+
+- **K9 (expert layout): dropped.** Scattered chunks lose under 3% against sequential reads, the plan's bar.
+- **K5 (persistent-threads GEMV)** has a target: dispatches of 2-8 MB stream at 214-234 GB/s against 260-267 for long ones; `wo` (4 MB per visit, 67% of floor in the profile) is one.
+- **Phase L formats need a cheaper inner loop, not just fewer bits.** At batch 1 a format is bandwidth-bound only if it decodes and multiplies at 260 GB/s x 8 / bits: 594 Gweights/s at 3.5 bits, 832 at 2.5. None of the decoders here reach NVFP4's 479, so a 2.5-bit uniform code with this loop would decode no faster than NVFP4. L5 and L6 should start from the 4-d vector codebook (four weights per lookup) and 3-bit tables, with half-precision products (e2m1 or small codes times bf16 activations fit exactly in half) to cut the instructions per weight. The trellis code is out.
+
+### What did not help
+
+- The first `aluprobe` measured ALU pipe throughput and co-issue with FMA chains; it reported 25.8 T FP32 FMA/s, six times the 4.04 T lane-operations/s of 20 cores x 128 lanes x 1,578 MHz, so the compiler folded the loop-invariant chains. That part was removed; the decoder table answers the question it was for.
+- The gather probe's single-dispatch column re-reads the same region across repetitions and hits the L2 and SLC below about 16 MB; only the ten-distinct-regions column is used.
+
+Not done in this round: H4 (CPU, SLC and GPU interaction), H5 (Metal 4 barriers), H6 beyond the clock sample, H7 (counters), H8-H12; they follow in the plan's order.
