@@ -1325,3 +1325,40 @@ The census put `wo` (4 MB per visit) at 67% of its byte floor, and a probe showe
 
 - No variant is faster; `wo` stays at about 65% of its floor (0.736 ms) and fewer threadgroups only lengthen it. The time it loses is at the dispatch boundary (the previous dispatch draining and the next ramping), which balancing the work inside one dispatch does not touch. Removing the boundary needs work that overlaps it: K6 (the device barrier costs 1.1-1.5 us, same day) is the route.
 - Not merged. The review also found that an aborted dispatch would leave variant 3's counter non-zero, which context reset would have to clear.
+
+## 2026-11-25: multi-row step costs and shared message-gate weights (S1)
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, 20-core GPU, macOS 27.2 |
+| Power | AC Power, `powermode 2`, no thermal or performance warning; runs started after 60 s without a test process and repeated if one appeared |
+| Commits | `26ba9e2` (`perf`, A), `dd39213` (`perf-rows`, not merged, B) |
+| Model | `~/models/inkling-2-mini-q4.nnq` |
+| Method | `build/profile <model> --bw 260 --pos 2000 --rows 2,4,8 --text ~/models/evals/corpus/short.txt --tokens 16 --warmup 4 --reps 3`, A B B A twice |
+
+### Step cost against decode (A, consecutive rows of one sequence)
+
+Decode at position 2000: 16.67 ms (15.91 in a B run).
+
+| R | GPU ms per step | x decode | message gates ms |
+|---:|---|---:|---|
+| 2 | 22.42, 22.55, 22.60, 22.92 | 1.35 | 0.844-0.865 |
+| 4 | 36.52, 36.54, 37.10, 38.06 | 2.2 | 1.249-1.285 |
+| 8 | 48.65, 49.04, 50.11, 50.72 | 2.95 | 2.070-2.091 |
+
+A verify step of R rows pays for itself when it accepts at least that many tokens: about 1.4 of 2, 2.2 of 4, 3 of 8. This is the `T(R)` table speculative decoding (S3) uses. R = 4 is at 36.5 ms against the plan's target of 26 ms (75% of its floor).
+
+### Shared message-gate weights (B)
+
+The row variants of `msg_gate_down_q` and `msg_gate_out_q` now loop over the rows inside one threadgroup and read each weight word once per step (R = 4: 127 MB of gate weights per step down to 32 MB), bit-identical to the single-row kernel.
+
+| R | message gates A | message gates B | step A | step B |
+|---:|---|---|---|---|
+| 2 | 0.844-0.865 | 0.998-1.020 | 22.42-22.92 | 22.52-23.37 |
+| 4 | 1.249-1.285 | 1.619-1.638 | 36.52-38.06 | 36.77-38.08 |
+| 8 | 2.070-2.091 | 2.811-2.924 | 48.65-50.72 | 49.72-50.76 |
+
+### What did not help, and why
+
+- Reading the gate weights once is slower: the gates run at 10-17% of their byte floor, so they are latency-bound, not bandwidth-bound. The old variant spread the rows over grid z, R times as many threadgroups working in parallel; the new one runs the rows one after another inside each threadgroup. Fewer bytes, longer critical path. Not merged; the code stays on `perf-rows`.
+- The gap to the 26 ms target at R = 4 is spread across the step (experts and attention grow with distinct experts: 15.2 per visit at R = 4 against 8 at R = 1); no single group explains it.
