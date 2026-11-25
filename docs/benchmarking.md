@@ -71,6 +71,14 @@ Lossy or unproven variants run as runtime switches, environment variables `NOMNO
 
 The `TOPK*` knobs act in the router of the decode graph and of prefill (`gpu/abi.h`, router); the dropped experts' weights are never read. Multi-row steps refuse them.
 
+### 1.3 The scoreboard
+
+`bench/scoreboard.sh` runs the numbers this document describes in one pass and prints one table plus one JSON line: SB1 `tg128` and SB3 `pp512` from `nomnom bench`, SB2 the decoded step time and tok/s at position 12000 and SB5 the fraction of the byte floor at position 64 from `build/profile --bw 260`, SB4 TTFT on a 10000-token prompt, and the `tools/eval/kl.sh cmp` summary (mean KL, p99, same top-1, ΔNLL). It refuses to run off AC power or outside `powermode 2`, refuses a thermal or performance warning in `pmset -g therm` before the run and marks the run invalid on one after it (§2), and holds the GPU lock `~/.cache/nomnom/gpu.lock` (a directory with an `owner` file, as the other tools take it) so two runs cannot overlap. It exits non-zero when any measurement failed. `--quick` drops SB4 and the KL comparison; `--dry-run` prints the commands without running them. `NOMNOM_EXP_*` variables pass through and label the header.
+
+```bash
+bench/scoreboard.sh <model.nnq> [--quick] [--dry-run]
+```
+
 ## 2. Conditions
 
 Apple Silicon throughput depends on power state and temperature. Control these, and record them:
