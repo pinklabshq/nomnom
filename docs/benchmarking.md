@@ -224,6 +224,28 @@ tools/eval/kl.sh cmp <model.nnq> [decode] [prefill] [long]                 # def
 
 `decode` runs `short.txt` at `--ctx 2048 --chunk 1`, one decode step per token; `prefill` the same text in 512-token chunks; `long` `long-origin.txt` at `--ctx 16384` in 512-token chunks. References store the top 1024 logits per row. `NOMNOM_EXP_*` variables pass through, so a knob is measured with `NOMNOM_EXP_X=v tools/eval/kl.sh cmp <model>`. `cmp` prints the `ppl --json` line with a `"path"` field and a one-line summary.
 
+### 7.2 Task evals: `tools/eval/run_evals.py`
+
+KL catches distribution changes; a small fixed battery of tasks catches reasoning and code damage that KL can understate. `run_evals.py` drives `nomnom serve` through its OpenAI-compatible API with greedy decoding, one request at a time, and writes one JSON per run to `~/models/evals/results/`. Datasets download once to `~/models/evals/data/`.
+
+| Suite | Items | Metric | `max_tokens` | Source, license |
+|---|---:|---|---:|---|
+| `gsm8k` | first 200 of the test set | exact final number (`#### n`) | 1536 | openai/grade-school-math, MIT |
+| `humaneval` | 164 | pass@1, the model's function run with the tests in a subprocess (10 s, 1 GB, no network) | 2048 | openai/human-eval, MIT |
+| `mmlu` | 500, fixed seed, across subjects | letter answer | 512 | hendrycks/test, MIT |
+| `ifeval` | first 100 whose instructions all have checkers | strict prompt-level | 2048 | google-research IFEval, Apache-2.0 |
+| `needle` | 9: 4k, 12k, 30k tokens x depth 10/50/90% | passphrase retrieved | 512 | generated |
+
+Every request uses `reasoning_effort: none`. The model still opens most replies with a short reasoning section, which counts against `max_tokens`, so the limits are set well above the answers' length; a reply that hits the limit is scored as it stands. `humaneval` executes model-written code, contained only by the subprocess limits.
+
+```bash
+build/nomnom serve <model.nnq> --port 8091 --ctx 32768 --parallel 1 &
+.venv/bin/python tools/eval/run_evals.py --url http://127.0.0.1:8091 --label <label>
+.venv/bin/python tools/eval/run_evals.py --compare A.json B.json   # per suite: both scores, items that flipped
+```
+
+`needle` needs a context of 32,768 positions. A full run takes about an hour; run it on finalists, not on every point of a sweep.
+
 A precision or numerics change is judged against the recorded baseline in `bench/perf-ledger.md`: report the change in mean NLL and top-1 accuracy with the speedup.
 
 ## 8. Where the time goes: `make profile`
