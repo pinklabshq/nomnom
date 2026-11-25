@@ -1575,3 +1575,34 @@ Both differences are one or two items, inside the sampling error at n = 100 (abo
 | long-text KL (ctx 16384) | | mean 0.0033, p99 0.026, same top-1 97.43%, ΔNLL +0.020% |
 
 Computing Q·K^T once per tile instead of twice removes a third of the global attention FLOPs and half its K reads, inside the exact tier, but prefill gets no faster: global attention in prefill is not limited by that work. Killed; branch kept.
+
+## 2026-11-26: speculative loop overhead and pipelined plain steps
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, 20-core GPU, macOS 27.2; AC Power, `powermode 2`; subagent tests paused |
+| Commits | `perf-spec-overhead` `a7ea70c` (per-phase timers, rollback deferred into the next command buffer, conv rebuild and ring restore on the GPU), `perf-spec-pipeline` (plain steps through the pipelined greedy path), both not merged; against `6530618` |
+| Method | `NOMNOM_EXP_SPEC=1 NOMNOM_EXP_SPEC_W=4 nomnom bench <model> --reps 3`, A B B A; workloads `tools/eval/spec_workloads.py --reps 1` per server |
+
+An end-to-end estimate had put ~34 ms per verify step outside the GPU kernels. The timers say otherwise: over 23 verify steps the wall time was 889.6 ms against 880.8 ms of GPU time (0.4 ms per step CPU-side) and rollbacks took 0.17 ms in total. The verify steps cost what their kernels cost, about 2.5x a decode step at R = 4 (entry "multi-row step costs"; the breakdown below the next heading).
+
+| | speculation on `6530618` | timers + deferred rollback | plus pipelined plain steps |
+|---|---|---|---|
+| bench tg128 | 85.75, 82.89; 86.37, 85.86 | 83.90, 82.85 | 82.70, 82.41 |
+| copy | 80.4 | 75.4 | 80.6 |
+| chat | 62.4 | | 52.3 |
+| prose1 / prose2 | 63.9 / 64.8 | 56.8 / | 57.2 / 60.4 |
+
+Pipelining the plain steps is slower (bench -4%, chat -16%, prose -7 to -11%) with identical output: when a draft appears, the decode step already queued behind it has run on the GPU and is thrown away. Neither change is merged; the deferred rollback and the timers stay on the branch for the next speculative work.
+
+### Where a 4-row verify step goes (`274bf95`, `build/profile <model> --bw 260 --pos 2000 --rows 4 --text short.txt`)
+
+| group | decode ms (% of floor) | 4-row step ms (% of floor) |
+|---|---|---|
+| experts w13 + act | 4.99 (88%) | 15.97 (53%) |
+| experts w2 + acc | 2.78 (79%) | 10.32 (41%) |
+| q/k/v projections | 2.51 (82%) | 3.66 (56%) |
+| attention (<= 1024 keys) | 2.08 (31%) | 3.95 (66%) |
+| step | 16.98 (66%) | 38.43 (48%) |
+
+The expert row kernels are 62% of a 4-row step at ~2 rows per expert, streaming at 106-137 GB/s against 207-230 GB/s in decode. That is where verify steps can get cheaper.
