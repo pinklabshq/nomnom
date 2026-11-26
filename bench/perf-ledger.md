@@ -2045,3 +2045,37 @@ Expected chat and prose at 70-80 tok/s; MTP is slower on every workload. On chat
 | recovery | 101.89, 102.17 | 122.4, 115.8 | 59.5, 58.3 | 60.8, 60.9 | 63.6, 63.2 | 61.9, 62.7 |
 
 Not merged; kept on the branch for a gate that does stick.
+
+## 2026-11-26: expert-aware draft truncation (killed)
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, 20-core GPU, macOS 27.2; AC Power, `powermode 2`; agent builds and tests paused |
+| Commits | `perf-spec-route` (merged with `main` `a4abdc5`) against `a4abdc5` |
+| Method | `NOMNOM_EXP_SPEC=1 nomnom bench <model> --reps 3`, A B B A; `tools/eval/spec_workloads.py --reps 1`, warm-up server, then A B B A |
+
+Every committed position's router ids are recorded (48 visits x 8 ids), and for prompt-lookup drafts the gate estimates each draft's experts from the copied source positions and picks the window by expected tokens per T(R, D) = 5.0 + 1.74 R + 1.31 D ms (D distinct experts per visit, fitted to the row costs; issue #91).
+
+| tok/s | bench | copy | edit | chat | prose1 | prose2 |
+|---|---|---:|---:|---:|---:|---:|
+| `main` | 104.09, 103.75 | 108.4, 119.4 | 60.1, 59.8 | 60.6, 61.7 | 63.1, 63.7 | 62.4, 64.2 |
+| truncation | 103.35, 103.20 | 108.1, 112.6 | 54.4, 56.3 | 59.2, 59.7 | 61.1, 62.2 | 58.7, 62.5 |
+
+Expected copy +3-8 tok/s; copy did not move and edit lost 8%: on edit the gate verified 134 windows against 245. The copied source positions' experts are a poor estimate of the experts the same tokens take in the new context, and the fitted per-expert price makes the gate decline windows that pay. Killed; the branch keeps the router-id recording, which a better predictor could use.
+
+## 2026-11-26: FP8 global KV in multi-row steps (merged, opt-in)
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, 20-core GPU, macOS 27.2; AC Power, `powermode 2`; agent builds and tests paused |
+| Commits | `perf-rows-kvfp8` (merged as `b39d9b8`) |
+| Method | `NOMNOM_EXP_SPEC=1 NOMNOM_EXP_KV_FP8=<0|1> nomnom bench <model> --reps 3`; workloads copy, edit, chat against `nomnom serve`, A B B A |
+
+Multi-row steps refused `KV_FP8`, so turning it on turned speculative decoding off. kv_rows, attn_rows, the batched long-context row kernels and kv_commit_rows now read and write the e4m3 global cache exactly as decode does (bit-identical caches and outputs against decode in `t_rows`; local rings and staging stay bf16).
+
+| tok/s | bench | copy | edit | chat |
+|---|---|---:|---:|---:|
+| `KV_FP8=0` | 103.73 | 107.4 | 57.6 | 58.9 |
+| `KV_FP8=1` | 102.88, 102.85 | 109.3, 104.0 | 57.0, 56.7 | 61.4, 58.1 |
+
+Expected copy and edit +2-4 tok/s; level at these lengths (prompts to about 8k positions; the FP8 cache measured +3.4% at 30k in the L3 entry). Merged so long contexts can combine the FP8 cache with speculative decoding; it stays opt-in.
