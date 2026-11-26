@@ -2240,3 +2240,20 @@ Native target for the DFlash drafter: a `--quant native` file with the NVFP4 une
 | `W2_ROWS=1` | 7.69, 7.80 | 13.97, 13.65 | 21.13, 21.43 |
 
 Expected 8 rows 13.5 -> 10.8 ms; it is 0.3-0.6 ms slower at 8 and 16 rows. Bench `SPEC=1` tg128 102.31, 102.30 against 101.41, 101.86; the workloads are level and token-identical (copy 123.0 / 122.4, chat 61.8 / 61.8). Halving the threadgroups halves the loads in flight per core; the per-threadgroup cost the fit attributes is latency the extra threadgroups were hiding, not overhead. The w2 gap to w13 stays at 70% against 89% of the floor.
+
+## 2026-11-27: 16-row dense GEMV with smaller live state (killed)
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, 20-core GPU, macOS 27.2; AC Power, `powermode 2`; agent builds and tests paused |
+| Commits | worktree on main `4f41942` (not committed) |
+| Method | `NOMNOM_EXP_GEMV_ROWS16=<0|1> build/profile <model> --bw 260 --pos 2000 --tokens 8 --warmup 2 --reps 3 --rows 8,16`, 0 1 1 0; `NOMNOM_EXP_SPEC=1 nomnom bench --reps 3`, 0 1 1 0; `tools/eval/spec_workloads.py --reps 1`, warm-up, 0 1 1 0 |
+
+At 16 rows `gemv_rows` holds the x fragments of a whole 128-deep block (about 32 registers per lane) and 16 decoded weight registers while issuing twice the MMAs of 8 rows. `gemv_rows16` keeps the same grid, fragments and summation order but decodes and loads per eight-MMA chunk (about 8 + 8 registers of matrix state), used for R > 8 only.
+
+| 16-row step, GPU ms | q/k/v projections | unembed + softcap | step |
+|---|---|---|---|
+| `GEMV_ROWS16=0` | 5.27, 5.28 | 2.14, 2.14 | 84.47, 85.39 |
+| `GEMV_ROWS16=1` | 5.32, 5.33 | 2.14, 2.14 | 84.69, 85.30 |
+
+Expected q/k/v toward its 8-row 3.4 ms and the unembedding toward 1.25 ms; neither moved. Bench `SPEC=1` 101.95, 102.30 against 101.74, 102.61; workloads level and token-identical (copy 123.4 / 122.0). Register pressure was not what limits the 16-row dense GEMVs; the extra 1.9 ms over 8 rows is the doubled MMA issue itself.
