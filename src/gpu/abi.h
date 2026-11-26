@@ -943,7 +943,8 @@ NN_ABI_SIZE(nn_routerr_args, 8);
  * moe_w2_rows: dout[p, c] = bf16(f_e W2[c, :] . act of p) for c < D; f32 [R k, D]; NN_MOEW2R_ROWS_PER_TG
  *   rows per threadgroup.
  *   Grid: indirect, (D / NN_MOEW2R_ROWS_PER_TG, tiles) threadgroups of NN_MOE_TG threads.
- * moe_sum_rows: m = bf16(sum_j w[r, j] dout[r k + j]) in slot order, then the MLP conv per row (state at
+ * moe_sum_rows: m = bf16(sum_j w[r, j] dout[r k + j]) in slot order over the slots whose id is not -1
+ *   (pruned), then the MLP conv per row (state at
  *   rows[r].conv + conv_off) and h = bf16(base + SConv(m)) to OUT[r D ..] (may alias BASE).
  *   Grid: ceil(D / NN_MOESR_TG) threadgroups of NN_MOESR_TG threads.
  * D % 32 == 0, I % 32 == 0. */

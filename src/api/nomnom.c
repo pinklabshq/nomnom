@@ -538,7 +538,7 @@ static void spec_seed(nn_spec_t *sp) {
 int nn_spec_new(nn_spec_t **out, nn_model_t *m, const int32_t *prompt, size_t n) {
     *out = NULL;
     if (!m || (!prompt && n)) return fail(NN_E_ARG, "nn_spec_new: NULL model or prompt");
-    if (!nn_exec_model_exp(m->x)->spec || nn_exp_prunes(nn_exec_model_exp(m->x)) || !nn_exec_model_rows_ok(m->x))
+    if (!nn_exec_model_exp(m->x)->spec || !nn_exec_model_rows_ok(m->x))
         return NN_OK;
     nn_spec_t *sp = calloc(1, sizeof *sp);
     if (!sp) return fail(NN_E_IO, "out of memory");
@@ -607,7 +607,7 @@ static int nn_spec_step(nn_spec_t *sp, nn_ctx_t *c, int32_t last, nn_spec_emit_t
 
     int32_t drafts[NN_ROWS_MAX - 1], pick[NN_ROWS_MAX];
     int mlen = 0, n = 0;
-    if (!sp->off && !sp->rows_off && max_rows >= 2 && !nn_exp_prunes(exp))
+    if (!sp->off && !sp->rows_off && max_rows >= 2)
         n = nn_ngram_draft(sp->gram, drafts, (int)max_rows - 1, &mlen);
     if (n > 0 && !nn_spec_verify_pays(n + 1, n, nn_ngram_accept_rate(sp->gram, mlen), exp->spec_min)) n = 0;
 

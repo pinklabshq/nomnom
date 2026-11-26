@@ -529,6 +529,7 @@ static void case_moe(int fmt, const char *what, int64_t D, int64_t I, int E, int
     d = gt_begin(rows_pipe("moe_sum_rows", M_SUM, NULL, 0));
     [d.enc setBuffer:dout offset:0 atIndex:NN_MOER_BUF_X];
     [d.enc setBuffer:rwb offset:0 atIndex:NN_MOER_BUF_RW];
+    [d.enc setBuffer:idb offset:0 atIndex:NN_MOER_BUF_IDS];
     [d.enc setBuffer:cwb offset:0 atIndex:NN_MOER_BUF_CW];
     [d.enc setBytes:rs.rows length:(NSUInteger)R * sizeof(nn_row) atIndex:NN_MOER_BUF_ROWS];
     [d.enc setBuffer:hb offset:0 atIndex:NN_MOER_BUF_OUT];

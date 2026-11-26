@@ -141,7 +141,7 @@ int nn_exp_prunes(const nn_exp_t *x) {
     return x && ((x->topk > 0 && x->topk < 8) || x->topk_min_w > 0 || x->topk_min_abs > 0 || x->topk_mass > 0);
 }
 
-int nn_exp_rows_unsupported(const nn_exp_t *x) { return nn_exp_prunes(x) || (x && x->kv_fp8); }
+int nn_exp_rows_unsupported(const nn_exp_t *x) { return x && x->kv_fp8; }
 
 int nn_exp_load(nn_exp_t *out, char *err, size_t errlen) {
     memset(out, 0, sizeof *out);

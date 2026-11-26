@@ -473,7 +473,8 @@ static void moe(rx_t *x, const nn_layer_wt_t *L, int v) {
     sx(x, P->zr, NN_ROUTERR_BUF_Z);
     nn_set_bytes(x->e, &ra, sizeof ra, NN_ROUTERR_BUF_ARGS);
     nn_dispatch(x->e, x->rp->router, nn_cdiv(E, NN_ROUTER_ROWS_PER_TG), 1, 1, NN_ROUTER_TG);
-    const nn_routet_args rs = {.E = E, .k = k, .ldz = E, .route_scale = m->route_scale};
+    const nn_router_args *rp = &x->p->route;
+    const nn_routet_args rs = {E, k, E, m->route_scale, rp->keep_k, rp->min_rel, rp->min_abs, rp->mass, rp->renorm, {0}};
     sx(x, P->zr, NN_ROUTET_BUF_Z);
     sw(x, &L->router_b, NN_ROUTET_BUF_BIAS);
     sx(x, P->rids, NN_ROUTET_BUF_IDS);
@@ -529,6 +530,7 @@ static void moe(rx_t *x, const nn_layer_wt_t *L, int v) {
     }
     sx(x, P->dout, NN_MOER_BUF_X);
     sx(x, P->rw, NN_MOER_BUF_RW);
+    sx(x, P->rids, NN_MOER_BUF_IDS);
     sw(x, &L->mlp_sconv, NN_MOER_BUF_CW);
     set_rows(x, NN_MOER_BUF_ROWS);
     sx(x, S(x, x->nb), NN_MOER_BUF_OUT);

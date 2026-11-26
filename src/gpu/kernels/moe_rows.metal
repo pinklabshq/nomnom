@@ -289,6 +289,7 @@ kernel void moe_group_rows(device const int *ids [[buffer(NN_MOER_BUF_IDS)]],
  * order, so a run's conv history passes from row to row in registers */
 kernel void moe_sum_rows(device const float *dout [[buffer(NN_MOER_BUF_X)]],
                          device const float *rw [[buffer(NN_MOER_BUF_RW)]],
+                         device const int *ids [[buffer(NN_MOER_BUF_IDS)]],
                          device const bfloat4 *cw [[buffer(NN_MOER_BUF_CW)]],
                          constant nn_row *rows [[buffer(NN_MOER_BUF_ROWS)]],
                          device float *out [[buffer(NN_MOER_BUF_OUT)]],
@@ -301,7 +302,8 @@ kernel void moe_sum_rows(device const float *dout [[buffer(NN_MOER_BUF_X)]],
     rows_hist h;
     for (int t = 0; t < a.R; t++) {
         float o = 0;
-        for (uint j = 0; j < k; j++) o += rw[(uint)t * k + j] * dout[((uint)t * k + j) * D + c];
+        for (uint j = 0; j < k; j++)
+            if (ids[(uint)t * k + j] >= 0) o += rw[(uint)t * k + j] * dout[((uint)t * k + j) * D + c];
         o = bf16_round(o);
         if (a.cap) cap[(uint)t * D + c] = bfloat(o);
         if (rows[t].run == t || rows_mutate) h.begin(rows_state(rows, t, a.conv_off), D, c);
