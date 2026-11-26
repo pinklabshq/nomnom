@@ -16,15 +16,15 @@
 #include "model/weights.h"
 
 /* Byte offsets into the step scratch for R rows; activations token-major as in docs/multirow.md §4.
- * amax, argmax_rows' per-row slices, comes first at the same offset for every R: its counters must
- * stay zero between steps. */
+ * q, lrel, att_logits, att_stats and att_part are the long-attention row slices. amax, argmax_rows'
+ * per-row slices, comes first at the same offset for every R: its counters must stay zero between steps. */
 typedef struct {
-    size_t amax, S, msgs, xa, xg, u, up, qg, k0, v0, dk, dv, kst, o, op, x2, x2g, y, z, zr, rids, rw;
-    size_t hdr, list, tiles, act, dout, yb, yf, yfp, logits, pick;
+    size_t amax, S, msgs, xa, xg, u, up, qg, k0, v0, dk, dv, kst, q, lrel, att_logits, att_stats, att_part;
+    size_t o, op, x2, x2g, y, z, zr, rids, rw, hdr, list, tiles, act, dout, yb, yf, yfp, logits, pick;
     size_t total;
 } nn_rows_layout_t;
 
-nn_rows_layout_t nn_rows_layout(const nn_dims_t *m, int R);
+nn_rows_layout_t nn_rows_layout(const nn_dims_t *m, int R, int64_t ctx_rows);
 
 /* rollback capture: the bf16 conv inputs of every row, the pre-step conv-state buffer and logits,
  * then the pre-step ring rows a local visit's staged rows overwrite. Conv slots are [row][C], ring
@@ -40,6 +40,7 @@ size_t nn_rollback_ring_off(const nn_dims_t *m, int v);
 /* the kernels of the step specialized for one R */
 typedef struct {
     id<MTLComputePipelineState> pack, proj, wo, head, router, group, ybf, sum, kv, attn, commit, ring;
+    id<MTLComputePipelineState> qr, qk, pv, out;
     id<MTLComputePipelineState> w13[2][NN_MOE_CLASSES], w2[2][NN_MOE_CLASSES]; /* [NN_QFMT_*][tile class] */
     id<MTLComputePipelineState> attn_res_norm, msg_down, msg_out, argmax;
 } nn_rows_pipes_t;

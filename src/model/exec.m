@@ -57,7 +57,7 @@ struct nn_exec_ctx {
 static uint64_t resident_bytes(const nn_exec_model_t *m, int n) {
     const nn_dims_t *dm = &m->w->dm;
     return (uint64_t)m->w->bytes + (uint64_t)n * nn_ctx_bytes(dm, m->ctx) + nn_rollback_layout(dm).total +
-           (n > 1 ? nn_rows_layout(dm, NN_ROWS_MAX).total : 0);
+           (n > 1 ? nn_rows_layout(dm, NN_ROWS_MAX, m->ctx).total : 0);
 }
 
 int nn_exec_model_open(
@@ -894,7 +894,7 @@ static int step_rows(nn_exec_model_t *m,
     }
     if (!m->rows[n].proj && (rc = nn_rows_pipes_init(&m->rows[n], m->gpu, m->w, n, err, errlen)) != NN_OK) return rc;
     if (!m->rows_buf) {
-        const size_t bytes = nn_rows_layout(&m->w->dm, NN_ROWS_MAX).total;
+        const size_t bytes = nn_rows_layout(&m->w->dm, NN_ROWS_MAX, m->ctx).total;
         if (!(m->rows_buf = nn_gpu_alloc(m->gpu, bytes, 0))) {
             snprintf(err, errlen, "multi-row scratch (%zu bytes) could not be allocated", bytes);
             return NN_E_GPU;
@@ -968,7 +968,7 @@ static int step_rows(nn_exec_model_t *m,
         rb_c->rb_lslot = rb_lslot;
         m->rb_ctx = rb_c;
     }
-    const nn_rows_layout_t L = nn_rows_layout(&m->w->dm, n);
+    const nn_rows_layout_t L = nn_rows_layout(&m->w->dm, n, m->ctx);
     if (rc == NN_OK && logits)
         memcpy(logits, (const uint8_t *)m->rows_buf.contents + L.logits, (size_t)n * (size_t)m->info.vocab * 4);
     if (rc == NN_OK && pick) memcpy(pick, (const uint8_t *)m->rows_buf.contents + L.pick, (size_t)n * 4);
@@ -1077,7 +1077,7 @@ int nn_exec_ctx_rollback(nn_exec_ctx_t *c, int64_t pos, char *err, size_t errlen
     int slot = c->rb_lslot;
     const float *lg = (const float *)(cap + rl.logits);
     if (j) {
-        const nn_rows_layout_t L = nn_rows_layout(&m->w->dm, c->rb_R);
+        const nn_rows_layout_t L = nn_rows_layout(&m->w->dm, c->rb_R, m->ctx);
         slot = (int)((pos - 1) % 2);
         lg = (const float *)((const uint8_t *)m->rows_buf.contents + L.logits + (size_t)(c->rb_row0 + j - 1) * V * 4);
     }

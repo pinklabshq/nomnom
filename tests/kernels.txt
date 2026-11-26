@@ -49,6 +49,10 @@ moe_w13_rows        | nn_ref_q_dot (gq_act_ok)   | gpu/t_rows.m
 moe_w2_rows         | nn_ref_gemv_q              | gpu/t_rows.m
 moe_sum_rows        | nn_ref_sconv_res           | gpu/t_rows.m
 moe_ybf_rows        | (bf16 bits in the test)    | gpu/t_rows.m
+qr_rows             | qr_post bitwise            | gpu/t_rows.m
+attn_dec_qk_rows    | attn_dec_qk bitwise        | gpu/t_rows.m
+attn_dec_pv_rows    | attn_dec_pv bitwise        | gpu/t_rows.m
+attn_dec_out_rows   | attn_dec_out bitwise       | gpu/t_rows.m
 kv_rows             | nn_ref_kv_post             | gpu/t_rows.m
 attn_rows           | nn_ref_attn_out            | gpu/t_rows.m
 kv_commit_rows      | nn_ref_kv_post             | gpu/t_rows.m
