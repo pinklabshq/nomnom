@@ -2114,3 +2114,20 @@ A review found the drafter had only ever seen the last 8 prompt positions and at
 | `SPEC=2` | 96.11, 95.81 | 113.4, 112.9 | 48.4, 53.2 | 54.7, 53.7 | 59.4, 59.2 | 60.3, 60.0 |
 
 Expected chat at 65-75 tok/s; it stays at 54. Chat acceptance is unchanged at 43% per draft (193 of 451 over 146 windows), well under the 0.5-0.6 the offline study in docs/inkling2-mtp.md section 9 measured on engine trajectories, so either a drafter numerics gap remains between the GPU drafter and the offline reference, or the offline estimate does not carry over to live generation. pp512 drops 601 -> 582 tok/s with the prompt ingestion. Parked.
+
+## 2026-11-26: DFlash 2 drafter with the whole prompt as context (parked)
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, 20-core GPU, macOS 27.2; AC Power, `powermode 2`; agent builds and tests paused |
+| Commits | `dflash2` |
+| Method | `NOMNOM_EXP_SPEC=<1|3> nomnom bench inkling-2-mini-q4-dflash.nnq --reps 3`, A B B A; `tools/eval/spec_workloads.py --reps 1`, warm-up server, 1 3 3 1 |
+
+The first run fed the drafter only the positions decoded after the prompt and ran blocks narrower than the 8 rows the drafter was trained on. Now prefill captures the four target taps per chunk and ingests every prompt position, never-ingested positions are masked, prefix-cache hits and batched steps invalidate the drafter context, and every draft runs the full 8-row block.
+
+| tok/s | bench | copy | edit | chat | prose1 | prose2 |
+|---|---|---:|---:|---:|---:|---:|
+| `SPEC=1` | 98.78, 98.37 | 108.2, 110.9 | 56.3, 58.3 | 57.8, 59.6 | 60.8, 61.7 | 61.4, 61.9 |
+| `SPEC=3` | 93.62, 93.86 | 103.5, 107.1 | 54.8, 55.0 | 57.0, 57.4 | 59.5, 59.3 | 59.9, 60.2 |
+
+Expected chat and prose at 65-70 tok/s; DFlash 2 is 1-5% slower on every workload. On chat it verified 71 windows with 86 of 199 drafts accepted (43% per draft) against 80 windows and 120 of 268 for the n-gram drafter alone, so the gate keeps most steps plain while each step still pays the drafter's context ingestion. The model card reports an acceptance length of 3.9 on chat; both learned drafters land at 43% per draft on this target, which points at the NVFP4 target's hidden states drifting from the bf16 states the drafters were trained on rather than at a bug in either drafter. Greedy output under `SPEC=3` also differs from `SPEC=1` on all five workloads (each mode is identical across its own two runs), so the drafter's verify widths hit a numerics difference in the multi-row path that n-gram widths do not. Parked.
