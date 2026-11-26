@@ -109,8 +109,8 @@ typedef struct {
 } nn_exec_row_t;
 int nn_exec_step_rows(
     nn_exec_model_t *m, const nn_exec_row_t *rows, int n, float *logits, int32_t *pick, char *err, size_t errlen);
-/* nn_exec_step_rows, and the first consecutive run of two or more rows is captured for
- * nn_exec_ctx_rollback. Plain steps do no rollback capture. */
+/* nn_exec_step_rows, and consecutive runs of two or more rows are captured for nn_exec_ctx_rollback
+ * (every run with NOMNOM_EXP_SPEC on, otherwise the first). Plain steps do no rollback capture. */
 int nn_exec_step_rows_capture(
     nn_exec_model_t *m, const nn_exec_row_t *rows, int n, float *logits, int32_t *pick, char *err, size_t errlen);
 
@@ -122,8 +122,8 @@ int nn_exec_model_rows_ok(nn_exec_model_t *m);
  * computed; rejected rows' local ring rows return, the position and logits slot return, and global
  * KV is bounded by the position. Because an expert's entry count selects its reduction width class
  * (up to 4, 5-8, and 9 or more entries), this is bit-identical to an independent j-row step only when
- * removing rows j..k-1 crosses none of those class boundaries. Only the first multi-row run of the
- * latest captured step can roll back; any later multi-row step or use of the context invalidates it.
+ * removing rows j..k-1 crosses none of those class boundaries. Every captured multi-row run of the
+ * latest step can roll back; any later multi-row step or use of the context invalidates it.
  * Rolling back again to an earlier position of the same run is valid. NN_E_ARG when pos is outside
  * the run or there is nothing to roll back. */
 int nn_exec_ctx_rollback(nn_exec_ctx_t *c, int64_t pos, char *err, size_t errlen);

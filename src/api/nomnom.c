@@ -535,12 +535,6 @@ static int spec_rows_rollback(nn_exec_ctx_t *x, int64_t pos) {
     return nn_exec_ctx_rollback(x, pos, g_err, sizeof g_err);
 }
 
-typedef struct {
-    nn_spec_plan_t plan;
-    int64_t start; /* context position before the step */
-    int multirow;  /* the step is a consecutive multi-row verify that finish rolls back */
-} nn_spec_emit_t;
-
 struct nn_spec {
     nn_ngram_t *gram;
     int32_t *seed;
@@ -614,6 +608,22 @@ void nn_spec_push(nn_spec_t *sp, int32_t id) {
     if (nn_ngram_push(sp->gram, &id, 1) != 0) sp->off = 1;
 }
 
+static int spec_pick(nn_spec_t *sp, nn_ctx_t *c, int32_t *drafts, int *mlen, double *rate) {
+    nn_exec_ctx_t *x = c->x;
+    const nn_exp_t *exp = nn_exec_model_exp(c->m->x);
+    int64_t max_rows = exp->spec_w;
+    const int64_t rb_max = nn_exec_ctx_rollback_max(x), room = nn_exec_ctx_capacity(x) - nn_exec_ctx_pos(x);
+    if (max_rows > rb_max) max_rows = rb_max;
+    if (max_rows > room) max_rows = room;
+    if (max_rows > NN_ROWS_MAX) max_rows = NN_ROWS_MAX;
+    int avail = 0;
+    *mlen = 0;
+    if (!sp->off && !sp->rows_off && max_rows >= 2) avail = nn_ngram_draft(sp->gram, drafts, (int)max_rows - 1, mlen);
+    if (!avail) return 0;
+    *rate = nn_ngram_next_rate(sp->gram, *mlen);
+    return nn_spec_pick_drafts(avail, *rate, exp->spec_min);
+}
+
 static int nn_spec_step(nn_spec_t *sp, nn_ctx_t *c, int32_t last, nn_spec_emit_t *out) {
     if (!sp || !c || !out) return fail(NN_E_ARG, "nn_spec_step: NULL argument");
     nn_exec_ctx_t *x = c->x;
@@ -624,17 +634,10 @@ static int nn_spec_step(nn_spec_t *sp, nn_ctx_t *c, int32_t last, nn_spec_emit_t
     *out = (nn_spec_emit_t){.start = pos};
     drop_logits(c);
 
-    const nn_exp_t *exp = nn_exec_model_exp(xm);
-    int64_t max_rows = exp->spec_w;
-    const int64_t rb_max = nn_exec_ctx_rollback_max(x), room = cap - pos;
-    if (max_rows > rb_max) max_rows = rb_max;
-    if (max_rows > room) max_rows = room;
-    if (max_rows > NN_ROWS_MAX) max_rows = NN_ROWS_MAX;
-
     int32_t drafts[NN_ROWS_MAX - 1], pick[NN_ROWS_MAX];
-    int mlen = 0, n = 0;
-    if (!sp->off && !sp->rows_off && max_rows >= 2) n = nn_ngram_draft(sp->gram, drafts, (int)max_rows - 1, &mlen);
-    if (n > 0) n = nn_spec_pick_drafts(n, nn_ngram_next_rate(sp->gram, mlen), exp->spec_min);
+    int mlen = 0;
+    double rate = 0.5;
+    const int n = spec_pick(sp, c, drafts, &mlen, &rate);
 
     if (n > 0) {
         nn_exec_row_t rows[NN_ROWS_MAX];
@@ -663,7 +666,70 @@ static int nn_spec_step(nn_spec_t *sp, nn_ctx_t *c, int32_t last, nn_spec_emit_t
     return NN_OK;
 }
 
-static int nn_spec_finish(nn_ctx_t *c, const nn_spec_emit_t *out, int emitted) {
+int nn_spec_step_batch(nn_spec_t **sps, nn_ctx_t **cs, const int32_t *last, nn_spec_emit_t *outs, int n) {
+    if (!sps || !cs || !last || !outs) return fail(NN_E_ARG, "nn_spec_step_batch: NULL argument");
+    if (n < 1 || n > NN_ROWS_MAX) {
+        snprintf(g_err, sizeof g_err, "nn_spec_step_batch: %d streams is outside [1, %d]", n, NN_ROWS_MAX);
+        return NN_E_ARG;
+    }
+    if (n == 1) return nn_spec_step(sps[0], cs[0], last[0], &outs[0]);
+    int64_t pos[NN_ROWS_MAX];
+    for (int i = 0; i < n; i++) {
+        if (!sps[i] || !cs[i]) return fail(NN_E_ARG, "nn_spec_step_batch: NULL stream or context");
+        for (int j = 0; j < i; j++)
+            if (cs[j] == cs[i]) return fail(NN_E_ARG, "nn_spec_step_batch: a context appears twice");
+        if (cs[i]->m != cs[0]->m) return fail(NN_E_ARG, "nn_spec_step_batch: contexts of different models");
+        pos[i] = nn_exec_ctx_pos(cs[i]->x);
+        if (pos[i] >= nn_exec_ctx_capacity(cs[i]->x))
+            return fail(NN_E_CTX, "nn_spec_step_batch: a context is full");
+    }
+    nn_model_t *m = cs[0]->m;
+    int32_t drafts[NN_ROWS_MAX][NN_ROWS_MAX - 1];
+    int nd[NN_ROWS_MAX], mlen[NN_ROWS_MAX];
+    double rate[NN_ROWS_MAX];
+    for (int i = 0; i < n; i++) {
+        spec_seed(sps[i]);
+        outs[i] = (nn_spec_emit_t){.start = pos[i]};
+        nd[i] = spec_pick(sps[i], cs[i], drafts[i], &mlen[i], &rate[i]);
+    }
+    nn_spec_trim_drafts(nd, rate, n, nn_exec_model_exp(m->x)->spec_min);
+
+    nn_exec_row_t rows[NN_ROWS_MAX];
+    int32_t pick[NN_ROWS_MAX];
+    int row0[NN_ROWS_MAX], nr = 0, verify = 0;
+    for (int i = 0; i < n; i++) {
+        row0[i] = nr;
+        rows[nr++] = (nn_exec_row_t){cs[i]->x, last[i]};
+        for (int k = 0; k < nd[i]; k++) rows[nr++] = (nn_exec_row_t){cs[i]->x, drafts[i][k]};
+        verify |= nd[i] > 0;
+        drop_logits(cs[i]);
+    }
+    const int rc0 = verify ? spec_rows_capture(m->x, rows, nr, pick)
+                           : nn_exec_step_rows(m->x, rows, nr, NULL, pick, g_err, sizeof g_err);
+    if (rc0 == NN_E_UNSUPPORTED)
+        return fail(NN_E_UNSUPPORTED,
+                    "nn_spec_step_batch: multi-row steps unsupported though nn_spec_new admitted the model");
+    if (rc0 != NN_OK) return rc0;
+    for (int i = 0; i < n; i++) {
+        nn_ctx_t *c = cs[i];
+        if (nd[i]) {
+            nn_spec_plan_greedy(&outs[i].plan, drafts[i], nd[i], pick + row0[i]);
+            outs[i].multirow = 1;
+            c->st.spec_steps++;
+            c->st.spec_drafted += nd[i];
+            c->st.spec_accepted += outs[i].plan.accepted;
+            nn_ngram_record(sps[i]->gram, mlen[i], nd[i], outs[i].plan.accepted);
+        } else {
+            outs[i].plan.tok[0] = pick[row0[i]];
+            outs[i].plan.n = 1;
+            c->have_logits = 1;
+            c->st.spec_plain++;
+        }
+    }
+    return NN_OK;
+}
+
+int nn_spec_finish(nn_ctx_t *c, const nn_spec_emit_t *out, int emitted) {
     if (!c || !out || emitted < 1 || emitted > out->plan.n)
         return fail(NN_E_ARG, "nn_spec_finish: emitted count outside the step");
     if (out->multirow) {
@@ -692,6 +758,44 @@ int nn_spec_gen_step(nn_spec_t *sp, nn_ctx_t *c, nn_gen_t *g, int32_t last, int3
     if (rc != NN_OK) return rc;
     *done = stop;
     *next = e.plan.tok[emitted - 1];
+    return NN_OK;
+}
+
+int nn_spec_gen_step_batch(
+    nn_spec_t **sps, nn_ctx_t **cs, nn_gen_t **gs, const int32_t *last, int32_t *next, int *done, int *rcs, int n) {
+    if (!sps || !cs || !gs || !last || !next || !done || !rcs)
+        return fail(NN_E_ARG, "nn_spec_gen_step_batch: NULL argument");
+    if (n < 1 || n > NN_ROWS_MAX) {
+        snprintf(g_err, sizeof g_err, "nn_spec_gen_step_batch: %d streams is outside [1, %d]", n, NN_ROWS_MAX);
+        return NN_E_ARG;
+    }
+    for (int i = 0; i < n; i++)
+        if (!gs[i]) return fail(NN_E_ARG, "nn_spec_gen_step_batch: NULL generation");
+    for (int i = 0; i < n; i++) rcs[i] = NN_OK;
+    nn_spec_emit_t e[NN_ROWS_MAX];
+    const int rc = nn_spec_step_batch(sps, cs, last, e, n);
+    if (rc != NN_OK) {
+        for (int i = 0; i < n; i++) rcs[i] = rc;
+        return rc;
+    }
+    int emitted[NN_ROWS_MAX] = {0}, stop[NN_ROWS_MAX] = {0};
+    for (int i = 0; i < n; i++) {
+        while (emitted[i] < e[i].plan.n) {
+            const int32_t id = e[i].plan.tok[emitted[i]++];
+            const int grc = nn_gen_push(gs[i], id, &stop[i]);
+            if (grc == NN_OK) nn_spec_push(sps[i], id);
+            else if (rcs[i] == NN_OK) rcs[i] = grc;
+            if (grc != NN_OK || stop[i]) break;
+        }
+    }
+    for (int i = 0; i < n; i++) {
+        const int frc = nn_spec_finish(cs[i], &e[i], emitted[i]);
+        if (rcs[i] == NN_OK) rcs[i] = frc;
+    }
+    for (int i = 0; i < n; i++) {
+        done[i] = stop[i];
+        next[i] = e[i].plan.tok[emitted[i] - 1];
+    }
     return NN_OK;
 }
 

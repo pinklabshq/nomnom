@@ -10,6 +10,8 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "api/gen.h"
+#include "api/spec.h"
 #include "gpu/gpu_test.h"
 #include "model/exec.h"
 #include "nomnom/nomnom.h"
@@ -173,6 +175,267 @@ static void compare_gen(nn_ctx_t *plain,
     expect(name, r.same, "rc %d/%d", r.ra, r.rb);
 }
 
+static int same_rec(const rec_t *a, const rec_t *b) {
+    if (a->n != b->n) return 0;
+    for (int i = 0; i < a->n; i++)
+        if (a->ids[i] != b->ids[i]) return 0;
+    return 1;
+}
+
+typedef struct {
+    nn_ctx_t *c;
+    nn_gen_t *g;
+    nn_spec_t *sp;
+    rec_t rec;
+    int32_t tok;
+    int done;
+    int64_t pos, gen;
+} bstream_t;
+
+/* ns concurrent generations through nn_spec_gen_step_batch, against both single-stream references */
+static void batch_case(nn_model_t *bm,
+                       nn_ctx_t *plain,
+                       nn_ctx_t *spec,
+                       const int32_t *prompt,
+                       int n,
+                       int max,
+                       int ns,
+                       const char *name) {
+    rec_t pr, sr;
+    delta_t pd, sd;
+    const int ra = one_gen(plain, prompt, n, max, 0, &pr, &pd);
+    const int rb = one_gen(spec, prompt, n, max, 0, &sr, &sd);
+    int same = ra == rb && same_rec(&pr, &sr) && nn_ctx_pos(plain) == nn_ctx_pos(spec) && pd.gen == sd.gen;
+
+    bstream_t b[4] = {0};
+    nn_gen_params_t gp[4] = {0};
+    nn_stats_t before[4] = {0};
+    int rc = NN_OK, ready = 0;
+    for (int i = 0; i < ns; i++) {
+        b[i].c = nn_ctx_new(bm);
+        if (!b[i].c) rc = NN_E_IO;
+        if (rc == NN_OK) rc = nn_prefill(b[i].c, prompt, (size_t)n, 0);
+        gp[i] = (nn_gen_params_t){.max_tokens = max, .ignore_eos = 1};
+        if (rc == NN_OK) rc = nn_gen_new(&b[i].g, bm, &gp[i], record, &b[i].rec);
+        if (rc == NN_OK) rc = nn_spec_new(&b[i].sp, bm, prompt, (size_t)n);
+        if (rc == NN_OK && !b[i].sp) rc = NN_E_UNSUPPORTED;
+        if (rc != NN_OK) break;
+        before[i] = *nn_stats(b[i].c);
+        const int32_t first = nn_gen_pick(b[i].g, nn_logits(b[i].c));
+        rc = nn_gen_push(b[i].g, first, &b[i].done);
+        if (rc == NN_OK) nn_spec_push(b[i].sp, first);
+        b[i].tok = first;
+        ready++;
+    }
+    while (rc == NN_OK) {
+        nn_spec_t *sps[4];
+        nn_ctx_t *cs[4];
+        nn_gen_t *gs[4];
+        int32_t last[4], next[4];
+        int done[4], rcs[4], idx[4], na = 0;
+        for (int i = 0; i < ns; i++)
+            if (!b[i].done) {
+                sps[na] = b[i].sp;
+                cs[na] = b[i].c;
+                gs[na] = b[i].g;
+                last[na] = b[i].tok;
+                idx[na] = i;
+                na++;
+            }
+        if (!na) break;
+        const int brc = nn_spec_gen_step_batch(sps, cs, gs, last, next, done, rcs, na);
+        if (brc != NN_OK) {
+            rc = brc;
+            break;
+        }
+        for (int q = 0; q < na; q++) {
+            bstream_t *x = &b[idx[q]];
+            if (rcs[q] != NN_OK && rc == NN_OK) rc = rcs[q];
+            if (done[q] || rcs[q] != NN_OK) x->done = 1;
+            else x->tok = next[q];
+        }
+    }
+    int64_t steps = 0, drafted = 0, accepted = 0;
+    for (int i = 0; i < ready; i++) {
+        const int erc = nn_gen_end(b[i].g, rc);
+        if (rc == NN_OK) rc = erc;
+        const nn_stats_t after = *nn_stats(b[i].c);
+        steps += after.spec_steps - before[i].spec_steps;
+        drafted += after.spec_drafted - before[i].spec_drafted;
+        accepted += after.spec_accepted - before[i].spec_accepted;
+        b[i].pos = nn_ctx_pos(b[i].c);
+        b[i].gen = after.gen_tokens - before[i].gen_tokens;
+    }
+    same = same && ready == ns;
+    for (int i = 0; i < ready; i++)
+        same = same && same_rec(&b[i].rec, &sr) && b[i].pos == nn_ctx_pos(spec) && b[i].gen == sd.gen;
+    printf("%-52s info  batch %d streams rc %d, verify %lld drafted %lld accepted %lld\n", name, ns, rc,
+           (long long)steps, (long long)drafted, (long long)accepted);
+    expect(name, same && rc == NN_OK, "references rc %d/%d", ra, rb);
+    char vname[128];
+    snprintf(vname, sizeof vname, "%s: verify steps have drafts", name);
+    expect(vname, steps > 0 && drafted > 0, "verify %lld drafted %lld", (long long)steps, (long long)drafted);
+    for (int i = 0; i < ns; i++) {
+        nn_spec_free(b[i].sp);
+        nn_gen_free(b[i].g);
+        nn_ctx_free(b[i].c);
+    }
+}
+
+/* streams reaching max_tokens inside an accepted run finish independently while the rest of the batch continues */
+static void batch_limits_case(nn_model_t *bm, nn_ctx_t *plain, const int32_t *prompt, int n, const char *name) {
+    static const int maxs[3] = {2, 4, 8};
+    rec_t want[3];
+    delta_t dd;
+    int64_t want_pos[3];
+    int rc = NN_OK;
+    for (int i = 0; i < 3; i++) {
+        if (rc == NN_OK) rc = one_gen(plain, prompt, n, maxs[i], 0, &want[i], &dd);
+        want_pos[i] = nn_ctx_pos(plain);
+    }
+
+    bstream_t b[3] = {0};
+    nn_gen_params_t gp[3] = {0};
+    nn_stats_t before[3] = {0};
+    int ready = 0, first = 0, first_drafted = 0, first_accepted = 0, steps = 0;
+    for (int i = 0; i < 3; i++) {
+        b[i].c = nn_ctx_new(bm);
+        if (!b[i].c) rc = NN_E_IO;
+        if (rc == NN_OK) rc = nn_prefill(b[i].c, prompt, (size_t)n, 0);
+        gp[i] = (nn_gen_params_t){.max_tokens = maxs[i], .ignore_eos = 1};
+        if (rc == NN_OK) rc = nn_gen_new(&b[i].g, bm, &gp[i], record, &b[i].rec);
+        if (rc == NN_OK) rc = nn_spec_new(&b[i].sp, bm, prompt, (size_t)n);
+        if (rc == NN_OK && !b[i].sp) rc = NN_E_UNSUPPORTED;
+        if (rc != NN_OK) break;
+        before[i] = *nn_stats(b[i].c);
+        const int32_t tok = nn_gen_pick(b[i].g, nn_logits(b[i].c));
+        rc = nn_gen_push(b[i].g, tok, &b[i].done);
+        if (rc == NN_OK) nn_spec_push(b[i].sp, tok);
+        b[i].tok = tok;
+        ready++;
+    }
+    while (rc == NN_OK) {
+        nn_spec_t *sps[3];
+        nn_ctx_t *cs[3];
+        nn_gen_t *gs[3];
+        int32_t last[3], next[3];
+        int done[3], rcs[3], idx[3], na = 0;
+        for (int i = 0; i < 3; i++)
+            if (!b[i].done) {
+                sps[na] = b[i].sp;
+                cs[na] = b[i].c;
+                gs[na] = b[i].g;
+                last[na] = b[i].tok;
+                idx[na] = i;
+                na++;
+            }
+        if (!na) break;
+        const int brc = nn_spec_gen_step_batch(sps, cs, gs, last, next, done, rcs, na);
+        if (brc != NN_OK) {
+            rc = brc;
+            break;
+        }
+        steps++;
+        for (int q = 0; q < na; q++) {
+            bstream_t *x = &b[idx[q]];
+            if (rcs[q] != NN_OK && rc == NN_OK) rc = rcs[q];
+            if (done[q] || rcs[q] != NN_OK) x->done = 1;
+            else x->tok = next[q];
+            if (steps == 1) {
+                first_drafted += (int)(nn_stats(x->c)->spec_drafted - before[idx[q]].spec_drafted);
+                first_accepted += (int)(nn_stats(x->c)->spec_accepted - before[idx[q]].spec_accepted);
+            }
+        }
+        if (steps == 1) first = b[0].done && !b[1].done && !b[2].done;
+    }
+    int same = ready == 3 && rc == NN_OK && first && first_drafted == 3 && first_accepted == 3;
+    for (int i = 0; i < ready; i++) {
+        const int erc = nn_gen_end(b[i].g, rc);
+        if (rc == NN_OK) rc = erc;
+        same = same && same_rec(&b[i].rec, &want[i]) && nn_ctx_pos(b[i].c) == want_pos[i];
+    }
+    printf("%-52s info  rc %d, first %d drafted %d accepted %d steps %d\n", name, rc, first, first_drafted,
+           first_accepted, steps);
+    expect(name, same && rc == NN_OK, "ready %d first %d drafted %d accepted %d", ready, first, first_drafted,
+           first_accepted);
+    for (int i = 0; i < 3; i++) {
+        nn_spec_free(b[i].sp);
+        nn_gen_free(b[i].g);
+        nn_ctx_free(b[i].c);
+    }
+}
+
+static void trim_gate_case(const char *name) {
+    int nd[4] = {2, 5, 5, 5};
+    const double rate[4] = {0.48, 0.9, 0.9, 0.9};
+    nn_spec_trim_drafts(nd, rate, 4, 0.5f);
+    expect(name, nd[0] == 0 && nd[1] == 4 && nd[2] == 4 && nd[3] == 4, "drafts %d %d %d %d", nd[0], nd[1],
+           nd[2], nd[3]);
+}
+
+/* four identical width-16 streams would take 64 rows uncapped; repeated full-row verifies teach the
+ * gate to ask for 15 drafts each, so the shared 16-row step must trim them to 12 drafts in all */
+static void row_cap_case(nn_model_t *bm, const char *name) {
+    int32_t prompt[31];
+    int np = 0;
+    for (int i = 0; i < 8; i++) prompt[np++] = i + 1;
+    for (int i = 0; i < 15; i++) prompt[np++] = 0;
+    for (int i = 0; i < 8; i++) prompt[np++] = i + 1;
+
+    nn_ctx_t *c[4] = {0};
+    nn_spec_t *sp[4] = {0};
+    nn_stats_t before[4] = {0};
+    int rc = NN_OK, ready = 0;
+    for (int i = 0; i < 4; i++) {
+        c[i] = nn_ctx_new(bm);
+        if (!c[i]) rc = NN_E_IO;
+        if (rc == NN_OK) rc = nn_prefill(c[i], prompt, (size_t)np, 0);
+        if (rc == NN_OK) rc = nn_spec_new(&sp[i], bm, prompt, (size_t)np);
+        if (rc == NN_OK && !sp[i]) rc = NN_E_UNSUPPORTED;
+        if (rc != NN_OK) break;
+        before[i] = *nn_stats(c[i]);
+        ready++;
+    }
+
+    int32_t last[4] = {0};
+    nn_spec_emit_t e[4];
+    int64_t want[4] = {np, np, np, np};
+    int drafted = 0, each = 1, positions = 1;
+    int64_t plan_drafted = 0, plan_accepted = 0;
+    for (int round = 0; rc == NN_OK && round < 6; round++) {
+        rc = nn_spec_step_batch(sp, c, last, e, 4);
+        if (rc != NN_OK) break;
+        if (round == 5) {
+            for (int i = 0; i < 4; i++) {
+                drafted += e[i].plan.drafted;
+                each &= e[i].plan.drafted > 0;
+            }
+        }
+        for (int i = 0; i < 4 && rc == NN_OK; i++) {
+            plan_drafted += e[i].plan.drafted;
+            plan_accepted += e[i].plan.accepted;
+            rc = nn_spec_finish(c[i], &e[i], e[i].plan.n);
+            want[i] += e[i].plan.n;
+        }
+    }
+    int64_t stat_drafted = 0, stat_accepted = 0;
+    for (int i = 0; i < ready; i++) {
+        positions &= nn_ctx_pos(c[i]) == want[i];
+        stat_drafted += nn_stats(c[i])->spec_drafted - before[i].spec_drafted;
+        stat_accepted += nn_stats(c[i])->spec_accepted - before[i].spec_accepted;
+    }
+    printf("%-52s info  rc %d, final verify drafts %d across 4 streams\n", name, rc, drafted);
+    expect(name,
+           ready == 4 && rc == NN_OK && drafted == NN_ROWS_MAX - 4 && each && positions &&
+               stat_drafted == plan_drafted && stat_accepted == plan_accepted,
+           "ready %d drafts %d each %d positions %d stats %lld/%lld", ready, drafted, each, positions,
+           (long long)stat_accepted, (long long)stat_drafted);
+    for (int i = 0; i < 4; i++) {
+        nn_spec_free(sp[i]);
+        nn_ctx_free(c[i]);
+    }
+}
+
 /* plants the first token's [5, token] suffix earlier in the prompt, growing the planted set until the
  * token belongs to it, so the first speculative step of every width has drafts even when generation is not
  * repetitive */
@@ -286,6 +549,7 @@ int main(int argc, char **argv) {
     nn_model_t *zp = open_knob(zero_nnq, 0), *zs = open_knob_opts(zero_nnq, 1, "4", NULL);
     nn_model_t *zm = open_knob_min(zero_nnq, 1, "16");
     nn_model_t *zw = open_knob_opts(zero_nnq, 1, "3", NULL);
+    nn_model_t *zwide = open_knob_opts(zero_nnq, 1, NULL, "0");
     nn_model_t *rn = open_knob(native_nnq, 1);
     nn_ctx_t *rc0 = rp ? nn_ctx_new(rp) : NULL, *rc1 = rs ? nn_ctx_new(rs) : NULL;
     nn_ctx_t *rw2 = r2 ? nn_ctx_new(r2) : NULL, *rw3 = r3 ? nn_ctx_new(r3) : NULL;
@@ -293,7 +557,8 @@ int main(int argc, char **argv) {
     nn_ctx_t *zc0 = zp ? nn_ctx_new(zp) : NULL, *zc1 = zs ? nn_ctx_new(zs) : NULL;
     nn_ctx_t *zc2 = zm ? nn_ctx_new(zm) : NULL, *zc3 = zw ? nn_ctx_new(zw) : NULL;
     nn_ctx_t *rcn = rn ? nn_ctx_new(rn) : NULL;
-    if (!rc0 || !rc1 || !rw2 || !rw3 || !rw4 || !rw8 || !zc0 || !zc1 || !zc2 || !zc3 || !rcn) {
+    if (!rc0 || !rc1 || !rw2 || !rw3 || !rw4 || !rw8 || !zc0 || !zc1 || !zc2 || !zc3 || !rcn ||
+        !zwide) {
         expect("spec: open models and contexts", 0, "%s", nn_last_error());
         return 1;
     }
@@ -309,6 +574,7 @@ int main(int argc, char **argv) {
     if (dn > 0) {
         compare_gen(rc0, rw2, prompt, dn, 64, 0, "random: SPEC_W=2 output is token-identical", &d);
         expect("random: SPEC_W=2 runs a verify step", d.steps > 0, "verify %lld", (long long)d.steps);
+        batch_case(r2, rc0, rw2, prompt, dn, 48, 3, "random: three batched speculative streams are exact");
         compare_gen(rc0, rw3, prompt, dn, 64, 0, "random: SPEC_W=3 output is token-identical", &d);
         expect("random: SPEC_W=3 runs a verify step", d.steps > 0, "verify %lld", (long long)d.steps);
         compare_gen(rc0, rw4, prompt, dn, 64, 0, "random: SPEC_W=4 output is token-identical", &d);
@@ -369,6 +635,11 @@ int main(int argc, char **argv) {
     compare_gen(zc0, zc1, prompt, 32, 32, 0, "zero: full acceptance is token-identical", &d);
     expect("zero: drafts are fully accepted", d.drafted > 0 && d.accepted == d.drafted, "drafted %lld accepted %lld",
            (long long)d.drafted, (long long)d.accepted);
+    batch_case(zs, zc0, zc1, prompt, 32, 32, 4, "zero: four batched speculative streams are exact");
+    batch_case(zwide, zc0, zc1, prompt, 32, 32, 4, "zero: width-16 batched streams are exact");
+    batch_limits_case(zs, zc0, prompt, 32, "zero: max_tokens frees one batched stream mid-run");
+    trim_gate_case("zero: shared row trim respects the draft gate");
+    row_cap_case(zwide, "zero: width-16 batched streams share the row cap");
 
     fill_pattern(prompt, 32, 2, 1);
     compare_gen(zc0, zc1, prompt, 32, 16, 0, "zero: an unmatched prompt suffix is token-identical", &d);
@@ -419,6 +690,7 @@ int main(int argc, char **argv) {
     nn_ctx_free(rc0);
     nn_model_close(rn);
     nn_model_close(zw);
+    nn_model_close(zwide);
     nn_model_close(zm);
     nn_model_close(zs);
     nn_model_close(zp);

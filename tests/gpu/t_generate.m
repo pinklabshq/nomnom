@@ -16,6 +16,7 @@
 #include <fcntl.h>
 #include <math.h>
 #include <netinet/in.h>
+#include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdio.h>
@@ -492,6 +493,86 @@ static void test_serve_cache(const char *cli, const char *nnq, const char *dir) 
     CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0, "serve: exits cleanly on SIGINT");
 }
 
+typedef struct {
+    int port, rc;
+    const char *body;
+    char *out;
+    size_t cap;
+} post_job_t;
+
+static void *post_one(void *p) {
+    post_job_t *j = p;
+    j->rc = http_post(j->port, "/v1/completions", j->body, j->out, j->cap);
+    return NULL;
+}
+
+/* two requests admitted together with SPEC on answer as the same requests run one after another */
+static void test_serve_spec(const char *cli, const char *nnq, const char *dir) {
+    char port_s[16], log[1200], pa[1024], pb[1024], ba[1400], bb[1400], ra[16384], rb[16384], sa[16384], sb[16384],
+        ta[8192], tb[8192], ua[8192], ub[8192], health[256];
+    const int port = 21000 + (int)(getpid() % 20000);
+    snprintf(port_s, sizeof port_s, "%d", port);
+    snprintf(log, sizeof log, "%s/t_generate_serve_spec.log", dir);
+    char *const argv[] = {(char *)cli, "serve", (char *)nnq, "--port", port_s, "--ctx", "1024", "--parallel", "2", NULL};
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_addopen(&fa, 2, log, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    setenv("NOMNOM_EXP_SPEC", "1", 1);
+    setenv("NOMNOM_EXP_SPEC_MIN", "0", 1);
+    pid_t pid;
+    extern char **environ;
+    const int spawned = posix_spawn(&pid, cli, &fa, NULL, argv, environ) == 0;
+    unsetenv("NOMNOM_EXP_SPEC");
+    unsetenv("NOMNOM_EXP_SPEC_MIN");
+    posix_spawn_file_actions_destroy(&fa);
+    if (!spawned) {
+        CHECK(0, "serve spec: could not start %s", cli);
+        return;
+    }
+    int up = 0;
+    for (int i = 0; i < 200 && !up; i++) {
+        up = http_post(port, "/health", NULL, health, sizeof health) == 0 && strstr(health, "\"ok\"");
+        if (!up) usleep(50000);
+    }
+    size_t na = 0, nb = 0;
+    for (int i = 0; i < 220; i++) na += (size_t)snprintf(pa + na, sizeof pa - na, "!,");
+    for (int i = 0; i < 190; i++) nb += (size_t)snprintf(pb + nb, sizeof pb - nb, "!;");
+    snprintf(ba, sizeof ba, "{\"prompt\":\"%s\",\"max_tokens\":8}", pa);
+    snprintf(bb, sizeof bb, "{\"prompt\":\"%s\",\"max_tokens\":40}", pb);
+    post_job_t ja = {port, -1, ba, ra, sizeof ra}, jb = {port, -1, bb, rb, sizeof rb};
+    pthread_t ta_thread, tb_thread;
+    const int ca = up ? pthread_create(&ta_thread, NULL, post_one, &ja) : -1;
+    const int cb = ca ? -1 : pthread_create(&tb_thread, NULL, post_one, &jb);
+    if (ca == 0) pthread_join(ta_thread, NULL);
+    if (cb == 0) pthread_join(tb_thread, NULL);
+    const int both = ca == 0 && cb == 0;
+    int ok = both && ja.rc == 0 && jb.rc == 0;
+    ok = ok && http_post(port, "/v1/completions", ba, sa, sizeof sa) == 0 &&
+         http_post(port, "/v1/completions", bb, sb, sizeof sb) == 0;
+    json_text(ra, ta, sizeof ta);
+    json_text(rb, tb, sizeof tb);
+    json_text(sa, ua, sizeof ua);
+    json_text(sb, ub, sizeof ub);
+    CHECK(ok && !strcmp(ta, ua) && !strcmp(tb, ub) && json_int(ra, "\"completion_tokens\":") == 8 &&
+              json_int(rb, "\"completion_tokens\":") == 40,
+          "serve spec: two concurrent greedy requests finish independently and answer as sequentially");
+    kill(pid, SIGINT);
+    int st = 0;
+    waitpid(pid, &st, 0);
+    CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0, "serve spec: exits cleanly on SIGINT");
+    int lines = 0, verifying = 0;
+    char line[1200];
+    FILE *lf = fopen(log, "r");
+    while (lf && fgets(line, sizeof line, lf)) {
+        const char *q = strstr(line, "; spec ");
+        if (!q) continue;
+        lines++;
+        verifying += strtol(q + 7, NULL, 10) > 0;
+    }
+    if (lf) fclose(lf);
+    CHECK(lines == 4 && verifying == 4, "serve spec: every request verifies drafts (%d/%d)", verifying, lines);
+}
+
 /* `nomnom ppl` on digits, which the tiny vocabulary covers byte by byte, against the same windows scored here */
 static void test_ppl(const char *cli, const char *nnq, const char *dir) {
     enum { CTX = 16, CHUNK = 8, LINES = 40 };
@@ -564,8 +645,8 @@ static void test_ppl(const char *cli, const char *nnq, const char *dir) {
 int main(int argc, char **argv) {
     (void)argc;
     const char *dir = getenv("NOMNOM_INKLING_DIR");
-    char def[1024], tok[1200], build[1024], cli[1100], ckpt[1100], nnq[1100], bare[1100], proxyq[1100], plainq[1100],
-        augq[1100], cmd[8192];
+    char def[1024], tok[1200], build[1024], cli[1100], ckpt[1100], zckpt[1100], nnq[1100], bare[1100], proxyq[1100],
+        plainq[1100], augq[1100], zeroq[1100], cmd[8192];
     if (!dir) {
         snprintf(def, sizeof def, "%s/models/inkling-2-mini", getenv("HOME") ? getenv("HOME") : "");
         dir = def;
@@ -583,11 +664,13 @@ int main(int argc, char **argv) {
     }
     snprintf(cli, sizeof cli, "%s/nomnom", build);
     snprintf(ckpt, sizeof ckpt, "%s/tests/generate_tiny", build);
+    snprintf(zckpt, sizeof zckpt, "%s/tests/generate_tiny_zero", build);
     snprintf(nnq, sizeof nnq, "%s/tests/generate_tiny.nnq", build);
     snprintf(bare, sizeof bare, "%s/tests/generate_tiny_notok.nnq", build);
     snprintf(proxyq, sizeof proxyq, "%s/tests/generate_tiny_proxy.nnq", build);
     snprintf(plainq, sizeof plainq, "%s/tests/generate_tiny_q4.nnq", build);
     snprintf(augq, sizeof augq, "%s/tests/generate_tiny_augmented.nnq", build);
+    snprintf(zeroq, sizeof zeroq, "%s/tests/generate_tiny_zero.nnq", build);
     if (access(cli, X_OK) != 0) {
         fprintf(stderr, "t_generate: CLI %s not built\n", cli);
         return 1;
@@ -602,8 +685,13 @@ int main(int argc, char **argv) {
         "'%s' convert \"$d\" -o '%s' --unembed-proxy >/dev/null; "
         "'%s' convert \"$d\" -o '%s' >/dev/null; "
         "'%s' convert --add-proxy '%s' -o '%s' >/dev/null; "
-        "rm -f \"$d\"/tiktoken \"$d\"/tokenizer_config.json \"$d\"/generation_config.json",
-        ckpt, cli, bare, dir, cli, nnq, cli, proxyq, cli, plainq, cli, plainq, augq);
+        "rm -f \"$d\"/tiktoken \"$d\"/tokenizer_config.json \"$d\"/generation_config.json; "
+        "z='%s'; if [ ! -f \"$z/model.safetensors\" ]; then rm -rf \"$z\" \"$z.tmp\"; mkdir -p \"$z.tmp\"; " PY
+        " tools/ref/make_tiny.py --out \"$z.tmp\" --zero-unembed --no-check >/dev/null; mv \"$z.tmp\" \"$z\"; fi; "
+        "for f in tiktoken tokenizer_config.json generation_config.json; do ln -sfn '%s'/$f \"$z\"/$f; done; "
+        "'%s' convert \"$z\" -o '%s' >/dev/null; "
+        "rm -f \"$z\"/tiktoken \"$z\"/tokenizer_config.json \"$z\"/generation_config.json",
+        ckpt, cli, bare, dir, cli, nnq, cli, proxyq, cli, plainq, cli, plainq, augq, zckpt, dir, cli, zeroq);
     if (sh(cmd)) return 1;
 
     nn_model_t *m = NULL;
@@ -640,6 +728,7 @@ int main(int argc, char **argv) {
     snprintf(def, sizeof def, "%s/tests", build);
     test_ppl(cli, nnq, def);
     test_serve_cache(cli, nnq, def);
+    test_serve_spec(cli, zeroq, def);
     printf("t_generate: %s\n", fails ? "FAILED" : "all passed");
     return fails ? 1 : 0;
 }

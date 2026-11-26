@@ -2,6 +2,8 @@
  * draft prefix followed by the target model's own bonus token; costs are relative to one decode step. */
 #include "sample/spec.h"
 
+#include <math.h>
+
 void nn_spec_plan_greedy(nn_spec_plan_t *out, const int32_t *drafts, int n, const int32_t *pick) {
     int a = 0;
     while (a < n && pick[a] == drafts[a]) a++;
@@ -49,4 +51,29 @@ int nn_spec_pick_drafts(int avail, double p, float min_accepted) {
 int nn_spec_verify_pays(int rows, int drafted, double rate, float min_accepted) {
     const double accepted = rate * drafted;
     return accepted >= min_accepted && 1.0 + accepted > (double)nn_spec_step_cost(rows);
+}
+
+void nn_spec_trim_drafts(int *drafted, const double *rate, int n, float min_accepted) {
+    int total = n;
+    for (int i = 0; i < n; i++) total += drafted[i];
+    while (total > NN_SPEC_MAX_ROWS) {
+        int worst = -1;
+        double worst_marg = 0;
+        for (int i = 0; i < n; i++) {
+            if (!drafted[i]) continue;
+            const double marg = pow(rate[i], drafted[i]);
+            if (worst < 0 || marg < worst_marg || (marg == worst_marg && drafted[i] > drafted[worst])) {
+                worst = i;
+                worst_marg = marg;
+            }
+        }
+        if (worst < 0) break;
+        drafted[worst]--;
+        total--;
+        if (drafted[worst] &&
+            !nn_spec_verify_pays(drafted[worst] + 1, drafted[worst], rate[worst], min_accepted)) {
+            total -= drafted[worst];
+            drafted[worst] = 0;
+        }
+    }
 }
