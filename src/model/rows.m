@@ -63,19 +63,53 @@ static size_t rb_conv_slot_bytes(const nn_dims_t *m, int slot) {
     return (size_t)NN_ROWS_MAX * C * 2;
 }
 
-nn_rollback_layout_t nn_rollback_layout(const nn_dims_t *m) {
-    nn_rollback_layout_t a = {0};
+static size_t rb_base(const nn_dims_t *m, nn_rollback_layout_t *a) {
     size_t top = 0;
     for (int v = 0; v < NN_VISITS; v++)
         for (int s = 0; s < 4; s++) (void)nn_take(&top, rb_conv_slot_bytes(m, s));
-    a.state = nn_take(&top, nn_conv_bytes(m));
-    a.logits = nn_take(&top, (size_t)m->Vu * 4);
-    a.ring = top;
+    const size_t state = nn_take(&top, nn_conv_bytes(m));
+    const size_t logits = nn_take(&top, (size_t)m->Vu * 4);
+    const size_t ring = top;
     const size_t bytes = (size_t)NN_ROWS_MAX * 2 * (size_t)(m->G * m->d) * 2;
     for (int v = 0; v < NN_VISITS; v++)
         if (!nn_layer_global(nn_visit_layer(v))) (void)nn_take(&top, bytes);
+    if (a) *a = (nn_rollback_layout_t){state, logits, ring, top};
+    return top;
+}
+
+nn_rollback_layout_t nn_rollback_layout(const nn_dims_t *m, int runs) {
+    nn_rollback_layout_t a;
+    size_t top = rb_base(m, &a);
+    for (int slot = 1; slot < runs; slot++) {
+        (void)nn_take(&top, nn_conv_bytes(m));
+        (void)nn_take(&top, (size_t)m->Vu * 4);
+    }
     a.total = top;
     return a;
+}
+
+size_t nn_rollback_state_off(const nn_dims_t *m, int slot) {
+    nn_rollback_layout_t a;
+    size_t top = rb_base(m, &a);
+    if (!slot) return a.state;
+    for (int q = 1; q < NN_RB_MAX; q++) {
+        const size_t at = nn_take(&top, nn_conv_bytes(m));
+        if (q == slot) return at;
+        (void)nn_take(&top, (size_t)m->Vu * 4);
+    }
+    return 0;
+}
+
+size_t nn_rollback_logits_off(const nn_dims_t *m, int slot) {
+    nn_rollback_layout_t a;
+    size_t top = rb_base(m, &a);
+    if (!slot) return a.logits;
+    for (int q = 1; q < NN_RB_MAX; q++) {
+        (void)nn_take(&top, nn_conv_bytes(m));
+        const size_t at = nn_take(&top, (size_t)m->Vu * 4);
+        if (q == slot) return at;
+    }
+    return 0;
 }
 
 size_t nn_rollback_conv_off(const nn_dims_t *m, int v, int slot) {
@@ -89,7 +123,7 @@ size_t nn_rollback_conv_off(const nn_dims_t *m, int v, int slot) {
 }
 
 size_t nn_rollback_ring_off(const nn_dims_t *m, int v) {
-    size_t top = nn_rollback_layout(m).ring;
+    size_t top = nn_rollback_layout(m, 1).ring;
     const size_t bytes = (size_t)NN_ROWS_MAX * 2 * (size_t)(m->G * m->d) * 2;
     for (int vv = 0; vv < NN_VISITS; vv++) {
         if (nn_layer_global(nn_visit_layer(vv))) continue;

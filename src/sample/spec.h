@@ -27,5 +27,8 @@ int nn_spec_verify_pays(int rows, int drafted, double rate, float min_accepted);
  * tokens per row cost among the n whose expected accepted drafts reach min_accepted, and is 0 unless
  * that ratio exceeds 1 (a plain step) */
 int nn_spec_pick_drafts(int avail, double p, float min_accepted);
+/* Caps one row per stream plus drafted[i] drafts at NN_SPEC_MAX_ROWS, dropping the weakest marginal
+ * drafts; a stream left with a count its own rate does not pay for verifies none. */
+void nn_spec_trim_drafts(int *drafted, const double *rate, int n, float min_accepted);
 
 #endif /* NN_SPEC_H */

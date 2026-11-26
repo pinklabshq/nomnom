@@ -5,8 +5,8 @@
  * writes the response. One scheduler thread owns the model and a pool of
  * contexts: it admits queued requests into contexts, prefills their prompts
  * up to PF_SLICE tokens at a time between decode steps, and steps every
- * generating request in one nn_step_batch call. Contexts without a request
- * keep copies of recent prompts as they stood before generation; a request
+ * generating request in one nn_step_batch or batched speculative verify call.
+ * Contexts without a request keep copies of recent prompts as they stood before generation; a request
  * whose prompt extends one starts from a copy of it. Every response closes
  * the connection. Chat replies carry the model's reasoning in
  * reasoning_content, apart from content. */
@@ -599,6 +599,44 @@ static void step_spec(server_t *s, job_t *j) {
     j->tok = next;
 }
 
+static void step_some(server_t *s, const int *at, int n);
+
+/* one speculative step for n greedy jobs running together */
+static void step_spec_batch(server_t *s, const int *at, int n) {
+    nn_spec_t *sps[NN_BATCH_MAX];
+    nn_ctx_t *ctxs[NN_BATCH_MAX];
+    nn_gen_t *gs[NN_BATCH_MAX];
+    job_t *jobs[NN_BATCH_MAX];
+    nn_stats_t before[NN_BATCH_MAX];
+    int32_t last[NN_BATCH_MAX], next[NN_BATCH_MAX];
+    int done[NN_BATCH_MAX], rcs[NN_BATCH_MAX];
+    for (int r = 0; r < n; r++) {
+        jobs[r] = s->slot[at[r]];
+        sps[r] = jobs[r]->spec;
+        ctxs[r] = s->pool[at[r]];
+        gs[r] = jobs[r]->g;
+        last[r] = jobs[r]->tok;
+        before[r] = *nn_stats(ctxs[r]);
+    }
+    const int rc = nn_spec_gen_step_batch(sps, ctxs, gs, last, next, done, rcs, n);
+    if (rc == NN_E_UNSUPPORTED && n > 1) {
+        fprintf(stderr, "nomnom serve: %s; stepping one request at a time\n", nn_last_error());
+        s->batch = 1;
+        for (int r = 0; r < n; r++) step_some(s, at + r, 1);
+        return;
+    }
+    for (int r = 0; r < n; r++) {
+        const nn_stats_t after = *nn_stats(ctxs[r]);
+        jobs[r]->spec_steps += after.spec_steps - before[r].spec_steps;
+        jobs[r]->spec_drafted += after.spec_drafted - before[r].spec_drafted;
+        jobs[r]->spec_accepted += after.spec_accepted - before[r].spec_accepted;
+        if (rc != NN_OK) finish(s, jobs[r], 0, rc, NULL);
+        else if (rcs[r] != NN_OK || done[r]) finish(s, jobs[r], 0, rcs[r], NULL);
+        else if (nn_ctx_pos(ctxs[r]) >= s->ctx) finish(s, jobs[r], 0, NN_E_CTX, NULL);
+        else jobs[r]->tok = next[r];
+    }
+}
+
 /* one decode step for the n jobs in slots at[] */
 static void step_some(server_t *s, const int *at, int n) {
     nn_ctx_t *ctxs[NN_BATCH_MAX];
@@ -609,8 +647,14 @@ static void step_some(server_t *s, const int *at, int n) {
         jobs[r] = s->slot[at[r]];
         ids[r] = jobs[r]->tok;
     }
+    int spec_all = 1;
+    for (int r = 0; r < n; r++) spec_all &= jobs[r]->spec != NULL;
     if (n == 1 && jobs[0]->spec) {
         step_spec(s, jobs[0]);
+        return;
+    }
+    if (spec_all) {
+        step_spec_batch(s, at, n);
         return;
     }
     const int rc = nn_step_batch(s->m, ctxs, ids, n, next);

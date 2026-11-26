@@ -26,16 +26,19 @@ typedef struct {
 
 nn_rows_layout_t nn_rows_layout(const nn_dims_t *m, int R, int64_t ctx_rows);
 
-/* rollback capture: the bf16 conv inputs of every row, the pre-step conv-state buffer and logits,
- * then the pre-step ring rows a local visit's staged rows overwrite. Conv slots are [row][C], ring
- * rows [row][K | V][G][d]. */
+/* rollback capture: the bf16 conv inputs of every row, the first captured run's pre-step conv-state
+ * buffer and logits, the pre-step ring rows a local visit's staged rows overwrite, then the state and
+ * logits of the other captured runs. Conv slots are [row][C], ring rows [row][K | V][G][d]. */
+#define NN_RB_MAX (NN_ROWS_MAX / 2)
 typedef struct {
     size_t state, logits, ring, total;
 } nn_rollback_layout_t;
 
-nn_rollback_layout_t nn_rollback_layout(const nn_dims_t *m);
+nn_rollback_layout_t nn_rollback_layout(const nn_dims_t *m, int runs); /* runs <= NN_RB_MAX run snapshots */
 size_t nn_rollback_conv_off(const nn_dims_t *m, int v, int slot);
 size_t nn_rollback_ring_off(const nn_dims_t *m, int v);
+size_t nn_rollback_state_off(const nn_dims_t *m, int slot);
+size_t nn_rollback_logits_off(const nn_dims_t *m, int slot);
 
 /* the kernels of the step specialized for one R */
 typedef struct {

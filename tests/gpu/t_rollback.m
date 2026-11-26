@@ -227,7 +227,7 @@ static void case_rb(nn_exec_model_t *m, nn_exec_ctx_t *base, int64_t p, int k, i
     size_t rb_len = 0;
     const uint8_t *rb = nn_exec_model_rb(m, &rb_len);
     const nn_dims_t dm = tiny_dims(1024);
-    const nn_rollback_layout_t rl = nn_rollback_layout(&dm);
+    const nn_rollback_layout_t rl = nn_rollback_layout(&dm, 1);
     snprintf(name, sizeof name, "rollback p=%lld k=%d j=%d lead=%d GPU state snapshot", (long long)p, k, j, lead);
     expect(name,
            rc == NN_OK && rb && !memcmp(rb + rl.state, pre_conv, ab->conv_bytes) &&

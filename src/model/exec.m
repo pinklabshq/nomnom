@@ -32,7 +32,7 @@ struct nn_exec_model {
     nn_rows_pipes_t rows[NN_ROWS_MAX + 1]; /* built on a step's first use of R rows */
     id<MTLBuffer> rows_buf;                /* multi-row step scratch for NN_ROWS_MAX rows */
     id<MTLBuffer> rb;                      /* rollback capture of the latest consecutive step */
-    struct nn_exec_ctx *rb_ctx;
+    uint64_t rb_seq;
     id<MTLBuffer> pf;   /* prefill scratch for chunks of pf_T tokens, sized for a request of pf_req */
     id<MTLBuffer> head; /* logits of NN_PF_HEAD_ROWS prompt rows */
     int pf_req, pf_T;
@@ -46,8 +46,9 @@ struct nn_exec_ctx {
     id<MTLCommandBuffer> fly[2]; /* greedy steps in flight, oldest first */
     int nfly, undoable;          /* undoable: the newest step in flight has its conv states in snap */
     id<MTLBuffer> snap;
-    int rb_valid, rb_R, rb_row0, rb_k, rb_lslot;
+    int rb_valid, rb_R, rb_row0, rb_k, rb_lslot, rb_slot;
     int64_t rb_pos;
+    uint64_t rb_seq;
     int32_t *hist; /* the token at each position; -1 until a pipelined greedy pick is known */
     size_t n_hist;
 };
@@ -56,7 +57,8 @@ struct nn_exec_ctx {
  * first use and the multi-row scratch once there are two contexts */
 static uint64_t resident_bytes(const nn_exec_model_t *m, int n) {
     const nn_dims_t *dm = &m->w->dm;
-    return (uint64_t)m->w->bytes + (uint64_t)n * nn_ctx_bytes(dm, m->ctx) + nn_rollback_layout(dm).total +
+    const uint64_t rb = nn_rollback_layout(dm, m->exp.spec ? NN_RB_MAX : 1).total;
+    return (uint64_t)m->w->bytes + (uint64_t)n * nn_ctx_bytes(dm, m->ctx) + rb +
            (n > 1 ? nn_rows_layout(dm, NN_ROWS_MAX, m->ctx).total : 0);
 }
 
@@ -210,10 +212,7 @@ static void hist_push(nn_exec_ctx_t *c, int32_t id) {
     if (c->n_hist < (size_t)c->b.ctx) c->hist[c->n_hist++] = id;
 }
 
-static void rb_forget(nn_exec_ctx_t *c) {
-    c->rb_valid = 0;
-    if (c->m->rb_ctx == c) c->m->rb_ctx = NULL;
-}
+static void rb_forget(nn_exec_ctx_t *c) { c->rb_valid = 0; }
 
 void nn_exec_ctx_free(nn_exec_ctx_t *c) {
     if (!c) return;
@@ -896,55 +895,59 @@ static int step_rows(nn_exec_model_t *m,
             return NN_E_GPU;
         }
     }
-    int rb_row0 = -1, rb_k = 0;
-    nn_exec_ctx_t *rb_c = NULL;
+    typedef struct {
+        nn_exec_ctx_t *c;
+        int row0, k, slot, lslot;
+        int64_t pos;
+    } rb_run_t;
+    rb_run_t rb[NN_RB_MAX];
+    const int rb_cap = m->exp.spec ? NN_RB_MAX : 1;
+    int nrb = 0, rb_row0 = -1, rb_n = 0;
     for (int i = 0; i < n; i++) {
         if (i && rows[i - 1].c == rows[i].c) continue;
         int k = 1;
         while (i + k < n && rows[i + k].c == rows[i].c) k++;
-        if (capture && k > 1 && rb_row0 < 0) {
-            rb_row0 = i;
-            rb_k = k;
-            rb_c = rows[i].c;
+        if (capture && k > 1 && nrb < rb_cap) {
+            nn_exec_ctx_t *c = rows[i].c;
+            rb[nrb] = (rb_run_t){c, i, k, nrb, c->lslot, c->b.pos};
+            nrb++;
+            if (rb_row0 < 0) rb_row0 = i;
+            rb_n = i + k - rb_row0;
         }
     }
-    int64_t rb_pos = 0;
-    int rb_lslot = 0;
-    if (rb_c) {
-        if (!m->rb) {
-            const size_t bytes = nn_rollback_layout(&m->w->dm).total;
-            if (!(m->rb = nn_gpu_alloc(m->gpu, bytes, 0))) {
-                snprintf(err, errlen, "rollback capture (%zu bytes) could not be allocated", bytes);
-                return NN_E_GPU;
-            }
+    if (nrb && !m->rb) {
+        const size_t bytes = nn_rollback_layout(&m->w->dm, m->exp.spec ? NN_RB_MAX : 1).total;
+        if (!(m->rb = nn_gpu_alloc(m->gpu, bytes, 0))) {
+            snprintf(err, errlen, "rollback capture (%zu bytes) could not be allocated", bytes);
+            return NN_E_GPU;
         }
-        rb_pos = rb_c->b.pos;
-        rb_lslot = rb_c->lslot;
     }
-    if (m->rb_ctx) rb_forget(m->rb_ctx);
     int32_t ids[NN_ROWS_MAX];
     for (int i = 0; i < n; i++) ids[i] = rows[i].tok;
+    m->rb_seq++;
     @autoreleasepool {
         /* every buffer the step binds is owned by the model or a context and outlives the wait */
         id<MTLCommandBuffer> cb = [m->gpu->queue commandBufferWithUnretainedReferences];
-        if (rb_c) {
-            const nn_rollback_layout_t rl = nn_rollback_layout(&m->w->dm);
+        if (nrb) {
             const size_t v = (size_t)m->info.vocab * 4;
             id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
-            [bl copyFromBuffer:rb_c->b.conv
-                     sourceOffset:0
-                         toBuffer:m->rb
-                destinationOffset:rl.state
-                             size:rb_c->b.conv_bytes];
-            [bl copyFromBuffer:rb_c->b.arena
-                     sourceOffset:rb_c->b.ar.logits + (size_t)rb_lslot * v
-                         toBuffer:m->rb
-                destinationOffset:rl.logits
-                             size:v];
+            for (int q = 0; q < nrb; q++) {
+                nn_exec_ctx_t *c = rb[q].c;
+                [bl copyFromBuffer:c->b.conv
+                         sourceOffset:0
+                             toBuffer:m->rb
+                    destinationOffset:nn_rollback_state_off(&m->w->dm, rb[q].slot)
+                                 size:c->b.conv_bytes];
+                [bl copyFromBuffer:c->b.arena
+                         sourceOffset:c->b.ar.logits + (size_t)rb[q].lslot * v
+                             toBuffer:m->rb
+                    destinationOffset:nn_rollback_logits_off(&m->w->dm, rb[q].slot)
+                                 size:v];
+            }
             [bl endEncoding];
         }
-        nn_rows_encode(cb, &m->pipes, &m->rows[n], m->w, bufs, ids, n, pick != NULL, m->rows_buf, rb_c ? m->rb : nil,
-                       rb_row0, rb_k);
+        nn_rows_encode(cb, &m->pipes, &m->rows[n], m->w, bufs, ids, n, pick != NULL, m->rows_buf, nrb ? m->rb : nil,
+                       rb_row0, rb_n);
         for (int i = 0; i < n; i++) hist_push(rows[i].c, rows[i].tok);
         [cb commit];
         [cb waitUntilCompleted];
@@ -955,14 +958,18 @@ static int step_rows(nn_exec_model_t *m,
             else c->failed = 1;
         }
     }
-    if (rc == NN_OK && rb_c) {
-        rb_c->rb_valid = 1;
-        rb_c->rb_R = n;
-        rb_c->rb_row0 = rb_row0;
-        rb_c->rb_k = rb_k;
-        rb_c->rb_pos = rb_pos;
-        rb_c->rb_lslot = rb_lslot;
-        m->rb_ctx = rb_c;
+    if (rc == NN_OK) {
+        for (int q = 0; q < nrb; q++) {
+            nn_exec_ctx_t *c = rb[q].c;
+            c->rb_valid = 1;
+            c->rb_R = n;
+            c->rb_row0 = rb[q].row0;
+            c->rb_k = rb[q].k;
+            c->rb_pos = rb[q].pos;
+            c->rb_lslot = rb[q].lslot;
+            c->rb_slot = rb[q].slot;
+            c->rb_seq = m->rb_seq;
+        }
     }
     const nn_rows_layout_t L = nn_rows_layout(&m->w->dm, n, m->ctx);
     if (rc == NN_OK && logits)
@@ -997,7 +1004,7 @@ int nn_exec_ctx_rollback(nn_exec_ctx_t *c, int64_t pos, char *err, size_t errlen
         snprintf(err, errlen, "an earlier GPU failure left this context invalid; reset it");
         return NN_E_GPU;
     }
-    if (!c->rb_valid || m->rb_ctx != c) {
+    if (!c->rb_valid || c->rb_seq != m->rb_seq) {
         snprintf(err, errlen, "no consecutive multi-row step to roll back");
         return NN_E_ARG;
     }
@@ -1035,13 +1042,13 @@ int nn_exec_ctx_rollback(nn_exec_ctx_t *c, int64_t pos, char *err, size_t errlen
     }
 
     const uint8_t *cap = m->rb.contents;
-    const nn_rollback_layout_t rl = nn_rollback_layout(&m->w->dm);
+    const size_t rb_state = nn_rollback_state_off(&m->w->dm, c->rb_slot);
     uint8_t *conv = c->b.conv.contents;
     for (int v = 0; v < NN_VISITS; v++)
         for (int s = 0; s < 4; s++) {
             const size_t C = s < 2 ? (size_t)(m->w->dm.G * m->w->dm.d) : (size_t)m->w->dm.D;
             const uint16_t *in = (const uint16_t *)(cap + nn_rollback_conv_off(&m->w->dm, v, s));
-            const float *pre = (const float *)(cap + rl.state + c->b.conv_off[v][s]);
+            const float *pre = (const float *)(cap + rb_state + c->b.conv_off[v][s]);
             float *out = (float *)(conv + c->b.conv_off[v][s]);
             for (size_t ch = 0; ch < C; ch++) {
                 float m3, m2, m1;
@@ -1069,7 +1076,7 @@ int nn_exec_ctx_rollback(nn_exec_ctx_t *c, int64_t pos, char *err, size_t errlen
 
     const size_t V = (size_t)m->info.vocab;
     int slot = c->rb_lslot;
-    const float *lg = (const float *)(cap + rl.logits);
+    const float *lg = (const float *)(cap + nn_rollback_logits_off(&m->w->dm, c->rb_slot));
     if (j) {
         const nn_rows_layout_t L = nn_rows_layout(&m->w->dm, c->rb_R, m->ctx);
         slot = (int)((pos - 1) % 2);
