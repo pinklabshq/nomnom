@@ -283,7 +283,7 @@ int main(int argc, char **argv) {
     nn_model_t *r3 = open_knob_opts(random_nnq, 1, "3", "0");
     nn_model_t *r4 = open_knob_opts(random_nnq, 1, "4", "0");
     nn_model_t *r8 = open_knob_opts(random_nnq, 1, "8", "0");
-    nn_model_t *zp = open_knob(zero_nnq, 0), *zs = open_knob(zero_nnq, 1);
+    nn_model_t *zp = open_knob(zero_nnq, 0), *zs = open_knob_opts(zero_nnq, 1, "4", NULL);
     nn_model_t *zm = open_knob_min(zero_nnq, 1, "16");
     nn_model_t *zw = open_knob_opts(zero_nnq, 1, "3", NULL);
     nn_model_t *rn = open_knob(native_nnq, 1);
