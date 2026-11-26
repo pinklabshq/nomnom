@@ -18,6 +18,8 @@ typedef struct {
     int64_t ctx;
     int parallel;     /* contexts, 1..NN_BATCH_MAX */
     int ignore_tools; /* accept requests with tool definitions and drop them */
+    const char *prefix_cache;
+    int64_t prefix_cache_gb;
 } nn_serve_opts_t;
 
 /* Serves until SIGINT or SIGTERM. 0, or -1 with err set. */

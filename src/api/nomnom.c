@@ -158,6 +158,33 @@ int nn_ctx_copy(nn_ctx_t *dst, nn_ctx_t *src) {
     return nn_exec_ctx_copy(dst->x, src->x, g_err, sizeof g_err);
 }
 
+int nn_ctx_save(nn_ctx_t *c, const char *path) {
+    if (!c || !path) return fail(NN_E_ARG, "nn_ctx_save: NULL context or path");
+    const int drc = nn_exec_ctx_drain(c->x, g_err, sizeof g_err);
+    if (drc != NN_OK) return drc;
+    if (c->lazy_logits) {
+        const int rc = nn_exec_greedy_fill_logits(c->x, g_err, sizeof g_err);
+        if (rc != NN_OK) return rc;
+        c->lazy_logits = 0;
+    }
+    return nn_exec_ctx_save(c->x, path, g_err, sizeof g_err);
+}
+
+static int load_snapshot(nn_ctx_t *c, const char *path, const int32_t *ids, size_t n) {
+    if (!c || !path || (!ids && n)) return fail(NN_E_ARG, "nn_ctx_load: NULL context, path or ids");
+    const int rc = nn_exec_ctx_load(c->x, path, ids, n, g_err, sizeof g_err);
+    if (rc != NN_OK) return rc;
+    drop_logits(c);
+    c->have_logits = nn_exec_ctx_pos(c->x) > 0;
+    return NN_OK;
+}
+
+int nn_ctx_load(nn_ctx_t *c, const char *path) { return load_snapshot(c, path, NULL, 0); }
+
+int nn_ctx_load_prefix(nn_ctx_t *c, const char *path, const int32_t *ids, size_t n) {
+    return load_snapshot(c, path, ids, n);
+}
+
 static int need_tok(const nn_model_t *m, const char *fn) {
     if (!m) return fail(NN_E_ARG, "model is NULL");
     if (m->tok) return NN_OK;
@@ -538,8 +565,7 @@ static void spec_seed(nn_spec_t *sp) {
 int nn_spec_new(nn_spec_t **out, nn_model_t *m, const int32_t *prompt, size_t n) {
     *out = NULL;
     if (!m || (!prompt && n)) return fail(NN_E_ARG, "nn_spec_new: NULL model or prompt");
-    if (!nn_exec_model_exp(m->x)->spec || !nn_exec_model_rows_ok(m->x))
-        return NN_OK;
+    if (!nn_exec_model_exp(m->x)->spec || !nn_exec_model_rows_ok(m->x)) return NN_OK;
     nn_spec_t *sp = calloc(1, sizeof *sp);
     if (!sp) return fail(NN_E_IO, "out of memory");
     sp->gram = nn_ngram_new(0, 0);
@@ -607,8 +633,7 @@ static int nn_spec_step(nn_spec_t *sp, nn_ctx_t *c, int32_t last, nn_spec_emit_t
 
     int32_t drafts[NN_ROWS_MAX - 1], pick[NN_ROWS_MAX];
     int mlen = 0, n = 0;
-    if (!sp->off && !sp->rows_off && max_rows >= 2)
-        n = nn_ngram_draft(sp->gram, drafts, (int)max_rows - 1, &mlen);
+    if (!sp->off && !sp->rows_off && max_rows >= 2) n = nn_ngram_draft(sp->gram, drafts, (int)max_rows - 1, &mlen);
     if (n > 0 && !nn_spec_verify_pays(n + 1, n, nn_ngram_accept_rate(sp->gram, mlen), exp->spec_min)) n = 0;
 
     if (n > 0) {
