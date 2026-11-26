@@ -10,6 +10,8 @@
  *   kv_rows, attn_rows, kv_commit_rows
  *                    attn_fused on each row in order (outputs, cache, conv states bit for bit), and the
  *                    outputs against nn_ref_kv_post, nn_ref_qr_post and the attention references
+ *   qr_rows, attn_dec_qk_rows, attn_dec_pv_rows, attn_dec_out_rows
+ *                    the decode split path row by row, bit for bit
  * Rows form runs (consecutive positions of one context, conv history passing from row to row) over
  * several contexts, each with its own buffers. --mutate plants each kernel's bug in turn. */
 #include "gpu/kv_layout.h"
@@ -611,9 +613,10 @@ typedef struct {
     id<MTLBuffer> kv, conv; /* [K | V] halves; k state then v state */
 } actx_t;
 
-/* One visit for rows in runs (len[i] rows of context i from position t0[i]); rows at t >= tmax are left
- * to the split path (kv_rows stops before them, attn_rows skips them). Contexts hold positions before
- * their run: random cache rows, NaN where the window never reached. */
+/* One visit for rows in runs (len[i] rows of context i from position t0[i]). Rows below tmax run
+ * attn_fused / attn_rows; rows past it run the decode split kernels one row at a time against the
+ * batched rows split kernels. Contexts hold positions before their run: random cache rows, NaN where
+ * the window never reached. */
 static void case_attn(const char *what,
                       int H,
                       int G,
@@ -625,7 +628,8 @@ static void case_attn(const char *what,
                       const int *len,
                       const int32_t *t0,
                       int nrun,
-                      int32_t tmax) {
+                      int32_t tmax,
+                      int cap) {
     const int global = window == 0, C = G * d, nq = 2 * H * d + H * Rr + H;
     const int64_t crows = nn_kv_rows(window, ctx);
     const size_t half = nn_kv_half_bytes(G, d, crows), cbytes = (size_t)C * 12;
@@ -696,10 +700,76 @@ static void case_attn(const char *what,
     /* A: attn_fused on each live row in order */
     nn_fc_t fd[2] = {{NN_FC_HEAD_D, 0, d}, {NN_FC_REL_R, 0, Rr}};
     id<MTLComputePipelineState> af = gt_pipeline("attn_fused", fd, 2);
+    id<MTLComputePipelineState> qr1 = gt_pipeline("qr_post", fd, 2), kv1 = gt_pipeline("kv_post", fd, 2);
+    id<MTLComputePipelineState> qk1 = gt_pipeline("attn_dec_qk", fd, 2), pv1 = gt_pipeline("attn_dec_pv", fd, 2);
+    id<MTLComputePipelineState> out1 = gt_pipeline("attn_dec_out", fd, 2);
+    id<MTLBuffer> q1 = gt_buf(NULL, (size_t)(R * H * d) * 4), lrel1 = gt_buf(NULL, (size_t)(R * H * X) * 4);
+    id<MTLBuffer> logits1 = gt_buf(NULL, (size_t)R * nn_attn_logits_bytes(H, crows));
+    id<MTLBuffer> stats1 = gt_buf(NULL, (size_t)R * nn_attn_stats_bytes(H));
+    id<MTLBuffer> part1 = gt_buf(NULL, (size_t)R * nn_attn_part_bytes(H, d));
     for (int r = 0; r < R; r++) {
         const int32_t t = rs.rows[r].t;
         const int i = rs.run_of[r];
-        if (t >= tmax) continue;
+        if (t >= tmax) {
+            const NSUInteger qro = (NSUInteger)(r * nq) * 4;
+            id<MTLCommandBuffer> c1 = [gt_gpu->queue commandBuffer];
+            id<MTLComputeCommandEncoder> e1 = [c1 computeCommandEncoder];
+            [e1 setComputePipelineState:qr1];
+            const nn_qr_args qa = {X, t, 1, GT_THETA_QK, GT_THETA_REL, GT_ALPHA, n_floor};
+            [e1 setBuffer:qgb offset:qro atIndex:NN_QR_BUF_QIN];
+            [e1 setBuffer:qgb offset:qro + (NSUInteger)(2 * H * d) * 4 atIndex:NN_QR_BUF_RIN];
+            [e1 setBuffer:qsb offset:0 atIndex:NN_QR_BUF_QSCALE];
+            [e1 setBuffer:rsb offset:0 atIndex:NN_QR_BUF_RSCALE];
+            [e1 setBuffer:pb offset:0 atIndex:NN_QR_BUF_PROJ];
+            [e1 setBuffer:q1 offset:(NSUInteger)(r * H * d) * 4 atIndex:NN_QR_BUF_Q];
+            [e1 setBuffer:lrel1 offset:(NSUInteger)(r * H * X) * 4 atIndex:NN_QR_BUF_LREL];
+            [e1 setBytes:&qa length:sizeof qa atIndex:NN_QR_BUF_ARGS];
+            [e1 dispatchThreadgroups:MTLSizeMake((NSUInteger)H, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(NN_QR_TG, 1, 1)];
+
+            [e1 setComputePipelineState:kv1];
+            const nn_kv_args ka = {G, (int32_t)crows, (int32_t)nn_kv_row(t, window), global, GT_THETA_QK, GT_EPS};
+            [e1 setBuffer:xb[0] offset:(NSUInteger)(r * C) * 4 atIndex:NN_KV_BUF_XK];
+            [e1 setBuffer:xb[1] offset:(NSUInteger)(r * C) * 4 atIndex:NN_KV_BUF_XV];
+            [e1 setBuffer:wb[0] offset:0 atIndex:NN_KV_BUF_WK];
+            [e1 setBuffer:wb[1] offset:0 atIndex:NN_KV_BUF_WV];
+            [e1 setBuffer:db[0] offset:(NSUInteger)(r * G * 4) * 4 atIndex:NN_KV_BUF_DK];
+            [e1 setBuffer:db[1] offset:(NSUInteger)(r * G * 4) * 4 atIndex:NN_KV_BUF_DV];
+            [e1 setBuffer:A[i].conv offset:0 atIndex:NN_KV_BUF_SK];
+            [e1 setBuffer:A[i].conv offset:cbytes atIndex:NN_KV_BUF_SV];
+            [e1 setBuffer:A[i].kv offset:0 atIndex:NN_KV_BUF_K];
+            [e1 setBuffer:A[i].kv offset:half atIndex:NN_KV_BUF_V];
+            [e1 setBytes:&ka length:sizeof ka atIndex:NN_KV_BUF_ARGS];
+            [e1 dispatchThreadgroups:MTLSizeMake((NSUInteger)G, 2, 1)
+                threadsPerThreadgroup:MTLSizeMake((NSUInteger)d, 1, 1)];
+
+            nn_attn_args sa = {H, X, t, window, (int32_t)crows, 0, 0, scale};
+            nn_attn_split(t - nn_attn_first_key(t, window) + 1, &sa.chunk, &sa.nsplit);
+            [e1 setBuffer:q1 offset:(NSUInteger)(r * H * d) * 4 atIndex:NN_ATTN_BUF_Q];
+            [e1 setBuffer:A[i].kv offset:0 atIndex:NN_ATTN_BUF_K];
+            [e1 setBuffer:A[i].kv offset:half atIndex:NN_ATTN_BUF_V];
+            [e1 setBuffer:lrel1 offset:(NSUInteger)(r * H * X) * 4 atIndex:NN_ATTN_BUF_LREL];
+            [e1 setBuffer:qgb offset:qro + (NSUInteger)(2 * H * d + H * Rr) * 4 atIndex:NN_ATTN_BUF_SINK];
+            [e1 setBuffer:qgb offset:qro + (NSUInteger)(H * d) * 4 atIndex:NN_ATTN_BUF_GATE];
+            [e1 setBuffer:logits1 offset:(size_t)r * nn_attn_logits_bytes(H, crows) atIndex:NN_ATTN_BUF_LOGITS];
+            [e1 setBuffer:stats1 offset:(size_t)r * nn_attn_stats_bytes(H) atIndex:NN_ATTN_BUF_STATS];
+            [e1 setBuffer:part1 offset:(size_t)r * nn_attn_part_bytes(H, d) atIndex:NN_ATTN_BUF_PART];
+            [e1 setBuffer:outA offset:(NSUInteger)(r * H * d) * 4 atIndex:NN_ATTN_BUF_OUT];
+            [e1 setBytes:&sa length:sizeof sa atIndex:NN_ATTN_BUF_ARGS];
+            const MTLSize grid = MTLSizeMake((NSUInteger)sa.nsplit, (NSUInteger)G, 1);
+            [e1 setComputePipelineState:qk1];
+            [e1 dispatchThreadgroups:grid threadsPerThreadgroup:MTLSizeMake(NN_ATTN_TG, 1, 1)];
+            [e1 setComputePipelineState:pv1];
+            [e1 dispatchThreadgroups:grid threadsPerThreadgroup:MTLSizeMake(NN_ATTN_TG, 1, 1)];
+            [e1 setComputePipelineState:out1];
+            [e1 dispatchThreadgroups:MTLSizeMake((NSUInteger)H, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake((NSUInteger)d, 1, 1)];
+            [e1 endEncoding];
+            [c1 commit];
+            [c1 waitUntilCompleted];
+            gt_expect("split row command buffer", c1.status == MTLCommandBufferStatusCompleted);
+            continue;
+        }
         const nn_af_args a = {H,
                               G,
                               X,
@@ -758,8 +828,21 @@ static void case_attn(const char *what,
                               n_floor,
                               GT_EPS,
                               scale,
-                              0,
+                              cap,
                               {0}};
+    id<MTLBuffer> qrb = gt_buf(NULL, (size_t)(R * H * d) * 4), lrelb = gt_buf(NULL, (size_t)(R * H * X) * 4);
+    id<MTLBuffer> logitsb = gt_buf(NULL, (size_t)R * nn_attn_logits_bytes(H, crows));
+    id<MTLBuffer> statsb = gt_buf(NULL, (size_t)R * nn_attn_stats_bytes(H));
+    id<MTLBuffer> partb = gt_buf(NULL, (size_t)R * nn_attn_part_bytes(H, d));
+    id<MTLBuffer> capk = gt_buf(NULL, (size_t)(R * C) * 2), capv = gt_buf(NULL, (size_t)(R * C) * 2);
+    for (int i = 0; i < R * C; i++) ((uint16_t *)capk.contents)[i] = ((uint16_t *)capv.contents)[i] = 0xaaaa;
+    int nsmax = 0;
+    for (int r = 0; r < R; r++)
+        if (rs.rows[r].t >= tmax) {
+            int32_t chunk, ns;
+            nn_attn_split(rs.rows[r].t - nn_attn_first_key(rs.rows[r].t, window) + 1, &chunk, &ns);
+            if (ns > nsmax) nsmax = ns;
+        }
     id<MTLCommandBuffer> cb = [gt_gpu->queue commandBuffer];
     id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
     for (int i = 0; i < nrun; i++) {
@@ -774,12 +857,45 @@ static void case_attn(const char *what,
     [e setBuffer:db[0] offset:0 atIndex:NN_KVR_BUF_DK];
     [e setBuffer:db[1] offset:0 atIndex:NN_KVR_BUF_DV];
     [e setBuffer:stg offset:0 atIndex:NN_KVR_BUF_ST];
-    [e setBuffer:stg offset:0 atIndex:NN_KVR_BUF_CAPK];
-    [e setBuffer:stg offset:0 atIndex:NN_KVR_BUF_CAPV];
+    [e setBuffer:capk offset:0 atIndex:NN_KVR_BUF_CAPK];
+    [e setBuffer:capv offset:0 atIndex:NN_KVR_BUF_CAPV];
     [e setBytes:&aa length:sizeof aa atIndex:NN_KVR_BUF_ARGS];
     [e setBytes:rs.rows length:(NSUInteger)R * sizeof(nn_row) atIndex:NN_KVR_BUF_ROWS];
     [e dispatchThreadgroups:MTLSizeMake((NSUInteger)G, 2, (NSUInteger)R)
         threadsPerThreadgroup:MTLSizeMake((NSUInteger)d, 1, 1)];
+    if (nsmax) {
+        [e setComputePipelineState:rows_pipe("qr_rows", M_NONE, fd, 2)];
+        [e setBuffer:qgb offset:0 atIndex:NN_QR_BUF_QIN];
+        [e setBuffer:qgb offset:(NSUInteger)(2 * H * d) * 4 atIndex:NN_QR_BUF_RIN];
+        [e setBuffer:qsb offset:0 atIndex:NN_QR_BUF_QSCALE];
+        [e setBuffer:rsb offset:0 atIndex:NN_QR_BUF_RSCALE];
+        [e setBuffer:pb offset:0 atIndex:NN_QR_BUF_PROJ];
+        [e setBuffer:qrb offset:0 atIndex:NN_QR_BUF_Q];
+        [e setBuffer:lrelb offset:0 atIndex:NN_QR_BUF_LREL];
+        [e setBytes:&aa length:sizeof aa atIndex:NN_QR_BUF_ARGS];
+        [e setBytes:rs.rows length:(NSUInteger)R * sizeof(nn_row) atIndex:NN_QR_BUF_ROWS];
+        [e dispatchThreadgroups:MTLSizeMake((NSUInteger)H, 1, (NSUInteger)R)
+            threadsPerThreadgroup:MTLSizeMake(NN_QR_TG, 1, 1)];
+
+        [e setBuffer:qrb offset:0 atIndex:NN_ATTN_BUF_Q];
+        [e setBuffer:lrelb offset:0 atIndex:NN_ATTN_BUF_LREL];
+        [e setBuffer:qgb offset:(NSUInteger)(2 * H * d + H * Rr) * 4 atIndex:NN_ATTN_BUF_SINK];
+        [e setBuffer:qgb offset:(NSUInteger)(H * d) * 4 atIndex:NN_ATTN_BUF_GATE];
+        [e setBuffer:logitsb offset:0 atIndex:NN_ATTN_BUF_LOGITS];
+        [e setBuffer:statsb offset:0 atIndex:NN_ATTN_BUF_STATS];
+        [e setBuffer:partb offset:0 atIndex:NN_ATTN_BUF_PART];
+        [e setBuffer:outB offset:0 atIndex:NN_ATTN_BUF_OUT];
+        [e setBytes:&aa length:sizeof aa atIndex:NN_ATTN_BUF_ARGS];
+        [e setBytes:rs.rows length:(NSUInteger)R * sizeof(nn_row) atIndex:NN_ATTN_BUF_ROWS];
+        const MTLSize grid = MTLSizeMake((NSUInteger)nsmax, (NSUInteger)G, (NSUInteger)R);
+        [e setComputePipelineState:rows_pipe("attn_dec_qk_rows", M_NONE, fd, 2)];
+        [e dispatchThreadgroups:grid threadsPerThreadgroup:MTLSizeMake(NN_ATTN_TG, 1, 1)];
+        [e setComputePipelineState:rows_pipe("attn_dec_pv_rows", M_NONE, fd, 2)];
+        [e dispatchThreadgroups:grid threadsPerThreadgroup:MTLSizeMake(NN_ATTN_TG, 1, 1)];
+        [e setComputePipelineState:rows_pipe("attn_dec_out_rows", M_NONE, fd, 2)];
+        [e dispatchThreadgroups:MTLSizeMake((NSUInteger)H, 1, (NSUInteger)R)
+            threadsPerThreadgroup:MTLSizeMake((NSUInteger)d, 1, 1)];
+    }
     [e setComputePipelineState:rows_pipe("attn_rows", M_ATTN, fd, 2)];
     [e setBuffer:qgb offset:0 atIndex:NN_AR_BUF_QIN];
     [e setBuffer:qsb offset:0 atIndex:NN_AR_BUF_QSCALE];
@@ -804,6 +920,15 @@ static void case_attn(const char *what,
     [cb waitUntilCompleted];
     gt_expect("attn rows command buffer", cb.status == MTLCommandBufferStatusCompleted);
 
+    uint16_t *wantcapk = malloc((size_t)(R * C) * 2), *wantcapv = malloc((size_t)(R * C) * 2);
+    for (int r = 0; r < R; r++)
+        for (int c = 0; c < C; c++) {
+            wantcapk[r * C + c] = cap ? nn_ref_f32_to_bf16(xk[r * C + c]) : 0xaaaa;
+            wantcapv[r * C + c] = cap ? nn_ref_f32_to_bf16(xv[r * C + c]) : 0xaaaa;
+        }
+    const int capok = !memcmp(capk.contents, wantcapk, (size_t)(R * C) * 2) &&
+                      !memcmp(capv.contents, wantcapv, (size_t)(R * C) * 2);
+
     char nm[160];
     int same_kv = 1, same_conv = 1;
     for (int i = 0; i < nrun; i++) {
@@ -816,6 +941,17 @@ static void case_attn(const char *what,
     gt_expect(nm, same_kv);
     snprintf(nm, sizeof nm, "attn rows %s: conv states as attn_fused leaves them", what);
     gt_expect(nm, same_conv);
+    snprintf(nm, sizeof nm, "kv_rows %s: rollback capture", what);
+    gt_expect(nm, capok);
+    snprintf(nm, sizeof nm, "qr_rows %s: q and lrel bit for bit", what);
+    gt_expect(nm, !memcmp(q1.contents, qrb.contents, (size_t)(R * H * d) * 4) &&
+                      !memcmp(lrel1.contents, lrelb.contents, (size_t)(R * H * X) * 4));
+    snprintf(nm, sizeof nm, "attn_dec_qk_rows %s: logits bit for bit", what);
+    gt_expect(nm, !memcmp(logits1.contents, logitsb.contents, (size_t)R * nn_attn_logits_bytes(H, crows)));
+    snprintf(nm, sizeof nm, "attn_dec_qk_rows %s: stats bit for bit", what);
+    gt_expect(nm, !memcmp(stats1.contents, statsb.contents, (size_t)R * nn_attn_stats_bytes(H)));
+    snprintf(nm, sizeof nm, "attn_dec_pv_rows %s: partials bit for bit", what);
+    gt_expect(nm, !memcmp(part1.contents, partb.contents, (size_t)R * nn_attn_part_bytes(H, d)));
 
     /* the references, row by row from each context's initial state */
     float *q = malloc((size_t)H * d * 4), *rr = malloc((size_t)H * Rr * 4), *lrel = malloc((size_t)H * X * 4);
@@ -823,11 +959,6 @@ static void case_attn(const char *what,
     for (int r = 0; r < R; r++) {
         const int32_t t = rs.rows[r].t, n = t - nn_attn_first_key(t, window) + 1;
         const int i = rs.run_of[r];
-        if (t >= tmax) {
-            snprintf(nm, sizeof nm, "attn rows %s: row %d past tmax untouched", what, r);
-            gt_expect(nm, ((float *)outB.contents)[r * H * d] == 777.0f);
-            continue;
-        }
         uint16_t *cp = kv0[i];
         for (int y = 0; y < 2; y++) {
             nn_ref_kv_post((y ? xv : xk) + r * C, w[y], (y ? dv : dk) + r * G * 4, (float *)conv0[i] + y * 3 * C, G, d,
@@ -854,7 +985,7 @@ static void case_attn(const char *what,
 
     for (int r = 0; r < R; r++) {
         const int32_t t = rs.rows[r].t, last = rs.rows[r].run + len[rs.run_of[r]] - 1;
-        if (t >= tmax || rs.rows[last].t - t >= crows) continue;
+        if (rs.rows[last].t - t >= crows) continue;
         for (int y = 0; y < 2; y++) {
             const uint16_t *gp = B[rs.run_of[r]].kv.contents, *wp = kv0[rs.run_of[r]];
             for (int g = 0; g < G; g++) {
@@ -871,6 +1002,8 @@ static void case_attn(const char *what,
     }
     free(got);
     free(ref);
+    free(wantcapk);
+    free(wantcapv);
     for (int i = 0; i < nrun; i++) {
         free(kv0[i]);
         free(conv0[i]);
@@ -907,10 +1040,21 @@ static int suite(int m) {
      * runs across the ring's wrap, a run longer than the tiny ring, global visits with a row left to the
      * split path */
     case_attn("real local", 24, 8, 128, 16, 1024, 1024, 8192, (int[]){1, 4, 3}, (int32_t[]){5, 1021, 3000}, 3,
-              INT32_MAX);
-    case_attn("real global", 24, 8, 128, 16, 1024, 0, 2048, (int[]){3, 2}, (int32_t[]){0, 1023}, 2, NN_AF_MAX_KEYS);
-    case_attn("tiny local", 6, 2, 32, 16, 8, 8, 64, (int[]){12, 1, 3}, (int32_t[]){3, 0, 30}, 3, INT32_MAX);
-    case_attn("tiny global", 6, 2, 32, 16, 8, 0, 64, (int[]){2, 5}, (int32_t[]){7, 40}, 2, INT32_MAX);
+              INT32_MAX, 0);
+    case_attn("real global", 24, 8, 128, 16, 1024, 0, 2048, (int[]){3, 2}, (int32_t[]){0, 1023}, 2, NN_AF_MAX_KEYS,
+              0);
+    case_attn("tiny local", 6, 2, 32, 16, 8, 8, 64, (int[]){12, 1, 3}, (int32_t[]){3, 0, 30}, 3, INT32_MAX, 0);
+    case_attn("tiny global", 6, 2, 32, 16, 8, 0, 64, (int[]){2, 5}, (int32_t[]){7, 40}, 2, INT32_MAX, 0);
+    for (int cap = 0; cap <= 1; cap++) {
+        case_attn("split R2", 24, 8, 128, 16, 1024, 0, 2048, (int[]){2}, (int32_t[]){1023}, 1, NN_AF_MAX_KEYS, cap);
+        case_attn("split R16", 24, 8, 128, 16, 1024, 0, 2048, (int[]){16}, (int32_t[]){1016}, 1, NN_AF_MAX_KEYS,
+                  cap);
+    }
+    case_attn("split R4", 24, 8, 128, 16, 1024, 0, 2048, (int[]){4}, (int32_t[]){1022}, 1, NN_AF_MAX_KEYS, 1);
+    case_attn("split runs", 24, 8, 128, 16, 1024, 0, 2048, (int[]){2, 2}, (int32_t[]){1023, 1024}, 2,
+              NN_AF_MAX_KEYS, 1);
+    case_attn("split R8", 24, 8, 128, 16, 1024, 0, 2048, (int[]){8}, (int32_t[]){1020}, 1, NN_AF_MAX_KEYS, 1);
+    case_attn("split large", 6, 2, 32, 16, 1024, 0, 8300, (int[]){16}, (int32_t[]){8188}, 1, NN_AF_MAX_KEYS, 1);
     case_pack(16, 2304, 3);
     case_pack(7, 3072, 1);
     case_pack(1, 192, 2);

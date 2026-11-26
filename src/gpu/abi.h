@@ -164,6 +164,7 @@ enum {
     NN_QR_BUF_Q = 5,
     NN_QR_BUF_LREL = 6,
     NN_QR_BUF_ARGS = 7,
+    NN_QR_BUF_ROWS = 8,
 };
 typedef struct {
     int32_t X, t, log_scale;
@@ -225,6 +226,7 @@ enum {
     NN_ATTN_BUF_PART = 8,
     NN_ATTN_BUF_OUT = 9,
     NN_ATTN_BUF_ARGS = 10,
+    NN_ATTN_BUF_ROWS = 11,
 };
 typedef struct {
     int32_t H, X, t, window, rows, chunk, nsplit;
@@ -234,6 +236,8 @@ NN_ABI_SIZE(nn_attn_args, 32);
 
 #define NN_ATTN_TG 128
 #define NN_ATTN_GROUP 3 /* query heads per kv head (§1.1: 24 / 8) */
+#define NN_ATTN_MAX_SPLIT 128
+#define NN_ATTN_MIN_CHUNK 64
 
 /* ---- sconv_res (P7 with the residual add) -----------------------------------
  * x1 = bf16((sum_j w[c, j] x_{t-3+j} + x_t) / sqrt(5)), w bf16 [C, 4]; shifts the conv state;
@@ -980,18 +984,22 @@ NN_ABI_SIZE(nn_moer_args, 64);
 #define NN_MOEW2R_ROWS_PER_TG 32
 #define NN_MOESR_TG 256
 
-/* ---- kv_rows, attn_rows, kv_commit_rows (§3.3 A1-A8 for R rows) ------------------------------------
+/* ---- kv_rows, attn_rows, split rows, kv_commit_rows (§3.3 A1-A8 for R rows) -------------------------
  * The visit's region of row r's KV cache starts at rows[r].kv + kv_off: [K | V] halves of `v_off` bytes,
  * bf16 [G][crows][d], position s in row s mod window (local) or s (global, window 0). qg rows are the
  * fused u_q projection [q (H d) | gate (H d) | r (H R) | sink (H)] at ld nq.
- * kv_rows: for each run, threadgroup (g, k|v) runs rows run .. in order up to the first with t >= tmax:
- *   attn_fused's conv (static or dynamic), clip and RMS, writing the bf16 row to the cache
- *   (staged == 0) or to the staging rows ST[r] (bf16 [R][G][d], K then V at + R G d). Conv states of
+ * kv_rows: for each run, threadgroup (g, k|v) runs rows run .. in order. Rows below tmax use
+ *   attn_fused's conv (static or dynamic), clip and RMS; rows at t >= tmax use kv_post's reduction,
+ *   writing the bf16 row to the cache (staged == 0) or to the staging rows ST[r] (bf16 [R][G][d],
+ *   K then V at + R G d). Conv states of
  *   k and v at rows[r].conv + conv_off[0 or 1]. x f32 [R, G d]; delta f32 [R, G 4] (dynamic).
  *   Grid: (G, 2, R) threadgroups of d threads; only a run's first row's threadgroups work.
  * attn_rows: attn_fused's attention for row r with t < tmax: q and r prepared from qg (tau of t), keys
  *   s0 .. t, a key at s >= rows[run].t from the staging rows when staged, else from the cache.
  *   out f32 [R, H d]. Grid: (G, R) threadgroups of NN_AF_TG threads.
+ * qr_rows and attn_dec_*_rows: qr_post and attn_dec_* for every row with t >= tmax, row r in grid z,
+ *   row-major q, lrel, logits, stats, partial, gate, sink and out slices; a row's own nn_attn_split
+ *   bounds its x threadgroups. Grids as attention_split dispatches them.
  * kv_commit_rows: staged rows into each row's cache ring, skipping a row a later row of its run
  *   replaces. Grid: (ceil(G d / 8 / NN_KVCR_TG), 2, R) threadgroups of NN_KVCR_TG threads.
  * d / 8 is a power of two, NN_ATTN_GROUP <= d / 8, d <= 256, R <= 32. */
