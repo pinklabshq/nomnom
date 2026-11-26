@@ -1826,3 +1826,37 @@ Decode unchanged: tg128 `main` 64.58, 64.14; prefix-cache build 64.45, 64.41.
 | `SPEC=1 W=4 TOPK_MIN_W=0.2` (balanced) | 97.0 | 86.0 |
 
 The first balanced HumanEval run lost 26 of 100 problems to GPU out-of-memory errors while another process ran the test suite against the real model; the rerun alone had none. Balanced holds the task scores within the run-to-run spread, on top of its corpus figures (mean KL 0.0229, ΔNLL -0.32%). It stays opt-in, as every lossy setting does.
+
+## 2026-11-26: multi-row step costs after the expert row kernels, and SPEC_W=8 by default
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, 20-core GPU, macOS 27.2; AC Power, `powermode 2`; subagent tests paused |
+| Commits | `main` `fbc635b`; `perf-spec-cost` |
+| Method | `build/profile <model> --bw 260 --pos 2000 --rows 2,3,4,6,8 --text short.txt --tokens 16 --warmup 4 --reps 3`; `NOMNOM_EXP_SPEC=1 NOMNOM_EXP_SPEC_W=<w> nomnom bench <model> --reps 3`; `tools/eval/spec_workloads.py --reps 1` against `nomnom serve` |
+
+Consecutive multi-row steps at position 2000 against a 17.25 ms decode step (GPU ms as shipped):
+
+| rows | ms | x decode | 2026-11-25 table |
+|---:|---:|---:|---:|
+| 2 | 24.87 | 1.44 | 1.35 |
+| 3 | 29.18 | 1.69 | |
+| 4 | 32.63 | 1.89 | 2.2 |
+| 6 | 41.24 | 2.39 | |
+| 8 | 46.65 | 2.70 | 2.95 |
+
+With the expert row kernels of this session a 4-row step is 32.6 ms (S1's target was 26 ms) and an 8-row step costs 2.7 decode steps.
+
+| | W=4 tg128 | W=8 tg128 |
+|---|---|---|
+| gate with the old table (`main`) | 86.92, 86.97 | 93.25 |
+| gate with the new table | 86.00, 86.09 | 93.94 |
+
+Workloads (tok/s), old table at W=4 (two runs) / new table at W=4 / new table at W=8: copy 72.6, 77.3 / 74.1 / 89.2; edit 47.5, 56.7 / 55.9 / 55.6; chat 51.6, 58.3 / 56.5 / 59.4; prose1 56.1, 61.5 / 58.7 / 59.7; prose2 57.9, 62.1 / 59.0 / 60.5. The first old-table server run was slow across the board, the second is the comparable one.
+
+### Reading the result
+
+- The new cost table is neutral (-1% at W=4, +0.7% at W=8 on the bench); not merged. The gate's acceptance model, not the cost table, decides most steps.
+- The window width is the lever: W=8 is 8% faster than W=4 on the bench and 15-20% faster on copy, level elsewhere. `SPEC_W` now defaults to 8.
+
+Quality at the new default, `SPEC=1` (W=8), 100 problems each: GSM8K 96.0, HumanEval 85.0 (q4 baseline 96.0 / 87.8; `SPEC=1 W=4` 98 / 82).
