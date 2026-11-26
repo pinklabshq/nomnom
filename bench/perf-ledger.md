@@ -2223,3 +2223,20 @@ GPU ms of one multi-row step of consecutive tokens at position 2000, and the sha
 A verify step costs what it does mostly because its tokens touch more experts: 8 tokens read 34.6 distinct experts per visit against 8 for one token, and the MoE floor alone is 28.6 of the 8-row step's 39.9 ms floor. What is left to recover: w2 in multi-row steps sits at 67-71% of its floor where w13 on the same experts reaches 80-89% (4-7 ms per step), and at 16 rows the dense GEMVs fall off (q/k/v 39%, unembedding 47%: +2.8 ms from 8 to 16 rows). Both are being reworked behind knobs.
 
 Native target for the DFlash drafter: a `--quant native` file with the NVFP4 unembedding, its proxy and the drafter (18.85 GB, built with a local converter change) loads and decodes (chat 41.5 tok/s plain), but neither `SPEC=1` nor `SPEC=3` speculates on it: the multi-row path takes only NVFP4 dense matrices and turns speculation off for bf16 ones. Measuring the drafter's acceptance against the native target needs a draft-only shadow mode on plain decode instead.
+
+## 2026-11-27: wider w2 tiles in multi-row steps (killed)
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, 20-core GPU, macOS 27.2; AC Power, `powermode 2`; agent builds and tests paused |
+| Commits | worktree on main `4f41942` (not committed) |
+| Method | `NOMNOM_EXP_W2_ROWS=<0|1> build/profile <model> --bw 260 --pos 2000 --tokens 8 --warmup 2 --reps 3 --rows 4,8,16`, 0 1 1 0; `NOMNOM_EXP_SPEC=1 nomnom bench --reps 3`, 0 1 1 0; `tools/eval/spec_workloads.py --reps 1`, warm-up, 0 1 1 0 |
+
+`moe_w2_rows` launches as many threadgroups per expert as `moe_w13_rows` (72, 32 output rows each) but streams half the bytes per threadgroup (K = 1152 against 2304). A fit of the step times to threadgroups x (fixed cost + bytes / bandwidth) gave about 1 us of fixed cost per threadgroup, so the variant ran two 8-row blocks per simdgroup, 64 output rows per threadgroup, 36 threadgroups per expert, bit-identical output (same K order per row).
+
+| moe w2 + acc, ms per step | 4 rows | 8 rows | 16 rows |
+|---|---|---|---|
+| `W2_ROWS=0` | 7.67, 7.56 | 13.35, 13.41 | 20.50, 21.01 |
+| `W2_ROWS=1` | 7.69, 7.80 | 13.97, 13.65 | 21.13, 21.43 |
+
+Expected 8 rows 13.5 -> 10.8 ms; it is 0.3-0.6 ms slower at 8 and 16 rows. Bench `SPEC=1` tg128 102.31, 102.30 against 101.41, 101.86; the workloads are level and token-identical (copy 123.0 / 122.4, chat 61.8 / 61.8). Halving the threadgroups halves the loads in flight per core; the per-threadgroup cost the fit attributes is latency the extra threadgroups were hiding, not overhead. The w2 gap to w13 stays at 70% against 89% of the floor.
