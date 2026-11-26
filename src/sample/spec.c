@@ -30,6 +30,22 @@ float nn_spec_step_cost(int rows) {
                                   (float)(tab[nt - 1].rows - tab[nt - 2].rows);
 }
 
+int nn_spec_pick_drafts(int avail, double p, float min_accepted) {
+    int best = 0;
+    double best_v = 1.0, e = 0.0, pk = 1.0;
+    for (int n = 1; n <= avail; n++) {
+        pk *= p;
+        e += pk;
+        if (e < (double)min_accepted) continue;
+        const double v = (1.0 + e) / (double)nn_spec_step_cost(n + 1);
+        if (v > best_v) {
+            best_v = v;
+            best = n;
+        }
+    }
+    return best;
+}
+
 int nn_spec_verify_pays(int rows, int drafted, double rate, float min_accepted) {
     const double accepted = rate * drafted;
     return accepted >= min_accepted && 1.0 + accepted > (double)nn_spec_step_cost(rows);

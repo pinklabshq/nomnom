@@ -109,7 +109,7 @@ int main(void) {
         nn_exp_t out;
         char err[256] = "";
         if (!any_exp_var()) {
-            CHECK(nn_exp_load(&out, err, sizeof err) == 0 && out.desc[0] == '\0' && out.spec == 0 && out.spec_w == 8 &&
+            CHECK(nn_exp_load(&out, err, sizeof err) == 0 && out.desc[0] == '\0' && out.spec == 0 && out.spec_w == 16 &&
                       out.spec_min == 0.5f,
                   "load with no experiment set succeeds with speculative decoding off");
             CHECK(setenv("NOMNOM_EXP_SPEC", "1", 1) == 0 && setenv("NOMNOM_EXP_SPEC_W", "3", 1) == 0 &&

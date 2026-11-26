@@ -29,5 +29,8 @@ void nn_ngram_truncate(nn_ngram_t *g, size_t n);
  * with accepted > drafted is ignored */
 void nn_ngram_record(nn_ngram_t *g, int match_len, int drafted, int accepted);
 double nn_ngram_accept_rate(const nn_ngram_t *g, int match_len);
+/* the chance a draft is accepted given the drafts before it were: decayed accepted drafts over accepted
+ * drafts plus verifies that rejected one (a geometric model's estimate), 0.5 before any data */
+double nn_ngram_next_rate(const nn_ngram_t *g, int match_len);
 
 #endif /* NN_NGRAM_H */

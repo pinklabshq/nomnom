@@ -51,6 +51,24 @@ int main(void) {
     CHECK(!nn_spec_verify_pays(2, 1, (double)nn_spec_step_cost(2) - 1.0, 0) && !nn_spec_verify_pays(2, 1, 0.4, 0.5f) &&
               nn_spec_verify_pays(2, 1, 0.45, 0.44f),
           "the gate requires strictly more than cost and at least the accepted-draft minimum");
+    CHECK(nn_spec_pick_drafts(7, 0.0, 0.0f) == 0 && nn_spec_pick_drafts(0, 0.9, 0.5f) == 0,
+          "no drafts are verified when none can be accepted or none are available");
+    CHECK(nn_spec_pick_drafts(15, 0.99, 0.5f) == 15, "a near-certain draft run verifies every draft");
+    {
+        const int n = nn_spec_pick_drafts(15, 0.6, 0.5f);
+        double e = 0, pk = 1, best = 0;
+        int want = 0;
+        for (int k = 1; k <= 15; k++) {
+            pk *= 0.6;
+            e += pk;
+            const double v = (1 + e) / nn_spec_step_cost(k + 1);
+            if (e >= 0.5 && v > 1 && v > best) best = v, want = k;
+        }
+        CHECK(n == want && n > 0 && n < 15, "a middling rate picks the best expected tokens per cost (%d, want %d)", n,
+              want);
+    }
+    CHECK(nn_spec_pick_drafts(15, 0.3, 0.5f) == 0, "a low rate pays for no verify step");
+    CHECK(nn_spec_pick_drafts(3, 0.6, 2.0f) == 0, "the accepted-draft minimum still applies");
     printf("%s\n", g_fail ? "FAILED" : "all passed");
     return g_fail ? 1 : 0;
 }
