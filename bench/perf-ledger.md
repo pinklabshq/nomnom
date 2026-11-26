@@ -2026,3 +2026,22 @@ Changes: the 7 draft rows' top-K in one dispatch, a proxy scan with one row per 
 | `SPEC=2` (MTP) | 96.56, 96.06 | 111.6, 112.6 | 52.7, 53.3 | 54.5, 55.5 | 59.0, 59.8 | 59.9, 60.6 |
 
 Expected chat and prose at 70-80 tok/s; MTP is slower on every workload. On chat it verified 162 windows with 196 of 459 drafts accepted (43% per draft, about 1.2 tokens per step) against 80 windows and 120 of 268 for the n-gram drafter alone; the draft plus an extra verify row costs more than 1.2 tokens buy at 1.44-1.89 decode steps per small window. Parked; the DFlash 2 drafter (issue #100, model-card acceptance length 3.9 on chat against MTP's 2.95) is the remaining candidate for chat and prose.
+
+## 2026-11-26: batched long-context verify attention; gate recovery on the geometric gate (not merged)
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, 20-core GPU, macOS 27.2; AC Power, `powermode 2`; agent builds and tests paused |
+| Commits | `perf-rows-split-batch` (merged as `a4abdc5`); `perf-spec-recover2` against `a4abdc5` |
+| Method | `build/profile <model> --bw 260 --pos 2000 --rows 16 ...`; `NOMNOM_EXP_SPEC=1 nomnom bench <model> --reps 3`; `tools/eval/spec_workloads.py --reps 1` against `nomnom serve`, a warm-up server first |
+
+**Batched split attention.** Rows past 1024 keys in global visits ran the decode attention one row at a time; one batched set of dispatches with per-row scratch now covers them, bit-identical. 16-row step at position 2000: that attention 6.25 -> 3.88 ms (104% of its read floor), step 74.4 -> 72.7 ms. Expected about 2 ms for the attention; it is now bandwidth-bound. On the workloads (main `a4abdc5`, second and third server runs) copy runs at 121.9 and 122.4 tok/s, against 104-108 before: the copy prompt's 4k tokens keep every verify step past 1024 keys.
+
+**Gate recovery on the geometric gate.** Declined drafts relax the next-draft rate toward the 0.5 prior, so one early miss cannot shut a match length for good. Expected chat and edit +2-5 tok/s; measured level:
+
+| tok/s | bench | copy | edit | chat | prose1 | prose2 |
+|---|---|---:|---:|---:|---:|---:|
+| `main` | 102.57, 102.48 | 100.6, 121.9 | 58.8, 59.6 | 59.7, 61.0 | 60.7, 64.0 | 64.1, 63.2 |
+| recovery | 101.89, 102.17 | 122.4, 115.8 | 59.5, 58.3 | 60.8, 60.9 | 63.6, 63.2 | 61.9, 62.7 |
+
+Not merged; kept on the branch for a gate that does stick.
