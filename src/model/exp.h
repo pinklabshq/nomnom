@@ -45,8 +45,6 @@ typedef struct {
 
 /* nonzero when any TOPK* knob changes the routing */
 int nn_exp_prunes(const nn_exp_t *x);
-/* nonzero when a knob changes what the multi-row kernels would have to compute */
-int nn_exp_rows_unsupported(const nn_exp_t *x);
 
 /* nn_exp_parse over the process environment (extern char **environ) and the engine's knob table,
  * into *out after zeroing it and applying the engine defaults. 0, or -1 with err set. */
