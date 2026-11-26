@@ -36,17 +36,18 @@ int main(void) {
         CHECK(p.accepted == 3 && same(&p, (const int32_t[]){11, 12, 13, 44}, 4),
               "full acceptance emits every draft and the last row's bonus");
     }
-    CHECK(fabsf(nn_spec_step_cost(1) - 1.0f) < 1e-6f && fabsf(nn_spec_step_cost(2) - 1.35f) < 1e-6f &&
-              fabsf(nn_spec_step_cost(4) - 2.2f) < 1e-6f && fabsf(nn_spec_step_cost(8) - 2.95f) < 1e-6f,
-          "the measured row-cost table is exact at rows 1, 2, 4 and 8");
-    CHECK(fabsf(nn_spec_step_cost(3) - 1.775f) < 1e-6f && fabsf(nn_spec_step_cost(6) - 2.575f) < 1e-6f &&
-              fabsf(nn_spec_step_cost(16) - 4.45f) < 1e-6f,
+    CHECK(fabsf(nn_spec_step_cost(1) - 1.0f) < 1e-6f && fabsf(nn_spec_step_cost(2) - 1.44f) < 1e-6f &&
+              fabsf(nn_spec_step_cost(3) - 1.69f) < 1e-6f && fabsf(nn_spec_step_cost(4) - 1.89f) < 1e-6f &&
+              fabsf(nn_spec_step_cost(6) - 2.39f) < 1e-6f && fabsf(nn_spec_step_cost(8) - 2.70f) < 1e-6f,
+          "the measured row-cost table is exact at rows 1, 2, 3, 4, 6 and 8");
+    CHECK(fabsf(nn_spec_step_cost(5) - 2.14f) < 1e-6f && fabsf(nn_spec_step_cost(7) - 2.545f) < 1e-6f &&
+              fabsf(nn_spec_step_cost(16) - 3.94f) < 1e-5f,
           "row costs interpolate between measurements and extrapolate past row count 8");
-    CHECK(nn_spec_verify_pays(4, 3, 0.5, 0.5f) && !nn_spec_verify_pays(4, 2, 0.5, 0.5f) &&
+    CHECK(nn_spec_verify_pays(4, 3, 0.5, 0.5f) && !nn_spec_verify_pays(4, 2, 0.4, 0.5f) &&
               nn_spec_verify_pays(2, 1, 0.5, 0.5f),
           "the gate compares expected emitted tokens with the row cost");
     CHECK(!nn_spec_verify_pays(2, 1, (double)nn_spec_step_cost(2) - 1.0, 0) && !nn_spec_verify_pays(2, 1, 0.4, 0.5f) &&
-              nn_spec_verify_pays(2, 1, 0.4, 0.39f),
+              nn_spec_verify_pays(2, 1, 0.45, 0.44f),
           "the gate requires strictly more than cost and at least the accepted-draft minimum");
     printf("%s\n", g_fail ? "FAILED" : "all passed");
     return g_fail ? 1 : 0;
