@@ -1901,3 +1901,20 @@ The entry "multi-row step costs after the expert row kernels" called the re-meas
 Copy with the old table: 15 verify steps, 19 of 105 drafts accepted; with the new one 619 steps, 3,394 of 4,333 accepted, the same in both runs. The first windows on copy miss (the model's opening differs from the source text), the decayed acceptance for those match lengths drops to about 0.18, and the gate only learns from steps it verifies: at 2.95 decode steps for 8 rows it refuses every window from then on. At 2.70 the same early misses leave the gate open. The table is merged; a gate that cannot recover after a bad start is still fragile, which a decay toward the prior on refusals would fix.
 
 Copy-heavy text now runs at 104 tok/s with `SPEC=1`, against 57 tok/s plain (+82%).
+
+## 2026-11-26: gate recovery on refused drafts (not merged)
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, 20-core GPU, macOS 27.2; AC Power, `powermode 2`; subagent tests paused |
+| Commits | `perf-spec-recover` against `main` `2a5b2e7` |
+| Method | `NOMNOM_EXP_SPEC=1 nomnom bench <model> --reps 3` and `tools/eval/spec_workloads.py --reps 1` against `nomnom serve`, A B B A |
+
+Every draft the gate declines relaxes that match length's decayed acceptance toward the 0.5 prior by one record's decay, so a bad start wears off after about 25 declined drafts instead of never.
+
+| tok/s | bench tg128 | copy | edit | chat | prose1 | prose2 |
+|---|---|---:|---:|---:|---:|---:|
+| `main` | 96.87, 97.24 | 103.3, 99.1 | 58.9, 56.9 | 64.7, 62.6 | 64.4, 62.6 | 65.4, 62.6 |
+| recovery | 97.60, 97.18 | 91.0, 98.0 | 55.9, 57.1 | 61.6, 58.1 | 62.4, 60.8 | 63.7, 62.4 |
+
+Copy with recovery: 629 verify steps, 3,414 of 4,403 drafts accepted, against 619 and 3,394 of 4,333: the extra probes are mostly rejected. With the re-measured cost table the gate no longer sticks on these workloads, so the probes only cost. Kept on the branch for a gate that does stick.
