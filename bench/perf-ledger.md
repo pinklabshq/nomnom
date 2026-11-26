@@ -1860,3 +1860,25 @@ Workloads (tok/s), old table at W=4 (two runs) / new table at W=4 / new table at
 - The window width is the lever: W=8 is 8% faster than W=4 on the bench and 15-20% faster on copy, level elsewhere. `SPEC_W` now defaults to 8.
 
 Quality at the new default, `SPEC=1` (W=8), 100 problems each: GSM8K 96.0, HumanEval 85.0 (q4 baseline 96.0 / 87.8; `SPEC=1 W=4` 98 / 82).
+
+## 2026-11-26: shared-KV multi-row fused attention (killed)
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, 20-core GPU, macOS 27.2; AC Power, `powermode 2`; subagent tests paused |
+| Commits | `perf-attn-rows-shared` against `main` `356a21d` |
+| Method | `build/profile <model> --bw 260 --pos 2000 --rows 2,4,8 --text short.txt --tokens 16 --warmup 4 --reps 3`; `NOMNOM_EXP_SPEC=1 nomnom bench <model> --reps 3`, A B B A |
+
+`attn_rows` runs one threadgroup per (kv group, row) and each reads its row's keys, so an 8-row step "reads" 1,344 MB of KV against 169.5 MB in decode. `attn_rows_shared` takes blocks of up to 4 rows of one run per threadgroup, loads each key and value row once for the block and keeps bf16 probabilities per row (bit-identical outputs to `attn_rows` in `t_rows` across local and global visits, R 2-8, two-run batches and ring crossings).
+
+| rows | fused attention ms, `attn_rows` / shared | step GPU ms |
+|---:|---|---|
+| 2 | 2.55 / 6.45 | 23.00 / 27.49 |
+| 4 | 3.67 / 11.94 | 31.65 / 39.55 |
+| 8 | 6.01 / 12.10 | 45.29 / 50.17 |
+
+`SPEC=1` bench tg128: `main` 97.74, 97.87; shared 95.67, 95.31.
+
+### Why it lost
+
+The per-row rereads hit the cache: `attn_rows` at 8 rows already moves its nominal 1,344 MB at 224 GB/s (86% of the DRAM floor), so most of those bytes never reach DRAM. Sharing cuts the grid from G x R to G x ceil(R / 4) threadgroups (8 at R <= 4 on a 20-core GPU) and serializes the rows' softmax and PV work inside each, which costs more than the reads it saves. Not merged; the multi-row attention is latency- and parallelism-bound, not bandwidth-bound.
