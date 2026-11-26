@@ -2274,3 +2274,32 @@ After the wider tiles (64 output rows per threadgroup) came out slower, the oppo
 | `W2_ROWS=2` | 7.67, 7.66 | 13.31, 13.42 | 20.36, 20.70 |
 
 Level at every row count; bench `SPEC=1` 102.31, 102.46 against 102.41, 101.95. With 36, 72 and 144 threadgroups per expert all within noise or worse, the threadgroup count is not what holds w2 at 70% of its floor while w13 reaches 89%. The remaining difference between the two kernels is the shape of each row (K = 1152 against 2304, so half the bytes per output row behind each accumulator's reduction and store) and the bf16 input conversion `moe_ybf_rows` feeding w2; neither was isolated here.
+
+## 2026-11-27: DFlash 2 diagnosis: the missing embed_norm, native vs q4 acceptance, live code A/B (not merged)
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, 20-core GPU, macOS 27.2; AC Power, `powermode 2`; agent builds and tests paused |
+| Commits | `dflash2` `3faabd0` (drafter projections on the multi-row MMA GEMV, `embed_norm` applied); `dflash2-diag` `a1cdfb6` (`NOMNOM_DUMP_TAPS`, `tools/ref/dflash2_eval.py`) |
+| Method | Offline: `NOMNOM_DUMP_TAPS=<dir> nomnom serve` on `inkling-2-mini-{q4,native}-dflash.nnq` (plain greedy, 5 HumanEval, 5 GSM8K, chat, prose1, prose2), then `dflash2_eval.py --device cpu --embed-norm none,both --cand proxy16,exact16 --max-anchors 32` with the q4 file's drafter for both targets. Live: `NOMNOM_EXP_SPEC=<1|3> nomnom serve`, `spec_workloads.py`, warm-up, 1 3 3 1; `run_evals.py --suites humaneval,gsm8k --limit 10`, 1 3 3 1, tok/s from the server log |
+
+A parity audit against Inco AI's SGLang path found one real bug: SGLang embeds the draft block through the target's `get_input_embeddings()`, which for Inkling-2 is `embed_norm(embed_tokens(ids))`, and both the reference and `dflash_embed` skipped `embed_norm` (55-73% relative displacement of the block input on the real checkpoint). Tap indices and order, the two-tap convs, RoPE (theta 10000, NeoX, absolute positions), the 2048 window, softcap after correction at 30, K = 16 and the greedy path walk all match.
+
+Offline tokens per verify step (simulated speculative walk; mean over 32 anchors per file in brackets):
+
+| target | HumanEval x5 | GSM8K x5 | chat | prose1, prose2 | pooled |
+|---|---|---|---|---|---|
+| q4, `embed_norm` | 4.00-4.91 | 3.78-4.62 | 3.01 (3.28) | 2.26, 2.50 | 3.53 (4.38) |
+| native, `embed_norm` | 4.18-5.47 | 3.61-4.11 | 3.21 (3.84) | 2.05, 2.36 | 3.65 (4.35) |
+| either, without `embed_norm` | 1.00 | 1.00 | 1.00 | 1.00 | 1.00 |
+
+Without `embed_norm` the drafter accepted nothing; the 43% per draft measured live before was the n-gram drafts the hybrid gate mixes in. With it, the q4 target is within noise of the native one (3.53 against 3.65 pooled), so the NVFP4 requantization is not what limited acceptance, and code reaches the model card's 4.8-5.0. Exact top-16 candidates and the 2-bit proxy top-16 give the same numbers (3.531 against 3.533 pooled). The MMA projections cut the draft from 12.2-12.9 ms to 5.2-5.3 ms of GPU time.
+
+Live, `SPEC=3` against `SPEC=1`:
+
+| tok/s | copy | edit | chat | prose1 | prose2 | HumanEval + GSM8K x10 |
+|---|---:|---:|---:|---:|---:|---:|
+| `SPEC=1` | 117.1, 117.0 | 60.7, 60.8 | 61.9, 62.0 | 64.3, 64.2 | 64.5, 64.9 | 64.0, 63.8 |
+| `SPEC=3` | 115.8, 115.8 | 58.3, 58.0 | 60.5, 60.3 | 63.8, 63.9 | 63.8, 63.8 | 69.7, 69.6 |
+
+On fresh code and math DFlash 2 wins: +9% end to end including prefill, HumanEval 62.8 -> 52.3 s, GSM8K 50.6 -> 48.9 s, 3408 of 5564 drafts accepted over 1148 verify steps against 1712 of 2996 over 725. It loses 1-4% on copy, edit, chat and prose. Break-even on this GPU is about 3.6-4 tokens per step (an 8-row verify of 53-55 ms plus a 5 ms draft against a 15-17 ms plain step), so chat at 3.0 and prose at 2.3-2.5 cannot pay, and the gate uses the drafter on only 54 of 1019 chat tokens' steps. The keep gate (code/math >= 3.8 and chat >= 3.3 tokens per step, and an end-to-end win on non-copy code and chat without a copy regression) is met on code and missed on chat, so `SPEC=3` stays on its branch, not merged. What would change that: a cheaper 8-row verify, or a gate that sends only code-like contexts to the drafter.
