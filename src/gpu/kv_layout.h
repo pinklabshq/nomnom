@@ -6,8 +6,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define NN_ATTN_MAX_SPLIT 128
-#define NN_ATTN_MIN_CHUNK 64
+#include "gpu/abi.h"
 
 /* rows per kv head: a local visit's ring of min(window, max_ctx) rows, a global visit's max_ctx */
 static inline int64_t nn_kv_rows(int32_t window, int64_t max_ctx) {

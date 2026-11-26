@@ -12,7 +12,7 @@
 /* columns of the fused u_q projection: [q (H d) | gate (H d) | r (H R) | sink (H)] */
 static size_t nq_cols(const nn_dims_t *m) { return (size_t)(2 * m->H * m->d + m->H * m->R + m->H); }
 
-nn_rows_layout_t nn_rows_layout(const nn_dims_t *m, int R) {
+nn_rows_layout_t nn_rows_layout(const nn_dims_t *m, int R, int64_t ctx_rows) {
     const size_t r = (size_t)R, D = (size_t)m->D, Dq = (size_t)(m->H * m->d), Dkv = (size_t)(m->G * m->d);
     const size_t rk = r * (size_t)m->k, pr = (r + 1) / 2;
     nn_rows_layout_t a = {0};
@@ -30,6 +30,11 @@ nn_rows_layout_t nn_rows_layout(const nn_dims_t *m, int R) {
     a.dk = nn_take(&top, r * (size_t)m->G * 4 * 4);
     a.dv = nn_take(&top, r * (size_t)m->G * 4 * 4);
     a.kst = nn_take(&top, 2 * r * Dkv * 2);
+    a.q = nn_take(&top, r * Dq * 4);
+    a.lrel = nn_take(&top, r * (size_t)m->H * (size_t)m->X * 4);
+    a.att_logits = nn_take(&top, r * (size_t)m->H * (size_t)ctx_rows * 2);
+    a.att_stats = nn_take(&top, r * nn_attn_stats_bytes((int32_t)m->H));
+    a.att_part = nn_take(&top, r * nn_attn_part_bytes((int32_t)m->H, (int32_t)m->d));
     a.o = nn_take(&top, r * Dq * 4);
     a.op = nn_take(&top, pr * Dq * 4);
     a.x2 = nn_take(&top, r * D * 4);
@@ -158,8 +163,24 @@ int nn_rows_pipes_init(nn_rows_pipes_t *p, nn_gpu_t *g, const nn_weights_t *w, i
     PIPE(p->ybf, "moe_ybf_rows", NULL, 0);
     PIPE(p->sum, "moe_sum_rows", NULL, 0);
     const nn_fc_t fd[2] = {{NN_FC_HEAD_D, 0, (int32_t)dm->d}, {NN_FC_REL_R, 0, (int32_t)dm->R}};
-    PIPE(p->kv, "kv_rows", fd, 1);
-    PIPE(p->attn, "attn_rows", fd, 2);
+    const nn_fc_t fk[3] = {{NN_FC_HEAD_D, 0, (int32_t)dm->d}, {NN_FC_KV_FP8, 1, 1}, {NN_FC_REL_R, 0, (int32_t)dm->R}};
+    PIPE(p->kv[0], "kv_rows", fd, 1);
+    PIPE(p->attn[0], "attn_rows", fd, 2);
+    PIPE(p->qr, "qr_rows", fd, 2);
+    PIPE(p->qk[0], "attn_dec_qk_rows", fd, 2);
+    PIPE(p->pv[0], "attn_dec_pv_rows", fd, 2);
+    PIPE(p->out, "attn_dec_out_rows", fd, 2);
+    if (dm->kv_esize == 1) {
+        PIPE(p->kv[1], "kv_rows", fk, 3);
+        PIPE(p->attn[1], "attn_rows", fk, 3);
+        PIPE(p->qk[1], "attn_dec_qk_rows", fk, 3);
+        PIPE(p->pv[1], "attn_dec_pv_rows", fk, 3);
+    } else {
+        p->kv[1] = p->kv[0];
+        p->attn[1] = p->attn[0];
+        p->qk[1] = p->qk[0];
+        p->pv[1] = p->pv[0];
+    }
     PIPE(p->commit, "kv_commit_rows", fd, 1);
     PIPE(p->ring, "kv_ring_rows", fd, 1);
     const nn_fc_t fn = {NN_FC_ATTN_RES_NORM, 1, 1}, fm = {NN_FC_MSG_ROWS, 1, 1};
@@ -348,57 +369,46 @@ static void msg_gate(rx_t *x, size_t xo, size_t x_gs, size_t mo, const nn_layer_
     nn_dispatch(x->e, x->rp->msg_out, out_tg, (NSUInteger)ng, (NSUInteger)x->R, NN_MSG_TG);
 }
 
-/* A1-A8 for row r of a global visit past attn_fused's keys: the decode graph's split path, with
- * r's context's arena as scratch and its cache and conv states, after kv_rows ran its run's earlier
- * rows */
-static void attention_split(rx_t *x, const nn_layer_wt_t *L, int v, int r, const nn_attnr_args *aa) {
+/* The decode split path for every row past attn_fused's keys, batched over rows. */
+static void attention_split(rx_t *x, const nn_layer_wt_t *L, const nn_attnr_args *aa) {
     const nn_dims_t *m = x->m;
-    nn_ctx_bufs_t *c = x->c[r];
-    const nn_arena_t *ar = &c->ar;
-    const int32_t t = x->rows[r].t;
-    const size_t Dq = (size_t)(m->H * m->d), qrow = x->L.qg + (size_t)r * nq_cols(m) * 4;
-    const nn_qr_args qa = {(int32_t)m->X, t, 1, m->th_qk, m->th_rel, m->alpha, (float)m->n0};
-    sx(x, qrow, NN_QR_BUF_QIN);
-    sx(x, qrow + 2 * Dq * 4, NN_QR_BUF_RIN);
+    const nn_rows_layout_t *P = &x->L;
+    const size_t Dq = (size_t)(m->H * m->d);
+    int nsmax = 0;
+    for (int r = 0; r < x->R; r++)
+        if (x->rows[r].t >= aa->tmax) {
+            int32_t chunk, ns;
+            const int32_t n = x->rows[r].t - nn_attn_first_key(x->rows[r].t, aa->window) + 1;
+            nn_attn_split(n, &chunk, &ns);
+            if (ns > nsmax) nsmax = ns;
+        }
+    if (!nsmax) return;
+    mark(x, NN_PG_ATTN_SPLIT);
+
+    sx(x, P->qg, NN_QR_BUF_QIN);
+    sx(x, P->qg + 2 * Dq * 4, NN_QR_BUF_RIN);
     sw(x, &L->q_scale, NN_QR_BUF_QSCALE);
     sw(x, &L->rel_scale, NN_QR_BUF_RSCALE);
     sw(x, &L->rel_proj, NN_QR_BUF_PROJ);
-    nn_set_buf(x->e, c->arena, ar->q, NN_QR_BUF_Q);
-    nn_set_buf(x->e, c->arena, ar->lrel, NN_QR_BUF_LREL);
-    nn_set_bytes(x->e, &qa, sizeof qa, NN_QR_BUF_ARGS);
-    nn_dispatch(x->e, x->p->qr, (NSUInteger)m->H, 1, 1, NN_QR_TG);
+    sx(x, P->q, NN_QR_BUF_Q);
+    sx(x, P->lrel, NN_QR_BUF_LREL);
+    nn_set_bytes(x->e, aa, sizeof *aa, NN_QR_BUF_ARGS);
+    set_rows(x, NN_QR_BUF_ROWS);
+    nn_dispatch(x->e, x->rp->qr, (NSUInteger)m->H, 1, (NSUInteger)x->R, NN_QR_TG);
 
-    const size_t Dkv = (size_t)(m->G * m->d);
-    const nn_kv_args ka = {(int32_t)m->G, aa->crows, t, 1, m->th_qk, m->eps};
-    sx(x, x->L.k0 + (size_t)r * Dkv * 4, NN_KV_BUF_XK);
-    sx(x, x->L.v0 + (size_t)r * Dkv * 4, NN_KV_BUF_XV);
-    sw(x, &L->k_conv, NN_KV_BUF_WK);
-    sw(x, &L->v_conv, NN_KV_BUF_WV);
-    sx(x, x->L.dk + (size_t)r * (size_t)m->G * 16, NN_KV_BUF_DK);
-    sx(x, x->L.dv + (size_t)r * (size_t)m->G * 16, NN_KV_BUF_DV);
-    nn_set_buf(x->e, c->conv, c->conv_off[v][NN_CONV_K], NN_KV_BUF_SK);
-    nn_set_buf(x->e, c->conv, c->conv_off[v][NN_CONV_V], NN_KV_BUF_SV);
-    nn_set_buf(x->e, c->kv, aa->kv_off, NN_KV_BUF_K);
-    nn_set_buf(x->e, c->kv, aa->kv_off + aa->v_off, NN_KV_BUF_V);
-    nn_set_bytes(x->e, &ka, sizeof ka, NN_KV_BUF_ARGS);
-    nn_dispatch(x->e, x->p->kv, (NSUInteger)m->G, 2, 1, (NSUInteger)m->d);
-
-    nn_attn_args a = {(int32_t)m->H, (int32_t)m->X, t, 0, aa->crows, 0, 0, aa->scale};
-    nn_attn_split(t + 1, &a.chunk, &a.nsplit);
-    nn_set_buf(x->e, c->arena, ar->q, NN_ATTN_BUF_Q);
-    nn_set_buf(x->e, c->kv, aa->kv_off, NN_ATTN_BUF_K);
-    nn_set_buf(x->e, c->kv, aa->kv_off + aa->v_off, NN_ATTN_BUF_V);
-    nn_set_buf(x->e, c->arena, ar->lrel, NN_ATTN_BUF_LREL);
-    sx(x, qrow + (2 * Dq + (size_t)(m->H * m->R)) * 4, NN_ATTN_BUF_SINK);
-    sx(x, qrow + Dq * 4, NN_ATTN_BUF_GATE);
-    nn_set_buf(x->e, c->arena, ar->att_logits, NN_ATTN_BUF_LOGITS);
-    nn_set_buf(x->e, c->arena, ar->att_stats, NN_ATTN_BUF_STATS);
-    nn_set_buf(x->e, c->arena, ar->att_part, NN_ATTN_BUF_PART);
-    sx(x, x->L.o + (size_t)r * Dq * 4, NN_ATTN_BUF_OUT);
-    nn_set_bytes(x->e, &a, sizeof a, NN_ATTN_BUF_ARGS);
-    nn_dispatch(x->e, x->p->qk, (NSUInteger)a.nsplit, (NSUInteger)m->G, 1, NN_ATTN_TG);
-    nn_dispatch(x->e, x->p->pv, (NSUInteger)a.nsplit, (NSUInteger)m->G, 1, NN_ATTN_TG);
-    nn_dispatch(x->e, x->p->out, (NSUInteger)m->H, 1, 1, (NSUInteger)m->d);
+    sx(x, P->q, NN_ATTN_BUF_Q);
+    sx(x, P->lrel, NN_ATTN_BUF_LREL);
+    sx(x, P->qg + (2 * Dq + (size_t)(m->H * m->R)) * 4, NN_ATTN_BUF_SINK);
+    sx(x, P->qg + Dq * 4, NN_ATTN_BUF_GATE);
+    sx(x, P->att_logits, NN_ATTN_BUF_LOGITS);
+    sx(x, P->att_stats, NN_ATTN_BUF_STATS);
+    sx(x, P->att_part, NN_ATTN_BUF_PART);
+    sx(x, P->o, NN_ATTN_BUF_OUT);
+    nn_set_bytes(x->e, aa, sizeof *aa, NN_ATTN_BUF_ARGS);
+    set_rows(x, NN_ATTN_BUF_ROWS);
+    nn_dispatch(x->e, x->rp->qk[L->global], (NSUInteger)nsmax, (NSUInteger)m->G, (NSUInteger)x->R, NN_ATTN_TG);
+    nn_dispatch(x->e, x->rp->pv[L->global], (NSUInteger)nsmax, (NSUInteger)m->G, (NSUInteger)x->R, NN_ATTN_TG);
+    nn_dispatch(x->e, x->rp->out, (NSUInteger)m->H, 1, (NSUInteger)x->R, (NSUInteger)m->d);
 }
 
 /* §3.3 A1-A8 and L5-L6 for visit v: the projections, the K and V rows, attention per row, then wo
@@ -454,12 +464,8 @@ static void attention(rx_t *x, const nn_layer_wt_t *L, int v, const size_t u[3],
     nn_set_buf(x->e, x->rb ? x->rb : x->X, x->rb ? nn_rollback_conv_off(m, v, NN_CONV_V) : 0, NN_KVR_BUF_CAPV);
     nn_set_bytes(x->e, &a, sizeof a, NN_KVR_BUF_ARGS);
     set_rows(x, NN_KVR_BUF_ROWS);
-    nn_dispatch(x->e, x->rp->kv, (NSUInteger)G, 2, (NSUInteger)x->R, (NSUInteger)d);
-    for (int r = 0; r < x->R; r++)
-        if (x->rows[r].t >= a.tmax) {
-            mark(x, NN_PG_ATTN_SPLIT);
-            attention_split(x, L, v, r, &a);
-        }
+    nn_dispatch(x->e, x->rp->kv[L->global], (NSUInteger)G, 2, (NSUInteger)x->R, (NSUInteger)d);
+    attention_split(x, L, &a);
 
     mark(x, NN_PG_ATTN);
     sx(x, P->qg, NN_AR_BUF_QIN);
@@ -470,7 +476,7 @@ static void attention(rx_t *x, const nn_layer_wt_t *L, int v, const size_t u[3],
     sx(x, P->o, NN_AR_BUF_OUT);
     nn_set_bytes(x->e, &a, sizeof a, NN_AR_BUF_ARGS);
     set_rows(x, NN_AR_BUF_ROWS);
-    nn_dispatch(x->e, x->rp->attn, (NSUInteger)G, (NSUInteger)x->R, 1, NN_AF_TG);
+    nn_dispatch(x->e, x->rp->attn[L->global], (NSUInteger)G, (NSUInteger)x->R, 1, NN_AF_TG);
     if (a.staged) {
         if (x->rb) {
             const nn_ringr_args z = {x->rb_first, x->rb_n, 0, 0};
@@ -647,7 +653,7 @@ void nn_rows_encode(id<MTLCommandBuffer> cb,
               .w = w,
               .m = &w->dm,
               .c = c,
-              .L = nn_rows_layout(&w->dm, R),
+              .L = nn_rows_layout(&w->dm, R, c[0]->ctx),
               .X = scratch,
               .rb = rollback,
               .R = R,

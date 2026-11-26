@@ -1991,3 +1991,91 @@ A 16-row step at position 2000 (`main`): 74.5 ms, of which w13 26.9 (66% of floo
 | 16 | 178.7 | 11.2 |
 
 A batch step runs the multi-row kernels over unrelated sequences: their experts barely overlap (14.8 distinct experts per visit for 2 sequences against 10.7 for 2 consecutive tokens) and each reads its own KV, so two streams cost nearly two decode steps (26.1 ms against 15.9 ms, entry "multi-row step costs"). Aggregate throughput at 16 streams is 2.7x one stream. Expected 300-500 tok/s at 16 streams; the expert union is the limit, as for verify steps.
+
+## 2026-11-26: 32 streams and 32-row steps (not merged)
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, 20-core GPU, macOS 27.2; AC Power, `powermode 2`; agent builds and tests paused |
+| Commits | `perf-rows-32` against `main` `601cbe2` |
+| Method | `nomnom serve <model> --ctx 512 --parallel 32`; N concurrent greedy chat requests, 256 completion tokens each, aggregate = all completion tokens / wall time |
+
+`NN_BATCH_MAX` and `NN_ROWS_MAX` go from 16 to 32, with a fourth expert tile class (17-32 entries, simdgroup-matrix TB=4). A first measurement showed 257 tok/s at 32 streams; review found `moe_group_rows` scanned only the first 128 entries (its 128 threads one per entry), so rows past 16 at k = 8 never reached the expert kernels. Fixed (entries strided over the threads, k = 8 tests at R = 24 and 32), then:
+
+| concurrent streams | aggregate tok/s | per stream |
+|---:|---:|---:|
+| 16 | 172.9 | 10.8 |
+| 32 | 175.0 | 5.5 |
+
+Expected about 200 tok/s at 32 streams; 32 unrelated sequences route to nearly every expert of each visit, so a 32-row batch step costs about twice a 16-row one and the aggregate stays flat. Not merged (no gain, one more tile class to maintain); the branch keeps it. Only 19 contexts of 1,024 positions fit the 19.07 GB working set next to the model, so more streams also need smaller contexts or the raised wired limit.
+
+## 2026-11-26: MTP drafter with a cheaper draft (still not merged)
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, 20-core GPU, macOS 27.2; AC Power, `powermode 2`; agent builds and tests paused |
+| Commits | `perf-mtp-fast` (perf-mtp-drafter merged with main, plus the changes below) |
+| Model | `inkling-2-mini-q4-mtp.nnq` |
+| Method | `NOMNOM_EXP_SPEC=<1|2> nomnom bench <model> --reps 3`, A B B A; `tools/eval/spec_workloads.py --reps 1`, one warm-up server, then 1 2 2 1 |
+
+Changes: the 7 draft rows' top-K in one dispatch, a proxy scan with one row per simdgroup and less register pressure, a dedicated bf16 GEMV for `down_proj`, and the review's gate fixes (MTP acceptance tracked with the geometric model, the drafter run only when a verify can follow, the draft's cost in the gate, probes every 32 steps, per-context tap capture, capture released on free).
+
+| tok/s | bench | copy | edit | chat | prose1 | prose2 |
+|---|---|---:|---:|---:|---:|---:|
+| `SPEC=1` | 102.23, 102.28 | 115.5, 117.3 | 60.2, 60.1 | 61.4, 61.4 | 63.6, 61.7 | 64.3, 62.9 |
+| `SPEC=2` (MTP) | 96.56, 96.06 | 111.6, 112.6 | 52.7, 53.3 | 54.5, 55.5 | 59.0, 59.8 | 59.9, 60.6 |
+
+Expected chat and prose at 70-80 tok/s; MTP is slower on every workload. On chat it verified 162 windows with 196 of 459 drafts accepted (43% per draft, about 1.2 tokens per step) against 80 windows and 120 of 268 for the n-gram drafter alone; the draft plus an extra verify row costs more than 1.2 tokens buy at 1.44-1.89 decode steps per small window. Parked; the DFlash 2 drafter (issue #100, model-card acceptance length 3.9 on chat against MTP's 2.95) is the remaining candidate for chat and prose.
+
+## 2026-11-26: batched long-context verify attention; gate recovery on the geometric gate (not merged)
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, 20-core GPU, macOS 27.2; AC Power, `powermode 2`; agent builds and tests paused |
+| Commits | `perf-rows-split-batch` (merged as `a4abdc5`); `perf-spec-recover2` against `a4abdc5` |
+| Method | `build/profile <model> --bw 260 --pos 2000 --rows 16 ...`; `NOMNOM_EXP_SPEC=1 nomnom bench <model> --reps 3`; `tools/eval/spec_workloads.py --reps 1` against `nomnom serve`, a warm-up server first |
+
+**Batched split attention.** Rows past 1024 keys in global visits ran the decode attention one row at a time; one batched set of dispatches with per-row scratch now covers them, bit-identical. 16-row step at position 2000: that attention 6.25 -> 3.88 ms (104% of its read floor), step 74.4 -> 72.7 ms. Expected about 2 ms for the attention; it is now bandwidth-bound. On the workloads (main `a4abdc5`, second and third server runs) copy runs at 121.9 and 122.4 tok/s, against 104-108 before: the copy prompt's 4k tokens keep every verify step past 1024 keys.
+
+**Gate recovery on the geometric gate.** Declined drafts relax the next-draft rate toward the 0.5 prior, so one early miss cannot shut a match length for good. Expected chat and edit +2-5 tok/s; measured level:
+
+| tok/s | bench | copy | edit | chat | prose1 | prose2 |
+|---|---|---:|---:|---:|---:|---:|
+| `main` | 102.57, 102.48 | 100.6, 121.9 | 58.8, 59.6 | 59.7, 61.0 | 60.7, 64.0 | 64.1, 63.2 |
+| recovery | 101.89, 102.17 | 122.4, 115.8 | 59.5, 58.3 | 60.8, 60.9 | 63.6, 63.2 | 61.9, 62.7 |
+
+Not merged; kept on the branch for a gate that does stick.
+
+## 2026-11-26: expert-aware draft truncation (killed)
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, 20-core GPU, macOS 27.2; AC Power, `powermode 2`; agent builds and tests paused |
+| Commits | `perf-spec-route` (merged with `main` `a4abdc5`) against `a4abdc5` |
+| Method | `NOMNOM_EXP_SPEC=1 nomnom bench <model> --reps 3`, A B B A; `tools/eval/spec_workloads.py --reps 1`, warm-up server, then A B B A |
+
+Every committed position's router ids are recorded (48 visits x 8 ids), and for prompt-lookup drafts the gate estimates each draft's experts from the copied source positions and picks the window by expected tokens per T(R, D) = 5.0 + 1.74 R + 1.31 D ms (D distinct experts per visit, fitted to the row costs; issue #91).
+
+| tok/s | bench | copy | edit | chat | prose1 | prose2 |
+|---|---|---:|---:|---:|---:|---:|
+| `main` | 104.09, 103.75 | 108.4, 119.4 | 60.1, 59.8 | 60.6, 61.7 | 63.1, 63.7 | 62.4, 64.2 |
+| truncation | 103.35, 103.20 | 108.1, 112.6 | 54.4, 56.3 | 59.2, 59.7 | 61.1, 62.2 | 58.7, 62.5 |
+
+Expected copy +3-8 tok/s; copy did not move and edit lost 8%: on edit the gate verified 134 windows against 245. The copied source positions' experts are a poor estimate of the experts the same tokens take in the new context, and the fitted per-expert price makes the gate decline windows that pay. Killed; the branch keeps the router-id recording, which a better predictor could use.
+
+## 2026-11-26: FP8 global KV in multi-row steps (merged, opt-in)
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, 20-core GPU, macOS 27.2; AC Power, `powermode 2`; agent builds and tests paused |
+| Commits | `perf-rows-kvfp8` (merged as `b39d9b8`) |
+| Method | `NOMNOM_EXP_SPEC=1 NOMNOM_EXP_KV_FP8=<0|1> nomnom bench <model> --reps 3`; workloads copy, edit, chat against `nomnom serve`, A B B A |
+
+Multi-row steps refused `KV_FP8`, so turning it on turned speculative decoding off. kv_rows, attn_rows, the batched long-context row kernels and kv_commit_rows now read and write the e4m3 global cache exactly as decode does (bit-identical caches and outputs against decode in `t_rows`; local rings and staging stay bf16).
+
+| tok/s | bench | copy | edit | chat |
+|---|---|---:|---:|---:|
+| `KV_FP8=0` | 103.73 | 107.4 | 57.6 | 58.9 |
+| `KV_FP8=1` | 102.88, 102.85 | 109.3, 104.0 | 57.0, 56.7 | 61.4, 58.1 |
+
+Expected copy and edit +2-4 tok/s; level at these lengths (prompts to about 8k positions; the FP8 cache measured +3.4% at 30k in the L3 entry). Merged so long contexts can combine the FP8 cache with speculative decoding; it stays opt-in.

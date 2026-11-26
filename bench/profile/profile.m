@@ -687,7 +687,7 @@ int main(int argc, char **argv) {
         const int64_t ind_ctx = pos[0] + 257;
         if (nrows) {
             head = nn_gpu_alloc(p.g, (size_t)NN_ROWS_MAX * (size_t)p.w->dm.Vu * 4, 0);
-            p.rows_scratch = nn_gpu_alloc(p.g, nn_rows_layout(&p.w->dm, NN_ROWS_MAX).total, 0);
+            p.rows_scratch = nn_gpu_alloc(p.g, nn_rows_layout(&p.w->dm, NN_ROWS_MAX, ctx > ind_ctx ? ctx : ind_ctx).total, 0);
             con.snap[0] = malloc(p.c.conv_bytes);
             if (!head || !p.rows_scratch || !con.snap[0]) return 1;
             for (int i = 0; i < NN_ROWS_MAX; i++) con.c[i] = &p.c;

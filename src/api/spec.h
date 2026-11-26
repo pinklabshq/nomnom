@@ -19,9 +19,9 @@ typedef struct {
     int multirow;  /* the step is a consecutive multi-row verify that finish rolls back */
 } nn_spec_emit_t;
 
-/* *out stays NULL when NOMNOM_EXP_SPEC is off or the model cannot run multi-row steps (KV_FP8, or the
- * file). The prompt is copied at creation; the lookup index is built from it and the emitted tokens at
- * the first speculative step. */
+/* *out stays NULL when NOMNOM_EXP_SPEC is off or the model cannot run multi-row steps (the file). The
+ * prompt is copied at creation; the lookup index is built from it and the emitted tokens at the first
+ * speculative step. */
 int nn_spec_new(nn_spec_t **out, nn_model_t *m, const int32_t *prompt, size_t n);
 void nn_spec_free(nn_spec_t *sp);
 void nn_spec_push(nn_spec_t *sp, int32_t id);

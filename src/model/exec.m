@@ -59,7 +59,7 @@ static uint64_t resident_bytes(const nn_exec_model_t *m, int n) {
     const nn_dims_t *dm = &m->w->dm;
     const uint64_t rb = nn_rollback_layout(dm, m->exp.spec ? NN_RB_MAX : 1).total;
     return (uint64_t)m->w->bytes + (uint64_t)n * nn_ctx_bytes(dm, m->ctx) + rb +
-           (n > 1 ? nn_rows_layout(dm, NN_ROWS_MAX).total : 0);
+           (n > 1 ? nn_rows_layout(dm, NN_ROWS_MAX, m->ctx).total : 0);
 }
 
 int nn_exec_model_open(
@@ -882,10 +882,6 @@ static int step_rows(nn_exec_model_t *m,
         if (rc == NN_OK && logits) memcpy(logits, nn_exec_logits(c), (size_t)m->info.vocab * 4);
         return rc;
     }
-    if (nn_exp_rows_unsupported(&m->exp)) {
-        snprintf(err, errlen, "multi-row steps do not apply the NOMNOM_EXP_KV_FP8 knob");
-        return NN_E_UNSUPPORTED;
-    }
     const char *why = nn_rows_unsupported(m->w);
     if (why) {
         snprintf(err, errlen, "multi-row step: %s", why);
@@ -893,7 +889,7 @@ static int step_rows(nn_exec_model_t *m,
     }
     if (!m->rows[n].proj && (rc = nn_rows_pipes_init(&m->rows[n], m->gpu, m->w, n, err, errlen)) != NN_OK) return rc;
     if (!m->rows_buf) {
-        const size_t bytes = nn_rows_layout(&m->w->dm, NN_ROWS_MAX).total;
+        const size_t bytes = nn_rows_layout(&m->w->dm, NN_ROWS_MAX, m->ctx).total;
         if (!(m->rows_buf = nn_gpu_alloc(m->gpu, bytes, 0))) {
             snprintf(err, errlen, "multi-row scratch (%zu bytes) could not be allocated", bytes);
             return NN_E_GPU;
@@ -975,7 +971,7 @@ static int step_rows(nn_exec_model_t *m,
             c->rb_seq = m->rb_seq;
         }
     }
-    const nn_rows_layout_t L = nn_rows_layout(&m->w->dm, n);
+    const nn_rows_layout_t L = nn_rows_layout(&m->w->dm, n, m->ctx);
     if (rc == NN_OK && logits)
         memcpy(logits, (const uint8_t *)m->rows_buf.contents + L.logits, (size_t)n * (size_t)m->info.vocab * 4);
     if (rc == NN_OK && pick) memcpy(pick, (const uint8_t *)m->rows_buf.contents + L.pick, (size_t)n * 4);
@@ -992,9 +988,7 @@ int nn_exec_step_rows_capture(
     return step_rows(m, rows, n, logits, pick, 1, err, errlen);
 }
 
-int nn_exec_model_rows_ok(nn_exec_model_t *m) {
-    return m && !nn_exp_rows_unsupported(&m->exp) && !nn_rows_unsupported(m->w);
-}
+int nn_exec_model_rows_ok(nn_exec_model_t *m) { return m && !nn_rows_unsupported(m->w); }
 
 static float rb_bf16(uint16_t x) {
     const uint32_t u = (uint32_t)x << 16;
@@ -1084,7 +1078,7 @@ int nn_exec_ctx_rollback(nn_exec_ctx_t *c, int64_t pos, char *err, size_t errlen
     int slot = c->rb_lslot;
     const float *lg = (const float *)(cap + nn_rollback_logits_off(&m->w->dm, c->rb_slot));
     if (j) {
-        const nn_rows_layout_t L = nn_rows_layout(&m->w->dm, c->rb_R);
+        const nn_rows_layout_t L = nn_rows_layout(&m->w->dm, c->rb_R, m->ctx);
         slot = (int)((pos - 1) % 2);
         lg = (const float *)((const uint8_t *)m->rows_buf.contents + L.logits + (size_t)(c->rb_row0 + j - 1) * V * 4);
     }

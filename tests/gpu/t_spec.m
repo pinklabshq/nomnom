@@ -93,6 +93,12 @@ static nn_model_t *open_knob(const char *path, int spec) { return open_knob_opts
 static nn_model_t *open_knob_min(const char *path, int spec, const char *min) {
     return open_knob_opts(path, spec, NULL, min);
 }
+static nn_model_t *open_fp8(const char *path, int spec) {
+    setenv("NOMNOM_EXP_KV_FP8", "1", 1);
+    nn_model_t *m = open_knob(path, spec);
+    unsetenv("NOMNOM_EXP_KV_FP8");
+    return m;
+}
 
 typedef struct {
     int32_t ids[256];
@@ -631,6 +637,30 @@ int main(int argc, char **argv) {
     expect("random: a rejected first draft runs in a verify step", d.steps > 0 && d.drafted > 0 && d.accepted == 0,
            "verify %lld drafted %lld accepted %lld", (long long)d.steps, (long long)d.drafted, (long long)d.accepted);
 
+    nn_model_t *fp = open_fp8(random_nnq, 0), *fsp = open_fp8(random_nnq, 1);
+    nn_ctx_t *fc0 = fp ? nn_ctx_new(fp) : NULL, *fc1 = fsp ? nn_ctx_new(fsp) : NULL;
+    if (!fc0 || !fc1) {
+        expect("fp8: open models and contexts", 0, "%s", nn_last_error());
+    } else {
+        fill_pattern(prompt, 64, 4, 1);
+        compare_gen(fc0, fc1, prompt, 64, 96, 0, "fp8: repetitive generation is token-identical", &d);
+        const int fdn = drafting_prompt(fc0, prompt);
+        expect("fp8: a prompt can seed the first draft", fdn > 0, "n %d", fdn);
+        if (fdn > 0) {
+            compare_gen(fc0, fc1, prompt, fdn, 64, 0, "fp8: SPEC output is token-identical", &d);
+            expect("fp8: SPEC runs a verify step", d.steps > 0, "verify %lld", (long long)d.steps);
+        }
+        fill_pattern(prompt, 1030, 8, 1);
+        compare_gen(fc0, fc1, prompt, 1030, 80, 0, "fp8: SPEC is token-identical across the local-ring wrap", &d);
+        expect("fp8: a rejected first draft runs in a verify step", d.steps > 0 && d.drafted > 0 && d.accepted == 0,
+               "verify %lld drafted %lld accepted %lld", (long long)d.steps, (long long)d.drafted,
+               (long long)d.accepted);
+    }
+    nn_ctx_free(fc1);
+    nn_ctx_free(fc0);
+    nn_model_close(fsp);
+    nn_model_close(fp);
+
     fill_pattern(prompt, 32, 4, 0);
     compare_gen(zc0, zc1, prompt, 32, 32, 0, "zero: full acceptance is token-identical", &d);
     expect("zero: drafts are fully accepted", d.drafted > 0 && d.accepted == d.drafted, "drafted %lld accepted %lld",
@@ -675,6 +705,17 @@ int main(int argc, char **argv) {
         nn_exec_model_close(xm);
     } else {
         expect("multi-row numerics model", 0, "%s", err);
+    }
+    setenv("NOMNOM_EXP_KV_FP8", "1", 1);
+    nn_exec_model_t *fm = NULL;
+    const int frc = nn_exec_model_open(&fm, random_nnq, CTX, 0, err, sizeof err);
+    unsetenv("NOMNOM_EXP_KV_FP8");
+    if (frc == NN_OK) {
+        numerics(fm, 24, 4, 1);
+        numerics(fm, 1024, 4, 1);
+        nn_exec_model_close(fm);
+    } else {
+        expect("fp8 multi-row numerics model", 0, "%s", err);
     }
 
     nn_ctx_free(rcn);
