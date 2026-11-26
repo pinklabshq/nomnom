@@ -1755,3 +1755,26 @@ Copy alone, alternated: exact 85.2, 84.5; balanced 86.4, 86.6 (+2%). The balance
 - On the synthetic bench the pruned model generates different text with fewer n-gram matches (16 verify steps and 73 plain against 23 and 45), so its bench figure is lower than exact's; on the text workloads balanced is within a few percent of exact, ahead on chat and copy.
 - Turbo collapses on copy: 17 verify steps, 15 of 51 drafts accepted, against 1,120 steps for exact. The turbo model stops reproducing the source text, so the drafts stop matching; that is turbo's quality, not a verify defect.
 - The tiers stay opt-in. Balanced has no task evals yet (L2 left them unfinished), so it is not a default.
+
+## 2026-11-26: DVFS, sustained thermals, texture compression and the wired limit (H6, H8, H9, H11)
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, 20-core GPU, macOS 27.2; AC Power, `powermode 2`; subagent tests paused |
+| Commits | `main` `876f78e` (decode), `bench/probes/texprobe` (H8) |
+| Method | H6/H11: `nomnom bench <model> --reps 1 --prompt-tokens 64 --decode 512` in a loop for 600 s under `sudo -n powermetrics --samplers gpu_power,cpu_power,thermal -i 1000`; H8: `build/texprobe --mb 1024 --reps 10` on 1 GiB of expert bytes at offset 4 GiB; H9: `recommendedMaxWorkingSetSize` and `nomnom bench <model> --reps 3` at `iogpu.wired_limit_mb` 0 and 21504 |
+
+**H6, H11.** Decode holds the top GPU state: 1578 MHz at 100% residency in every sample taken during generation (mean active frequency 1466 MHz over the run, which includes prefill and the gaps between runs), 16.4 W GPU power, against 338 MHz and 0.55 W idle. Over 10 minutes tg512 stayed at 62.95-63.75 tok/s, thermal pressure "Nominal" throughout, no thermal warning. The sustained number is the peak number; there is no frequency headroom to win back in the latency-bound phases.
+
+**H8.** Lossless texture compression works on this GPU but not on weights:
+
+| source | buffer GB/s | `allowGPUOptimizedContents` texture GB/s |
+|---|---:|---:|
+| NVFP4 expert bytes | 249.9 | 132.2 |
+| zeros | 238.7 | 555.0 |
+
+Real weights read at half speed through the texture path. Dropped.
+
+**H9.** `recommendedMaxWorkingSetSize` 19.07 GB by default, 22.55 GB at `iogpu.wired_limit_mb=21504` (restored to 0 after). tg128 64.70, 64.46 at the raised limit against 64.11 at the default: no speed effect; it buys 3.5 GB of headroom for a resident drafter or longer KV.
+
+**S5 (projection only).** A top-2-expert self-draft costs about 0.65 decode steps (experts are 7.4 of 15.9 ms), so 3 drafts and a 4-row verify (2.2 steps) cost 4.15 steps for at most 4 tokens; one- and two-pass drafts have KL 0.98 and 0.77 to the full model. Killed by the same verify cost that parks S4.
