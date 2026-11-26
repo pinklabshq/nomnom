@@ -1727,3 +1727,31 @@ Expert tiles of up to 4 entries summed every entry on the lanes, 2-4 FMAs per de
 Merged the w2-only variant: small w13 tiles stay on the lanes (matrix w13 costs 8 entries of work and loses at every R) and write the bf16 row pairs the matrix w2 reads. The scalar small-w2 path is gone. Multi-row logits change by summation order only; `t_rows` checks every kernel against the reference, the real-model multi-row pick check has 0 mismatches, and on the tiny random model one of two repeated-continuation probes now flips a near tie, so the probe search in `t_spec` widens to 48 prompts.
 
 This session's numbers run about 4% under the earlier ones on unchanged code (`main` 86.1 against 90.6 at 01:58), so compare only within a pair.
+
+## 2026-11-26: TOPK pruning in multi-row steps (tiers with speculative decoding)
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, 20-core GPU, macOS 27.2; AC Power, `powermode 2`; subagent tests paused |
+| Commits | `perf-rows-prune` on `main` `876f78e` |
+| Method | `build/profile <model> --bw 260 --pos 2000 --rows 4 ...`; `nomnom bench <model> --reps 3`; `tools/eval/spec_workloads.py --reps 1` against `nomnom serve`, copy alone A B B A |
+
+Multi-row steps refused the `TOPK*` knobs, so the balanced and turbo tiers ran without speculative decoding. The rows route now gets the prune parameters and `moe_sum_rows` skips pruned slots (id -1), as prefill does.
+
+4-row step at position 2000: 34.79 ms unpruned, 32.74 ms with `TOPK_MIN_W=0.2` (13.52 distinct experts per visit against 15.23; w13 12.37 -> 11.43 ms, w2 6.38 -> 5.60 ms).
+
+| `SPEC=1 W=4` plus | bench tg128 | copy | edit | chat | prose1 | prose2 |
+|---|---:|---:|---:|---:|---:|---:|
+| nothing (exact) | 86.70, 87.01 | 85.0 | 57.2 | 58.5 | 60.7 | 60.0 |
+| `TOPK_MIN_W=0.2` (balanced) | 77.84 | 75.1 | 55.7 | 62.4 | 60.0 | 61.8 |
+| `TOPK_MIN_W=0.3` (turbo) | 83.70 | 56.9 | 58.0 | 60.6 | 64.5 | 65.0 |
+| `TOPK_MIN_W=0.2` without `SPEC` | 65.69 | | | | | |
+
+Copy alone, alternated: exact 85.2, 84.5; balanced 86.4, 86.6 (+2%). The balanced copy figure in the table (75.1) did not repeat.
+
+### Reading the result
+
+- Pruning makes a verify step about 6% cheaper, and balanced with speculative decoding beats balanced without it by 18% on the bench.
+- On the synthetic bench the pruned model generates different text with fewer n-gram matches (16 verify steps and 73 plain against 23 and 45), so its bench figure is lower than exact's; on the text workloads balanced is within a few percent of exact, ahead on chat and copy.
+- Turbo collapses on copy: 17 verify steps, 15 of 51 drafts accepted, against 1,120 steps for exact. The turbo model stops reproducing the source text, so the drafts stop matching; that is turbo's quality, not a verify defect.
+- The tiers stay opt-in. Balanced has no task evals yet (L2 left them unfinished), so it is not a default.
