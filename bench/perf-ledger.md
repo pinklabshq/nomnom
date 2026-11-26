@@ -2097,3 +2097,20 @@ Expected copy and edit +2-4 tok/s; level at these lengths (prompts to about 8k p
 | 16 | 103.9, 102.5 | 101.4, 104.4 |
 
 Essays at 16 streams: 166.3, 173.2 against 164.7, 169.4 (level). Expected +20-40% at 4 streams; measured +15%. At 8 and 16 streams the current tokens alone fill most of the 16 rows a step can verify, so few drafts fit. Output per stream is identical to running it alone (`t_spec`, `t_generate`).
+
+## 2026-11-26: MTP drafter with the whole prompt as context (parked)
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, 20-core GPU, macOS 27.2; AC Power, `powermode 2`; agent builds and tests paused |
+| Commits | `perf-mtp-fast` |
+| Method | `NOMNOM_EXP_SPEC=<1|2> nomnom bench inkling-2-mini-q4-mtp.nnq --reps 3`, A B B A; `tools/eval/spec_workloads.py --reps 1`, warm-up server, 1 2 2 1 |
+
+A review found the drafter had only ever seen the last 8 prompt positions and attended zero keys for the rest. Now every prefill chunk's taps feed the drafter context (+14 ms of GPU time per 1k prompt tokens) and never-ingested positions are masked.
+
+| tok/s | bench | copy | edit | chat | prose1 | prose2 |
+|---|---|---:|---:|---:|---:|---:|
+| `SPEC=1` | 102.51, 102.73 | 117.5, 115.6 | 60.3, 59.8 | 61.5, 60.9 | 63.7, 63.4 | 64.9, 64.1 |
+| `SPEC=2` | 96.11, 95.81 | 113.4, 112.9 | 48.4, 53.2 | 54.7, 53.7 | 59.4, 59.2 | 60.3, 60.0 |
+
+Expected chat at 65-75 tok/s; it stays at 54. Chat acceptance is unchanged at 43% per draft (193 of 451 over 146 windows), well under the 0.5-0.6 the offline study in docs/inkling2-mtp.md section 9 measured on engine trajectories, so either a drafter numerics gap remains between the GPU drafter and the offline reference, or the offline estimate does not carry over to live generation. pp512 drops 601 -> 582 tok/s with the prompt ingestion. Parked.
