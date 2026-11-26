@@ -2131,3 +2131,32 @@ The first run fed the drafter only the positions decoded after the prompt and ra
 | `SPEC=3` | 93.62, 93.86 | 103.5, 107.1 | 54.8, 55.0 | 57.0, 57.4 | 59.5, 59.3 | 59.9, 60.2 |
 
 Expected chat and prose at 65-70 tok/s; DFlash 2 is 1-5% slower on every workload. On chat it verified 71 windows with 86 of 199 drafts accepted (43% per draft) against 80 windows and 120 of 268 for the n-gram drafter alone, so the gate keeps most steps plain while each step still pays the drafter's context ingestion. The model card reports an acceptance length of 3.9 on chat; both learned drafters land at 43% per draft on this target, which points at the NVFP4 target's hidden states drifting from the bf16 states the drafters were trained on rather than at a bug in either drafter. Greedy output under `SPEC=3` also differs from `SPEC=1` on all five workloads (each mode is identical across its own two runs), so the drafter's verify widths hit a numerics difference in the multi-row path that n-gram widths do not. Parked.
+
+## 2026-11-26: INT4 global KV (#87, not merged)
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, 20-core GPU, macOS 27.2; AC Power, `powermode 2`; agent builds and tests paused |
+| Commits | `perf-kv-int4` `3249dcc` |
+| Method | Quality: `NOMNOM_EXP_KV_<INT4|FP8>=1 tools/eval/kl.sh cmp <model> decode long` against the q4 references. Speed: `build/profile <model> --bw 260 --pos 64,12000,30000 --tokens 16 --warmup 4 --reps 3`, bf16, FP8, INT4, INT4, FP8, bf16 |
+
+Groups of 32 values per row and kv head with an fp16 scale and zero point, 0.625 bytes per value, on the 8 global visits: a 32k context's global KV is 0.31 GiB against 1.0 GiB in bf16 and 0.5 GiB in FP8, and the context cap rises to 131072 with the knob.
+
+### Quality
+
+| path | KV | mean KL | p99 KL | same top-1 | ΔNLL | tier |
+|---|---|---:|---:|---:|---:|---|
+| decode, ctx 2048 | INT4 | 0.0180 | 0.199 | 96.57% | +0.334% | turbo |
+| long, ctx 16384 | INT4 | 0.0062 | 0.046 | 96.31% | +0.077% | |
+| decode, ctx 2048 | FP8 | 0.0118 | 0.138 | 97.47% | -0.024% | exact |
+| long, ctx 16384 | FP8 | 0.0041 | 0.032 | 97.19% | -0.021% | |
+
+### Speed, GPU ms per token
+
+| | at 64 | at 12k | at 30k |
+|---|---|---|---|
+| bf16 | 14.82, 15.06 | 17.95, 18.02 | 20.35, 20.05 |
+| `KV_FP8=1` | 14.58, 15.02 | 17.93, 17.96 | 19.94, 19.67 |
+| `KV_INT4=1` | 15.05, 15.06 | 18.10, 18.10 | 20.37, 20.37 |
+
+Expected 0.3-0.5 ms per token back at 30k from the 0.4 GB fewer KV bytes; INT4 is no faster than bf16 at any position and 0.4-0.6 ms slower than FP8 at 30k. The split-K kernels' added dequantization (scale, zero point and nibble unpacking per group) costs what the bytes save at these lengths. It is turbo by ΔNLL on the decode path. What it buys is room: contexts past 32k fit in 24 GB with it. Not merged; kept on the branch for long-context capacity work.
