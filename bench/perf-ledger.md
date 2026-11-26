@@ -1918,3 +1918,22 @@ Every draft the gate declines relaxes that match length's decayed acceptance tow
 | recovery | 97.60, 97.18 | 91.0, 98.0 | 55.9, 57.1 | 61.6, 58.1 | 62.4, 60.8 | 63.7, 62.4 |
 
 Copy with recovery: 629 verify steps, 3,414 of 4,403 drafts accepted, against 619 and 3,394 of 4,333: the extra probes are mostly rejected. With the re-measured cost table the gate no longer sticks on these workloads, so the probes only cost. Kept on the branch for a gate that does stick.
+
+## 2026-11-26: verify windows of 12 and 16 rows
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, 20-core GPU, macOS 27.2; AC Power, `powermode 2`; subagent tests paused |
+| Commits | `perf-spec-w16` against `main` `2a5b2e7` |
+| Method | `build/profile <model> --bw 260 --pos 2000 --rows 8,12,16 ...`; `NOMNOM_EXP_SPEC=1 NOMNOM_EXP_SPEC_W=<w> nomnom bench <model> --reps 3`; `tools/eval/spec_workloads.py --reps 1` against `nomnom serve` |
+
+Consecutive steps against a 16.67 ms decode step: 8 rows 45.44 ms (2.73x), 12 rows 64.63 ms (3.88x), 16 rows 74.78 ms (4.49x). The gate's table gains the 12 and 16 points; `SPEC_W` accepts up to 16 (`NN_ROWS_MAX`).
+
+| `SPEC_W` | bench tg128 | copy | edit | chat | prose1 | prose2 |
+|---|---|---:|---:|---:|---:|---:|
+| 8 (`main`) | 97.61, 97.42 | | | | | |
+| 8 | 97.57 | 104.2, 103.8 | 59.0, 57.9 | 63.6, 63.5 | 63.5, 63.7 | 64.4, 64.5 |
+| 12 | 89.88 | 109.5 | 58.5 | 60.9 | 62.9 | 63.5 |
+| 16 | 90.09 | 118.0 | 58.6 | 60.4 | 63.2 | 63.6 |
+
+Copy at 16 rows: 328 verify steps, 3,656 of 4,917 drafts accepted (619 steps and 3,394 of 4,333 at 8). Wider windows pay on long exact copies and cost on everything else, so the default stays 8; `SPEC_W=16` is the setting for edit-and-copy workloads such as code agents rewriting files.
