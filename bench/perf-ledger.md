@@ -1778,3 +1778,21 @@ Real weights read at half speed through the texture path. Dropped.
 **H9.** `recommendedMaxWorkingSetSize` 19.07 GB by default, 22.55 GB at `iogpu.wired_limit_mb=21504` (restored to 0 after). tg128 64.70, 64.46 at the raised limit against 64.11 at the default: no speed effect; it buys 3.5 GB of headroom for a resident drafter or longer KV.
 
 **S5 (projection only).** A top-2-expert self-draft costs about 0.65 decode steps (experts are 7.4 of 15.9 ms), so 3 drafts and a 4-row verify (2.2 steps) cost 4.15 steps for at most 4 tokens; one- and two-pass drafts have KL 0.98 and 0.77 to the full model. Killed by the same verify cost that parks S4.
+
+## 2026-11-26: bf16 expert input for small w13 tiles
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, 20-core GPU, macOS 27.2; AC Power, `powermode 2`; subagent tests paused |
+| Commits | `perf-rows-ybf` against `main` `6eda638` |
+| Method | `build/profile <model> --bw 260 --pos 2000 --rows 2,4,8 --text short.txt --tokens 16 --warmup 4 --reps 3`; `NOMNOM_EXP_SPEC=1 NOMNOM_EXP_SPEC_W=4 nomnom bench <model> --reps 3`; copy and chat from `tools/eval/spec_workloads.py --reps 1` against `nomnom serve`, A B B A then B A A B |
+
+The lane w13 kernel for tiles of up to 4 entries reloads 128 bytes of f32 input per entry for every 16-byte code chunk it decodes, 4n bytes of input per weight byte. The MLP norm already rounds `y` to bf16, so a packing pass (`moe_ybf_rows`, R x D x 6 bytes) and a bf16 loader halve that traffic with every value unchanged; greedy outputs are identical.
+
+| rows | step GPU ms, `main` / bf16 input | w13 ms (% of floor) |
+|---:|---|---|
+| 2 | 24.65 / 25.31 | 7.56 (78%) / 7.18 (82%) |
+| 4 | 35.08 / 33.30 | 12.41 (68%) / 10.74 (78%) |
+| 8 | 49.33 / 47.96 | 17.80 (67%) / 16.51 (73%) |
+
+`SPEC=1` bench tg128: `main` 87.26, bf16 input 87.69. Workloads, `main` against bf16 input (tok/s): copy 84.9, 81.3, 83.6, 83.7 against 77.0, 76.3, 82.9, 85.7; chat 58.8, 57.5, 58.4, 58.5 against 50.6, 58.3, 58.6, 58.5. The first round's bf16-input runs were slow in prefill too (TTFT 7.97 and 8.63 s), which this change does not touch; the second round is level. The expected copy gain (about 1.8 ms on ~1,000 verify steps, 3.5%) is inside the workloads' run-to-run spread, so the kernel figures are the evidence.
