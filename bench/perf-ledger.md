@@ -1937,3 +1937,26 @@ Consecutive steps against a 16.67 ms decode step: 8 rows 45.44 ms (2.73x), 12 ro
 | 16 | 90.09 | 118.0 | 58.6 | 60.4 | 63.2 | 63.6 |
 
 Copy at 16 rows: 328 verify steps, 3,656 of 4,917 drafts accepted (619 steps and 3,394 of 4,333 at 8). Wider windows pay on long exact copies and cost on everything else, so the default stays 8; `SPEC_W=16` is the setting for edit-and-copy workloads such as code agents rewriting files.
+
+## 2026-11-26: geometric draft-count gate, SPEC_W=16 by default
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, 20-core GPU, macOS 27.2; AC Power, `powermode 2`; subagent tests paused |
+| Commits | `perf-spec-geo` against `main` `865e41a` |
+| Method | `NOMNOM_EXP_SPEC=1 NOMNOM_EXP_SPEC_W=<w> nomnom bench <model> --reps 3`, A B B A twice; `tools/eval/spec_workloads.py --reps 1` against `nomnom serve`; `tools/eval/run_evals.py --suites gsm8k,humaneval --limit 100` |
+
+The gate verified all of a match's drafts or none, judged by a linear model (`1 + rate x n` expected tokens against `cost(n + 1)`), which overrates long windows: at `SPEC_W=16` it verified 15 drafts whenever the rate cleared the bar. It now tracks, per match length, the decayed chance p that a draft is accepted given the drafts before it (accepted drafts over accepted drafts plus verifies that rejected one) and verifies the n maximising `(1 + E(n)) / cost(n + 1)` with `E(n) = p (1 - p^n) / (1 - p)`.
+
+| tok/s | bench tg128 | copy | edit | chat | prose1 | prose2 |
+|---|---|---:|---:|---:|---:|---:|
+| `main`, W=8 | 97.43, 97.52, 97.49, 97.23 | 104.0, 94.0 | 58.7, 57.7 | 63.4, 62.7 | 63.0, 62.5 | 62.2, 64.3 |
+| `main`, W=16 | 90.70 | | | | | |
+| geometric, W=8 | 96.81, 99.13 | 85.0 | 56.5 | 59.9 | 62.4 | 63.1 |
+| geometric, W=16 | 102.04, 101.76, 101.96 | 108.0 | 58.8 | 59.9 | 60.3 | 63.0 |
+
+Expected +3-8 tok/s over the old gate at W=16 on mixed text; measured bench 90.7 -> 102.0 at W=16, and 97.4 -> 101.9 against the old default (W=8). Copy at W=16: 406 verify steps, 3,653 of 4,806 drafts accepted. Chat produced different text under the two gates (1,536 against 742 tokens; verify windows change which near ties flip), so its 60 against 63 compares different outputs.
+
+Quality at the new default (`SPEC=1`, W=16): GSM8K 98.0, HumanEval 83.0 (baseline 96.0 / 87.8; W=4 98 / 82; W=8 96 / 85).
+
+At the 0.5 prior the gate starts with a single draft and widens as matches prove out, so `t_spec`'s zero-model cases now expect one verified draft on a fresh match and at most `SPEC_W - 1` drafts per step.
