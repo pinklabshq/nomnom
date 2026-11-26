@@ -2303,3 +2303,30 @@ Live, `SPEC=3` against `SPEC=1`:
 | `SPEC=3` | 115.8, 115.8 | 58.3, 58.0 | 60.5, 60.3 | 63.8, 63.9 | 63.8, 63.8 | 69.7, 69.6 |
 
 On fresh code and math DFlash 2 wins: +9% end to end including prefill, HumanEval 62.8 -> 52.3 s, GSM8K 50.6 -> 48.9 s, 3408 of 5564 drafts accepted over 1148 verify steps against 1712 of 2996 over 725. It loses 1-4% on copy, edit, chat and prose. Break-even on this GPU is about 3.6-4 tokens per step (an 8-row verify of 53-55 ms plus a 5 ms draft against a 15-17 ms plain step), so chat at 3.0 and prose at 2.3-2.5 cannot pay, and the gate uses the drafter on only 54 of 1019 chat tokens' steps. The keep gate (code/math >= 3.8 and chat >= 3.3 tokens per step, and an end-to-end win on non-copy code and chat without a copy regression) is met on code and missed on chat, so `SPEC=3` stays on its branch, not merged. What would change that: a cheaper 8-row verify, or a gate that sends only code-like contexts to the drafter.
+
+## 2026-11-27: scoreboard at the end of the speed run
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, 20-core GPU, macOS 27.2; AC Power, `powermode 2`; agent builds paused, but the desktop was in use (T3 renderer about 45% CPU, WindowServer 15%), which put this run 3-4% below the session's quiet runs on every row |
+| Commits | main `e3d85e4` |
+| Method | `nomnom bench <model> --reps 5` (tiers `--reps 3`); `build/profile <model> --bw 260 --pos 64,4000,12000,30000 --tokens 16 --warmup 4 --reps 3`; `nomnom bench <model> --streams 1,4,8,16 --reps 3`; `tools/eval/spec_workloads.py --reps 1` after a warm-up server |
+
+| setting | pp512 tok/s | tg128 tok/s | TTFT 512 |
+|---|---:|---:|---:|
+| plain | 579.5 | 64.38 | 0.88 s |
+| plain, `ATTN_COOP=2` | 576.6 | 64.67 | 0.89 s |
+| `SPEC=1` | 576.1 | 98.45 | 0.89 s |
+| `SPEC=1 ATTN_COOP=2` | 576.1 | 98.60 | 0.89 s |
+| `SPEC=1 TOPK_MIN_W=0.2` (balanced) | 597.6 | 83.06 | 0.86 s |
+| `TOPK_MIN_W=0.3` (turbo) | 644.7 | 69.09 | 0.79 s |
+| plain, 2048-token prompt | 560.3 (pp2048) | 64.11 | 3.66 s |
+
+Plain decode GPU ms by position: 15.61 / 17.69 / 18.77 / 21.13 at 64 / 4000 / 12000 / 30000, and 15.67 / 17.28 / 18.52 / 20.85 with `ATTN_COOP=2`. Concurrent greedy streams: 8 streams 140.5-143.4 tok/s aggregate (17.6-17.9 per stream), 16 streams 178.6-179.8 (11.2 per stream).
+
+| workload tok/s | copy | edit | chat | prose1 | prose2 |
+|---|---:|---:|---:|---:|---:|
+| `SPEC=1` | 117.3 | 58.5 | 59.3 | 61.4 | 62.0 |
+| plain | 54.9 | 57.1 | 59.6 | 61.9 | 62.9 |
+
+The session's quiet runs at the same code (2026-11-26/27 entries above): plain tg128 66.8-67.7, `SPEC=1` 102.3-102.7, copy 117-123, chat 61.8-62.0. Against MLX's 25.2 and llama.cpp's 27.1 tok/s (2026-11-23): plain 2.6-2.7x and 2.4-2.5x, `SPEC=1` 3.9-4.1x and 3.6-3.8x, copy-heavy text 4.7-4.9x, 16 concurrent streams 7.1x MLX in aggregate.
