@@ -1960,3 +1960,15 @@ Expected +3-8 tok/s over the old gate at W=16 on mixed text; measured bench 90.7
 Quality at the new default (`SPEC=1`, W=16): GSM8K 98.0, HumanEval 83.0 (baseline 96.0 / 87.8; W=4 98 / 82; W=8 96 / 85).
 
 At the 0.5 prior the gate starts with a single draft and widens as matches prove out, so `t_spec`'s zero-model cases now expect one verified draft on a fresh match and at most `SPEC_W - 1` drafts per step.
+
+## 2026-11-26: lane w13 for tiles of 5-8 entries (killed)
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, 20-core GPU, macOS 27.2; AC Power, `powermode 2`; subagent tests paused |
+| Commits | `perf-rows-lane8` (not pushed) against `main` `d878414` |
+| Method | `build/profile <model> --bw 260 --pos 2000 --rows 8,16 ...`; `NOMNOM_EXP_SPEC=1 nomnom bench <model> --reps 3`, A B B A |
+
+With the bf16 input the lane w13 beats the simdgroup-matrix core for tiles of up to 4 entries; at 5-8 entries it does not. Expected +1-3 tok/s; measured 102.84, 102.74 (`main`) against 101.02, 100.92. w13: 16.07 -> 20.35 ms at 8 rows, 26.91 -> 31.55 ms at 16 rows. The lanes' FMAs grow with the entries while the matrix core's cost is that of 8 entries regardless, and the crossover is between 4 and 5.
+
+A 16-row step at position 2000 (`main`): 74.5 ms, of which w13 26.9 (66% of floor), w2 15.1 (59%), fused attention 9.9, split attention (> 1024 keys, one row at a time) 6.7, message gates 3.8, q/k/v 5.3.
