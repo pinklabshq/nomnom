@@ -145,7 +145,7 @@ int nn_exp_rows_unsupported(const nn_exp_t *x) { return x && x->kv_fp8; }
 
 int nn_exp_load(nn_exp_t *out, char *err, size_t errlen) {
     memset(out, 0, sizeof *out);
-    out->spec_w = 4;
+    out->spec_w = 8;
     out->spec_min = 0.5f;
     return nn_exp_parse((const char *const *)environ, engine_knobs, out, out->desc, sizeof out->desc, err, errlen) < 0
                ? -1

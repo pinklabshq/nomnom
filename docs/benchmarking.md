@@ -70,7 +70,7 @@ Lossy or unproven variants run as runtime switches, environment variables `NOMNO
 | `TOPK_RENORM` | 0, 1 | scale the kept weights back to the selected total |
 | `KV_FP8` | 0, 1 | store the global visits' K and V elements as their nearest e4m3 values, one byte instead of two (local rings stay bf16) |
 | `SPEC` | 0, 1 | greedy prompt-lookup speculative decoding (default 0) |
-| `SPEC_W` | 2-8 | maximum rows in one verify step (default 4) |
+| `SPEC_W` | 2-8 | maximum rows in one verify step (default 8) |
 | `SPEC_MIN` | 0-16 | minimum expected accepted drafts for a verify step (default 0.5) |
 | `UNEMBED_PROXY` | 0-64 | greedy single-row decode scores the u2h proxy unembedding, exact-reranks this many candidate rows with NVFP4, and picks the argmax of the K candidates |
 
