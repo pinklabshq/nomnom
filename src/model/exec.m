@@ -523,7 +523,7 @@ static int step_rows(nn_exec_model_t *m,
         return rc;
     }
     if (nn_exp_rows_unsupported(&m->exp)) {
-        snprintf(err, errlen, "multi-row steps do not apply the NOMNOM_EXP_TOPK* or KV_FP8 knobs");
+        snprintf(err, errlen, "multi-row steps do not apply the NOMNOM_EXP_KV_FP8 knob");
         return NN_E_UNSUPPORTED;
     }
     const char *why = nn_rows_unsupported(m->w);

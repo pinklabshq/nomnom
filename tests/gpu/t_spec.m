@@ -334,6 +334,25 @@ int main(int argc, char **argv) {
                "accepted %lld gen %lld", (long long)d.accepted, (long long)d.gen);
     }
 
+    setenv("NOMNOM_EXP_TOPK_MIN_W", "0.3", 1);
+    nn_model_t *pp = open_knob(random_nnq, 0), *ps = open_knob(random_nnq, 1);
+    unsetenv("NOMNOM_EXP_TOPK_MIN_W");
+    nn_ctx_t *pc0 = pp ? nn_ctx_new(pp) : NULL, *pc1 = ps ? nn_ctx_new(ps) : NULL;
+    if (pc0 && pc1) {
+        const int pn = drafting_prompt(pc0, prompt);
+        expect("pruned: a prompt can seed the first draft", pn > 0, "n %d", pn);
+        if (pn > 0) {
+            compare_gen(pc0, pc1, prompt, pn, 64, 0, "pruned: SPEC output is token-identical", &d);
+            expect("pruned: SPEC runs a verify step", d.steps > 0, "verify %lld", (long long)d.steps);
+        }
+    } else {
+        expect("pruned: open models and contexts", 0, "%s", nn_last_error());
+    }
+    nn_ctx_free(pc1);
+    nn_ctx_free(pc0);
+    nn_model_close(ps);
+    nn_model_close(pp);
+
     fill_pattern(prompt, 64, 4, 1);
     rec_t nr;
     delta_t nd;
