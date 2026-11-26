@@ -35,17 +35,29 @@ nomnom decodes 2.1x faster than llama.cpp and 2.3x faster than MLX, and prefills
 
 Protocol: [docs/benchmarking.md](docs/benchmarking.md). Raw records, with commands and full output: [bench/results/](bench/results/).
 
-### Speculative decoding and quality tiers
+### Speculative decoding, quality tiers and throughput
 
-The same machine, `nomnom bench <model> --reps 5` (median) at `main` `c1ad3fe`; the `SPEC=1` row is `--reps 3` at `c4f29ae`. Quality is measured against the q4 model's own greedy decode on the evaluation corpus (mean KL, ΔNLL) and on 100 problems each of GSM8K and HumanEval; tiers and protocol in [docs/benchmarking.md](docs/benchmarking.md) section 7.3.
+The same machine, `nomnom bench <model>` (median of 5, tiers of 3) at `main` `e3d85e4`, AC power, high-power mode. This run had the desktop in use and reads 3-4% below quiet runs of the same build, which measured 66.8-67.7 tok/s plain and 102.3-102.7 with `NOMNOM_EXP_SPEC=1` ([bench/perf-ledger.md](bench/perf-ledger.md), 2026-11-27). Quality is measured against the q4 model's own greedy decode on the evaluation corpus (mean KL, ΔNLL) and on 100 problems each of GSM8K and HumanEval; tiers and protocol in [docs/benchmarking.md](docs/benchmarking.md) section 7.3.
 
 | Setting | Decode tg128 (tok/s) | Mean KL | ΔNLL | GSM8K | HumanEval |
 |---|---|---|---|---|---|
-| default | 66.9 | reference | reference | 96.0 | 87.8 |
-| `NOMNOM_EXP_SPEC=1` (exact tier) | 101.9 | multi-row summation order only | | 98.0 | 83.0 |
-| `NOMNOM_EXP_SPEC=1 NOMNOM_EXP_TOPK_MIN_W=0.2` (balanced tier) | 86.8 | 0.0229 | -0.32% | 97.0 | 86.0 |
+| default | 64.4 | reference | reference | 96.0 | 87.8 |
+| `NOMNOM_EXP_ATTN_COOP=2` (balanced tier) | 64.7 | 0.0086 | -0.10% | | |
+| `NOMNOM_EXP_SPEC=1` (exact tier) | 98.5 | multi-row summation order only | | 98.0 | 83.0 |
+| `NOMNOM_EXP_SPEC=1 NOMNOM_EXP_TOPK_MIN_W=0.2` (balanced tier) | 83.1 | 0.0229 | -0.32% | 97.0 | 86.0 |
+| `NOMNOM_EXP_TOPK_MIN_W=0.3` (turbo tier) | 69.1 | 0.044 | +0.36% | | |
 
-With `NOMNOM_EXP_SPEC=1` the decoder drafts continuations by prompt lookup and verifies up to 16 tokens in one step, choosing how many from the measured acceptance. The gain depends on the text: on the speculative workloads copy-heavy output runs about twice as fast as plain decoding (116-122 against 57 tok/s), chat and prose about the same. The benchmark's synthetic prompt favours exact over balanced because the pruned model generates text with fewer repeats; on the text workloads the two are within a few percent. All `NOMNOM_EXP_*` settings are opt-in. MLX's 25.2 and llama.cpp's 27.1 tok/s above are from their 2026-11-23 runs.
+With `NOMNOM_EXP_SPEC=1` the decoder drafts continuations by prompt lookup and verifies up to 16 tokens in one step, choosing how many from the measured acceptance. The gain depends on the text: on the speculative workloads copy-heavy output runs about twice as fast as plain decoding (117 against 55 tok/s), chat and prose about the same (59-62). `NOMNOM_EXP_ATTN_COOP=2` spreads each sliding-window attention visit over twice the threadgroups and saves about 0.3-0.4 ms per token past a few thousand tokens of context. All `NOMNOM_EXP_*` settings are opt-in. MLX's 25.2 and llama.cpp's 27.1 tok/s above are from their 2026-11-23 runs.
+
+| Decode by context length (plain, GPU time per token) | 64 | 4,000 | 12,000 | 30,000 |
+|---|---|---|---|---|
+| default | 15.6 ms | 17.7 ms | 18.8 ms | 21.1 ms |
+| `NOMNOM_EXP_ATTN_COOP=2` | 15.7 ms | 17.3 ms | 18.5 ms | 20.8 ms |
+
+| Concurrent greedy streams (`nomnom bench --streams`) | aggregate tok/s | per stream |
+|---|---|---|
+| 8 | 140.5-143.4 | 17.6-17.9 |
+| 16 | 178.6-179.8 | 11.2 |
 
 ### nomnom by milestone
 
