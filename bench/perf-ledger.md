@@ -2188,3 +2188,13 @@ Expected 0.5-1 ms per token back from position 1024 on (local attention is 2.07 
 | decode, `ATTN_COOP=2` | 0.0086 | 0.083 | 98.28% | -0.103% | balanced (ΔNLL outside the exact tier's ±0.05%) |
 
 The merged denominator is a different f32 summation order from `attn_fused`'s, so a few probabilities per 1024-key token round to the neighbouring bf16 value; KL and top-1 sit inside the exact tier, ΔNLL just outside it. Merged opt-in. Tests: `t_attn_fused` runs S = 2 and 3 at 512, 1000 and 1024 keys across the ring wrap; `t_exec_tiny` and `t_exec_real` pass with the knob at 0, 2 and 3.
+
+## 2026-11-26: tool-call eval baseline (Q3 unblocked)
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, macOS 27.2; AC Power |
+| Commits | `serve-tools` `86faa49` |
+| Method | `nomnom serve inkling-2-mini-q4.nnq --port 8100`; `tools/eval/run_evals.py --suites toolcall` (30 items, `reasoning_effort` none, 512 tokens) |
+
+`nomnom serve` now accepts function tools and returns OpenAI `tool_calls`, so the toolcall suite runs. q4, greedy: 21 of 30 correct (70.0%), 0 errors, every reply parsed as a tool call with `finish_reason` `tool_calls`, 60.9 s. The 9 misses are valid calls of another tool that a multi-step agent would also make: `read_file` before `edit_file` (4), `list_dir` instead of `search` (3), `list_dir` and `run_command` for writing a file (2). This is the q4 baseline the tool-call suite of later quality checks compares against.
