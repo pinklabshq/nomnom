@@ -1,0 +1,82 @@
+{
+ "messages": [
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "text",
+     "text": "first part"
+    },
+    {
+     "type": "text",
+     "text": "second part"
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "type": "text",
+     "text": "one"
+    },
+    {
+     "type": "text",
+     "text": "two"
+    }
+   ],
+   "tool_calls": [
+    {
+     "id": "call_1",
+     "type": "function",
+     "function": {
+      "name": "search",
+      "arguments": "{\"query\":\"x\"}"
+     }
+    }
+   ]
+  },
+  {
+   "role": "tool",
+   "tool_call_id": "call_1",
+   "content": [
+    {
+     "type": "text",
+     "text": "result a"
+    },
+    {
+     "type": "text"
+    },
+    {
+     "type": "text",
+     "text": "result b"
+    }
+   ]
+  }
+ ],
+ "tools": [
+  {
+   "type": "function",
+   "function": {
+    "name": "search",
+    "description": "Search file contents for a literal string or pattern.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "query": {
+       "type": "string",
+       "description": "Text or pattern to find."
+      },
+      "path": {
+       "type": "string",
+       "description": "Optional directory or file to search."
+      }
+     },
+     "required": [
+      "query"
+     ]
+    }
+   }
+  }
+ ]
+}

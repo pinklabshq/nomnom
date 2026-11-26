@@ -1,0 +1,74 @@
+{
+ "messages": [
+  {
+   "role": "user",
+   "content": "Hello, world!"
+  },
+  {
+   "role": "assistant",
+   "content": "",
+   "tool_calls": [
+    {
+     "id": "call_1",
+     "type": "function",
+     "function": {
+      "name": "configure",
+      "arguments": "{\"path\":\"build/café.json\",\"limits\":{\"timeout_ms\":30000,\"steps\":[\"a\",\"b\"],\"strict\":true}}"
+     }
+    }
+   ]
+  },
+  {
+   "role": "tool",
+   "tool_call_id": "call_1",
+   "content": "ok"
+  }
+ ],
+ "tools": [
+  {
+   "type": "function",
+   "function": {
+    "name": "configure",
+    "description": "Apply <settings> & keep 'quotes' — café\nline two.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string",
+       "description": "naïve <&> path"
+      },
+      "limits": {
+       "type": "object",
+       "properties": {
+        "timeout_ms": {
+         "type": "integer",
+         "minimum": 0,
+         "maximum": 60000
+        },
+        "steps": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         },
+         "default": []
+        },
+        "strict": {
+         "type": "boolean",
+         "default": false
+        }
+       },
+       "required": [
+        "timeout_ms"
+       ]
+      }
+     },
+     "required": [
+      "path",
+      "limits"
+     ],
+     "additionalProperties": false
+    }
+   }
+  }
+ ]
+}

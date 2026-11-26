@@ -216,13 +216,9 @@ char *nn_chat_render(nn_model_t *m, const nn_chat_msg_t *msgs, size_t n, const c
     if (!msgs && n) return fail(NN_E_ARG, "nn_chat_render: msgs is NULL"), NULL;
     if (need_tok(m, "nn_chat_render") != NN_OK) return NULL;
     double effort = NN_CHAT_EFFORT_DEFAULT;
-    if (reasoning_effort && nn_chat_effort(reasoning_effort, &effort) != 0) {
-        char *end;
-        effort = strtod(reasoning_effort, &end);
-        if (end == reasoning_effort || *end) {
-            snprintf(g_err, sizeof g_err, "unknown reasoning effort '%s'", reasoning_effort);
-            return NULL;
-        }
+    if (reasoning_effort && nn_chat_effort_value(reasoning_effort, &effort) != 0) {
+        snprintf(g_err, sizeof g_err, "unknown reasoning effort '%s'", reasoning_effort);
+        return NULL;
     }
     nn_chat_turn_t *t = calloc(n ? n : 1, sizeof *t);
     if (!t) return fail(NN_E_IO, "out of memory"), NULL;

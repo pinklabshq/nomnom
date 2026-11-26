@@ -1,0 +1,1 @@
+<|message_system|>tool_declare<|content_xml|>[{"description":"","name":"noop","parameters":{},"type":"function"},{"description":"","name":"bare","parameters":{},"type":"function"}]<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>Hello, world!<|end_message|>

@@ -1,0 +1,35 @@
+{
+ "messages": [
+  {
+   "role": "user",
+   "content": "Hello, world!"
+  },
+  {
+   "role": "assistant",
+   "content": null,
+   "tool_calls": [
+    {
+     "id": "call_1",
+     "type": "function",
+     "function": {
+      "name": "ping",
+      "arguments": {}
+     }
+    }
+   ]
+  },
+  {
+   "role": "tool",
+   "content": "pong"
+  }
+ ],
+ "tools": [
+  {
+   "name": "ping",
+   "description": "Ping the service.",
+   "parameters": {
+    "type": "object"
+   }
+  }
+ ]
+}

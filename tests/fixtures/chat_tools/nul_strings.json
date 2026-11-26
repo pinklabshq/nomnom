@@ -1,0 +1,26 @@
+{
+ "messages": [
+  {
+   "role": "user",
+   "content": "Hello, world!"
+  }
+ ],
+ "tools": [
+  {
+   "type": "function",
+   "function": {
+    "name": "nul_tool",
+    "description": "before\u0000after",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "text": {
+       "type": "string",
+       "description": "a\u0000b"
+      }
+     }
+    }
+   }
+  }
+ ]
+}

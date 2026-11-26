@@ -12,6 +12,7 @@
 #include <time.h>
 
 #include "util/json.h"
+#include "util/json_dom.h"
 
 size_t http_head_end(const char *buf, size_t n) {
     for (size_t i = 3; i < n; i++)
@@ -354,6 +355,27 @@ static int skip(jp_t *j) {
     return 0;
 }
 
+/* Copies the next JSON value as text, validated by the JSON tree parser, which
+ * rejects what jl_skip_value lets through inside objects. */
+static int span(jp_t *j, const char *field, char **out, int object_only) {
+    free(*out);
+    *out = NULL;
+    jl_skip_ws(&j->c);
+    const char *start = j->c.p;
+    if (jl_skip_value(&j->c) != 0) return bad(j, "%s must be a JSON value", field);
+    const size_t n = (size_t)(j->c.p - start);
+    nn_jdom_t *v = NULL;
+    char err[128];
+    if (nn_jdom_parse(start, n, &v, err, sizeof err) != 0) return bad(j, "%s: %s", field, err);
+    const int ok = !object_only || v->type == NN_JDOM_OBJ;
+    nn_jdom_free(v);
+    if (!ok) return bad(j, "%s must be a JSON object", field);
+    if (!(*out = malloc(n + 1))) return bad(j, "out of memory");
+    memcpy(*out, start, n);
+    (*out)[n] = 0;
+    return 0;
+}
+
 typedef struct {
     char *type, *text;
 } part_t;
@@ -366,33 +388,104 @@ static int part_field(jp_t *j, const char *key, void *ctx) {
 }
 
 static int content_part(jp_t *j, void *ctx) {
-    http_buf_t *b = ctx;
+    http_msg_t *m = ctx;
     part_t p = {0};
     int rc = object(j, "a content part", part_field, &p);
     if (rc == 0 && (!p.type || strcmp(p.type, "text") != 0))
         rc = bad(j, "content part type '%s' is not supported; only text is", p.type ? p.type : "(missing)");
     if (rc == 0) {
-        if (b->len) http_put(b, "\n", 1);
-        if (p.text) http_put(b, p.text, strlen(p.text));
+        if (!p.text && !(p.text = strdup(""))) rc = bad(j, "out of memory");
+        if (rc == 0) {
+            char **parts = realloc(m->parts, (m->n_parts + 1) * sizeof *parts);
+            if (!parts) rc = bad(j, "out of memory");
+            else {
+                m->parts = parts;
+                m->parts[m->n_parts++] = p.text;
+                p.text = NULL;
+            }
+        }
     }
     free(p.type);
     free(p.text);
     return rc;
 }
 
+static int call_function_field(jp_t *j, const char *key, void *ctx) {
+    http_tool_call_t *c = ctx;
+    if (!strcmp(key, "name")) return str(j, "function.name", &c->name);
+    if (!strcmp(key, "arguments")) {
+        if (absent(j)) {
+            free(c->arguments);
+            c->arguments = NULL;
+            return 0;
+        }
+        if (jl_peek(&j->c) == '"') return str(j, "function.arguments", &c->arguments);
+        return span(j, "function.arguments", &c->arguments, 1);
+    }
+    return skip(j);
+}
+
+static int call_field(jp_t *j, const char *key, void *ctx) {
+    http_tool_call_t *c = ctx;
+    if (!strcmp(key, "id")) return str(j, "tool_calls.id", &c->id);
+    if (!strcmp(key, "type")) {
+        char *type = NULL;
+        if (str(j, "tool_calls.type", &type) != 0) return -1;
+        const int rc = type && strcmp(type, "function") ? bad(j, "tool_calls.type '%s' is not supported", type) : 0;
+        free(type);
+        return rc;
+    }
+    if (!strcmp(key, "function")) return object(j, "tool_calls.function", call_function_field, c);
+    return skip(j);
+}
+
+static int call_item(jp_t *j, void *ctx) {
+    http_msg_t *m = ctx;
+    http_tool_call_t *c = realloc(m->calls, (m->n_calls + 1) * sizeof *c);
+    if (!c) return bad(j, "out of memory");
+    m->calls = c;
+    c = &m->calls[m->n_calls++];
+    memset(c, 0, sizeof *c);
+    return object(j, "a tool call", call_field, c);
+}
+
+static void free_parts(http_msg_t *m) {
+    for (size_t i = 0; i < m->n_parts; i++) free(m->parts[i]);
+    free(m->parts);
+    m->parts = NULL;
+    m->n_parts = 0;
+}
+
+static void free_calls(http_msg_t *m) {
+    for (size_t i = 0; i < m->n_calls; i++) {
+        free(m->calls[i].id);
+        free(m->calls[i].name);
+        free(m->calls[i].arguments);
+    }
+    free(m->calls);
+    m->calls = NULL;
+    m->n_calls = 0;
+}
+
 static int msg_field(jp_t *j, const char *key, void *ctx) {
     http_msg_t *m = ctx;
     if (!strcmp(key, "role")) return str(j, "role", &m->role);
     if (!strcmp(key, "content")) {
-        if (jl_peek(&j->c) != '[') return str(j, "content", &m->content);
-        http_buf_t b = {0};
-        http_put(&b, "", 0);
-        const int rc = array(j, "content", content_part, &b);
         free(m->content);
-        m->content = b.p;
-        return rc ? rc : b.oom ? bad(j, "out of memory") : 0;
+        m->content = NULL;
+        free_parts(m);
+        if (jl_peek(&j->c) != '[') return str(j, "content", &m->content);
+        return array(j, "content", content_part, m);
     }
-    if (!strcmp(key, "tool_calls") || !strcmp(key, "function_call") || !strcmp(key, "audio"))
+    if (!strcmp(key, "name")) return str(j, "name", &m->name);
+    if (!strcmp(key, "tool_call_id")) return str(j, "tool_call_id", &m->tool_call_id);
+    if (!strcmp(key, "reasoning_content")) return str(j, "reasoning_content", &m->reasoning);
+    if (!strcmp(key, "tool_calls")) {
+        free_calls(m);
+        if (absent(j)) return 0;
+        return array(j, "tool_calls", call_item, m);
+    }
+    if (!strcmp(key, "function_call") || !strcmp(key, "audio"))
         return absent(j) ? 0 : bad(j, "%s in messages is not supported", key);
     return skip(j);
 }
@@ -408,10 +501,12 @@ static int message(jp_t *j, void *ctx) {
     memset(m, 0, sizeof *m);
     if (object(j, "a message", msg_field, m) != 0) return -1;
     if (!m->role) return bad(j, "message %zu has no role", r->n_msgs - 1);
-    if (!strcmp(m->role, "tool") || !strcmp(m->role, "function")) return bad(j, "tool messages are not supported");
     if (strcmp(m->role, "system") && strcmp(m->role, "developer") && strcmp(m->role, "user") &&
-        strcmp(m->role, "assistant"))
+        strcmp(m->role, "assistant") && strcmp(m->role, "tool"))
         return bad(j, "unknown role '%s'", m->role);
+    if (m->n_calls && strcmp(m->role, "assistant")) return bad(j, "tool_calls are only valid on assistant messages");
+    for (size_t k = 0; k < m->n_calls; k++)
+        if (!m->calls[k].name) return bad(j, "tool call %zu has no function name", k);
     return 0;
 }
 
@@ -442,15 +537,61 @@ static void free_msgs(http_gen_req_t *r) {
     for (size_t i = 0; i < r->n_msgs; i++) {
         free(r->msgs[i].role);
         free(r->msgs[i].content);
+        free(r->msgs[i].reasoning);
+        free(r->msgs[i].name);
+        free(r->msgs[i].tool_call_id);
+        free_parts(&r->msgs[i]);
+        free_calls(&r->msgs[i]);
     }
     free(r->msgs);
     r->msgs = NULL;
     r->n_msgs = 0;
 }
 
+static void free_tools(http_gen_req_t *r) {
+    for (size_t i = 0; i < r->n_tools; i++) free(r->tools[i]);
+    free(r->tools);
+    r->tools = NULL;
+    r->n_tools = 0;
+}
+
 static void free_stops(http_gen_req_t *r) {
     for (int i = 0; i < r->n_stop; i++) free(r->stop[i]);
     r->n_stop = 0;
+}
+
+static int tool_item(jp_t *j, void *ctx) {
+    http_gen_req_t *r = ctx;
+    char *s = NULL;
+    if (span(j, "a tool", &s, 1) != 0) return -1;
+    char **tools = realloc(r->tools, (r->n_tools + 1) * sizeof *tools);
+    if (!tools) {
+        free(s);
+        return bad(j, "out of memory");
+    }
+    r->tools = tools;
+    r->tools[r->n_tools++] = s;
+    return 0;
+}
+
+static int tool_choice_value(jp_t *j, void *ctx) {
+    http_gen_req_t *r = ctx;
+    if (lit(j, "null")) return 0;
+    if (jl_peek(&j->c) == '"') {
+        char *s = NULL;
+        if (str(j, "tool_choice", &s) != 0) return -1;
+        int rc = 0;
+        if (!strcmp(s, "auto")) r->tools_suppressed = 0;
+        else if (!strcmp(s, "none")) r->tools_suppressed = 1;
+        else if (!strcmp(s, "required"))
+            rc = bad(j, "tool_choice 'required' is not supported; the chat template cannot force a tool call");
+        else rc = bad(j, "unknown tool_choice '%s'", s);
+        free(s);
+        return rc;
+    }
+    if (jl_peek(&j->c) == '{')
+        return bad(j, "a named tool_choice is not supported; the chat template cannot force a function");
+    return bad(j, "tool_choice must be \"auto\", \"none\" or null");
 }
 
 static int top_field(jp_t *j, const char *key, void *ctx) {
@@ -498,10 +639,14 @@ static int top_field(jp_t *j, const char *key, void *ctx) {
         return n == 1 ? 0 : bad(j, "n must be 1");
     }
     if (!strcmp(key, "tools") || !strcmp(key, "functions")) {
+        free_tools(r);
+        r->has_tools = 0;
         if (absent(j)) return 0;
-        r->has_tools = 1;
-        return skip(j);
+        if (array(j, key, tool_item, r) != 0) return -1;
+        r->has_tools = r->n_tools > 0;
+        return 0;
     }
+    if (!strcmp(key, "tool_choice")) return tool_choice_value(j, r);
     if (!strcmp(key, "audio")) return absent(j) ? 0 : bad(j, "the audio field is not supported");
     return skip(j);
 }
@@ -524,6 +669,7 @@ int http_parse_gen(const char *body, size_t len, int chat, http_gen_req_t *r, ch
 void http_gen_req_free(http_gen_req_t *r) {
     free_msgs(r);
     free_stops(r);
+    free_tools(r);
     free(r->prompt);
     free(r->effort);
     r->prompt = r->effort = NULL;
