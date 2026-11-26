@@ -449,6 +449,7 @@ enum nn_fc_fused {
     NN_FC_MOE_SCONV = 163,     /* bool: moe_w2_acc epilogue sconv_res (MLP side) */
     NN_FC_AF_MUTATE = 164,     /* bool */
     NN_FC_EMBED_ID = 165,      /* bool: embed_gather reads the row from NN_EMBED_BUF_ID */
+    NN_FC_AFC_MUTATE = 166,    /* bool */
 };
 
 /* ---- embed_gather with NN_FC_EMBED_ID: row = int32 at NN_EMBED_BUF_ID (args.row unread), the token a
@@ -531,12 +532,27 @@ enum {
     NN_AF_BUF_V = 13,
     NN_AF_BUF_OUT = 14,
     NN_AF_BUF_ARGS = 15,
+    NN_AF_BUF_COOP_STATS = 16,
+    NN_AF_BUF_COOP_PART = 17,
+    NN_AF_BUF_COOP_DONE = 18,
+    NN_AF_BUF_COOP_LOGITS = 19,
 };
 typedef struct {
     int32_t H, G, X, t, window, rows, row, global;
     float theta_qk, theta_rel, alpha, n_floor, eps, scale;
 } nn_af_args;
 NN_ABI_SIZE(nn_af_args, 56);
+
+/* attn_coop: attn_fused's local path with each kv head's keys in nslices contiguous slices, one
+ * threadgroup each. qk writes bf16 logits and slice statistics; pv normalizes with the merged
+ * statistics, and the last threadgroup of a head merges the p.V partials. Grid: nslices * G. */
+#define NN_AF_COOP_MAXS 3
+#define NN_AF_COOP_MIN_KEYS 512
+typedef struct {
+    nn_af_args af;
+    int32_t nslices;
+} nn_afc_args;
+NN_ABI_SIZE(nn_afc_args, 60);
 
 /* ==== prefill: a chunk of T consecutive tokens per launch (docs/inkling2.md §3.6) ==============
  * Token-major operands: row t of a [T, n] activation sits at base + t * ld (elements). Values and

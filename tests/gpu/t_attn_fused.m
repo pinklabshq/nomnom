@@ -7,17 +7,18 @@
 
 /* positions t0 .. t0 + steps - 1 of one visit; rows of positions before t0 are random, rows the
  * window has not reached are NaN */
-static void case_af(const char *what,
-                    int H,
-                    int G,
-                    int d,
-                    int R,
-                    int X,
-                    int32_t window,
-                    int64_t max_ctx,
-                    int32_t t0,
-                    int steps,
-                    float n_floor) {
+static void case_af_impl(const char *what,
+                         int H,
+                         int G,
+                         int d,
+                         int R,
+                         int X,
+                         int32_t window,
+                         int64_t max_ctx,
+                         int32_t t0,
+                         int steps,
+                         float n_floor,
+                         int coop) {
     const int global = window == 0, C = G * d, nq = 2 * H * d + H * R + H;
     const int64_t rows = nn_kv_rows(window, max_ctx);
     const size_t half = nn_kv_half_bytes(G, d, rows);
@@ -37,6 +38,9 @@ static void case_af(const char *what,
     id<MTLBuffer> db[2] = {gt_buf(NULL, (size_t)G * 16), gt_buf(NULL, (size_t)G * 16)};
     id<MTLBuffer> sb[2] = {gt_buf(NULL, (size_t)C * 12), gt_buf(NULL, (size_t)C * 12)};
     id<MTLBuffer> cache = gt_buf(NULL, 2 * half), ob = gt_buf(NULL, (size_t)H * d * 4);
+    id<MTLBuffer> coopb = gt_buf(NULL, nn_attn_coop_bytes(H, d, G));
+    size_t cstats, cpart, cdone;
+    nn_attn_coop_layout(H, d, coop ? coop : 1, &cstats, &cpart, &cdone);
     float *state[2] = {malloc((size_t)C * 12), malloc((size_t)C * 12)};
     for (int y = 0; y < 2; y++) {
         float *s = sb[y].contents;
@@ -52,8 +56,10 @@ static void case_af(const char *what,
                 for (int i = 0; i < d; i++) row[i] = live ? nn_ref_f32_to_bf16(gt_frand() * (y ? 1.7f : 4.0f)) : 0x7fc0;
             }
 
-    nn_fc_t fc[3] = {{NN_FC_AF_MUTATE, 1, gt_mutate}, {NN_FC_HEAD_D, 0, d}, {NN_FC_REL_R, 0, R}};
-    id<MTLComputePipelineState> p = gt_pipeline("attn_fused", fc, 3);
+    nn_fc_t fc[3] = {{coop ? NN_FC_AFC_MUTATE : NN_FC_AF_MUTATE, 1, gt_mutate}, {NN_FC_HEAD_D, 0, d}, {NN_FC_REL_R, 0, R}};
+    id<MTLComputePipelineState> p = gt_pipeline(coop ? "attn_coop_qk" : "attn_fused", fc, 3);
+    id<MTLComputePipelineState> ppv = coop ? gt_pipeline("attn_coop_pv", fc, 3) : nil;
+    id<MTLBuffer> lgs = gt_buf(NULL, (size_t)H * NN_AF_MAX_KEYS * 2);
     float *q = malloc((size_t)H * d * 4), *r = malloc((size_t)H * R * 4), *lrel = malloc((size_t)H * X * 4);
     float *kv = malloc((size_t)C * 4), *got = malloc((size_t)C * 4), *want = malloc((size_t)H * d * 4);
     for (int st = 0; st < steps; st++) {
@@ -102,8 +108,23 @@ static void case_af(const char *what,
         [dp.enc setBuffer:cache offset:0 atIndex:NN_AF_BUF_K];
         [dp.enc setBuffer:cache offset:half atIndex:NN_AF_BUF_V];
         [dp.enc setBuffer:ob offset:0 atIndex:NN_AF_BUF_OUT];
-        [dp.enc setBytes:&a length:sizeof a atIndex:NN_AF_BUF_ARGS];
-        gt_run(dp, (NSUInteger)G, 1, NN_AF_TG);
+        if (coop) {
+            const nn_afc_args ca = {a, coop};
+            [dp.enc setBuffer:coopb offset:cstats atIndex:NN_AF_BUF_COOP_STATS];
+            [dp.enc setBuffer:coopb offset:cpart atIndex:NN_AF_BUF_COOP_PART];
+            [dp.enc setBuffer:coopb offset:cdone atIndex:NN_AF_BUF_COOP_DONE];
+            [dp.enc setBuffer:lgs offset:0 atIndex:NN_AF_BUF_COOP_LOGITS];
+            [dp.enc setBytes:&ca length:sizeof ca atIndex:NN_AF_BUF_ARGS];
+            [dp.enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(coop * G), 1, 1)
+                   threadsPerThreadgroup:MTLSizeMake(NN_AF_TG, 1, 1)];
+            [dp.enc setComputePipelineState:ppv];
+            [dp.enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(coop * G), 1, 1)
+                   threadsPerThreadgroup:MTLSizeMake(NN_AF_TG, 1, 1)];
+            gt_run_encoded(dp);
+        } else {
+            [dp.enc setBytes:&a length:sizeof a atIndex:NN_AF_BUF_ARGS];
+            gt_run(dp, (NSUInteger)G, 1, NN_AF_TG);
+        }
 
         char nm[128];
         for (int y = 0; y < 2; y++) {
@@ -145,6 +166,20 @@ static void case_af(const char *what,
     free(kv);
     free(got);
     free(want);
+}
+
+static void case_af(const char *what,
+                    int H,
+                    int G,
+                    int d,
+                    int R,
+                    int X,
+                    int32_t window,
+                    int64_t max_ctx,
+                    int32_t t0,
+                    int steps,
+                    float n_floor) {
+    case_af_impl(what, H, G, d, R, X, window, max_ctx, t0, steps, n_floor, 0);
 }
 
 /* one launch at position t, repeated in one command buffer; the KV region is small enough to stay
@@ -220,6 +255,15 @@ int main(int argc, char **argv) {
     case_af("real local", 24, 8, 128, 16, 1024, 1024, 8192, 500, 2, 8192);
     case_af("real local wrap", 24, 8, 128, 16, 1024, 1024, 8192, 1022, 3, 8192);
     case_af("real local far", 24, 8, 128, 16, 1024, 1024, 8192, 5000, 2, 8192);
+    for (int coop = 2; coop <= 3; coop++) {
+        char nm[32];
+        snprintf(nm, sizeof nm, "coop%d local 512", coop);
+        case_af_impl(nm, 24, 8, 128, 16, 1024, 1024, 8192, 511, 1, 8192, coop);
+        snprintf(nm, sizeof nm, "coop%d local 1000", coop);
+        case_af_impl(nm, 24, 8, 128, 16, 1024, 1024, 8192, 999, 1, 8192, coop);
+        snprintf(nm, sizeof nm, "coop%d local wrap", coop);
+        case_af_impl(nm, 24, 8, 128, 16, 1024, 1024, 8192, 1023, 2, 8192, coop);
+    }
     case_af("real global", 24, 8, 128, 16, 1024, 0, NN_AF_MAX_KEYS, 0, 3, 8192);
     case_af("real global", 24, 8, 128, 16, 1024, 0, NN_AF_MAX_KEYS, 1021, 3, 8192);
     /* tiny: H 6, G 2, d 32, X = W = 8, n_floor 4 so tau > 1 from t = 4 and the global bias stops at

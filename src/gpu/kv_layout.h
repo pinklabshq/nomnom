@@ -60,4 +60,23 @@ static inline size_t nn_attn_part_bytes(int32_t H, int32_t d) {
     return (size_t)NN_ATTN_MAX_SPLIT * (size_t)H * (size_t)d * 4;
 }
 
+/* attn_coop scratch: float2 stats [S][H], f32 partials [S][H][d], then one atomic counter per kv head;
+ * each region starts 16-byte aligned inside the allocation. */
+static inline void nn_attn_coop_layout(int32_t H,
+                                       int32_t d,
+                                       int32_t nslices,
+                                       size_t *stats,
+                                       size_t *part,
+                                       size_t *done) {
+    *stats = 0;
+    *part = ((size_t)H * (size_t)nslices * 8 + 15) / 16 * 16;
+    *done = (*part + (size_t)H * (size_t)nslices * (size_t)d * 4 + 15) / 16 * 16;
+}
+
+static inline size_t nn_attn_coop_bytes(int32_t H, int32_t d, int32_t G) {
+    size_t stats, part, done;
+    nn_attn_coop_layout(H, d, NN_AF_COOP_MAXS, &stats, &part, &done);
+    return done + (size_t)G * 4;
+}
+
 #endif /* NN_KV_LAYOUT_H */

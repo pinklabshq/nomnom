@@ -23,6 +23,7 @@ static const nn_exp_knob_t engine_knobs[] = {
     {"SPEC_W", NN_EXP_INT, offsetof(nn_exp_t, spec_w), 2, 16},
     {"SPEC_MIN", NN_EXP_FLOAT, offsetof(nn_exp_t, spec_min), 0, 16},
     {"UNEMBED_PROXY", NN_EXP_INT, offsetof(nn_exp_t, unembed_proxy), 0, 64},
+    {"ATTN_COOP", NN_EXP_INT, offsetof(nn_exp_t, attn_coop), 0, 3},
     {0},
 };
 
@@ -145,7 +146,11 @@ int nn_exp_load(nn_exp_t *out, char *err, size_t errlen) {
     memset(out, 0, sizeof *out);
     out->spec_w = 16;
     out->spec_min = 0.5f;
-    return nn_exp_parse((const char *const *)environ, engine_knobs, out, out->desc, sizeof out->desc, err, errlen) < 0
-               ? -1
-               : 0;
+    if (nn_exp_parse((const char *const *)environ, engine_knobs, out, out->desc, sizeof out->desc, err, errlen) < 0)
+        return -1;
+    if (out->attn_coop == 1) {
+        snprintf(err, errlen, "NOMNOM_EXP_ATTN_COOP: must be 0, 2 or 3");
+        return -1;
+    }
+    return 0;
 }
