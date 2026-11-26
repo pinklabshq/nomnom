@@ -231,6 +231,14 @@ static void test_accept(void) {
     CHECK(fabs(nn_ngram_accept_rate(g, 4) - 0.8) <= 1e-9, "the estimate converges to accepted/drafted (%.17g)",
           nn_ngram_accept_rate(g, 4));
 
+    CHECK(nn_ngram_next_rate(g, 7) == 0.5, "the next-draft rate starts at 0.5");
+    nn_ngram_record(g, 7, 8, 8);
+    CHECK(fabs(nn_ngram_next_rate(g, 7) - (0.9 * 0.5 + 8) / (0.9 * 0.5 + 8 + 0.9 * 0.5)) <= 1e-15,
+          "a fully accepted window counts its drafts and no rejection");
+    nn_ngram_record(g, 7, 8, 2);
+    const double nn7 = 0.9 * (0.9 * 0.5 + 8) + 2, nf7 = 0.9 * 0.9 * 0.5 + 1;
+    CHECK(fabs(nn_ngram_next_rate(g, 7) - nn7 / (nn7 + nf7)) <= 1e-15, "a rejected window adds one rejection");
+
     nn_ngram_t *h = nn_ngram_new(2, 8);
     nn_ngram_record(h, 6, 0, 0);
     CHECK(nn_ngram_accept_rate(h, 6) == 0.5, "a zero-drafted record keeps the prior ratio");

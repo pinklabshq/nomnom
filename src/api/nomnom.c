@@ -634,7 +634,7 @@ static int nn_spec_step(nn_spec_t *sp, nn_ctx_t *c, int32_t last, nn_spec_emit_t
     int32_t drafts[NN_ROWS_MAX - 1], pick[NN_ROWS_MAX];
     int mlen = 0, n = 0;
     if (!sp->off && !sp->rows_off && max_rows >= 2) n = nn_ngram_draft(sp->gram, drafts, (int)max_rows - 1, &mlen);
-    if (n > 0 && !nn_spec_verify_pays(n + 1, n, nn_ngram_accept_rate(sp->gram, mlen), exp->spec_min)) n = 0;
+    if (n > 0) n = nn_spec_pick_drafts(n, nn_ngram_next_rate(sp->gram, mlen), exp->spec_min);
 
     if (n > 0) {
         nn_exec_row_t rows[NN_ROWS_MAX];

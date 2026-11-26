@@ -23,7 +23,7 @@ struct nn_ngram {
     slot_t *tab;
     size_t tab_cap;
     size_t tab_count;
-    double *acc_num;
+    double *acc_num, *acc_fail;
     double *acc_den;
 };
 
@@ -115,13 +115,15 @@ nn_ngram_t *nn_ngram_new(int min_n, int max_n) {
     const size_t nstat = (size_t)max_n + 1;
     g->acc_num = malloc(nstat * sizeof *g->acc_num);
     g->acc_den = malloc(nstat * sizeof *g->acc_den);
-    if (!g->acc_num || !g->acc_den) {
+    g->acc_fail = malloc(nstat * sizeof *g->acc_fail);
+    if (!g->acc_num || !g->acc_den || !g->acc_fail) {
         nn_ngram_free(g);
         return NULL;
     }
     for (size_t i = 0; i < nstat; i++) {
         g->acc_num[i] = 0.5;
         g->acc_den[i] = 1.0;
+        g->acc_fail[i] = 0.5;
     }
     return g;
 }
@@ -131,6 +133,7 @@ void nn_ngram_free(nn_ngram_t *g) {
     free(g->hist);
     free(g->tab);
     free(g->acc_num);
+    free(g->acc_fail);
     free(g->acc_den);
     free(g);
 }
@@ -220,6 +223,13 @@ void nn_ngram_record(nn_ngram_t *g, int match_len, int drafted, int accepted) {
     if (!g || match_len < 0 || match_len > g->max_n || drafted < 0 || accepted < 0 || accepted > drafted) return;
     g->acc_num[match_len] = 0.9 * g->acc_num[match_len] + (double)accepted;
     g->acc_den[match_len] = 0.9 * g->acc_den[match_len] + (double)drafted;
+    g->acc_fail[match_len] = 0.9 * g->acc_fail[match_len] + (accepted < drafted ? 1.0 : 0.0);
+}
+
+double nn_ngram_next_rate(const nn_ngram_t *g, int match_len) {
+    if (!g || match_len < 0 || match_len > g->max_n) return 0.5;
+    const double d = g->acc_num[match_len] + g->acc_fail[match_len];
+    return d > 0.0 ? g->acc_num[match_len] / d : 0.5;
 }
 
 double nn_ngram_accept_rate(const nn_ngram_t *g, int match_len) {
