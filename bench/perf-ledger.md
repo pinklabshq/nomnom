@@ -1796,3 +1796,33 @@ The lane w13 kernel for tiles of up to 4 entries reloads 128 bytes of f32 input 
 | 8 | 49.33 / 47.96 | 17.80 (67%) / 16.51 (73%) |
 
 `SPEC=1` bench tg128: `main` 87.26, bf16 input 87.69. Workloads, `main` against bf16 input (tok/s): copy 84.9, 81.3, 83.6, 83.7 against 77.0, 76.3, 82.9, 85.7; chat 58.8, 57.5, 58.4, 58.5 against 50.6, 58.3, 58.6, 58.5. The first round's bf16-input runs were slow in prefill too (TTFT 7.97 and 8.63 s), which this change does not touch; the second round is level. The expected copy gain (about 1.8 ms on ~1,000 verify steps, 3.5%) is inside the workloads' run-to-run spread, so the kernel figures are the evidence.
+
+## 2026-11-26: persistent prefix cache on disk (P1) and balanced-tier evals (L10)
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, 20-core GPU, macOS 27.2; AC Power, `powermode 2` |
+| Commits | `on-disk-prefix-cache` on `main` `9c92d26`; evals on `main` `9c92d26` |
+| Method | P1: `nomnom serve <model> --port 8102 [--prefix-cache DIR --prefix-cache-gb 4]`, `tools/eval/spec_workloads.py --reps 1 --only copy` (3,988-token prompt), the server restarted between the cold and warm run; decode `nomnom bench <model> --reps 3`, A B B A. Evals: `tools/eval/run_evals.py --suites gsm8k,humaneval --limit 100` against `nomnom serve --ctx 32768 --parallel 1` |
+
+`nn_ctx_save` / `nn_ctx_load` / `nn_ctx_load_prefix` write and read a context's KV, conv states, both logit slots, position and token ids behind a 128-byte header (model header hash and size, knob hash, context and buffer sizes); loads reject any mismatch and reset the context on a partial read. `serve --prefix-cache DIR` snapshots each prompt at its last 512-token boundary and at its system message's, keyed by SHA-256 of the configuration and the ids, loads the longest matching boundary, and evicts by access time over the budget.
+
+| copy prompt, 3,988 tokens | TTFT s |
+|---|---:|
+| no cache | 7.95 |
+| cold cache (one snapshot written) | 8.17 |
+| after a server restart (3,584 tokens from disk) | 1.08 |
+
+The first version saved a snapshot at every 512-token boundary, 7 context-sized files (~0.57 GB each at the default 16,384 positions) for this prompt, and the cold TTFT rose to 14.2 s; saving only the last boundary and the system message's keeps the multi-turn case (each turn extends the previous prompt) and costs 0.2 s.
+
+Decode unchanged: tg128 `main` 64.58, 64.14; prefix-cache build 64.45, 64.41.
+
+### Balanced tier task evals
+
+| | GSM8K | HumanEval |
+|---|---:|---:|
+| q4 baseline (Q3) | 96.0 | 87.8 |
+| `SPEC=1` | 98 | 82 |
+| `SPEC=1 W=4 TOPK_MIN_W=0.2` (balanced) | 97.0 | 86.0 |
+
+The first balanced HumanEval run lost 26 of 100 problems to GPU out-of-memory errors while another process ran the test suite against the real model; the rerun alone had none. Balanced holds the task scores within the run-to-run spread, on top of its corpus figures (mean KL 0.0229, ΔNLL -0.32%). It stays opt-in, as every lossy setting does.
