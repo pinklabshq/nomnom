@@ -1,0 +1,105 @@
+{
+ "messages": [
+  {
+   "role": "user",
+   "content": "Find every occurrence of NVFP4 under src/."
+  }
+ ],
+ "tools": [
+  {
+   "type": "function",
+   "function": {
+    "name": "search",
+    "description": "Search file contents for a literal string or pattern.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "query": {
+       "type": "string",
+       "description": "Text or pattern to find."
+      },
+      "path": {
+       "type": "string",
+       "description": "Optional directory or file to search."
+      }
+     },
+     "required": [
+      "query"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "read_file",
+    "description": "Read a UTF-8 text file and return its contents.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string",
+       "description": "File path relative to the repository root."
+      }
+     },
+     "required": [
+      "path"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "configure",
+    "description": "Apply <settings> & keep 'quotes' — café\nline two.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string",
+       "description": "naïve <&> path"
+      },
+      "limits": {
+       "type": "object",
+       "properties": {
+        "timeout_ms": {
+         "type": "integer",
+         "minimum": 0,
+         "maximum": 60000
+        },
+        "steps": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         },
+         "default": []
+        },
+        "strict": {
+         "type": "boolean",
+         "default": false
+        }
+       },
+       "required": [
+        "timeout_ms"
+       ]
+      }
+     },
+     "required": [
+      "path",
+      "limits"
+     ],
+     "additionalProperties": false
+    }
+   }
+  },
+  {
+   "name": "ping",
+   "description": "Ping the service.",
+   "parameters": {
+    "type": "object"
+   }
+  }
+ ],
+ "reasoning_effort": "none"
+}

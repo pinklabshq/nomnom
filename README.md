@@ -12,7 +12,7 @@ nomnom runs [Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-M
 - **Fits a 24 GB Mac.** The default 4-bit build stores the experts and large dense matrices as NVFP4 (14.71 GB on disk). Weights plus a full 32k-token context need about 16.2 GB, inside Metal's 19.07 GB recommended working set on a 24 GB M4 Pro, so the whole model stays resident on the GPU.
 - **Batched prefill.** Prompts run in chunks of up to 512 tokens, one command buffer per chunk, with batched GEMM and attention kernels.
 - **Pipelined greedy decode.** The GPU picks each next token itself, so the next step is queued while the CPU detokenizes and streams the current one.
-- **OpenAI-compatible server with continuous batching.** `POST /v1/chat/completions` and `/v1/completions`, streaming or not, with the model's reasoning returned separately as `reasoning_content`. Up to 16 requests decode together in one pass over the weights; new requests join between steps.
+- **OpenAI-compatible server with continuous batching.** `POST /v1/chat/completions` and `/v1/completions`, streaming or not, with the model's reasoning returned separately as `reasoning_content` and function tools called as OpenAI `tool_calls`. Up to 16 requests decode together in one pass over the weights; new requests join between steps.
 - **Reference-checked.** A Python reference implementation is bit-exact with HF transformers in bf16; the engine is checked against it at every one of the 48 layer visits, and every Metal kernel against a scalar C reference ([testing](docs/testing.md)).
 
 ## Benchmarks
@@ -118,7 +118,7 @@ The reply's `choices[0].message` holds the answer in `content` and the model's r
 | `nomnom chat <model.nnq>` | Interactive chat, one user turn per input line; `/quit` leaves | `--system`, `--effort`, sampling options as for `run` |
 | `nomnom bench <model.nnq>` | Prefill throughput, time to first token and decode throughput; with `--streams`, aggregate throughput of concurrent greedy streams | `--prompt-tokens N` (512, or 32 with `--streams`), `--decode N` (128), `--reps R` (3, at most 50), `--json`, `--streams 1,2,4,8,16`, `--text FILE` (prompts for `--streams`) |
 | `nomnom ppl <model.nnq> [<text-file>]` | Perplexity, mean NLL and top-1 next-token accuracy over a text; with `--ref-fixtures DIR`, top-1 agreement and logit error against `tools/ref` fixtures | `--ctx N` (window, 2048), `--chunk N` (512), `--ref-fixtures DIR`, `--json` |
-| `nomnom serve <model.nnq>` | OpenAI-compatible HTTP server: `/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health` | `--host` (127.0.0.1), `--port` (8080), `--ctx` (16384), `--parallel` (16: contexts for requests decoded together and cached prompts, fewer if they do not fit), `--ignore-tools` (answer requests that define tools as plain chat), `--prefix-cache DIR` (persistent prompt-prefix cache, off by default), `--prefix-cache-gb N` (8) |
+| `nomnom serve <model.nnq>` | OpenAI-compatible HTTP server: `/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health` | `--host` (127.0.0.1), `--port` (8080), `--ctx` (16384), `--parallel` (16: contexts for requests decoded together and cached prompts, fewer if they do not fit), `--ignore-tools` (answer requests that define tools as plain chat, without calling them), `--prefix-cache DIR` (persistent prompt-prefix cache, off by default), `--prefix-cache-gb N` (8) |
 
 Each command prints its options when run without arguments; `nomnom --help` lists the commands. `serve` keeps a pool of contexts, one per request it decodes at once, the rest caching recent prompts so a request that extends one (the next turn of a chat) prefills only its new tokens: on a 24 GB Mac 5 fit at the default 16384 positions, 13 at `--ctx 4096`, 16 at `--ctx 2048`. With `--prefix-cache DIR`, `serve` also writes a context snapshot at the last 512-token boundary of each prompt and of its system message. Each file is named by the lowercase hex SHA-256 of the prefix's token ids together with the model header hash, context size and experimental knobs. A later request, including one in another server process with the same configuration, starts from the longest matching boundary after the snapshot's stored token ids are verified. When the cache grows past `--prefix-cache-gb` (8 GiB by default), the least recently used snapshots are evicted by file access time. Disk hits count as cached prompt tokens in responses and request logs. Snapshot loads and saves run on the scheduler thread, so large disk cache operations pause decode steps for every stream. Generation is greedy unless `--temp` is set. The context defaults to 4096 tokens and can be raised to 32768 with `--ctx`.
 
@@ -194,7 +194,7 @@ To generate for several sequences at once, give each its own context, prefill ea
 
 ## Status and limitations
 
-- Text only. The converter skips the vision tower, and the server rejects image and audio inputs and tool calls.
+- Text only. The converter skips the vision tower, and the server rejects image and audio inputs.
 - Contexts of up to 32,768 tokens.
 - Up to 16 sequences per decode step. The server decodes up to 16 requests together and queues the rest; a prompt reuses a cached context only when a whole earlier prompt is its prefix.
 - A context cannot drop positions, so `chat` re-runs the whole conversation as a prompt on every turn.

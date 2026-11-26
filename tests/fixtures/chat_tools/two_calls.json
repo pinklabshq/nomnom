@@ -1,0 +1,61 @@
+{
+ "messages": [
+  {
+   "role": "user",
+   "content": "Hello, world!"
+  },
+  {
+   "role": "assistant",
+   "content": "Let me check both.",
+   "tool_calls": [
+    {
+     "id": "call_1",
+     "type": "function",
+     "function": {
+      "name": "read_file",
+      "arguments": "{\"path\":\"README.md\"}"
+     }
+    },
+    {
+     "id": "call_2",
+     "type": "function",
+     "function": {
+      "name": "read_file",
+      "arguments": "{\"path\":\"Makefile\"}"
+     }
+    }
+   ]
+  },
+  {
+   "role": "tool",
+   "tool_call_id": "call_1",
+   "content": "# nomnom"
+  },
+  {
+   "role": "tool",
+   "tool_call_id": "call_2",
+   "content": "all: build/nomnom"
+  }
+ ],
+ "tools": [
+  {
+   "type": "function",
+   "function": {
+    "name": "read_file",
+    "description": "Read a UTF-8 text file and return its contents.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string",
+       "description": "File path relative to the repository root."
+      }
+     },
+     "required": [
+      "path"
+     ]
+    }
+   }
+  }
+ ]
+}

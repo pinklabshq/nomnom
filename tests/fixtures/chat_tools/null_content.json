@@ -1,0 +1,50 @@
+{
+ "messages": [
+  {
+   "role": "system",
+   "content": "You are terse."
+  },
+  {
+   "role": "user",
+   "content": null
+  },
+  {
+   "role": "assistant",
+   "content": null
+  },
+  {
+   "role": "tool",
+   "name": "search",
+   "content": null
+  },
+  {
+   "role": "user",
+   "content": ""
+  }
+ ],
+ "tools": [
+  {
+   "type": "function",
+   "function": {
+    "name": "search",
+    "description": "Search file contents for a literal string or pattern.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "query": {
+       "type": "string",
+       "description": "Text or pattern to find."
+      },
+      "path": {
+       "type": "string",
+       "description": "Optional directory or file to search."
+      }
+     },
+     "required": [
+      "query"
+     ]
+    }
+   }
+  }
+ ]
+}

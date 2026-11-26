@@ -45,7 +45,16 @@ int http_parse_head(const char *buf, size_t n, http_req_t *r);
 int http_read_request(int fd, int header_ms, int body_ms, http_req_t *r);
 
 typedef struct {
-    char *role, *content;
+    char *id, *name, *arguments; /* arguments: a JSON object as text */
+} http_tool_call_t;
+
+typedef struct {
+    char *role, *content, *reasoning;
+    char **parts; /* a content array: each part's text */
+    size_t n_parts;
+    char *name, *tool_call_id; /* assistant/tool */
+    http_tool_call_t *calls;   /* assistant */
+    size_t n_calls;
 } http_msg_t;
 
 typedef struct {
@@ -56,18 +65,22 @@ typedef struct {
     int n_stop;
     char *effort; /* reasoning_effort; NULL = the template default */
     int stream;
-    int include_usage;  /* stream_options.include_usage: a usage chunk ends the stream */
-    int has_tools;      /* a non-empty tools or functions list (skipped) */
-    int64_t max_tokens; /* 0 = until EOS or the context end */
+    int include_usage; /* stream_options.include_usage: a usage chunk ends the stream */
+    int has_tools;     /* a non-empty tools or functions list */
+    char **tools;      /* each definition object as received */
+    size_t n_tools;
+    int tools_suppressed; /* tool_choice "none": accept the request without them */
+    int64_t max_tokens;   /* 0 = until EOS or the context end */
     double temperature, top_p, min_p, freq_penalty, presence_penalty;
     int64_t top_k;
     uint64_t seed;
 } http_gen_req_t;
 
 /* Parses a /v1/chat/completions (chat) or /v1/completions body. Unknown
- * fields are ignored; tools (unless an empty list), images and audio are
- * rejected. 0, or -1 with
- * err set (answer 400). r is always safe to pass to http_gen_req_free. */
+ * fields are ignored; images, audio and the function_call fields are
+ * rejected. tool_choice "required" and a named function are rejected, since
+ * the chat template cannot express them. 0, or -1 with err set (answer 400). r
+ * is always safe to pass to http_gen_req_free. */
 int http_parse_gen(const char *body, size_t len, int chat, http_gen_req_t *r, char *err, size_t errsz);
 void http_gen_req_free(http_gen_req_t *r);
 

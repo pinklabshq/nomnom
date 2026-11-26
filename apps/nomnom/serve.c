@@ -33,6 +33,8 @@
 #include "format/nnq.h"
 #include "format/sha256.h"
 #include "http.h"
+#include "tok/chat_template.h"
+#include "toolcall.h"
 
 #define HEADER_MS 10000
 #define BODY_MS 30000
@@ -81,6 +83,8 @@ typedef struct job {
     int spec_on;
     int32_t last;
     http_buf_t content, reasoning;
+    nn_tool_parser_t tool;
+    int tools_on;
     /* under s->mu */
     int state;
     int code; /* HTTP status of an error before generation ran */
@@ -164,6 +168,51 @@ static void put_event(http_buf_t *b, const job_t *j, const char *extra, const ch
     else PUT(b, ",\"finish_reason\":null}]}\n\n");
 }
 
+/* queues ev on the job's stream under the lock; nonzero when the client stopped reading */
+static int push_event(job_t *j, http_buf_t *ev) {
+    server_t *s = j->s;
+    if (!ev->len && !ev->oom) return 0;
+    pthread_mutex_lock(&s->mu);
+    if (ev->oom) j->out.oom = 1;
+    else http_put(&j->out, ev->p, ev->len);
+    pthread_cond_signal(&j->cv);
+    const int stop = j->gone || j->out.oom;
+    pthread_mutex_unlock(&s->mu);
+    return stop;
+}
+
+static int emit_text(job_t *j, const char *text, size_t len, int thinking) {
+    if (!len) return 0;
+    if (!j->stream) http_put(thinking ? &j->reasoning : &j->content, text, len);
+    http_buf_t ev = {0};
+    if (j->stream) {
+        const char *field = !j->chat   ? "\"text\":"
+                            : thinking ? "\"delta\":{\"reasoning_content\":"
+                                       : "\"delta\":{\"content\":";
+        put_event(&ev, j, field, text, len, NULL);
+    }
+    const int stop = push_event(j, &ev);
+    free(ev.p);
+    return stop;
+}
+
+static int emit_tool_call(job_t *j, const nn_tool_call_t *c, size_t index) {
+    if (!j->stream) return 0;
+    http_buf_t ev = {0};
+    http_printf(&ev,
+                "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\",\"created\":%lld,\"model\":\"%s\","
+                "\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":%zu,\"id\":\"call_%zu\","
+                "\"type\":\"function\",\"function\":{\"name\":",
+                j->id, j->created, j->s->family, index, index + 1);
+    http_put_json_str(&ev, c->name, strlen(c->name));
+    PUT(&ev, ",\"arguments\":");
+    http_put_json_str(&ev, c->arguments, strlen(c->arguments));
+    PUT(&ev, "}}]},\"finish_reason\":null}]}\n\n");
+    const int stop = push_event(j, &ev);
+    free(ev.p);
+    return stop;
+}
+
 /* the scheduler's token callback: text goes to the job's buffers, events to its connection thread */
 static int on_token(void *user, int32_t id, const char *text, size_t len) {
     job_t *j = user;
@@ -172,25 +221,18 @@ static int on_token(void *user, int32_t id, const char *text, size_t len) {
         j->last = id;
         if (!nn_model_eos(s->m, id)) j->n_tokens++;
     }
-    const int thinking = j->chat && j->parts.thinking;
-    if (len && !j->stream) http_put(thinking ? &j->reasoning : &j->content, text, len);
-    http_buf_t ev = {0};
-    if (len && j->stream) {
-        const char *field = !j->chat   ? "\"text\":"
-                            : thinking ? "\"delta\":{\"reasoning_content\":"
-                                       : "\"delta\":{\"content\":";
-        put_event(&ev, j, field, text, len, NULL);
+    int stop = 0, passed = 1;
+    if (j->tools_on) {
+        const char *flush = NULL;
+        size_t flen = 0;
+        const nn_tool_action_t act = nn_tool_parser_step(&j->tool, id, text, len, &flush, &flen);
+        if (act == NN_TOOL_TEXT) stop |= emit_text(j, flush, flen, 0);
+        else if (act == NN_TOOL_CALL)
+            stop |= emit_tool_call(j, &j->tool.calls.v[j->tool.calls.n - 1], j->tool.calls.n - 1);
+        passed = act == NN_TOOL_PASS;
     }
+    if (passed && len) stop |= emit_text(j, text, len, j->chat && j->parts.thinking);
     if (j->chat && id >= 0) reply_parts_step(&j->parts, id);
-    pthread_mutex_lock(&s->mu);
-    if (ev.len || ev.oom) {
-        if (ev.oom) j->out.oom = 1;
-        else http_put(&j->out, ev.p, ev.len);
-        pthread_cond_signal(&j->cv);
-    }
-    const int stop = j->gone || j->out.oom;
-    pthread_mutex_unlock(&s->mu);
-    free(ev.p);
     return stop || g_quit || j->content.oom || j->reasoning.oom;
 }
 
@@ -199,6 +241,11 @@ static int on_token(void *user, int32_t id, const char *text, size_t len) {
 static void finish(server_t *s, job_t *j, int code, int rc, const char *msg) {
     if (j->at >= 0) s->slot[j->at] = NULL;
     if (j->g) rc = nn_gen_end(j->g, rc);
+    if (j->tools_on && (rc == NN_OK || rc == NN_E_CTX)) {
+        const char *flush = NULL;
+        size_t flen = 0;
+        if (nn_tool_parser_finish(&j->tool, &flush, &flen) == NN_TOOL_TEXT) emit_text(j, flush, flen, 0);
+    }
     if (rc != NN_OK && rc != NN_E_CTX && !code && !msg) msg = nn_last_error();
     nn_gen_free(j->g);
     j->g = NULL;
@@ -210,7 +257,7 @@ static void finish(server_t *s, job_t *j, int code, int rc, const char *msg) {
     j->code = code;
     j->rc = rc;
     if (msg) snprintf(j->err, sizeof j->err, "%s", msg);
-    j->finish = length ? "length" : "stop";
+    j->finish = length ? "length" : j->tool.calls.n ? "tool_calls" : "stop";
     j->state = JOB_DONE;
     pthread_cond_signal(&j->cv);
     pthread_mutex_unlock(&s->mu);
@@ -438,6 +485,14 @@ static size_t system_prefix(server_t *s, const job_t *j, const char *sys) {
     return n;
 }
 
+static int32_t special_id(nn_model_t *m, const char *text) {
+    int32_t *ids = NULL, id = -2;
+    size_t n = 0;
+    if (nn_tokenize(m, text, strlen(text), &ids, &n) == NN_OK && n == 1) id = ids[0];
+    free(ids);
+    return id;
+}
+
 static void take(server_t *s, job_t *j, int32_t id);
 
 /* renders and tokenizes job j's prompt and places it in a context; a request error finishes it */
@@ -447,24 +502,62 @@ static void start(server_t *s, job_t *j) {
     const char *text = r->prompt;
     char *sys = NULL;
     if (j->chat) {
-        nn_chat_msg_t *msgs = malloc(r->n_msgs * sizeof *msgs);
-        if (!msgs) {
+        const size_t n_tools = !s->ignore_tools && !r->tools_suppressed ? r->n_tools : 0;
+        nn_chat_tool_t *tools = n_tools ? calloc(n_tools, sizeof *tools) : NULL;
+        nn_chat_turn_t *msgs = calloc(r->n_msgs ? r->n_msgs : 1, sizeof *msgs);
+        if (!msgs || (n_tools && !tools)) {
+            free(tools);
+            free(msgs);
             finish(s, j, 500, NN_E_IO, "out of memory");
             return;
         }
+        for (size_t k = 0; k < n_tools; k++) tools[k].json = r->tools[k];
         for (size_t k = 0; k < r->n_msgs; k++) {
-            msgs[k].role = strcmp(r->msgs[k].role, "developer") ? r->msgs[k].role : "system";
-            msgs[k].content = r->msgs[k].content ? r->msgs[k].content : "";
+            const http_msg_t *m = &r->msgs[k];
+            msgs[k].role = strcmp(m->role, "developer") ? m->role : "system";
+            msgs[k].content = m->content;
+            msgs[k].parts = (const char *const *)m->parts;
+            msgs[k].n_parts = m->n_parts;
+            msgs[k].reasoning = m->reasoning;
+            msgs[k].name = m->name;
+            msgs[k].tool_call_id = m->tool_call_id;
+            msgs[k].n_calls = m->n_calls;
+            if (m->n_calls) {
+                nn_chat_call_t *calls = calloc(m->n_calls, sizeof *calls);
+                if (!calls) {
+                    for (size_t q = 0; q < k; q++) free((void *)msgs[q].calls);
+                    free(msgs);
+                    free(tools);
+                    finish(s, j, 500, NN_E_IO, "out of memory");
+                    return;
+                }
+                for (size_t q = 0; q < m->n_calls; q++) {
+                    calls[q].id = m->calls[q].id;
+                    calls[q].name = m->calls[q].name;
+                    calls[q].arguments = m->calls[q].arguments;
+                }
+                msgs[k].calls = calls;
+            }
         }
-        text = j->rendered = nn_chat_render(s->m, msgs, r->n_msgs, r->effort);
-        sys =
-            text && r->n_msgs > 1 && !strcmp(msgs[0].role, "system") ? nn_chat_render(s->m, msgs, 1, r->effort) : NULL;
+        double effort = NN_CHAT_EFFORT_DEFAULT;
+        if (r->effort && nn_chat_effort_value(r->effort, &effort) != 0) {
+            snprintf(err, sizeof err, "unknown reasoning effort '%s'", r->effort);
+            text = NULL;
+        } else {
+            text = j->rendered = nn_chat_format_ex(msgs, r->n_msgs, effort, tools, n_tools, err, sizeof err);
+            sys = text && r->n_msgs > 1 && !strcmp(msgs[0].role, "system")
+                      ? nn_chat_format_ex(msgs, 1, effort, tools, n_tools, err, sizeof err)
+                      : NULL;
+        }
+        for (size_t k = 0; k < r->n_msgs; k++) free((void *)msgs[k].calls);
         free(msgs);
+        free(tools);
         if (!text) {
             free(sys);
-            finish(s, j, 400, NN_E_ARG, nn_last_error());
+            finish(s, j, 400, NN_E_ARG, err);
             return;
         }
+        j->tools_on = n_tools > 0;
     }
     const int trc = nn_tokenize(s->m, text, strlen(text), &j->ids, &j->n_ids);
     if (sys && trc == NN_OK) j->n_sys = system_prefix(s, j, sys);
@@ -505,6 +598,10 @@ static void start(server_t *s, job_t *j) {
         }
     }
     j->parts = s->parts;
+    if (j->tools_on)
+        nn_tool_parser_init(&j->tool, special_id(s->m, "<|content_invoke_tool_json|>"),
+                            special_id(s->m, "<|end_message|>"), special_id(s->m, "<|content_text|>"),
+                            special_id(s->m, "<|content_thinking|>"), special_id(s->m, "<|message_model|>"));
     place(s, j);
     if (j->fed == j->n_ids) take(s, j, nn_gen_pick(j->g, nn_logits(s->pool[j->at])));
     pthread_mutex_lock(&s->mu);
@@ -732,11 +829,6 @@ static void handle_gen(server_t *s, int fd, const http_req_t *rq, int chat) {
         respond_error(fd, 400, err);
         goto done;
     }
-    if (j->r.has_tools && !s->ignore_tools) {
-        respond_error(fd, 400,
-                      "tool calling is not supported; start the server with --ignore-tools to drop tool definitions");
-        goto done;
-    }
     j->stream = j->r.stream;
     pthread_mutex_lock(&s->mu);
     if (s->closing) {
@@ -814,11 +906,26 @@ static void handle_gen(server_t *s, int fd, const http_req_t *rq, int chat) {
     http_printf(&b, "{\"id\":\"%s\",\"object\":\"%s\",\"created\":%lld,\"model\":\"%s\",\"choices\":[{\"index\":0,",
                 j->id, chat ? "chat.completion" : "text_completion", j->created, s->family);
     if (chat) {
+        const int calls = j->tool.calls.n > 0;
         PUT(&b, "\"message\":{\"role\":\"assistant\",\"content\":");
-        http_put_json_str(&b, j->content.p ? j->content.p : "", j->content.len);
+        if (calls && !j->content.len) PUT(&b, "null");
+        else http_put_json_str(&b, j->content.p ? j->content.p : "", j->content.len);
         if (j->reasoning.len) {
             PUT(&b, ",\"reasoning_content\":");
             http_put_json_str(&b, j->reasoning.p, j->reasoning.len);
+        }
+        if (calls) {
+            PUT(&b, ",\"tool_calls\":[");
+            for (size_t k = 0; k < j->tool.calls.n; k++) {
+                const nn_tool_call_t *c = &j->tool.calls.v[k];
+                if (k) PUT(&b, ",");
+                http_printf(&b, "{\"id\":\"call_%zu\",\"type\":\"function\",\"function\":{\"name\":", k + 1);
+                http_put_json_str(&b, c->name, strlen(c->name));
+                PUT(&b, ",\"arguments\":");
+                http_put_json_str(&b, c->arguments, strlen(c->arguments));
+                PUT(&b, "}}");
+            }
+            PUT(&b, "]");
         }
         PUT(&b, "}");
     } else {
@@ -837,6 +944,7 @@ done:
     free(j->content.p);
     free(j->reasoning.p);
     free(j->out.p);
+    nn_tool_parser_free(&j->tool);
     nn_spec_free(j->spec);
     free(j->ids);
     free(j->rendered);

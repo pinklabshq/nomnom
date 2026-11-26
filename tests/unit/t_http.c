@@ -145,7 +145,25 @@ static void test_body(void) {
     rc = gen("{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"a\"},"
              "{\"type\":\"text\",\"text\":\"b\"}]}]}",
              1, &r, err);
-    CHECK(rc == 0 && !strcmp(r.msgs[0].content, "a\nb"), "text content parts joined");
+    CHECK(rc == 0 && !r.msgs[0].content && r.msgs[0].n_parts == 2 && !strcmp(r.msgs[0].parts[0], "a") &&
+              !strcmp(r.msgs[0].parts[1], "b"),
+          "text content parts are kept as parts");
+    http_gen_req_free(&r);
+
+    rc = gen("{\"messages\":[{\"role\":\"user\",\"content\":null},{\"role\":\"assistant\",\"content\":null},"
+             "{\"role\":\"tool\",\"name\":\"f\",\"content\":null}]}",
+             1, &r, err);
+    CHECK(rc == 0 && r.n_msgs == 3 && !r.msgs[0].content && !r.msgs[0].n_parts && !r.msgs[1].content &&
+              !r.msgs[1].n_parts && !r.msgs[2].content && !r.msgs[2].n_parts,
+          "a null content stays NULL");
+    http_gen_req_free(&r);
+
+    rc = gen("{\"messages\":[{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"a\",\"function\":{\"name\":"
+             "\"f\",\"arguments\":\"{}\"}}],\"tool_calls\":[{\"id\":\"b\",\"function\":{\"name\":\"g\","
+             "\"arguments\":\"{}\"}}]}]}",
+             1, &r, err);
+    CHECK(rc == 0 && r.msgs[0].n_calls == 1 && !strcmp(r.msgs[0].calls[0].id, "b"),
+          "duplicate tool_calls: the last array wins");
     http_gen_req_free(&r);
 
     rc = gen("{\"messages\":[{\"role\":\"system\",\"content\":\"s\"},{\"role\":\"user\",\"content\":\"hi\"}],"
@@ -162,6 +180,44 @@ static void test_body(void) {
              "\"function\":{\"name\":\"f\",\"parameters\":{\"type\":\"object\"}}}],\"functions\":[{\"name\":\"g\"}]}",
              1, &r, err);
     CHECK(rc == 0 && r.has_tools && r.n_msgs == 1, "a tools list parses and is flagged");
+    http_gen_req_free(&r);
+
+    rc = gen("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[{\"type\":\"function\","
+             "\"function\":{\"name\":\"f\",\"parameters\":{\"type\":\"object\"}}},{\"name\":\"g\"}],"
+             "\"tool_choice\":\"none\"}",
+             1, &r, err);
+    CHECK(rc == 0 && r.has_tools && r.n_tools == 2 &&
+              !strcmp(r.tools[0], "{\"type\":\"function\","
+                                  "\"function\":{\"name\":\"f\","
+                                  "\"parameters\":{\"type\":\"object\"}}}") &&
+              r.tools_suppressed,
+          "tool definitions are kept as received, tool_choice none is flagged");
+    http_gen_req_free(&r);
+
+    rc = gen("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"assistant\",\"content\":null,"
+             "\"reasoning_content\":\"think\",\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\","
+             "\"function\":{\"name\":\"f\",\"arguments\":\"{\\\"a\\\":1}\"}},{\"id\":\"call_2\","
+             "\"function\":{\"name\":\"g\",\"arguments\":{\"b\":2}}}]},"
+             "{\"role\":\"tool\",\"tool_call_id\":\"call_1\",\"content\":\"r\"}]}",
+             1, &r, err);
+    CHECK(rc == 0 && r.n_msgs == 3 && r.msgs[1].n_calls == 2 && !r.msgs[1].content &&
+              !strcmp(r.msgs[1].reasoning, "think") && !strcmp(r.msgs[1].calls[0].id, "call_1") &&
+              !strcmp(r.msgs[1].calls[0].arguments, "{\"a\":1}") &&
+              !strcmp(r.msgs[1].calls[1].arguments, "{\"b\":2}") && !strcmp(r.msgs[2].role, "tool") &&
+              !strcmp(r.msgs[2].tool_call_id, "call_1"),
+          "assistant tool calls and a tool result parse");
+    http_gen_req_free(&r);
+
+    rc = gen("{\"messages\":[{\"role\":\"assistant\",\"tool_calls\":[{\"function\":{\"name\":\"f\"}},"
+             "{\"function\":{\"name\":\"f\",\"arguments\":null}},{\"function\":{\"name\":\"f\",\"arguments\":[]}}]}]}",
+             1, &r, err);
+    CHECK(rc == 0 && r.msgs[0].n_calls == 3 && !r.msgs[0].calls[0].arguments && !r.msgs[0].calls[1].arguments &&
+              !r.msgs[0].calls[2].arguments,
+          "missing, null and empty tool arguments stay NULL");
+    http_gen_req_free(&r);
+
+    rc = gen("{\"prompt\":\"x\",\"tools\":[{\"name\":\"g\"}],\"tool_choice\":\"auto\"}", 0, &r, err);
+    CHECK(rc == 0 && r.has_tools && !r.tools_suppressed, "tool_choice auto keeps the definitions");
     http_gen_req_free(&r);
     rc = gen("{\"prompt\":\"x\",\"stream_options\":{\"include_usage\":false}}", 0, &r, err);
     CHECK(rc == 0 && !r.include_usage, "include_usage false");
@@ -197,8 +253,24 @@ static void test_body(void) {
         {"{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"x\"}}]}]}", 1,
          "image part"},
         {"{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"input_audio\"}]}]}", 1, "audio part"},
-        {"{\"messages\":[{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"1\"}]}]}", 1, "tool calls"},
-        {"{\"messages\":[{\"role\":\"tool\",\"content\":\"x\"}]}", 1, "tool message"},
+        {"{\"messages\":[{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"1\"}]}]}", 1,
+         "tool call without a function"},
+        {"{\"messages\":[{\"role\":\"user\",\"content\":\"hi\",\"tool_calls\":[{\"id\":\"1\",\"function\":"
+         "{\"name\":\"f\",\"arguments\":\"{}\"}}]}]}",
+         1, "tool calls on a user message"},
+        {"{\"messages\":[{\"role\":\"assistant\",\"tool_calls\":[{\"function\":{\"name\":\"f\","
+         "\"arguments\":5}}]}]}",
+         1, "tool call arguments that are not a string or object"},
+        {"{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[1]}", 1, "a tool that is not an object"},
+        {"{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[{\"name\":\"f\"}],"
+         "\"tool_choice\":\"required\"}",
+         1, "tool_choice required"},
+        {"{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[{\"name\":\"f\"}],"
+         "\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"f\"}}}",
+         1, "a named tool_choice"},
+        {"{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tool_choice\":\"sometimes\"}", 1,
+         "an unknown tool_choice"},
+        {"{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tool_choice\":1}", 1, "a numeric tool_choice"},
         {"{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"audio\":{\"voice\":\"x\"}}", 1, "audio output"},
         {"{\"prompt\":\"x\",\"temperature\":3}", 0, "temperature out of range"},
         {"{\"prompt\":\"x\",\"temperature\":\"hot\"}", 0, "temperature as a string"},

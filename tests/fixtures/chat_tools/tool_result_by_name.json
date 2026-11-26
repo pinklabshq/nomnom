@@ -1,0 +1,59 @@
+{
+ "messages": [
+  {
+   "role": "user",
+   "content": "Hello, world!"
+  },
+  {
+   "role": "assistant",
+   "content": null,
+   "reasoning_content": "Look under src.",
+   "tool_calls": [
+    {
+     "id": "call_1",
+     "type": "function",
+     "function": {
+      "name": "search",
+      "arguments": "{\"query\":\"NVFP4\",\"path\":\"src\"}"
+     }
+    }
+   ]
+  },
+  {
+   "role": "tool",
+   "name": "search",
+   "content": [
+    {
+     "type": "text",
+     "text": "3 matches"
+    }
+   ]
+  }
+ ],
+ "tools": [
+  {
+   "type": "function",
+   "function": {
+    "name": "search",
+    "description": "Search file contents for a literal string or pattern.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "query": {
+       "type": "string",
+       "description": "Text or pattern to find."
+      },
+      "path": {
+       "type": "string",
+       "description": "Optional directory or file to search."
+      }
+     },
+     "required": [
+      "query"
+     ]
+    }
+   }
+  }
+ ],
+ "reasoning_effort": "low"
+}

@@ -31,7 +31,7 @@ int cmd_serve(int argc, char **argv) {
                 "[--parallel %d] [--ignore-tools] [--prefix-cache DIR] [--prefix-cache-gb 8]\n"
                 "--parallel: contexts of --ctx positions, fewer when they do not fit in the GPU's working set; "
                 "one per request decoded at once, the others cache recent prompts\n"
-                "--ignore-tools: answer requests that define tools as plain chat instead of refusing them\n"
+                "--ignore-tools: answer requests that define tools as plain chat, without calling them\n"
                 "--prefix-cache: cache 512-token prompt prefixes in DIR across server processes, evicting LRU\n"
                 "snapshots over --prefix-cache-gb GiB\n",
                 NN_BATCH_MAX);
