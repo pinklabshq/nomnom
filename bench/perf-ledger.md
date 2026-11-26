@@ -2008,3 +2008,21 @@ A batch step runs the multi-row kernels over unrelated sequences: their experts 
 | 32 | 175.0 | 5.5 |
 
 Expected about 200 tok/s at 32 streams; 32 unrelated sequences route to nearly every expert of each visit, so a 32-row batch step costs about twice a 16-row one and the aggregate stays flat. Not merged (no gain, one more tile class to maintain); the branch keeps it. Only 19 contexts of 1,024 positions fit the 19.07 GB working set next to the model, so more streams also need smaller contexts or the raised wired limit.
+
+## 2026-11-26: MTP drafter with a cheaper draft (still not merged)
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, 20-core GPU, macOS 27.2; AC Power, `powermode 2`; agent builds and tests paused |
+| Commits | `perf-mtp-fast` (perf-mtp-drafter merged with main, plus the changes below) |
+| Model | `inkling-2-mini-q4-mtp.nnq` |
+| Method | `NOMNOM_EXP_SPEC=<1|2> nomnom bench <model> --reps 3`, A B B A; `tools/eval/spec_workloads.py --reps 1`, one warm-up server, then 1 2 2 1 |
+
+Changes: the 7 draft rows' top-K in one dispatch, a proxy scan with one row per simdgroup and less register pressure, a dedicated bf16 GEMV for `down_proj`, and the review's gate fixes (MTP acceptance tracked with the geometric model, the drafter run only when a verify can follow, the draft's cost in the gate, probes every 32 steps, per-context tap capture, capture released on free).
+
+| tok/s | bench | copy | edit | chat | prose1 | prose2 |
+|---|---|---:|---:|---:|---:|---:|
+| `SPEC=1` | 102.23, 102.28 | 115.5, 117.3 | 60.2, 60.1 | 61.4, 61.4 | 63.6, 61.7 | 64.3, 62.9 |
+| `SPEC=2` (MTP) | 96.56, 96.06 | 111.6, 112.6 | 52.7, 53.3 | 54.5, 55.5 | 59.0, 59.8 | 59.9, 60.6 |
+
+Expected chat and prose at 70-80 tok/s; MTP is slower on every workload. On chat it verified 162 windows with 196 of 459 drafts accepted (43% per draft, about 1.2 tokens per step) against 80 windows and 120 of 268 for the n-gram drafter alone; the draft plus an extra verify row costs more than 1.2 tokens buy at 1.44-1.89 decode steps per small window. Parked; the DFlash 2 drafter (issue #100, model-card acceptance length 3.9 on chat against MTP's 2.95) is the remaining candidate for chat and prose.
