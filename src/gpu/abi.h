@@ -968,6 +968,7 @@ enum {
     NN_MOER_BUF_IDS = 10,
     NN_MOER_BUF_HDR = 11,
     NN_MOER_BUF_CAP = 12,
+    NN_MOER_BUF_XB = 13,
 };
 typedef struct {
     int32_t D, I, k;

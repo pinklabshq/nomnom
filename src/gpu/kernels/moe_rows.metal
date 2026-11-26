@@ -49,14 +49,35 @@ kernel void router_rows(device const uint4 *w [[buffer(NN_ROUTERR_BUF_W)]],
     }
 }
 
+/* bf16 inputs read as float4: y is bf16-exact (attn_res_rmsw rounds it), so this halves the input
+ * traffic of the lane kernels without changing a value */
+struct mr_bf16_x {
+    device const uint2 *p;
+    mr_bf16_x operator+(uint k) const { return {p + k}; }
+    float4 operator[](uint i) const {
+        const uint2 u = p[i];
+        return float4(as_type<float>(u.x << 16), as_type<float>(u.x & 0xffff0000u), as_type<float>(u.y << 16),
+                      as_type<float>(u.y & 0xffff0000u));
+    }
+};
+
+kernel void moe_ybf_rows(device const float4 *y [[buffer(NN_MOER_BUF_X)]],
+                         device uint2 *yb [[buffer(NN_MOER_BUF_OUT)]],
+                         constant uint &n4 [[buffer(NN_MOER_BUF_ARGS)]],
+                         uint i [[thread_position_in_grid]]) {
+    if (i >= n4) return;
+    const uint4 v = as_type<uint4>(y[i]);
+    yb[i] = uint2((v.x >> 16) | (v.y & 0xffff0000u), (v.z >> 16) | (v.w & 0xffff0000u));
+}
+
 /* RL rows from `first` of one expert matrix (K columns) against the tile's n entries, whose inputs start
  * at x + xo[t] */
-template <int LPR, int RL, int P, int NT>
+template <int LPR, int RL, int P, int NT, typename XP>
 static inline void mr_dot(device const uchar *codes,
                           device const uchar *scales,
                           int K,
                           int first,
-                          device const float4 *x,
+                          XP x,
                           const thread uint *xo,
                           int n,
                           uint sub,
@@ -78,7 +99,7 @@ static inline void mr_w13(device const uchar *w,
                           device const float *factor,
                           device const int *list,
                           int4 tl,
-                          device const float *y,
+                          device const uint2 *yb,
                           device float *act,
                           constant nn_moer_args &a,
                           uint2 tg,
@@ -92,8 +113,7 @@ static inline void mr_w13(device const uchar *w,
 #pragma clang loop unroll(full)
     for (int t = 0; t < NT; t++) xo[t] = (uint)(list[p0 + min(t, n - 1)] / a.k) * (uint)a.D / 4;
     float acc[2 * NT];
-    mr_dot<8, 2, 1, NT>(base + a.w13_off, base + a.w13_scale_off, a.D, first, (device const float4 *)y, xo, n, sub,
-                        acc);
+    mr_dot<8, 2, 1, NT>(base + a.w13_off, base + a.w13_scale_off, a.D, first, mr_bf16_x{yb}, xo, n, sub, acc);
 
     /* lane sub 0 finishes the pair: rows 2i (gate) and 2i + 1 (up), ambiguity 6 */
     if (sub) return;
@@ -196,6 +216,7 @@ kernel void moe_w13_rows(device const uchar *w [[buffer(NN_MOER_BUF_W)]],
                          device const int *list [[buffer(NN_MOER_BUF_LIST)]],
                          device const int4 *tiles [[buffer(NN_MOER_BUF_TILES)]],
                          device const float *y [[buffer(NN_MOER_BUF_X)]],
+                         device const uint2 *yb [[buffer(NN_MOER_BUF_XB)]],
                          device float *act [[buffer(NN_MOER_BUF_OUT)]],
                          constant nn_moer_args &a [[buffer(NN_MOER_BUF_ARGS)]],
                          uint2 tg [[threadgroup_position_in_grid]],
@@ -203,8 +224,8 @@ kernel void moe_w13_rows(device const uchar *w [[buffer(NN_MOER_BUF_W)]],
                          uint lane [[thread_index_in_simdgroup]]) {
     threadgroup float stage[NN_MOE_TG / 32][8][NN_ROWS_MAX];
     const int4 tl = tiles[tg.y];
-    if (rows_n <= 2) mr_w13<2>(w, factor, list, tl, y, act, a, tg, sg, lane);
-    else if (rows_n <= 4) mr_w13<4>(w, factor, list, tl, y, act, a, tg, sg, lane);
+    if (rows_n <= 2) mr_w13<2>(w, factor, list, tl, yb, act, a, tg, sg, lane);
+    else if (rows_n <= 4) mr_w13<4>(w, factor, list, tl, yb, act, a, tg, sg, lane);
     else if (rows_n <= 8) mr_w13_mma<1>(w, factor, list, tl, y, act, a, stage[sg], tg, sg, lane);
     else mr_w13_mma<2>(w, factor, list, tl, y, act, a, stage[sg], tg, sg, lane);
 }
