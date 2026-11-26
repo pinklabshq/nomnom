@@ -20,7 +20,7 @@ static const nn_exp_knob_t engine_knobs[] = {
     {"TOPK_RENORM", NN_EXP_INT, offsetof(nn_exp_t, topk_renorm), 0, 1},
     {"KV_FP8", NN_EXP_INT, offsetof(nn_exp_t, kv_fp8), 0, 1},
     {"SPEC", NN_EXP_INT, offsetof(nn_exp_t, spec), 0, 1},
-    {"SPEC_W", NN_EXP_INT, offsetof(nn_exp_t, spec_w), 2, 8},
+    {"SPEC_W", NN_EXP_INT, offsetof(nn_exp_t, spec_w), 2, 16},
     {"SPEC_MIN", NN_EXP_FLOAT, offsetof(nn_exp_t, spec_min), 0, 16},
     {"UNEMBED_PROXY", NN_EXP_INT, offsetof(nn_exp_t, unembed_proxy), 0, 64},
     {0},

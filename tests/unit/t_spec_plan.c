@@ -40,8 +40,10 @@ int main(void) {
               fabsf(nn_spec_step_cost(3) - 1.69f) < 1e-6f && fabsf(nn_spec_step_cost(4) - 1.89f) < 1e-6f &&
               fabsf(nn_spec_step_cost(6) - 2.39f) < 1e-6f && fabsf(nn_spec_step_cost(8) - 2.70f) < 1e-6f,
           "the measured row-cost table is exact at rows 1, 2, 3, 4, 6 and 8");
+    CHECK(fabsf(nn_spec_step_cost(12) - 3.88f) < 1e-6f && fabsf(nn_spec_step_cost(16) - 4.49f) < 1e-6f,
+          "and at rows 12 and 16");
     CHECK(fabsf(nn_spec_step_cost(5) - 2.14f) < 1e-6f && fabsf(nn_spec_step_cost(7) - 2.545f) < 1e-6f &&
-              fabsf(nn_spec_step_cost(16) - 3.94f) < 1e-5f,
+              fabsf(nn_spec_step_cost(20) - 5.1f) < 1e-5f,
           "row costs interpolate between measurements and extrapolate past row count 8");
     CHECK(nn_spec_verify_pays(4, 3, 0.5, 0.5f) && !nn_spec_verify_pays(4, 2, 0.4, 0.5f) &&
               nn_spec_verify_pays(2, 1, 0.5, 0.5f),

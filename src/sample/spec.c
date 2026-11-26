@@ -16,7 +16,7 @@ float nn_spec_step_cost(int rows) {
     static const struct {
         int rows;
         float cost;
-    } tab[] = {{2, 1.44f}, {3, 1.69f}, {4, 1.89f}, {6, 2.39f}, {8, 2.70f}};
+    } tab[] = {{2, 1.44f}, {3, 1.69f}, {4, 1.89f}, {6, 2.39f}, {8, 2.70f}, {12, 3.88f}, {16, 4.49f}};
     if (rows <= 1) return 1.0f;
     if (rows <= tab[0].rows) return tab[0].cost;
     const int nt = (int)(sizeof tab / sizeof tab[0]);

@@ -118,10 +118,10 @@ int main(void) {
             CHECK(nn_exp_load(&out, err, sizeof err) == 0 && out.spec == 1 && out.spec_w == 3 && out.spec_min == 1.5f &&
                       strcmp(out.desc, "SPEC=1 SPEC_W=3 SPEC_MIN=1.5") == 0,
                   "load reads the speculative knobs in table order");
-            CHECK(unsetenv("NOMNOM_EXP_SPEC_MIN") == 0 && setenv("NOMNOM_EXP_SPEC_W", "9", 1) == 0,
+            CHECK(unsetenv("NOMNOM_EXP_SPEC_MIN") == 0 && setenv("NOMNOM_EXP_SPEC_W", "17", 1) == 0,
                   "SPEC_W can be set above its range");
             CHECK(nn_exp_load(&out, err, sizeof err) == -1 && strstr(err, "NOMNOM_EXP_SPEC_W") != NULL,
-                  "load refuses SPEC_W above 8");
+                  "load refuses SPEC_W above 16");
             CHECK(unsetenv("NOMNOM_EXP_SPEC") == 0 && unsetenv("NOMNOM_EXP_SPEC_W") == 0 &&
                       unsetenv("NOMNOM_EXP_SPEC_MIN") == 0,
                   "the speculative knobs can be unset");
