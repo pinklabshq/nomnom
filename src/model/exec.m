@@ -883,10 +883,6 @@ static int step_rows(nn_exec_model_t *m,
         if (rc == NN_OK && logits) memcpy(logits, nn_exec_logits(c), (size_t)m->info.vocab * 4);
         return rc;
     }
-    if (nn_exp_rows_unsupported(&m->exp)) {
-        snprintf(err, errlen, "multi-row steps do not apply the NOMNOM_EXP_KV_FP8 knob");
-        return NN_E_UNSUPPORTED;
-    }
     const char *why = nn_rows_unsupported(m->w);
     if (why) {
         snprintf(err, errlen, "multi-row step: %s", why);
@@ -985,9 +981,7 @@ int nn_exec_step_rows_capture(
     return step_rows(m, rows, n, logits, pick, 1, err, errlen);
 }
 
-int nn_exec_model_rows_ok(nn_exec_model_t *m) {
-    return m && !nn_exp_rows_unsupported(&m->exp) && !nn_rows_unsupported(m->w);
-}
+int nn_exec_model_rows_ok(nn_exec_model_t *m) { return m && !nn_rows_unsupported(m->w); }
 
 static float rb_bf16(uint16_t x) {
     const uint32_t u = (uint32_t)x << 16;

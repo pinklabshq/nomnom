@@ -3,8 +3,8 @@
 #include "gpu/kernels/sconv.h"
 
 /* the visit's K (is_v 0) or V half of row r's cache */
-static inline device bfloat *ar_cache(constant nn_row *rows, constant nn_attnr_args &a, int r, bool is_v) {
-    return (device bfloat *)(rows[r].kv + a.kv_off + (is_v ? a.v_off : 0u));
+static inline device uchar *ar_cache(constant nn_row *rows, constant nn_attnr_args &a, int r, bool is_v) {
+    return (device uchar *)(rows[r].kv + a.kv_off + (is_v ? a.v_off : 0u));
 }
 
 /* staged row i (step row index) of kv head g: K rows, then V rows at + R G d */
@@ -80,8 +80,9 @@ kernel void kv_rows(device const float *xk [[buffer(NN_KVR_BUF_XK)]],
             bfloat(attn_kv_round(is_v ? y * precise::rsqrt(ss / (float)d + a.eps) : attn_clip(y, ss, a.theta_qk)));
         if (a.staged) ar_staged(st, a, r, is_v, g)[ti] = o;
         else
-            ar_cache(rows, a, r,
-                     is_v)[((ulong)g * (uint)a.crows + (uint)attn_cache_row(rows[r].t, a.window)) * d + ti] = o;
+            attn_kv_store(ar_cache(rows, a, r, is_v),
+                          (ulong)(((ulong)g * (uint)a.crows + (uint)attn_cache_row(rows[r].t, a.window)) * d + ti),
+                          float(o));
     }
     if (r > r0) h.end(rows_state(rows, r - 1, soff), C, c);
 }
@@ -150,13 +151,11 @@ kernel void attn_rows(device const float *qg [[buffer(NN_AR_BUF_QIN)]],
 
     const int run = rows[r].run, t0 = rows[run].t;
     const bool staged = a.staged && !rows_mutate;
-    device const bfloat *kc = ar_cache(rows, a, r, false), *vc = ar_cache(rows, a, r, true);
-    const auto load = [&](device const bfloat *cache, bool is_v, int i, uint part) {
+    device const uchar *kc = ar_cache(rows, a, r, false), *vc = ar_cache(rows, a, r, true);
+    const auto load = [&](device const uchar *cache, bool is_v, int i, uint part) {
         const int s = s0 + i;
-        device const bfloat *row = staged && s >= t0
-                                       ? ar_staged(st, a, run + (s - t0), is_v, g)
-                                       : cache + ((ulong)g * (uint)a.crows + (uint)attn_cache_row(s, a.window)) * d;
-        return ((device const uint4 *)row)[part];
+        if (staged && s >= t0) return ((device const uint4 *)(ar_staged(st, a, run + (s - t0), is_v, g)))[part];
+        return attn_kv_load8(cache, ((ulong)g * (uint)a.crows + (uint)attn_cache_row(s, a.window)) * (uint)d, part);
     };
     af_attend([&](int i, uint part) { return load(kc, false, i, part); },
               [&](int i, uint part) { return load(vc, true, i, part); }, P, qv, rr, red, opart, proj, a.X, a.scale,
@@ -451,9 +450,16 @@ kernel void kv_commit_rows(device bfloat *st [[buffer(NN_KVR_BUF_ST)]],
     if (rows[last].t - rows[r].t >= a.crows) return;
     const uint g = e / d8, part = e % d8;
     const uint row = (uint)attn_cache_row(rows[r].t + (rows_mutate ? 1 : 0), a.window);
-    device uint4 *dst =
-        (device uint4 *)(ar_cache(rows, a, r, is_v) + ((ulong)g * (uint)a.crows + row) * (uint)attn_head_d);
-    dst[part] = ((device const uint4 *)ar_staged(st, a, r, is_v, g))[part];
+    device const bfloat *src = ar_staged(st, a, r, is_v, g) + (ulong)part * 8;
+    if (attn_kv_fp8) {
+        for (uint j = 0; j < 8; j++)
+            attn_kv_store(ar_cache(rows, a, r, is_v),
+                          (ulong)(((ulong)g * (uint)a.crows + row) * (uint)attn_head_d + part * 8 + j), float(src[j]));
+    } else {
+        device uint4 *dst =
+            (device uint4 *)(ar_cache(rows, a, r, is_v) + ((ulong)g * (uint)a.crows + row) * (uint)attn_head_d * 2);
+        dst[part] = ((device const uint4 *)src)[0];
+    }
 }
 
 /* rows first .. first + n - 1 between their cache ring rows and the snapshot rows indexed by step row */
@@ -471,7 +477,7 @@ kernel void kv_ring_rows(device bfloat *snap [[buffer(NN_KVR_BUF_ST)]],
     const uint g = e / d8, part = e % d8;
     const uint row = (uint)attn_cache_row(rows[r].t + (rows_mutate ? 1 : 0), a.window);
     device uint4 *cache =
-        (device uint4 *)(ar_cache(rows, a, r, is_v) + ((ulong)g * (uint)a.crows + row) * (uint)attn_head_d);
+        (device uint4 *)(ar_cache(rows, a, r, is_v) + ((ulong)g * (uint)a.crows + row) * (uint)attn_head_d * 2);
     device uint4 *shot = (device uint4 *)(snap + (((ulong)r * 2 + (is_v ? 1 : 0)) * (uint)a.G + g) * (uint)attn_head_d);
     if (z.restore) cache[part] = shot[part];
     else shot[part] = cache[part];

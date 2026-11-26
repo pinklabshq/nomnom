@@ -986,11 +986,12 @@ NN_ABI_SIZE(nn_moer_args, 64);
 
 /* ---- kv_rows, attn_rows, split rows, kv_commit_rows (§3.3 A1-A8 for R rows) -------------------------
  * The visit's region of row r's KV cache starts at rows[r].kv + kv_off: [K | V] halves of `v_off` bytes,
- * bf16 [G][crows][d], position s in row s mod window (local) or s (global, window 0). qg rows are the
+ * one element per byte with NN_FC_KV_FP8 (global visits) else bf16, [G][crows][d], position s in row
+ * s mod window (local) or s (global, window 0). qg rows are the
  * fused u_q projection [q (H d) | gate (H d) | r (H R) | sink (H)] at ld nq.
  * kv_rows: for each run, threadgroup (g, k|v) runs rows run .. in order. Rows below tmax use
  *   attn_fused's conv (static or dynamic), clip and RMS; rows at t >= tmax use kv_post's reduction,
- *   writing the bf16 row to the cache (staged == 0) or to the staging rows ST[r] (bf16 [R][G][d],
+ *   writing the row to the cache (staged == 0) or to the staging rows ST[r] (bf16 [R][G][d],
  *   K then V at + R G d). Conv states of
  *   k and v at rows[r].conv + conv_off[0 or 1]. x f32 [R, G d]; delta f32 [R, G 4] (dynamic).
  *   Grid: (G, 2, R) threadgroups of d threads; only a run's first row's threadgroups work.

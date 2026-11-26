@@ -39,8 +39,9 @@ size_t nn_rollback_ring_off(const nn_dims_t *m, int v);
 
 /* the kernels of the step specialized for one R */
 typedef struct {
-    id<MTLComputePipelineState> pack, proj, wo, head, router, group, ybf, sum, kv, attn, commit, ring;
-    id<MTLComputePipelineState> qr, qk, pv, out;
+    id<MTLComputePipelineState> pack, proj, wo, head, router, group, ybf, sum, commit, ring;
+    id<MTLComputePipelineState> kv[2], attn[2], qk[2], pv[2];                  /* [local, global] */
+    id<MTLComputePipelineState> qr, out;
     id<MTLComputePipelineState> w13[2][NN_MOE_CLASSES], w2[2][NN_MOE_CLASSES]; /* [NN_QFMT_*][tile class] */
     id<MTLComputePipelineState> attn_res_norm, msg_down, msg_out, argmax;
 } nn_rows_pipes_t;
