@@ -44,6 +44,7 @@ nn_rows_layout_t nn_rows_layout(const nn_dims_t *m, int R) {
     a.tiles = nn_take(&top, (size_t)NN_MOE_CLASSES * NN_ROUTER_MAX_E * 16);
     a.act = nn_take(&top, rk * (size_t)m->I * 4);
     a.dout = nn_take(&top, rk * D * 4);
+    a.yb = nn_take(&top, r * D * 2);
     a.yf = nn_take(&top, r * D * 4);
     a.yfp = nn_take(&top, pr * D * 4);
     a.logits = nn_take(&top, r * (size_t)m->Vu * 4);
@@ -120,6 +121,7 @@ int nn_rows_pipes_init(nn_rows_pipes_t *p, nn_gpu_t *g, const nn_weights_t *w, i
             PIPE(p->w2[f][c], "moe_w2_rows", fx, 2);
         }
     PIPE(p->group, "moe_group_rows", NULL, 0);
+    PIPE(p->ybf, "moe_ybf_rows", NULL, 0);
     PIPE(p->sum, "moe_sum_rows", NULL, 0);
     const nn_fc_t fd[2] = {{NN_FC_HEAD_D, 0, (int32_t)dm->d}, {NN_FC_REL_R, 0, (int32_t)dm->R}};
     PIPE(p->kv, "kv_rows", fd, 1);
@@ -504,6 +506,11 @@ static void moe(rx_t *x, const nn_layer_wt_t *L, int v) {
     sx(x, P->tiles, NN_MOER_BUF_TILES);
     nn_set_bytes(x->e, &ma, sizeof ma, NN_MOER_BUF_ARGS);
     nn_dispatch(x->e, x->rp->group, 1, 1, 1, NN_ROUTER_MAX_E);
+    const uint32_t n4 = (uint32_t)(x->R * m->D / 4);
+    sx(x, P->y, NN_MOER_BUF_X);
+    sx(x, P->yb, NN_MOER_BUF_OUT);
+    nn_set_bytes(x->e, &n4, sizeof n4, NN_MOER_BUF_ARGS);
+    nn_dispatch(x->e, x->rp->ybf, nn_cdiv(n4, 256), 1, 1, 256);
 
     /* one launch per tile class a row count can fill: an expert has at most R entries */
     const int nv = L->xfmt == NN_QFMT_NVFP4;
@@ -515,6 +522,7 @@ static void moe(rx_t *x, const nn_layer_wt_t *L, int v) {
         else sx(x, P->rw, NN_MOER_BUF_FACTOR);
         sx(x, P->list, NN_MOER_BUF_LIST);
         sx(x, s ? P->act : P->y, NN_MOER_BUF_X);
+        sx(x, P->yb, NN_MOER_BUF_XB);
         sx(x, s ? P->dout : P->act, NN_MOER_BUF_OUT);
         nn_set_bytes(x->e, &ma, sizeof ma, NN_MOER_BUF_ARGS);
         for (int c = 0; c < rows_moe_classes(x->R); c++) {

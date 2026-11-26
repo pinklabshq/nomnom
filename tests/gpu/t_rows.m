@@ -404,8 +404,16 @@ static void case_moe(int fmt, const char *what, int64_t D, int64_t I, int E, int
     const int nk = R * k;
     if (fix) memcpy(ids, fix, (size_t)nk * 4);
     float *y = gt_fill_act(R * D, 2.0f);
+    uint16_t *y16 = malloc((size_t)(R * D) * 2);
+    for (int64_t i = 0; i < R * D; i++) {
+        y[i] = nn_ref_bf16_round(y[i]);
+        uint32_t u;
+        memcpy(&u, &y[i], 4);
+        y16[i] = (uint16_t)(u >> 16);
+    }
     id<MTLBuffer> idb = gt_buf(ids, (size_t)nk * 4), rwb = gt_buf(rw, (size_t)nk * 4),
-                  yb = gt_buf(y, (size_t)(R * D) * 4);
+                  yb = gt_buf(y, (size_t)(R * D) * 4), ybh = gt_buf(y16, (size_t)(R * D) * 2);
+    free(y16);
     id<MTLBuffer> hdr = gt_buf(NULL, sizeof(nn_moer_hdr)), list = gt_buf(NULL, (size_t)nk * 4);
     id<MTLBuffer> tiles = gt_buf(NULL, (size_t)NN_MOE_CLASSES * NN_ROUTER_MAX_E * 16);
     id<MTLBuffer> act = gt_buf(NULL, (size_t)(nk * I) * 4), dout = gt_buf(NULL, (size_t)(nk * D) * 4);
@@ -424,6 +432,18 @@ static void case_moe(int fmt, const char *what, int64_t D, int64_t I, int E, int
                              (int32_t)(D / NN_MOEW2R_ROWS_PER_TG),
                              0,
                              {0}};
+    {
+        const uint32_t n4 = (uint32_t)(R * D / 4);
+        id<MTLBuffer> packed = gt_buf(NULL, (size_t)(R * D) * 2);
+        gt_dispatch_t c = gt_begin(rows_pipe("moe_ybf_rows", M_NONE, NULL, 0));
+        [c.enc setBuffer:yb offset:0 atIndex:NN_MOER_BUF_X];
+        [c.enc setBuffer:packed offset:0 atIndex:NN_MOER_BUF_OUT];
+        [c.enc setBytes:&n4 length:sizeof n4 atIndex:NN_MOER_BUF_ARGS];
+        gt_run(c, (n4 + 255) / 256, 1, 256);
+        char cn[160];
+        snprintf(cn, sizeof cn, "moe_ybf_rows %s R=%d: bf16-exact y packs bit for bit", what, R);
+        gt_expect(cn, !memcmp(packed.contents, ybh.contents, (size_t)(R * D) * 2));
+    }
     gt_dispatch_t d = gt_begin(rows_pipe("moe_group_rows", M_GROUP, NULL, 0));
     [d.enc setBuffer:idb offset:0 atIndex:NN_MOER_BUF_IDS];
     [d.enc setBuffer:hdr offset:0 atIndex:NN_MOER_BUF_HDR];
@@ -474,6 +494,7 @@ static void case_moe(int fmt, const char *what, int64_t D, int64_t I, int E, int
             [e.enc setBuffer:list offset:0 atIndex:NN_MOER_BUF_LIST];
             [e.enc setBuffer:tiles offset:(NSUInteger)c * NN_ROUTER_MAX_E * 16 atIndex:NN_MOER_BUF_TILES];
             [e.enc setBuffer:s ? act : yb offset:0 atIndex:NN_MOER_BUF_X];
+            [e.enc setBuffer:ybh offset:0 atIndex:NN_MOER_BUF_XB];
             [e.enc setBuffer:s ? dout : act offset:0 atIndex:NN_MOER_BUF_OUT];
             [e.enc setBytes:&ma length:sizeof ma atIndex:NN_MOER_BUF_ARGS];
             [e.enc dispatchThreadgroupsWithIndirectBuffer:hdr

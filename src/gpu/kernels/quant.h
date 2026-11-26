@@ -214,7 +214,7 @@ static inline void q_rows_dot_n(device const uchar *const thread *codes,
 #pragma clang loop unroll(full)
                 for (int t = 0; t < NT; t++) {
                     if (t >= nt) continue;
-                    device const float4 *xt = xrow(t) + 8 * c + 4 * h;
+                    const auto xt = xrow(t) + 8 * c + 4 * h;
                     float4 xh[4];
                     for (int i = 0; i < 4; i++) xh[i] = xt[i];
                     for (int r = 0; r < R; r++) {
@@ -243,7 +243,7 @@ static inline void q_rows_dot_n(device const uchar *const thread *codes,
 #pragma clang loop unroll(full)
             for (int t = 0; t < NT; t++) {
                 if (t >= nt) continue;
-                device const float4 *xt = xrow(t) + 8 * c;
+                const auto xt = xrow(t) + 8 * c;
                 float4 xv[8];
                 for (int i = 0; i < 8; i++) xv[i] = xt[i];
                 for (int r = 0; r < R; r++) {

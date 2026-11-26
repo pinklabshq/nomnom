@@ -20,7 +20,7 @@
  * stay zero between steps. */
 typedef struct {
     size_t amax, S, msgs, xa, xg, u, up, qg, k0, v0, dk, dv, kst, o, op, x2, x2g, y, z, zr, rids, rw;
-    size_t hdr, list, tiles, act, dout, yf, yfp, logits, pick;
+    size_t hdr, list, tiles, act, dout, yb, yf, yfp, logits, pick;
     size_t total;
 } nn_rows_layout_t;
 
@@ -39,7 +39,7 @@ size_t nn_rollback_ring_off(const nn_dims_t *m, int v);
 
 /* the kernels of the step specialized for one R */
 typedef struct {
-    id<MTLComputePipelineState> pack, proj, wo, head, router, group, sum, kv, attn, commit, ring;
+    id<MTLComputePipelineState> pack, proj, wo, head, router, group, ybf, sum, kv, attn, commit, ring;
     id<MTLComputePipelineState> w13[2][NN_MOE_CLASSES], w2[2][NN_MOE_CLASSES]; /* [NN_QFMT_*][tile class] */
     id<MTLComputePipelineState> attn_res_norm, msg_down, msg_out, argmax;
 } nn_rows_pipes_t;
