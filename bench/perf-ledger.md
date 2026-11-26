@@ -2257,3 +2257,20 @@ At 16 rows `gemv_rows` holds the x fragments of a whole 128-deep block (about 32
 | `GEMV_ROWS16=1` | 5.32, 5.33 | 2.14, 2.14 | 84.69, 85.30 |
 
 Expected q/k/v toward its 8-row 3.4 ms and the unembedding toward 1.25 ms; neither moved. Bench `SPEC=1` 101.95, 102.30 against 101.74, 102.61; workloads level and token-identical (copy 123.4 / 122.0). Register pressure was not what limits the 16-row dense GEMVs; the extra 1.9 ms over 8 rows is the doubled MMA issue itself.
+
+## 2026-11-27: narrower w2 tiles in multi-row steps (killed)
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, 20-core GPU, macOS 27.2; AC Power, `powermode 2`; agent builds and tests paused |
+| Commits | worktree on main `4f41942` (not committed) |
+| Method | `NOMNOM_EXP_W2_ROWS=<0|2> build/profile <model> --bw 260 --pos 2000 --tokens 8 --warmup 2 --reps 3 --rows 4,8,16`, 0 2 2 0; `NOMNOM_EXP_SPEC=1 nomnom bench --reps 3`, 0 2 2 0 |
+
+After the wider tiles (64 output rows per threadgroup) came out slower, the opposite: 16 output rows per threadgroup in 2 simdgroups, 144 threadgroups per expert instead of 72, bit-identical output.
+
+| moe w2 + acc, ms per step | 4 rows | 8 rows | 16 rows |
+|---|---|---|---|
+| `W2_ROWS=0` | 7.67, 7.57 | 13.42, 13.33 | 20.69, 20.57 |
+| `W2_ROWS=2` | 7.67, 7.66 | 13.31, 13.42 | 20.36, 20.70 |
+
+Level at every row count; bench `SPEC=1` 102.31, 102.46 against 102.41, 101.95. With 36, 72 and 144 threadgroups per expert all within noise or worse, the threadgroup count is not what holds w2 at 70% of its floor while w13 reaches 89%. The remaining difference between the two kernels is the shape of each row (K = 1152 against 2304, so half the bytes per output row behind each accumulator's reduction and store) and the bf16 input conversion `moe_ybf_rows` feeding w2; neither was isolated here.
