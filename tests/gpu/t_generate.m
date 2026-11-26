@@ -424,15 +424,19 @@ static void json_text(const char *s, char *out, size_t cap) {
     snprintf(out, cap, "%.*s", (int)(n < cap ? n : cap - 1), p ? p : "");
 }
 
-/* nomnom serve with its prompt cache: B, then A (a prefix of B), then B again, which must start from A's
- * cached context and answer as the first time */
+/* nomnom serve with its prompt caches: B, then A (a prefix of B), then B again, which must start
+ * from A's cached context and answer as the first time; A's second run uses the disk snapshot */
 static void test_serve_cache(const char *cli, const char *nnq, const char *dir) {
-    char port_s[16], log[1200], a[1024], b[1100], body[2048], r1[16384], r2[16384], r3[16384], t1[8192], t3[8192];
+    char port_s[16], log[1200], prefix[1200], clean[1400], a[1024], b[1100], exact[600], body[2048], r1[16384],
+        r2[16384], r3[16384], t1[8192], t3[8192];
     const int port = 20000 + (int)(getpid() % 20000);
     snprintf(port_s, sizeof port_s, "%d", port);
     snprintf(log, sizeof log, "%s/t_generate_serve.log", dir);
-    char *const argv[] = {(char *)cli, "serve", (char *)nnq,  "--port", port_s,
-                          "--ctx",     "1024",  "--parallel", "3",      NULL};
+    snprintf(prefix, sizeof prefix, "%s/t_generate_prefix", dir);
+    snprintf(clean, sizeof clean, "rm -rf '%s'", prefix);
+    if (sh(clean) != 0) return;
+    char *const argv[] = {(char *)cli, "serve",      (char *)nnq, "--port",         port_s, "--ctx",
+                          "1024",      "--parallel", "3",         "--prefix-cache", prefix, NULL};
     posix_spawn_file_actions_t fa;
     posix_spawn_file_actions_init(&fa);
     posix_spawn_file_actions_addopen(&fa, 2, log, O_WRONLY | O_CREAT | O_TRUNC, 0644);
@@ -448,7 +452,7 @@ static void test_serve_cache(const char *cli, const char *nnq, const char *dir) 
         if (!up) usleep(50000);
     }
     size_t n = 0;
-    for (int i = 0; i < 150; i++) n += (size_t)snprintf(a + n, sizeof a - n, "%s%c", i ? "," : "", "abcdefgh"[i % 8]);
+    for (int i = 0; i < 300; i++) n += (size_t)snprintf(a + n, sizeof a - n, "%s%c", i ? "," : "", "abcdefgh"[i % 8]);
     snprintf(b, sizeof b, "%s,z,y", a);
     snprintf(body, sizeof body, "{\"prompt\":\"%s\",\"max_tokens\":20}", b);
     int ok = up && http_post(port, "/v1/completions", body, r1, sizeof r1) == 0;
@@ -458,13 +462,23 @@ static void test_serve_cache(const char *cli, const char *nnq, const char *dir) 
     ok = ok && http_post(port, "/v1/completions", body, r3, sizeof r3) == 0;
     json_text(r1, t1, sizeof t1);
     json_text(r3, t3, sizeof t3);
-    const long pa = json_int(r2, "\"prompt_tokens\":"), c1 = json_int(r1, "\"cached_tokens\":");
-    const long c3 = json_int(r3, "\"cached_tokens\":");
+    const long pa = json_int(r2, "\"prompt_tokens\":"), c1 = json_int(r1, "\"cached_tokens\":"),
+               c2 = json_int(r2, "\"cached_tokens\":"), c3 = json_int(r3, "\"cached_tokens\":");
     CHECK(ok && t1[0] && !strcmp(t1, t3) && json_int(r1, "\"completion_tokens\":") == 20,
           "serve: a request after a cached prefix answers as without it");
-    CHECK(ok && c1 == 0 && pa > 100 && c3 == pa && json_int(r3, "\"prompt_tokens\":") > pa,
+    const long disk = pa / 512 * 512;
+    CHECK(ok && c1 == 0 && pa > 512 && c3 == pa && json_int(r3, "\"prompt_tokens\":") > pa,
           "serve: only the new tokens are prefilled (cached %ld of the first request, %ld of the last, prefix %ld)", c1,
           c3, pa);
+    CHECK(c2 == disk && disk >= 512, "serve: the disk prefix cache hit its longest 512-token boundary (%ld of %ld)", c2,
+          pa);
+    memcpy(exact, a, 512);
+    exact[512] = 0;
+    snprintf(body, sizeof body, "{\"prompt\":\"%s\",\"max_tokens\":4}", exact);
+    ok = ok && http_post(port, "/v1/completions", body, r2, sizeof r2) == 0;
+    CHECK(ok && json_int(r2, "\"prompt_tokens\":") == 512 && json_int(r2, "\"cached_tokens\":") == 512 &&
+              json_int(r2, "\"completion_tokens\":") == 4,
+          "serve: a prompt exactly at a disk boundary starts generating without prefill");
     snprintf(body, sizeof body,
              "{\"prompt\":\"a,b\",\"max_tokens\":4,\"stream\":true,\"stream_options\":{\"include_usage\":true},"
              "\"tools\":[]}");

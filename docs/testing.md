@@ -27,7 +27,7 @@ A test that exits with status 77 is skipped, the automake convention. Tests skip
 
 | Test | Needs |
 |---|---|
-| `t_convert`, `t_exec_tiny` | `.venv/bin/python` with `requirements.txt` installed, and `tools/ref` |
+| `t_convert`, `t_exec_tiny`, `t_ctx_save` | `.venv/bin/python` with `requirements.txt` installed, and `tools/ref` |
 | `t_generate` | the `.venv`, and the real tokenizer files in `$NOMNOM_INKLING_DIR` (default `~/models/inkling-2-mini`) |
 | `t_tok_model` | the same |
 | `t_sample` | `python3` with numpy, to generate `build/fixtures/sample` when it does not exist |
@@ -127,7 +127,9 @@ To create its fixtures (the reference runs on the CPU, with the engine's dequant
 
 ### 2.7 Tokenizer and generation
 
-`t_tok_model` (section 2.1) checks tokenizer parity with HF on a deterministic corpus that `tests/ref/gen_tok_ref.py` builds. `t_generate` runs the public generation API on the tiny model converted with the real tokenizer: greedy `nn_generate` equals prefill plus argmax decode steps, `max_tokens`, callback stop, stop strings (including one split across tokens), the context end, sampling determinism, and that no callback text ends inside a UTF-8 sequence. It also runs `nomnom ppl` on a digit text the tiny vocabulary covers and requires the perplexity and top-1 accuracy of the same windows scored through the public API. `nn_ctx_copy`: a prompt prefilled in one context and continued in a copy gives the whole prompt's logits bit for bit and the same greedy tokens, and leaves the source unchanged. Last it starts `nomnom serve` on the tiny model and sends a prompt B, then A, a prefix of B, then B again: the second B must reuse A's cached context (`cached_tokens` equal to A's prompt tokens) and answer with the same text as the first; a stream with `stream_options.include_usage` must end with the usage chunk before `[DONE]`.
+`t_tok_model` (section 2.1) checks tokenizer parity with HF on a deterministic corpus that `tests/ref/gen_tok_ref.py` builds. `t_generate` runs the public generation API on the tiny model converted with the real tokenizer: greedy `nn_generate` equals prefill plus argmax decode steps, `max_tokens`, callback stop, stop strings (including one split across tokens), the context end, sampling determinism, and that no callback text ends inside a UTF-8 sequence. It also runs `nomnom ppl` on a digit text the tiny vocabulary covers and requires the perplexity and top-1 accuracy of the same windows scored through the public API. `nn_ctx_copy`: a prompt prefilled in one context and continued in a copy gives the whole prompt's logits bit for bit and the same greedy tokens, and leaves the source unchanged. Last it starts `nomnom serve` on the tiny model and sends a prompt B, then A, a prefix of B, then B again: the second B must reuse A's cached context (`cached_tokens` equal to A's prompt tokens) and answer with the same text as the first. A must instead hit the disk cache at its longest 512-token boundary, and a prompt exactly 512 tokens long must start generation without prefill. A stream with `stream_options.include_usage` must end with the usage chunk before `[DONE]`.
+
+`t_ctx_save` checks persistent context snapshots on the tiny checkpoint: a prefilled or post-generation context round-trips its position, ids, KV and conv state, and logits bit for bit; greedy continuations match; a snapshot taken after proxy generation materializes the lazy logits first; a reset context saves as an empty one; and malformed headers, sizes, ids, lengths and context widths are rejected.
 
 ### 2.8 Server
 

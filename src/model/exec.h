@@ -45,6 +45,8 @@ const void *nn_exec_model_tok_blob(const nn_exec_model_t *m, size_t *len);
 int nn_exec_ctx_new(nn_exec_ctx_t **out, nn_exec_model_t *m, char *err, size_t errlen);
 void nn_exec_ctx_free(nn_exec_ctx_t *c);
 void nn_exec_ctx_reset(nn_exec_ctx_t *c);
+/* waits for every greedy step in flight; NN_E_GPU when one fails */
+int nn_exec_ctx_drain(nn_exec_ctx_t *c, char *err, size_t errlen);
 int64_t nn_exec_ctx_pos(const nn_exec_ctx_t *c);
 int64_t nn_exec_ctx_capacity(const nn_exec_ctx_t *c);
 int64_t nn_exec_ctx_kv_bytes(const nn_exec_ctx_t *c); /* KV cache plus conv states */
@@ -52,6 +54,12 @@ int64_t nn_exec_ctx_kv_bytes(const nn_exec_ctx_t *c); /* KV cache plus conv stat
  * GPU. Both of one model, waits for any steps in flight. NN_E_GPU when src is invalid or the copy
  * fails, which leaves dst to be reset. */
 int nn_exec_ctx_copy(nn_exec_ctx_t *dst, nn_exec_ctx_t *src, char *err, size_t errlen);
+/* Writes the context's whole state and token history to path atomically. nn_exec_ctx_load reads it back,
+ * after checking the model file, knobs, context size and state sizes; with want_ids it also checks those
+ * are the context's tokens. */
+int nn_exec_ctx_save(nn_exec_ctx_t *c, const char *path, char *err, size_t errlen);
+int nn_exec_ctx_load(
+    nn_exec_ctx_t *c, const char *path, const int32_t *want_ids, size_t want_n, char *err, size_t errlen);
 
 /* Runs ids[0..n) at the next positions. With rows, token i's logits are copied to rows + i * vocab
  * (each token then waits for the GPU); without, only the last token computes logits, readable

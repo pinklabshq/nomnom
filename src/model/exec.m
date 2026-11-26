@@ -1,9 +1,15 @@
 #include "model/exec.h"
 
+#include <errno.h>
+#include <stdarg.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
+#include "format/sha256.h"
 #include "gpu/device.h"
 #include "model/ctx.h"
 #include "model/exp.h"
@@ -42,6 +48,8 @@ struct nn_exec_ctx {
     id<MTLBuffer> snap;
     int rb_valid, rb_R, rb_row0, rb_k, rb_lslot;
     int64_t rb_pos;
+    int32_t *hist; /* the token at each position; -1 until a pipelined greedy pick is known */
+    size_t n_hist;
 };
 
 /* bytes the weights and n contexts hold on the GPU, with the rollback capture reserved before its
@@ -149,23 +157,57 @@ int nn_exec_ctx_new(nn_exec_ctx_t **out, nn_exec_model_t *m, char *err, size_t e
         return NN_E_IO;
     }
     c->m = m;
-    const int rc = nn_ctx_bufs_init(&c->b, m->gpu, &m->w->dm, m->ctx, err, errlen);
-    if (rc != NN_OK) {
+    c->hist = malloc((size_t)m->ctx * sizeof *c->hist);
+    if (c->hist) memset(c->hist, 0xff, (size_t)m->ctx * sizeof *c->hist);
+    const int rc = c->hist ? nn_ctx_bufs_init(&c->b, m->gpu, &m->w->dm, m->ctx, err, errlen) : NN_E_IO;
+    if (!c->hist || rc != NN_OK) {
+        const int ret = c->hist ? rc : NN_E_IO;
+        if (!c->hist) snprintf(err, errlen, "out of memory");
+        free(c->hist);
         free(c);
-        return rc;
+        return ret;
     }
     m->live++;
     *out = c;
     return NN_OK;
 }
 
-static void drain(nn_exec_ctx_t *c) {
-    for (int i = 0; i < c->nfly; i++) {
+static void greedy_known(nn_exec_ctx_t *c) {
+    if (!c->nfly) return;
+    const size_t at = (size_t)(c->b.pos - c->nfly);
+    if (at >= c->n_hist || c->hist[at] >= 0) return;
+    const int slot = (int)((c->b.pos - 1 - c->nfly) % 2);
+    c->hist[at] = ((const int32_t *)((const uint8_t *)c->b.arena.contents + c->b.ar.ids))[slot];
+}
+
+static int drain_err(nn_exec_ctx_t *c, char *err, size_t errlen) {
+    int rc = NN_OK;
+    const int n = c->nfly;
+    for (int i = 0; i < n; i++) {
         [c->fly[i] waitUntilCompleted];
-        if (c->fly[i].status != MTLCommandBufferStatusCompleted) c->failed = 1;
+        if (c->fly[i].status != MTLCommandBufferStatusCompleted) {
+            c->failed = 1;
+            if (rc == NN_OK) {
+                if (errlen)
+                    snprintf(err, errlen, "GPU command buffer failed: %s",
+                             c->fly[i].error ? c->fly[i].error.localizedDescription.UTF8String : "unknown error");
+                rc = NN_E_GPU;
+            }
+        } else {
+            c->nfly--;
+            greedy_known(c);
+            if (c->b.pos > 0) c->lslot = (int)((c->b.pos - 1 - c->nfly) % 2);
+        }
         c->fly[i] = nil;
     }
     c->nfly = 0;
+    return rc;
+}
+
+static void drain(nn_exec_ctx_t *c) { (void)drain_err(c, NULL, 0); }
+
+static void hist_push(nn_exec_ctx_t *c, int32_t id) {
+    if (c->n_hist < (size_t)c->b.ctx) c->hist[c->n_hist++] = id;
 }
 
 static void rb_forget(nn_exec_ctx_t *c) {
@@ -180,14 +222,21 @@ void nn_exec_ctx_free(nn_exec_ctx_t *c) {
     nn_ctx_bufs_free(&c->b);
     c->snap = nil;
     c->m->live--;
+    free(c->hist);
     free(c);
+}
+
+static void reset_state(nn_exec_ctx_t *c) {
+    rb_forget(c);
+    nn_ctx_bufs_reset(&c->b);
+    c->failed = 0;
+    c->lslot = 0;
+    c->n_hist = 0;
 }
 
 void nn_exec_ctx_reset(nn_exec_ctx_t *c) {
     drain(c);
-    rb_forget(c);
-    nn_ctx_bufs_reset(&c->b);
-    c->failed = 0;
+    reset_state(c);
 }
 
 int64_t nn_exec_ctx_pos(const nn_exec_ctx_t *c) { return c->b.pos; }
@@ -232,6 +281,311 @@ int nn_exec_ctx_copy(nn_exec_ctx_t *dst, nn_exec_ctx_t *src, char *err, size_t e
     }
     dst->b.pos = src->b.pos;
     dst->lslot = src->lslot;
+    memcpy(dst->hist, src->hist, src->n_hist * sizeof *src->hist);
+    dst->n_hist = src->n_hist;
+    return rc;
+}
+
+#define SNAP_MAGIC "NNCTXSP1"
+#define SNAP_VERSION 1
+#define SNAP_HDR 128
+#define SNAP_STAGE_MAX (64u << 20)
+
+enum {
+    SH_VERSION = 8,
+    SH_HDR = 12,
+    SH_MODEL = 16,
+    SH_SIZE = 48,
+    SH_KNOBS = 56,
+    SH_CTX = 64,
+    SH_KV = 72,
+    SH_CONV = 80,
+    SH_LOGITS = 88,
+    SH_POS = 96,
+    SH_NIDS = 104,
+    SH_LSLOT = 112
+};
+
+static void put32le(uint8_t *p, uint32_t x) {
+    for (int i = 0; i < 4; i++) p[i] = (uint8_t)(x >> (8 * i));
+}
+
+static void put64le(uint8_t *p, uint64_t x) {
+    for (int i = 0; i < 8; i++) p[i] = (uint8_t)(x >> (8 * i));
+}
+
+static uint32_t get32le(const uint8_t *p) {
+    uint32_t x = 0;
+    for (int i = 0; i < 4; i++) x |= (uint32_t)p[i] << (8 * i);
+    return x;
+}
+
+static uint64_t get64le(const uint8_t *p) {
+    uint64_t x = 0;
+    for (int i = 0; i < 8; i++) x |= (uint64_t)p[i] << (8 * i);
+    return x;
+}
+
+static int snap_fail(int rc, char *err, size_t errlen, const char *fmt, ...) __attribute__((format(printf, 4, 5)));
+static int snap_fail(int rc, char *err, size_t errlen, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(err, errlen, fmt, ap);
+    va_end(ap);
+    return rc;
+}
+
+static int write_all(int fd, const void *buf, size_t n) {
+    const uint8_t *p = buf;
+    while (n) {
+        const ssize_t k = write(fd, p, n);
+        if (k < 0 && errno == EINTR) continue;
+        if (k <= 0) return -1;
+        p += k;
+        n -= (size_t)k;
+    }
+    return 0;
+}
+
+static int read_all(int fd, void *buf, size_t n) {
+    uint8_t *p = buf;
+    while (n) {
+        const ssize_t k = read(fd, p, n);
+        if (k < 0 && errno == EINTR) continue;
+        if (k == 0) return 1;
+        if (k < 0) return -1;
+        p += k;
+        n -= (size_t)k;
+    }
+    return 0;
+}
+
+static void snap_header(const nn_exec_ctx_t *c, uint8_t h[SNAP_HDR]) {
+    const nnq_file_t *f = c->m->w->f;
+    memset(h, 0, SNAP_HDR);
+    memcpy(h, SNAP_MAGIC, 8);
+    put32le(h + SH_VERSION, SNAP_VERSION);
+    put32le(h + SH_HDR, SNAP_HDR);
+    memcpy(h + SH_MODEL, f->map + NNQ_PREAMBLE + f->header_len, 32);
+    put64le(h + SH_SIZE, f->size);
+    uint8_t knobs[32];
+    nn_sha256(c->m->exp.desc, strlen(c->m->exp.desc), knobs);
+    memcpy(h + SH_KNOBS, knobs, 8);
+    put64le(h + SH_CTX, (uint64_t)c->b.ctx);
+    put64le(h + SH_KV, c->b.kv_bytes);
+    put64le(h + SH_CONV, c->b.conv_bytes);
+    put64le(h + SH_LOGITS, 2 * (uint64_t)c->m->info.vocab * 4);
+    put64le(h + SH_POS, (uint64_t)c->b.pos);
+    put64le(h + SH_NIDS, c->n_hist);
+    put32le(h + SH_LSLOT, (uint32_t)c->lslot);
+}
+
+static int sync_parent(const char *path, char *err, size_t errlen) {
+    char dir[4096];
+    snprintf(dir, sizeof dir, "%s", path);
+    char *slash = strrchr(dir, '/');
+    if (!slash) snprintf(dir, sizeof dir, ".");
+    else if (slash == dir) dir[1] = 0;
+    else *slash = 0;
+    const int dfd = open(dir, O_RDONLY);
+    if (dfd < 0 || fsync(dfd) != 0) {
+        const int e = errno;
+        if (dfd >= 0) close(dfd);
+        return snap_fail(NN_E_IO, err, errlen, "%s: cannot sync the directory: %s", dir, strerror(e));
+    }
+    close(dfd);
+    return NN_OK;
+}
+
+int nn_exec_ctx_save(nn_exec_ctx_t *c, const char *path, char *err, size_t errlen) {
+    if (!c || !path) return snap_fail(NN_E_ARG, err, errlen, "nn_ctx_save: NULL context or path");
+    const int drc = drain_err(c, err, errlen);
+    if (drc != NN_OK) return drc;
+    if (c->failed)
+        return snap_fail(NN_E_GPU, err, errlen, "an earlier GPU failure left this context invalid; reset it");
+    if ((int64_t)c->n_hist != c->b.pos)
+        return snap_fail(NN_E_ARG, err, errlen, "the context's token history is incomplete");
+    for (size_t i = 0; i < c->n_hist; i++)
+        if (c->hist[i] < 0) return snap_fail(NN_E_ARG, err, errlen, "the context's token history is incomplete");
+    c->lslot = c->b.pos ? (int)((c->b.pos - 1) % 2) : 0;
+
+    uint8_t h[SNAP_HDR];
+    snap_header(c, h);
+    char tmp[4096];
+    if ((size_t)snprintf(tmp, sizeof tmp, "%s.XXXXXX", path) >= sizeof tmp)
+        return snap_fail(NN_E_ARG, err, errlen, "%s: path too long", path);
+    const int fd = mkstemp(tmp);
+    if (fd < 0) return snap_fail(NN_E_IO, err, errlen, "%s: %s", tmp, strerror(errno));
+
+    int rc = NN_OK, io = 0;
+    const size_t step = c->b.kv_bytes < SNAP_STAGE_MAX ? c->b.kv_bytes : SNAP_STAGE_MAX;
+    id<MTLBuffer> stage = nn_gpu_alloc(c->m->gpu, step, 0);
+    if (!stage) rc = snap_fail(NN_E_GPU, err, errlen, "KV snapshot staging (%zu bytes) could not be allocated", step);
+    if (rc == NN_OK && (write_all(fd, h, sizeof h) != 0 || write_all(fd, c->hist, c->n_hist * sizeof *c->hist) != 0))
+        io = errno ? errno : EIO;
+    for (size_t off = 0; rc == NN_OK && !io && off < c->b.kv_bytes;) {
+        const size_t n = c->b.kv_bytes - off < step ? c->b.kv_bytes - off : step;
+        @autoreleasepool {
+            id<MTLCommandBuffer> cb = [c->m->gpu->queue commandBufferWithUnretainedReferences];
+            id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+            [bl copyFromBuffer:c->b.kv sourceOffset:off toBuffer:stage destinationOffset:0 size:n];
+            [bl endEncoding];
+            [cb commit];
+            rc = check_cb(c, cb, err, errlen);
+        }
+        if (rc == NN_OK && write_all(fd, stage.contents, n) != 0) io = errno ? errno : EIO;
+        off += n;
+    }
+    const size_t lb = 2 * (size_t)c->m->info.vocab * 4;
+    if (rc == NN_OK && !io &&
+        (write_all(fd, c->b.conv.contents, c->b.conv_bytes) != 0 ||
+         write_all(fd, (const uint8_t *)c->b.arena.contents + c->b.ar.logits, lb) != 0 || fsync(fd) != 0))
+        io = errno ? errno : EIO;
+    stage = nil;
+    if (close(fd) != 0 && !io) io = errno;
+    if (rc == NN_OK && !io && rename(tmp, path) != 0) io = errno;
+    if (io) {
+        if (rc == NN_OK) rc = snap_fail(NN_E_IO, err, errlen, "%s: %s", path, strerror(io));
+        unlink(tmp);
+        return rc;
+    }
+    if (rc != NN_OK) {
+        unlink(tmp);
+        return rc;
+    }
+    return sync_parent(path, err, errlen);
+}
+
+static int snap_read(int fd, void *p, size_t n, const char *what, const char *path, char *err, size_t errlen) {
+    const int rc = read_all(fd, p, n);
+    if (!rc) return NN_OK;
+    if (rc > 0) return snap_fail(NN_E_FORMAT, err, errlen, "%s: truncated snapshot reading %s", path, what);
+    return snap_fail(NN_E_IO, err, errlen, "%s: read %s: %s", path, what, strerror(errno));
+}
+
+int nn_exec_ctx_load(
+    nn_exec_ctx_t *c, const char *path, const int32_t *want_ids, size_t want_n, char *err, size_t errlen) {
+    if (!c || !path || (!want_ids && want_n))
+        return snap_fail(NN_E_ARG, err, errlen, "nn_ctx_load: NULL context, path or ids");
+    const int fd = open(path, O_RDONLY);
+    if (fd < 0) return snap_fail(NN_E_IO, err, errlen, "%s: %s", path, strerror(errno));
+    int rc = NN_OK, overwrite = 0;
+    uint8_t h[SNAP_HDR];
+    int32_t *ids = NULL;
+    uint8_t *small = NULL;
+    id<MTLBuffer> stage = nil;
+    struct stat st;
+    if ((rc = snap_read(fd, h, sizeof h, "the header", path, err, errlen)) != NN_OK) goto done;
+    if (memcmp(h, SNAP_MAGIC, 8) != 0 || get32le(h + SH_VERSION) != SNAP_VERSION || get32le(h + SH_HDR) != SNAP_HDR) {
+        rc = snap_fail(NN_E_FORMAT, err, errlen, "%s: not a version %d context snapshot", path, SNAP_VERSION);
+        goto done;
+    }
+    const nnq_file_t *f = c->m->w->f;
+    if (memcmp(h + SH_MODEL, f->map + NNQ_PREAMBLE + f->header_len, 32) != 0 || get64le(h + SH_SIZE) != f->size) {
+        rc = snap_fail(NN_E_FORMAT, err, errlen, "%s: snapshot is for a different model file", path);
+        goto done;
+    }
+    uint8_t knobs[32];
+    nn_sha256(c->m->exp.desc, strlen(c->m->exp.desc), knobs);
+    if (memcmp(h + SH_KNOBS, knobs, 8) != 0) {
+        rc = snap_fail(NN_E_FORMAT, err, errlen, "%s: snapshot was written with different experimental knobs", path);
+        goto done;
+    }
+    const uint64_t ctx = get64le(h + SH_CTX), kv = get64le(h + SH_KV), conv = get64le(h + SH_CONV);
+    const uint64_t logits = get64le(h + SH_LOGITS), pos = get64le(h + SH_POS), nids = get64le(h + SH_NIDS);
+    const uint32_t lslot = get32le(h + SH_LSLOT);
+    if (ctx != (uint64_t)c->b.ctx) {
+        rc = snap_fail(NN_E_ARG, err, errlen, "%s: snapshot context has %llu positions; this one has %lld", path,
+                       (unsigned long long)ctx, (long long)c->b.ctx);
+        goto done;
+    }
+    const uint64_t want_logits = 2 * (uint64_t)c->m->info.vocab * 4;
+    if (kv != c->b.kv_bytes || conv != c->b.conv_bytes || logits != want_logits) {
+        rc = snap_fail(NN_E_FORMAT, err, errlen, "%s: snapshot state sizes do not match this model and context", path);
+        goto done;
+    }
+    if (pos != nids || pos > ctx || lslot > 1 || (pos && lslot != (uint32_t)((pos - 1) % 2)) || (!pos && lslot)) {
+        rc = snap_fail(NN_E_FORMAT, err, errlen, "%s: snapshot position or logits slot is malformed", path);
+        goto done;
+    }
+    const uint64_t bytes = SNAP_HDR + nids * 4 + kv + conv + logits;
+    if (fstat(fd, &st) != 0) {
+        rc = snap_fail(NN_E_IO, err, errlen, "%s: stat: %s", path, strerror(errno));
+        goto done;
+    }
+    if (st.st_size < 0 || (uint64_t)st.st_size != bytes) {
+        rc = snap_fail(NN_E_FORMAT, err, errlen, "%s: snapshot is %lld bytes, expected %llu", path,
+                       (long long)st.st_size, (unsigned long long)bytes);
+        goto done;
+    }
+    ids = malloc((size_t)nids * sizeof *ids + (size_t)conv + (size_t)logits);
+    if (!ids) {
+        rc = snap_fail(NN_E_IO, err, errlen, "out of memory");
+        goto done;
+    }
+    small = (uint8_t *)ids + (size_t)nids * sizeof *ids;
+    const size_t step = c->b.kv_bytes < SNAP_STAGE_MAX ? c->b.kv_bytes : SNAP_STAGE_MAX;
+    stage = nn_gpu_alloc(c->m->gpu, step, 0);
+    if (!stage) {
+        rc = snap_fail(NN_E_GPU, err, errlen, "KV snapshot staging (%zu bytes) could not be allocated", step);
+        goto done;
+    }
+    if ((rc = snap_read(fd, ids, (size_t)nids * sizeof *ids, "token ids", path, err, errlen)) != NN_OK) goto done;
+    const off_t kv_at = (off_t)(SNAP_HDR + nids * 4);
+    if (lseek(fd, kv_at + (off_t)kv, SEEK_SET) < 0 ||
+        (rc = snap_read(fd, small, (size_t)conv, "the conv states", path, err, errlen)) != NN_OK ||
+        (rc = snap_read(fd, small + conv, (size_t)logits, "the logits", path, err, errlen)) != NN_OK ||
+        lseek(fd, kv_at, SEEK_SET) < 0) {
+        if (rc == NN_OK) rc = snap_fail(NN_E_IO, err, errlen, "%s: seek: %s", path, strerror(errno));
+        goto done;
+    }
+    for (uint64_t i = 0; i < nids; i++)
+        if (ids[i] < 0 || ids[i] >= c->m->info.n_embed) {
+            rc = snap_fail(NN_E_FORMAT, err, errlen, "%s: token id %d at index %llu is outside the model", path, ids[i],
+                           (unsigned long long)i);
+            goto done;
+        }
+    if (want_ids && (want_n != nids || memcmp(want_ids, ids, (size_t)nids * sizeof *ids) != 0)) {
+        rc = snap_fail(NN_E_FORMAT, err, errlen, "%s: snapshot token ids do not match the requested prefix", path);
+        goto done;
+    }
+
+    rc = drain_err(c, err, errlen);
+    if (rc != NN_OK) goto done;
+    const int was_failed = c->failed;
+    rb_forget(c);
+    c->failed = 0;
+    for (size_t off = 0; rc == NN_OK && off < c->b.kv_bytes;) {
+        const size_t n = c->b.kv_bytes - off < step ? c->b.kv_bytes - off : step;
+        rc = snap_read(fd, stage.contents, n, "the KV caches", path, err, errlen);
+        if (rc != NN_OK) break;
+        overwrite = 1;
+        @autoreleasepool {
+            id<MTLCommandBuffer> cb = [c->m->gpu->queue commandBufferWithUnretainedReferences];
+            id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+            [bl copyFromBuffer:stage sourceOffset:0 toBuffer:c->b.kv destinationOffset:off size:n];
+            [bl endEncoding];
+            [cb commit];
+            rc = check_cb(c, cb, err, errlen);
+        }
+        off += n;
+    }
+    if (rc != NN_OK) {
+        if (overwrite) reset_state(c);
+        else c->failed = was_failed;
+        goto done;
+    }
+    memcpy(c->b.conv.contents, small, c->b.conv_bytes);
+    memcpy((uint8_t *)c->b.arena.contents + c->b.ar.logits, small + conv, (size_t)logits);
+    memcpy(c->hist, ids, (size_t)nids * sizeof *ids);
+    c->n_hist = (size_t)nids;
+    c->b.pos = (int64_t)pos;
+    c->lslot = (int)lslot;
+
+done:
+    stage = nil;
+    free(ids);
+    close(fd);
     return rc;
 }
 
@@ -269,6 +623,7 @@ int nn_exec_run(nn_exec_ctx_t *c, const int32_t *ids, size_t n, float *rows, cha
             id<MTLCommandBuffer> cb = [m->gpu->queue commandBufferWithUnretainedReferences];
             c->lslot = (int)(c->b.pos % 2);
             nn_graph_encode(cb, &m->pipes, m->w, &c->b, ids[i], rows || i + 1 == n ? NN_GRAPH_LOGITS : 0);
+            hist_push(c, ids[i]);
             [cb commit];
             if (rows) {
                 if ((rc = check_cb(c, cb, err, errlen)) == NN_OK)
@@ -354,6 +709,7 @@ int nn_exec_prefill(nn_exec_ctx_t *c, const int32_t *ids, size_t n, int chunk, f
                          rows                 ? NN_PF_ROWS
                          : i + (size_t)T == n ? NN_PF_LOGITS
                                               : 0);
+            for (int t = 0; t < T; t++) hist_push(c, ids[i + (size_t)t]);
             [cb commit];
             if (fly[k % 2]) rc = check_cb(c, fly[k % 2], err, errlen);
             fly[k % 2] = cb;
@@ -420,11 +776,14 @@ int nn_exec_greedy_submit(nn_exec_ctx_t *c, int32_t tok, char *err, size_t errle
         }
         const int proxy = m->exp.unembed_proxy != 0;
         nn_graph_encode(cb, &m->pipes, m->w, &c->b, tok, proxy ? NN_GRAPH_PICK : NN_GRAPH_LOGITS | NN_GRAPH_PICK);
+        hist_push(c, tok < 0 ? -1 : tok);
         [cb commit];
         c->fly[c->nfly++] = cb;
     }
     return NN_OK;
 }
+
+int nn_exec_ctx_drain(nn_exec_ctx_t *c, char *err, size_t errlen) { return drain_err(c, err, errlen); }
 
 int nn_exec_greedy_fill_logits(nn_exec_ctx_t *c, char *err, size_t errlen) {
     if (!c->m->exp.unembed_proxy) return NN_OK;
@@ -451,6 +810,7 @@ int nn_exec_greedy_wait(nn_exec_ctx_t *c, int32_t *next, char *err, size_t errle
     c->nfly--;
     const int rc = check_cb(c, cb, err, errlen);
     if (rc != NN_OK) return rc;
+    greedy_known(c);
     /* the waited step ran at the position before the ones still in flight */
     c->lslot = (int)((c->b.pos - 1 - c->nfly) % 2);
     *next = ((const int32_t *)((const uint8_t *)c->b.arena.contents + c->b.ar.ids))[c->lslot];
@@ -468,6 +828,7 @@ int nn_exec_greedy_cancel(nn_exec_ctx_t *c, char *err, size_t errlen) {
     if (rc != NN_OK) return rc;
     memcpy(c->b.conv.contents, c->snap.contents, c->b.conv_bytes);
     c->b.pos--;
+    if (c->n_hist) c->n_hist--;
     return NN_OK;
 }
 
@@ -588,6 +949,7 @@ static int step_rows(nn_exec_model_t *m,
         }
         nn_rows_encode(cb, &m->pipes, &m->rows[n], m->w, bufs, ids, n, pick != NULL, m->rows_buf, rb_c ? m->rb : nil,
                        rb_row0, rb_k);
+        for (int i = 0; i < n; i++) hist_push(rows[i].c, rows[i].tok);
         [cb commit];
         [cb waitUntilCompleted];
         for (int i = 0; i < n; i++) {
@@ -722,6 +1084,7 @@ int nn_exec_ctx_rollback(nn_exec_ctx_t *c, int64_t pos, char *err, size_t errlen
     memcpy((uint8_t *)c->b.arena.contents + c->b.ar.logits + (size_t)slot * V * 4, lg, V * 4);
     c->lslot = slot;
     c->b.pos = pos;
+    c->n_hist = (size_t)pos;
     return NN_OK;
 }
 

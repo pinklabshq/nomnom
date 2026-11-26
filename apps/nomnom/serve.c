@@ -11,6 +11,7 @@
  * the connection. Chat replies carry the model's reasoning in
  * reasoning_content, apart from content. */
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <errno.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -21,12 +22,16 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#include <utime.h>
 
 #include "api/gen.h"
 #include "api/spec.h"
 #include "cli.h"
+#include "format/nnq.h"
+#include "format/sha256.h"
 #include "http.h"
 
 #define HEADER_MS 10000
@@ -36,6 +41,7 @@
 /* prompt tokens prefilled between two decode steps, over one or more prompts */
 #define PF_SLICE 256
 #define SYS_CACHE_MIN 512 /* tokens */
+#define DISK_CACHE_STEP 512
 
 #define PUT(b, lit) http_put(b, lit, sizeof lit - 1)
 
@@ -100,6 +106,9 @@ struct server {
     size_t n_cached[NN_BATCH_MAX];
     uint64_t used[NN_BATCH_MAX], clock;
     int n_pool, batch; /* contexts per step: n_pool, or 1 when the file has no batched kernels */
+    const char *prefix_dir;
+    uint64_t prefix_budget;
+    uint8_t model_key[NNQ_HEADER_SHA];
     uint64_t n_req, n_admitted;
     pthread_mutex_t mu;
     pthread_cond_t work, idle;
@@ -224,6 +233,147 @@ static int spare(const server_t *s, int avoid) {
     return lru;
 }
 
+static uint64_t le64_at(const uint8_t *p) {
+    uint64_t x = 0;
+    for (int i = 0; i < 8; i++) x |= (uint64_t)p[i] << (8 * i);
+    return x;
+}
+
+static int model_key_read(const char *path, uint8_t out[NNQ_HEADER_SHA], char *err, size_t errsz) {
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        snprintf(err, errsz, "%s: %s", path, strerror(errno));
+        return -1;
+    }
+    uint8_t pre[NNQ_PREAMBLE];
+    uint64_t hlen = 0;
+    int ok = fread(pre, 1, sizeof pre, f) == sizeof pre && !memcmp(pre, "NNQ3", 4);
+    if (ok) {
+        hlen = le64_at(pre + 8);
+        ok = hlen <= INT64_MAX - NNQ_PREAMBLE && fseeko(f, (off_t)(NNQ_PREAMBLE + hlen), SEEK_SET) == 0 &&
+             fread(out, 1, NNQ_HEADER_SHA, f) == NNQ_HEADER_SHA;
+    }
+    const int e = errno;
+    fclose(f);
+    if (!ok) {
+        snprintf(err, errsz, "%s: cannot read the model key%s%s", path, e ? ": " : "", e ? strerror(e) : "");
+        return -1;
+    }
+    return 0;
+}
+
+static void hash_u64(nn_sha256_t *h, uint64_t x) {
+    uint8_t b[8];
+    for (int i = 0; i < 8; i++) b[i] = (uint8_t)(x >> (8 * i));
+    nn_sha256_update(h, b, sizeof b);
+}
+
+static int disk_path(const server_t *s, const int32_t *ids, size_t n, char *out, size_t cap) {
+    if (!s->prefix_dir) return 0;
+    nn_sha256_t h;
+    nn_sha256_init(&h);
+    nn_sha256_update(&h, s->model_key, sizeof s->model_key);
+    hash_u64(&h, (uint64_t)s->ctx);
+    const char *knobs = nn_model_knobs(s->m);
+    hash_u64(&h, strlen(knobs));
+    nn_sha256_update(&h, knobs, strlen(knobs));
+    hash_u64(&h, n);
+    nn_sha256_update(&h, ids, n * sizeof *ids);
+    uint8_t d[32];
+    nn_sha256_final(&h, d);
+    const int k = snprintf(out, cap, "%s/", s->prefix_dir);
+    if (k < 0 || (size_t)k + 64 >= cap) return 0;
+    for (int i = 0; i < 32; i++) snprintf(out + k + 2 * i, 3, "%02x", d[i]);
+    return 1;
+}
+
+static size_t disk_load(server_t *s, job_t *j, int at, size_t above, char *hit, size_t cap, int *tried) {
+    if (!s->prefix_dir) return 0;
+    char path[4096];
+    for (size_t n = j->n_ids / DISK_CACHE_STEP * DISK_CACHE_STEP; n > above; n -= DISK_CACHE_STEP) {
+        if (!disk_path(s, j->ids, n, path, sizeof path) || access(path, F_OK) != 0) continue;
+        *tried = 1;
+        const int rc = nn_ctx_load_prefix(s->pool[at], path, j->ids, n);
+        if (rc == NN_OK) {
+            snprintf(hit, cap, "%s", path);
+            return n;
+        }
+        if (rc == NN_E_FORMAT || rc == NN_E_ARG) unlink(path);
+    }
+    return 0;
+}
+
+typedef struct {
+    char name[65];
+    struct timespec at;
+    uint64_t size;
+} prefix_ent_t;
+
+static int hex64(const char *s) {
+    for (int i = 0; i < 64; i++)
+        if (!((s[i] >= '0' && s[i] <= '9') || (s[i] >= 'a' && s[i] <= 'f'))) return 0;
+    return s[64] == 0;
+}
+
+static int older(const void *aa, const void *bb) {
+    const prefix_ent_t *a = aa, *b = bb;
+    if (a->at.tv_sec != b->at.tv_sec) return (a->at.tv_sec > b->at.tv_sec) - (a->at.tv_sec < b->at.tv_sec);
+    return (a->at.tv_nsec > b->at.tv_nsec) - (a->at.tv_nsec < b->at.tv_nsec);
+}
+
+static void disk_evict(server_t *s) {
+    DIR *d = opendir(s->prefix_dir);
+    if (!d) return;
+    prefix_ent_t *ents = NULL;
+    size_t n = 0, cap = 0, total = 0;
+    char path[4096];
+    for (;;) {
+        struct dirent *de = readdir(d);
+        if (!de) break;
+        if (!hex64(de->d_name)) continue;
+        if ((size_t)snprintf(path, sizeof path, "%s/%s", s->prefix_dir, de->d_name) >= sizeof path) continue;
+        struct stat st;
+        if (lstat(path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) continue;
+        if (n == cap) {
+            const size_t nc = cap ? cap * 2 : 32;
+            prefix_ent_t *ne = realloc(ents, nc * sizeof *ne);
+            if (!ne) break;
+            ents = ne;
+            cap = nc;
+        }
+        snprintf(ents[n].name, sizeof ents[n].name, "%s", de->d_name);
+        ents[n].at = st.st_atimespec.tv_sec || st.st_atimespec.tv_nsec ? st.st_atimespec : st.st_mtimespec;
+        ents[n].size = (uint64_t)st.st_size;
+        total = UINT64_MAX - total < ents[n].size ? UINT64_MAX : total + ents[n].size;
+        n++;
+    }
+    closedir(d);
+    if (total <= s->prefix_budget) {
+        free(ents);
+        return;
+    }
+    qsort(ents, n, sizeof *ents, older);
+    for (size_t i = 0; i < n && total > s->prefix_budget; i++) {
+        if ((size_t)snprintf(path, sizeof path, "%s/%s", s->prefix_dir, ents[i].name) >= sizeof path) continue;
+        if (unlink(path) == 0) total -= ents[i].size < total ? ents[i].size : total;
+    }
+    free(ents);
+}
+
+static void disk_touch(const char *path) {
+    struct stat st;
+    if (stat(path, &st) != 0) return;
+    const struct utimbuf t = {time(NULL), st.st_mtime};
+    utime(path, &t);
+}
+
+static void disk_save(server_t *s, job_t *j, size_t n) {
+    if (!s->prefix_dir || !n || n % DISK_CACHE_STEP) return;
+    char path[4096];
+    if (!disk_path(s, j->ids, n, path, sizeof path)) return;
+    if (nn_ctx_save(s->pool[j->at], path) == NN_OK) disk_evict(s);
+}
+
 /* Gives job j a context. A context that holds a cached prompt which is a proper prefix of j's lends
  * it its state: copied into a spare context, or taken over when there is none, so only the rest of
  * the prompt is prefilled. */
@@ -233,11 +383,22 @@ static void place(server_t *s, job_t *j) {
         if (!s->slot[i] && s->n_cached[i] < j->n_ids && s->n_cached[i] > (hit < 0 ? 0 : s->n_cached[hit]) &&
             !memcmp(s->cached[i], j->ids, s->n_cached[i] * sizeof *j->ids))
             hit = i;
+    const size_t mem_n = hit >= 0 ? s->n_cached[hit] : 0;
+    char dpath[4096];
     int i = spare(s, hit);
     if (i < 0) i = hit;
     if (hit >= 0) s->used[hit] = ++s->clock;
-    if (hit >= 0 && (i == hit || nn_ctx_copy(s->pool[i], s->pool[hit]) == NN_OK)) j->fed = s->n_cached[hit];
-    else nn_ctx_reset(s->pool[i]);
+    int disk_try = 0;
+    size_t disk_n = 0;
+    if (i >= 0) disk_n = disk_load(s, j, i, mem_n, dpath, sizeof dpath, &disk_try);
+    if (disk_n) {
+        j->fed = disk_n;
+        disk_touch(dpath);
+    } else {
+        if (hit >= 0 && (!disk_try || i != hit) && (i == hit || nn_ctx_copy(s->pool[i], s->pool[hit]) == NN_OK))
+            j->fed = mem_n;
+        else if (i >= 0) nn_ctx_reset(s->pool[i]);
+    }
     j->cached = j->fed;
     uncache(s, i);
     s->slot[i] = j;
@@ -276,6 +437,8 @@ static size_t system_prefix(server_t *s, const job_t *j, const char *sys) {
     free(ids);
     return n;
 }
+
+static void take(server_t *s, job_t *j, int32_t id);
 
 /* renders and tokenizes job j's prompt and places it in a context; a request error finishes it */
 static void start(server_t *s, job_t *j) {
@@ -343,8 +506,9 @@ static void start(server_t *s, job_t *j) {
     }
     j->parts = s->parts;
     place(s, j);
+    if (j->fed == j->n_ids) take(s, j, nn_gen_pick(j->g, nn_logits(s->pool[j->at])));
     pthread_mutex_lock(&s->mu);
-    j->state = JOB_RUNNING;
+    if (j->state != JOB_DONE) j->state = JOB_RUNNING;
     pthread_cond_signal(&j->cv);
     pthread_mutex_unlock(&s->mu);
 }
@@ -367,6 +531,20 @@ static void take(server_t *s, job_t *j, int32_t id) {
 
 /* Prompt tokens, earliest admitted prompts first: all of them while nothing is generating, else up
  * to PF_SLICE. A finished prompt is cached and gives its first token. */
+/* the prompt positions worth a disk snapshot: the system message's and the whole prompt's last
+ * DISK_CACHE_STEP boundaries */
+static int disk_point(const job_t *j, size_t at) {
+    return at &&
+           (at == j->n_ids / DISK_CACHE_STEP * DISK_CACHE_STEP || at == j->n_sys / DISK_CACHE_STEP * DISK_CACHE_STEP);
+}
+
+static size_t disk_next(const job_t *j) {
+    const size_t sys = j->n_sys / DISK_CACHE_STEP * DISK_CACHE_STEP,
+                 last = j->n_ids / DISK_CACHE_STEP * DISK_CACHE_STEP;
+    if (sys > j->fed && sys < last) return sys;
+    return last > j->fed ? last : 0;
+}
+
 static void prefill(server_t *s) {
     size_t budget = SIZE_MAX;
     for (int k = 0; k < s->n_pool; k++)
@@ -378,7 +556,9 @@ static void prefill(server_t *s) {
             if (x && x->fed < x->n_ids && (!j || x->seq < j->seq)) j = x;
         }
         if (!j) return;
-        const size_t end = j->fed < j->n_sys ? j->n_sys : j->n_ids;
+        size_t end = j->fed < j->n_sys ? j->n_sys : j->n_ids;
+        const size_t point = s->prefix_dir ? disk_next(j) : 0;
+        if (point && point < end) end = point;
         const size_t n = end - j->fed < budget ? end - j->fed : budget;
         nn_ctx_t *c = s->pool[j->at];
         const int rc = nn_prefill(c, j->ids + j->fed, n, 0);
@@ -388,6 +568,7 @@ static void prefill(server_t *s) {
             continue;
         }
         j->fed += n;
+        if (s->prefix_dir && disk_point(j, j->fed)) disk_save(s, j, j->fed);
         if (j->fed == j->n_sys) cache(s, j, j->n_sys);
         if (j->fed < j->n_ids) continue;
         const int32_t first = nn_gen_pick(j->g, nn_logits(c));
@@ -683,7 +864,25 @@ static void wait_ms(pthread_cond_t *cv, pthread_mutex_t *mu, int ms) {
 }
 
 int nn_serve(const nn_serve_opts_t *o, char *err, size_t errsz) {
-    server_t s = {.ctx = o->ctx, .ignore_tools = o->ignore_tools};
+    server_t s = {.ctx = o->ctx,
+                  .ignore_tools = o->ignore_tools,
+                  .prefix_dir = o->prefix_cache,
+                  .prefix_budget = (uint64_t)(o->prefix_cache_gb ? o->prefix_cache_gb : 8) << 30};
+    if (s.prefix_dir) {
+        if (mkdir(s.prefix_dir, 0700) != 0 && errno != EEXIST) {
+            snprintf(err, errsz, "%s: %s", s.prefix_dir, strerror(errno));
+            return -1;
+        }
+        struct stat st;
+        if (stat(s.prefix_dir, &st) != 0 || !S_ISDIR(st.st_mode)) {
+            snprintf(err, errsz, "%s is not a directory", s.prefix_dir);
+            return -1;
+        }
+        if (access(s.prefix_dir, W_OK) != 0) {
+            snprintf(err, errsz, "%s is not writable: %s", s.prefix_dir, strerror(errno));
+            return -1;
+        }
+    }
     struct sockaddr_in addr = {.sin_family = AF_INET, .sin_port = htons((uint16_t)o->port)};
     if (inet_pton(AF_INET, o->host, &addr.sin_addr) != 1) {
         snprintf(err, errsz, "host %s is not an IPv4 address", o->host);
@@ -702,6 +901,7 @@ int nn_serve(const nn_serve_opts_t *o, char *err, size_t errsz) {
     pthread_mutex_init(&s.mu, NULL);
     pthread_cond_init(&s.work, NULL);
     pthread_cond_init(&s.idle, NULL);
+    if (s.prefix_dir && model_key_read(o->artifact, s.model_key, err, errsz) != 0) goto done;
     if (nn_tokenize(s.m, "", 0, &probe, &n_probe) != NN_OK) {
         snprintf(err, errsz, "%s", nn_last_error());
         goto done;
@@ -729,6 +929,7 @@ int nn_serve(const nn_serve_opts_t *o, char *err, size_t errsz) {
     sigemptyset(&sa.sa_mask);
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGTERM, &sa, NULL);
+    if (s.prefix_dir) disk_evict(&s);
     fprintf(stderr, "nomnom serve: %s (%s, ctx %lld, %d requests at a time) on http://%s:%d\n", o->artifact, s.family,
             (long long)o->ctx, s.n_pool, o->host, o->port);
     pthread_attr_t attr;
