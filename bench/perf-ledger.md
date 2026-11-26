@@ -2160,3 +2160,31 @@ Groups of 32 values per row and kv head with an fp16 scale and zero point, 0.625
 | `KV_INT4=1` | 15.05, 15.06 | 18.10, 18.10 | 20.37, 20.37 |
 
 Expected 0.3-0.5 ms per token back at 30k from the 0.4 GB fewer KV bytes; INT4 is no faster than bf16 at any position and 0.4-0.6 ms slower than FP8 at 30k. The split-K kernels' added dequantization (scale, zero point and nibble unpacking per group) costs what the bytes save at these lengths. It is turbo by ΔNLL on the decode path. What it buys is room: contexts past 32k fit in 24 GB with it. Not merged; kept on the branch for long-context capacity work.
+
+## 2026-11-26: cooperative local attention for single-row decode (#79, merged, opt-in)
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, 20-core GPU, macOS 27.2; AC Power, `powermode 2`; agent builds and tests paused |
+| Commits | `perf-attn-coop` `69c27f4` |
+| Method | Speed: `NOMNOM_EXP_ATTN_COOP=<0|2|3> build/profile <model> --bw 260 --pos 64,4000,12000 --tokens 16 --warmup 4 --reps 3`, 0 2 3 3 2 0; `nomnom bench <model> --reps 3`, 0 2 3 3 2 0. Quality: `NOMNOM_EXP_ATTN_COOP=2 tools/eval/kl.sh cmp <model> decode` |
+
+`attn_fused` runs a local visit as one threadgroup per KV head, 8 threadgroups on 20 cores, a chain of dependent phases that costs the same on cold and cached KV. With the knob, local visits of 512 or more keys split each head's window into 2 or 3 contiguous slices over two launches: `attn_coop_qk` (q and bias preparation, the newest K/V row appended by the last slice, the slice's bf16 logits and its max and sum of exponentials) and `attn_coop_pv` (the slices' statistics merged into the final softmax, bf16 probabilities, partial P.V; the last threadgroup of a head sums the partials through the router's counter handoff). A second launch instead of a device barrier needs no co-residency.
+
+| GPU ms per token | at 64 | at 4000 | at 12000 |
+|---|---|---|---|
+| off | 14.74, 14.95 | 16.81, 16.87 | 17.75, 17.93 |
+| `ATTN_COOP=2` | 14.64, 14.75 | 16.23, 16.53 | 17.37, 17.54 |
+| `ATTN_COOP=3` | 14.80, 14.91 | 16.32, 16.70 | 18.33, 17.65 |
+
+| bench tg128 tok/s | off | `ATTN_COOP=2` | `ATTN_COOP=3` |
+|---|---|---|---|
+| | 67.47, 66.77 | 67.66, 67.72 | 67.57, 67.56 |
+
+Expected 0.5-1 ms per token back from position 1024 on (local attention is 2.07 ms there); S = 2 gives 0.38-0.46 ms at 4000 and 12000 positions (2.2-2.7%) and +0.9% on bench tg128, where the windows hold 512-640 keys. S = 3 is no better than S = 2 and slower at 12000: the extra slice adds a third of the preparation work per head (each slice recomputes q, r and the bias table) for less key work per slice.
+
+| path | mean KL | p99 KL | same top-1 | ΔNLL | tier |
+|---|---:|---:|---:|---:|---|
+| decode, `ATTN_COOP=2` | 0.0086 | 0.083 | 98.28% | -0.103% | balanced (ΔNLL outside the exact tier's ±0.05%) |
+
+The merged denominator is a different f32 summation order from `attn_fused`'s, so a few probabilities per 1024-key token round to the neighbouring bf16 value; KL and top-1 sit inside the exact tier, ΔNLL just outside it. Merged opt-in. Tests: `t_attn_fused` runs S = 2 and 3 at 512, 1000 and 1024 keys across the ring wrap; `t_exec_tiny` and `t_exec_real` pass with the knob at 0, 2 and 3.
