@@ -125,6 +125,14 @@ int main(void) {
             CHECK(unsetenv("NOMNOM_EXP_SPEC") == 0 && unsetenv("NOMNOM_EXP_SPEC_W") == 0 &&
                       unsetenv("NOMNOM_EXP_SPEC_MIN") == 0,
                   "the speculative knobs can be unset");
+            CHECK(setenv("NOMNOM_EXP_ATTN_COOP", "2", 1) == 0, "ATTN_COOP can be set");
+            CHECK(nn_exp_load(&out, err, sizeof err) == 0 && out.attn_coop == 2 &&
+                      strcmp(out.desc, "ATTN_COOP=2") == 0,
+                  "load reads ATTN_COOP");
+            CHECK(setenv("NOMNOM_EXP_ATTN_COOP", "1", 1) == 0, "ATTN_COOP 1 can be set");
+            CHECK(nn_exp_load(&out, err, sizeof err) == -1 && strstr(err, "NOMNOM_EXP_ATTN_COOP") != NULL,
+                  "load refuses ATTN_COOP 1");
+            CHECK(unsetenv("NOMNOM_EXP_ATTN_COOP") == 0, "ATTN_COOP can be unset");
         }
         CHECK(setenv("NOMNOM_EXP_NOPE", "1", 1) == 0, "NOMNOM_EXP_NOPE can be set");
         CHECK(nn_exp_load(&out, err, sizeof err) == -1 && strstr(err, "NOMNOM_EXP_NOPE") != NULL,

@@ -29,7 +29,8 @@ typedef struct {
     id<MTLComputePipelineState> seg[2][2];   /* gemv_seg_[bf16, nvfp4][sconv epilogue] */
     id<MTLComputePipelineState> embed[2][2]; /* [NN_EMBED_*][row from the ids slot] */
     id<MTLComputePipelineState> rmsw, attn_res, attn_res_norm, msg_down, msg_out, msg_down_q, msg_out_q, qr, kv, qk, pv,
-        out, attn_fused[2], router, argmax;
+        out, attn_fused[2], attn_coop[2], router, argmax;
+    int attn_coop_slices;
     id<MTLComputePipelineState> upx, uproxy, utopk, utopk_merge, urerank;
     int unembed_proxy;                         /* NOMNOM_EXP_UNEMBED_PROXY K, 0 off */
     id<MTLComputePipelineState> w13[2], w2[2]; /* NN_QFMT_*; w2 with the MLP conv epilogue */

@@ -24,6 +24,8 @@ msg_gate_out_q      | nn_ref_msg_gate_out_q      | gpu/t_msg_gate_q.m
 gemv_seg_bf16       | nn_ref_gemv_bf16           | gpu/t_gemv_seg.m
 gemv_seg_nvfp4      | nn_ref_gemv_q              | gpu/t_gemv_seg.m
 attn_fused          | nn_ref_attn_out            | gpu/t_attn_fused.m
+attn_coop_qk        | nn_ref_attn_out            | gpu/t_attn_fused.m
+attn_coop_pv        | nn_ref_attn_out            | gpu/t_attn_fused.m
 gemm_bf16           | nn_ref_gemv_bf16           | gpu/t_gemm.m
 gemm_nvfp4          | nn_ref_gemv_q              | gpu/t_gemm.m
 gemm_mxfp8          | nn_ref_gemv_q              | gpu/t_gemm.m
