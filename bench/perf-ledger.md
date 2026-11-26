@@ -1972,3 +1972,22 @@ At the 0.5 prior the gate starts with a single draft and widens as matches prove
 With the bf16 input the lane w13 beats the simdgroup-matrix core for tiles of up to 4 entries; at 5-8 entries it does not. Expected +1-3 tok/s; measured 102.84, 102.74 (`main`) against 101.02, 100.92. w13: 16.07 -> 20.35 ms at 8 rows, 26.91 -> 31.55 ms at 16 rows. The lanes' FMAs grow with the entries while the matrix core's cost is that of 8 entries regardless, and the crossover is between 4 and 5.
 
 A 16-row step at position 2000 (`main`): 74.5 ms, of which w13 26.9 (66% of floor), w2 15.1 (59%), fused attention 9.9, split attention (> 1024 keys, one row at a time) 6.7, message gates 3.8, q/k/v 5.3.
+
+## 2026-11-26: batched serving throughput (measurement)
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, 20-core GPU, macOS 27.2; AC Power, `powermode 2`; subagent tests paused |
+| Commit | `main` `d878414` |
+| Method | `nomnom serve <model> --ctx 2048 --parallel 16`; N concurrent greedy chat requests (distinct essay prompts), 256 completion tokens each; aggregate = all completion tokens / wall time, including each request's prefill |
+
+| concurrent streams | aggregate tok/s | per stream tok/s |
+|---:|---:|---:|
+| 1 | 65.8 | 65.8 |
+| 2 | 73.0 | 36.5 |
+| 4 | 107.2 | 26.8 |
+| 8 | 136.4 | 17.0 |
+| 12 | 154.6 | 12.9 |
+| 16 | 178.7 | 11.2 |
+
+A batch step runs the multi-row kernels over unrelated sequences: their experts barely overlap (14.8 distinct experts per visit for 2 sequences against 10.7 for 2 consecutive tokens) and each reads its own KV, so two streams cost nearly two decode steps (26.1 ms against 15.9 ms, entry "multi-row step costs"). Aggregate throughput at 16 streams is 2.7x one stream. Expected 300-500 tok/s at 16 streams; the expert union is the limit, as for verify steps.
