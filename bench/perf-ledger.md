@@ -1991,3 +1991,20 @@ A 16-row step at position 2000 (`main`): 74.5 ms, of which w13 26.9 (66% of floo
 | 16 | 178.7 | 11.2 |
 
 A batch step runs the multi-row kernels over unrelated sequences: their experts barely overlap (14.8 distinct experts per visit for 2 sequences against 10.7 for 2 consecutive tokens) and each reads its own KV, so two streams cost nearly two decode steps (26.1 ms against 15.9 ms, entry "multi-row step costs"). Aggregate throughput at 16 streams is 2.7x one stream. Expected 300-500 tok/s at 16 streams; the expert union is the limit, as for verify steps.
+
+## 2026-11-26: 32 streams and 32-row steps (not merged)
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, 20-core GPU, macOS 27.2; AC Power, `powermode 2`; agent builds and tests paused |
+| Commits | `perf-rows-32` against `main` `601cbe2` |
+| Method | `nomnom serve <model> --ctx 512 --parallel 32`; N concurrent greedy chat requests, 256 completion tokens each, aggregate = all completion tokens / wall time |
+
+`NN_BATCH_MAX` and `NN_ROWS_MAX` go from 16 to 32, with a fourth expert tile class (17-32 entries, simdgroup-matrix TB=4). A first measurement showed 257 tok/s at 32 streams; review found `moe_group_rows` scanned only the first 128 entries (its 128 threads one per entry), so rows past 16 at k = 8 never reached the expert kernels. Fixed (entries strided over the threads, k = 8 tests at R = 24 and 32), then:
+
+| concurrent streams | aggregate tok/s | per stream |
+|---:|---:|---:|
+| 16 | 172.9 | 10.8 |
+| 32 | 175.0 | 5.5 |
+
+Expected about 200 tok/s at 32 streams; 32 unrelated sequences route to nearly every expert of each visit, so a 32-row batch step costs about twice a 16-row one and the aggregate stays flat. Not merged (no gain, one more tile class to maintain); the branch keeps it. Only 19 contexts of 1,024 positions fit the 19.07 GB working set next to the model, so more streams also need smaller contexts or the raised wired limit.
