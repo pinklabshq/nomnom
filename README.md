@@ -35,6 +35,18 @@ nomnom decodes 2.1x faster than llama.cpp and 2.3x faster than MLX, and prefills
 
 Protocol: [docs/benchmarking.md](docs/benchmarking.md). Raw records, with commands and full output: [bench/results/](bench/results/).
 
+### Speculative decoding and quality tiers
+
+The same machine, `main` `c1ad3fe`, `nomnom bench <model> --reps 5` (median). Quality is measured against the q4 model's own greedy decode on the evaluation corpus (mean KL, ΔNLL) and on 100 problems each of GSM8K and HumanEval; tiers and protocol in [docs/benchmarking.md](docs/benchmarking.md) section 7.3.
+
+| Setting | Decode tg128 (tok/s) | Mean KL | ΔNLL | GSM8K | HumanEval |
+|---|---|---|---|---|---|
+| default | 66.9 | reference | reference | 96.0 | 87.8 |
+| `NOMNOM_EXP_SPEC=1` (exact tier) | 97.5 | multi-row summation order only | | 96.0 | 85.0 |
+| `NOMNOM_EXP_SPEC=1 NOMNOM_EXP_TOPK_MIN_W=0.2` (balanced tier) | 86.8 | 0.0229 | -0.32% | 97.0 | 86.0 |
+
+With `NOMNOM_EXP_SPEC=1` the decoder drafts continuations by prompt lookup and verifies up to 8 tokens in one step. The gain depends on the text: on the speculative workloads copy-heavy output runs about 55% faster than plain decoding, chat and prose about the same. The benchmark's synthetic prompt favours exact over balanced because the pruned model generates text with fewer repeats; on the text workloads the two are within a few percent. All `NOMNOM_EXP_*` settings are opt-in. MLX's 25.2 and llama.cpp's 27.1 tok/s above are from their 2026-11-23 runs.
+
 ### nomnom by milestone
 
 The same machine and protocol, 3 trials each, run back to back in one session. Each row is the engine built from that commit.
