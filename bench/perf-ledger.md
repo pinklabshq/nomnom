@@ -2198,3 +2198,28 @@ The merged denominator is a different f32 summation order from `attn_fused`'s, s
 | Method | `nomnom serve inkling-2-mini-q4.nnq --port 8100`; `tools/eval/run_evals.py --suites toolcall` (30 items, `reasoning_effort` none, 512 tokens) |
 
 `nomnom serve` now accepts function tools and returns OpenAI `tool_calls`, so the toolcall suite runs. q4, greedy: 21 of 30 correct (70.0%), 0 errors, every reply parsed as a tool call with `finish_reason` `tool_calls`, 60.9 s. The 9 misses are valid calls of another tool that a multi-step agent would also make: `read_file` before `edit_file` (4), `list_dir` instead of `search` (3), `list_dir` and `run_command` for writing a file (2). This is the q4 baseline the tool-call suite of later quality checks compares against.
+
+## 2026-11-26: where multi-row verify steps lose time; native-target drafter test blocked
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, 20-core GPU, macOS 27.2; AC Power, `powermode 2`; agent builds and tests paused |
+| Commits | main `4f41942` |
+| Method | `build/profile <model> --bw 260 --pos 2000 --tokens 16 --warmup 4 --reps 3 --rows 1,4,8,16 --text README.md` |
+
+GPU ms of one multi-row step of consecutive tokens at position 2000, and the share of each group's 260 GB/s floor:
+
+| group | 1 row (decode) | 4 rows | 8 rows | 16 rows |
+|---|---|---|---|---|
+| distinct experts per visit | 8 | 19.7 | 34.6 | 49.7 |
+| q/k/v projections | 2.49 (83%) | 3.33 (62%) | 3.38 (61%) | 5.25 (39%) |
+| attention, ≤1024 / >1024 keys | 2.02 / 0.55 | 3.72 / 1.73 | 6.10 / 3.55 | 9.86 / 6.18 |
+| moe w13 + act | 4.74 (93%) | 12.23 (89%) | 21.45 (89%) | 34.00 (80%) |
+| moe w2 + acc | 2.64 (84%) | 7.70 (71%) | 13.56 (70%) | 20.31 (67%) |
+| unembed + softcap | 1.03 (97%) | 1.23 (81%) | 1.25 (80%) | 2.14 (47%) |
+| step total | 16.70 | 34.55 | 55.31 | 86.77 |
+| share of the step's floor | 68% | 69% | 72% | 68% |
+
+A verify step costs what it does mostly because its tokens touch more experts: 8 tokens read 34.6 distinct experts per visit against 8 for one token, and the MoE floor alone is 28.6 of the 8-row step's 39.9 ms floor. What is left to recover: w2 in multi-row steps sits at 67-71% of its floor where w13 on the same experts reaches 80-89% (4-7 ms per step), and at 16 rows the dense GEMVs fall off (q/k/v 39%, unembedding 47%: +2.8 ms from 8 to 16 rows). Both are being reworked behind knobs.
+
+Native target for the DFlash drafter: a `--quant native` file with the NVFP4 unembedding, its proxy and the drafter (18.85 GB, built with a local converter change) loads and decodes (chat 41.5 tok/s plain), but neither `SPEC=1` nor `SPEC=3` speculates on it: the multi-row path takes only NVFP4 dense matrices and turns speculation off for bf16 ones. Measuring the drafter's acceptance against the native target needs a draft-only shadow mode on plain decode instead.
