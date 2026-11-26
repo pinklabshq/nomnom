@@ -675,7 +675,7 @@ static void case_attn(const char *what,
                         const int live = r < t0[i] || (window && t0[i] >= window);
                         uint8_t *row = cp + y * half + ((size_t)g * crows + r) * d;
                         for (int c = 0; c < d; c++) {
-                            const uint8_t v = live ? (uint8_t)(gt_frand() * 255.0f) : 0x7f;
+                            const uint8_t v = live ? (uint8_t)((gt_frand() + 1.0f) * 127.5f) : 0x7f;
                             row[c] = (v & 0x7f) == 0x7f ? (uint8_t)(v ^ 1) : v;
                         }
                     }
