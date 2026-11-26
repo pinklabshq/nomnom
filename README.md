@@ -45,7 +45,7 @@ The same machine, `main` `c1ad3fe`, `nomnom bench <model> --reps 5` (median). Qu
 | `NOMNOM_EXP_SPEC=1` (exact tier) | 97.5 | multi-row summation order only | | 96.0 | 85.0 |
 | `NOMNOM_EXP_SPEC=1 NOMNOM_EXP_TOPK_MIN_W=0.2` (balanced tier) | 86.8 | 0.0229 | -0.32% | 97.0 | 86.0 |
 
-With `NOMNOM_EXP_SPEC=1` the decoder drafts continuations by prompt lookup and verifies up to 8 tokens in one step. The gain depends on the text: on the speculative workloads copy-heavy output runs about 55% faster than plain decoding, chat and prose about the same. The benchmark's synthetic prompt favours exact over balanced because the pruned model generates text with fewer repeats; on the text workloads the two are within a few percent. All `NOMNOM_EXP_*` settings are opt-in. MLX's 25.2 and llama.cpp's 27.1 tok/s above are from their 2026-11-23 runs.
+With `NOMNOM_EXP_SPEC=1` the decoder drafts continuations by prompt lookup and verifies up to 8 tokens in one step. The gain depends on the text: on the speculative workloads copy-heavy output runs about 80% faster than plain decoding (104 against 57 tok/s), chat and prose about the same. The benchmark's synthetic prompt favours exact over balanced because the pruned model generates text with fewer repeats; on the text workloads the two are within a few percent. All `NOMNOM_EXP_*` settings are opt-in. MLX's 25.2 and llama.cpp's 27.1 tok/s above are from their 2026-11-23 runs.
 
 ### nomnom by milestone
 
