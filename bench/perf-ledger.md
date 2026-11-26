@@ -1882,3 +1882,22 @@ Quality at the new default, `SPEC=1` (W=8), 100 problems each: GSM8K 96.0, Human
 ### Why it lost
 
 The per-row rereads hit the cache: `attn_rows` at 8 rows already moves its nominal 1,344 MB at 224 GB/s (86% of the DRAM floor), so most of those bytes never reach DRAM. Sharing cuts the grid from G x R to G x ceil(R / 4) threadgroups (8 at R <= 4 on a 20-core GPU) and serializes the rows' softmax and PV work inside each, which costs more than the reads it saves. Not merged; the multi-row attention is latency- and parallelism-bound, not bandwidth-bound.
+
+## 2026-11-26: the gate's cost table with SPEC_W=8 (correction)
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, 20-core GPU, macOS 27.2; AC Power, `powermode 2`; subagent tests paused |
+| Commits | `main` `c1ad3fe` (old table, W=8 default) against `perf-spec-cost2` (re-measured table) |
+| Method | `NOMNOM_EXP_SPEC=1 nomnom serve <model>`, `tools/eval/spec_workloads.py --reps 1`, A B B A |
+
+The entry "multi-row step costs after the expert row kernels" called the re-measured cost table neutral and left it out; that was measured on the bench, where both tables work. With `SPEC_W=8` as the default, the old table breaks the copy workload:
+
+| tok/s | copy | edit | chat | prose1 | prose2 |
+|---|---:|---:|---:|---:|---:|
+| old table | 55.0, 56.9 | 57.1, 60.1 | 61.2, 65.1 | 61.4, 64.0 | 62.5, 64.8 |
+| re-measured table | 103.2, 105.0 | 58.5, 60.5 | 61.8, 63.5 | 63.5, 63.8 | 65.4, 65.0 |
+
+Copy with the old table: 15 verify steps, 19 of 105 drafts accepted; with the new one 619 steps, 3,394 of 4,333 accepted, the same in both runs. The first windows on copy miss (the model's opening differs from the source text), the decayed acceptance for those match lengths drops to about 0.18, and the gate only learns from steps it verifies: at 2.95 decode steps for 8 rows it refuses every window from then on. At 2.70 the same early misses leave the gate open. The table is merged; a gate that cannot recover after a bad start is still fragile, which a decay toward the prior on refusals would fix.
+
+Copy-heavy text now runs at 104 tok/s with `SPEC=1`, against 57 tok/s plain (+82%).
