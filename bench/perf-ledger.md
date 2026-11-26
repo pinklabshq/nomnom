@@ -2079,3 +2079,21 @@ Multi-row steps refused `KV_FP8`, so turning it on turned speculative decoding o
 | `KV_FP8=1` | 102.88, 102.85 | 109.3, 104.0 | 57.0, 56.7 | 61.4, 58.1 |
 
 Expected copy and edit +2-4 tok/s; level at these lengths (prompts to about 8k positions; the FP8 cache measured +3.4% at 30k in the L3 entry). Merged so long contexts can combine the FP8 cache with speculative decoding; it stays opt-in.
+
+## 2026-11-26: batched speculative decoding for concurrent requests
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, 20-core GPU, macOS 27.2; AC Power, `powermode 2`; agent builds and tests paused |
+| Commits | `perf-serve-spec-batch` (merged as `77f4f96`) against `main` `e3c3c04` |
+| Method | `NOMNOM_EXP_SPEC=1 nomnom serve <model> --ctx 2048 --parallel 16`; N concurrent greedy requests, 700 completion tokens each, `reasoning_effort: none`, the copy workload's rename task on the first 80 lines of its C file; aggregate = completion tokens / wall time including prefill; A B B A |
+
+`nomnom serve` speculated only while one request ran. Now one multi-row step verifies every active greedy stream's drafts, each stream gated on its own acceptance, with the rows shared under `NN_ROWS_MAX` and each stream rolled back on its own.
+
+| copy requests at once | aggregate `main` | aggregate batched speculation |
+|---:|---|---|
+| 4 | 76.7, 76.9 | 87.8, 88.1 |
+| 8 | 93.4, 93.3 | 92.9, 93.5 |
+| 16 | 103.9, 102.5 | 101.4, 104.4 |
+
+Essays at 16 streams: 166.3, 173.2 against 164.7, 169.4 (level). Expected +20-40% at 4 streams; measured +15%. At 8 and 16 streams the current tokens alone fill most of the 16 rows a step can verify, so few drafts fit. Output per stream is identical to running it alone (`t_spec`, `t_generate`).
