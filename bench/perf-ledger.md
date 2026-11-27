@@ -2484,3 +2484,27 @@ Depth batching reads 3-5% more expert bytes (tokens at the same pass agree on ex
 
 - #70, private vulnerability reporting: GitHub only offers it on public repositories (`PUT /repos/pinklabshq/nomnom/private-vulnerability-reporting` returns 404 while the repository is private). Blocked until the repository goes public; nothing to change in the code.
 - #65, the test suite on M1, M2 and M3: the only machine available to this run is the M4 Pro. Blocked on hardware; the kernel tests need no checkpoint, so whoever has those Macs can run `make check` there.
+
+## 2026-11-27: verify-time singleton tail-expert pruning (#110, killed)
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, 20-core GPU, macOS 27.2; AC Power, `powermode 2` for the timings; the acceptance sweep after 01:37 ran on battery, marked below |
+| Commits | branch `verify-prune` `c8d1652` against main `3b60236`, not merged |
+| Method | `build/profile ~/models/inkling-2-mini-q4.nnq --bw 260 --pos 2000 --rows 4,8,16 --rows-consecutive --text ~/models/evals/corpus/short.txt --tokens 16 --warmup 4 --reps 3`, A B B A (prune 0 / 0.30, renorm 1), under `~/.cache/nomnom/gpu.lock`; `NOMNOM_EXP_SPEC=1 [NOMNOM_EXP_VERIFY_PRUNE=t NOMNOM_EXP_VERIFY_RENORM=1] nomnom bench ~/models/inkling-2-mini-q4.nnq --reps 3`, A B B A, AC; the finer threshold sweep used `--reps 2 --json` on battery, so its tok/s are not quoted |
+
+`moe_group_rows` now reads the router weights beside the ids. A singleton expert outside its row's top four and below `t` times that row's largest weight loses its entry: no tile reads it, and its slot becomes id -1 with weight 0. A second row's expert is never touched. `VERIFY_RENORM` restores each row's pre-prune total.
+
+| consecutive rows at position 2000 | pruned ms | unpruned ms | gain | experts/visit, pruned | unpruned |
+|---|---:|---:|---:|---:|---:|
+| 4 | 28.69, 29.36 | 30.94, 31.26 | -6.8% | 12.71 | 15.21 |
+| 8 | 41.19, 41.78 | 43.91, 45.00 | -6.8% | 18.62 | 21.75 |
+| 16 | 69.55, 69.83 | 73.57, 74.33 | -5.8% | 28.29 | 31.85 |
+
+Decode at R = 1 (16.66-17.06 ms), prefill (578-588 tok/s), and the 0.30 threshold's threshold at 0.25/0.35/0.50 all stayed in the same band; 0.50 at R = 4 reached 28.10 ms but cost more at R = 8 (43.58). The expert count falls only 11-16%, not the predicted 30-42%: preserving every top-four and every shared expert leaves few singleton tails at R = 4-16.
+
+End to end it loses. With `NOMNOM_EXP_SPEC=1` on `nomnom bench --reps 3` (AC, A B B A; the second A of that order was invalidated by the machine switching to battery and is not used): tg128 102.81 tok/s unpruned against 87.49 and 87.83 pruned (-15%). The verify step is faster, but the pruned logits change the target's picks: on the synthetic tg128 prompt 88 of 98 drafts are accepted unpruned and 64 of 81 pruned, and the number of plain fallback steps rises 36 -> 52. The loss is a cliff, not a slope. On the same bench on battery (counters only, no speeds): thresholds 0.10, 0.12, 0.15 and 0.18 leave the acceptance counters exactly at 88/98 and 19 verify steps, because no expert is dropped; 0.20 drops the same set as 0.30 and the counters fall to 64/81 with 21 steps and 52 plain steps. There is no threshold between them that drops a useful number of experts without losing drafts.
+
+Quality at 0.30 was inside the balanced tier, which is not the blocker: GSM8K 96/100 against the SPEC=1 run's 98/100, HumanEval 83/100 against 83/100, IFEval 90/100 against 88/100, needle 7/9 at 32k against 8/9, and toolcall 21/30 (no baseline). A renormalization to 1 initially collapsed GSM8K to 17/100 because the router's weights sum to `route_scale` (8); the final code preserves each row's pre-prune total and the 96/100 above is with that fix.
+
+Killed: the verify step gains 6-7% but speculative decoding loses 15%, and a threshold low enough to leave acceptance untouched prunes almost nothing. The branch is kept for the record, not merged. The R = 4 target of #84 (25 ms) remains; this route does not reach it.
