@@ -85,6 +85,7 @@ typedef struct job {
     size_t n_ids, fed, cached; /* prompt tokens, those prefilled, those a cached prompt gave */
     size_t n_sys;              /* the system message's tokens when they are cached on the way, else 0 */
     int32_t tok;               /* runs at the next step */
+    int pipe;                  /* greedy steps in flight for a single-context job: 0, 1 or 2 */
     reply_parts_t parts;
     int64_t n_tokens; /* sampled, EOS excluded */
     int64_t spec_steps, spec_drafted, spec_accepted;
@@ -251,7 +252,10 @@ static int on_token(void *user, int32_t id, const char *text, size_t len) {
 
 /* hands job j over to its connection thread and frees its context; the scheduler does not touch j
  * afterwards */
+static void pipe_abort(server_t *s, job_t *j);
+
 static void finish(server_t *s, job_t *j, int code, int rc, const char *msg) {
+    if (j->pipe) pipe_abort(s, j);
     if (j->at >= 0) s->slot[j->at] = NULL;
     if (j->g) rc = nn_gen_end(j->g, rc);
     if (j->tools_on && (rc == NN_OK || rc == NN_E_CTX)) {
@@ -710,20 +714,30 @@ static void start(server_t *s, job_t *j) {
     pthread_mutex_unlock(&s->mu);
 }
 
-/* takes id as job j's next token; the job finishes when generation ends at it or its context is full */
-static void take(server_t *s, job_t *j, int32_t id) {
-    int done = 0;
-    const int rc = nn_gen_push(j->g, id, &done);
-    if (rc != NN_OK || done) {
-        finish(s, j, 0, rc, NULL);
-        return;
+/* pushes id as job j's next token; *done means generation ended at it */
+static int take_push(server_t *s, job_t *j, int32_t id, int *done) {
+    *done = 0;
+    int d = 0;
+    const int rc = nn_gen_push(j->g, id, &d);
+    if (rc != NN_OK) return rc;
+    if (d) {
+        *done = 1;
+        return NN_OK;
     }
     if (nn_ctx_pos(s->pool[j->at]) >= s->ctx) {
-        finish(s, j, 0, NN_E_CTX, NULL);
-        return;
+        *done = 1;
+        return NN_E_CTX;
     }
     nn_spec_push(j->spec, id);
     j->tok = id;
+    return NN_OK;
+}
+
+/* takes id as job j's next token; the job finishes when generation ends at it or its context is full */
+static void take(server_t *s, job_t *j, int32_t id) {
+    int done;
+    const int rc = take_push(s, j, id, &done);
+    if (rc != NN_OK || done) finish(s, j, 0, rc, NULL);
 }
 
 /* Prompt tokens, earliest admitted prompts first: all of them while nothing is generating, else up
@@ -772,6 +786,118 @@ static void prefill(server_t *s) {
         cache(s, j, j->n_ids);
         take(s, j, first);
     }
+}
+
+/* a single greedy job may keep two steps in flight: one runs tok, the next runs the GPU's pick
+ * (-1), so the CPU waits the oldest while the newer is already on the GPU */
+static int pipe_lookahead(server_t *s, job_t *j) {
+    if (j->gp.max_tokens && j->n_tokens + 2 > j->gp.max_tokens) return 0;
+    return nn_ctx_pos(s->pool[j->at]) + 1 < s->ctx;
+}
+
+static void pipe_abort(server_t *s, job_t *j) {
+    nn_ctx_t *c = j->at >= 0 ? s->pool[j->at] : NULL;
+    if (!c) {
+        j->pipe = 0;
+        return;
+    }
+    while (j->pipe > 1) {
+        int32_t t;
+        if (nn_step_wait(c, &t) != NN_OK) {
+            j->pipe = 0;
+            return;
+        }
+        j->pipe--;
+    }
+    if (j->pipe == 1) (void)nn_step_cancel(c);
+    j->pipe = 0;
+}
+
+static int pipe_start(server_t *s, job_t *j) {
+    nn_ctx_t *c = s->pool[j->at];
+    int rc = nn_step_submit(c, j->tok);
+    if (rc != NN_OK) {
+        finish(s, j, 0, rc, NULL);
+        return 0;
+    }
+    j->pipe = 1;
+    if (pipe_lookahead(s, j)) {
+        rc = nn_step_submit(c, -1);
+        if (rc == NN_OK) j->pipe = 2;
+        else {
+            (void)nn_step_cancel(c);
+            j->pipe = 0;
+            finish(s, j, 0, rc, NULL);
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static void pipe_one(server_t *s, job_t *j) {
+    if (!j->pipe) {
+        (void)pipe_start(s, j);
+        return;
+    }
+    nn_ctx_t *c = s->pool[j->at];
+    int32_t next;
+    int rc = nn_step_wait(c, &next);
+    if (rc != NN_OK) {
+        j->pipe = 0;
+        finish(s, j, 0, rc, NULL);
+        return;
+    }
+    j->pipe--;
+    int done;
+    rc = take_push(s, j, next, &done);
+    if (rc != NN_OK || done) {
+        if (j->pipe) {
+            (void)nn_step_cancel(c);
+            j->pipe = 0;
+        }
+        finish(s, j, 0, rc, NULL);
+        return;
+    }
+    if (!j->pipe) {
+        (void)pipe_start(s, j);
+        return;
+    }
+    if (pipe_lookahead(s, j)) {
+        rc = nn_step_submit(c, -1);
+        if (rc == NN_OK) j->pipe = 2;
+        else {
+            (void)nn_step_cancel(c);
+            j->pipe = 0;
+            finish(s, j, 0, rc, NULL);
+        }
+    }
+}
+
+/* before a job joins a multi-job batch, emit the tokens it already has in flight and leave it ready
+ * for a synchronous step; 0 when generation ended during the drain */
+static int pipe_drain(server_t *s, job_t *j) {
+    nn_ctx_t *c = s->pool[j->at];
+    while (j->pipe) {
+        int32_t next;
+        const int rc = nn_step_wait(c, &next);
+        j->pipe--;
+        if (rc != NN_OK) {
+            j->pipe = 0;
+            finish(s, j, 0, rc, NULL);
+            return 0;
+        }
+        int done;
+        const int prc = take_push(s, j, next, &done);
+        if (prc != NN_OK || done) {
+            if (j->pipe) {
+                (void)nn_step_cancel(c);
+                j->pipe = 0;
+            }
+            finish(s, j, 0, prc, NULL);
+            return 0;
+        }
+    }
+    return 1;
 }
 
 /* one speculative or plain step for a job running alone */
@@ -854,6 +980,10 @@ static void step_some(server_t *s, const int *at, int n) {
         step_spec_batch(s, at, n);
         return;
     }
+    if (n == 1 && !nn_gen_sampled(jobs[0]->g)) {
+        pipe_one(s, jobs[0]);
+        return;
+    }
     const int rc = nn_step_batch(s->m, ctxs, ids, n, next);
     if (rc == NN_E_UNSUPPORTED && n > 1) {
         fprintf(stderr, "nomnom serve: %s; stepping one request at a time\n", nn_last_error());
@@ -873,6 +1003,22 @@ static void step(server_t *s) {
     for (int i = 0; i < s->n_pool; i++) {
         const job_t *j = s->slot[i];
         if (j && j->fed == j->n_ids) at[n++] = i;
+    }
+    /* a job that joins a shared step must not have greedy steps in flight */
+    if (s->batch > 1 && n > 1) {
+        int piped = 0;
+        for (int k = 0; k < n; k++) piped |= s->slot[at[k]]->pipe != 0;
+        if (piped) {
+            for (int k = 0; k < n; k++) {
+                job_t *j = s->slot[at[k]];
+                if (j && j->pipe) (void)pipe_drain(s, j);
+            }
+            n = 0;
+            for (int i = 0; i < s->n_pool; i++) {
+                const job_t *j = s->slot[i];
+                if (j && j->fed == j->n_ids) at[n++] = i;
+            }
+        }
     }
     for (int k = 0; k < n; k += s->batch) step_some(s, at + k, n - k < s->batch ? n - k : s->batch);
 }

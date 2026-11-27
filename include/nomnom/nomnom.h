@@ -187,6 +187,12 @@ int nn_decode_step(nn_ctx_t *c, int32_t id);
  * (q4 files only); nothing runs in these cases. NN_E_GPU leaves every context
  * of the step to be reset. */
 int nn_step_batch(nn_model_t *m, nn_ctx_t *const *ctxs, const int32_t *ids, int n, int32_t *next);
+/* Greedy steps in flight for one context: submit queues tok as the next step's input (-1 uses the
+ * previous step's GPU pick), wait returns the oldest queued step's pick, cancel rolls the newest
+ * queued step back. Up to two steps may be in flight. */
+int nn_step_submit(nn_ctx_t *c, int32_t tok);
+int nn_step_wait(nn_ctx_t *c, int32_t *next);
+int nn_step_cancel(nn_ctx_t *c);
 /* nn_model_vocab floats owned by the context, valid until its next prefill,
  * decode step, batched step, generate or reset: the logits of the last token
  * run; NULL when there are none. */

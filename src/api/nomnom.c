@@ -372,6 +372,36 @@ int nn_step_batch(nn_model_t *m, nn_ctx_t *const *ctxs, const int32_t *ids, int 
     return rc;
 }
 
+int nn_step_submit(nn_ctx_t *c, int32_t tok) {
+    if (!c) return fail(NN_E_ARG, "nn_step_submit: NULL context");
+    drop_logits(c);
+    const int rc = nn_exec_greedy_submit(c->x, tok, g_err, sizeof g_err);
+    if (rc == NN_OK) {
+        c->have_logits = 1;
+        c->lazy_logits = nn_exec_model_exp(c->m->x)->unembed_proxy != 0;
+    }
+    return rc;
+}
+
+int nn_step_wait(nn_ctx_t *c, int32_t *next) {
+    if (!c || !next) return fail(NN_E_ARG, "nn_step_wait: NULL context or output");
+    const double t0 = now_ms();
+    const int rc = nn_exec_greedy_wait(c->x, next, g_err, sizeof g_err);
+    if (rc != NN_OK) return rc;
+    c->st.gen_tokens++;
+    c->st.decode_ms += now_ms() - t0;
+    c->have_logits = 1;
+    c->lazy_logits = nn_exec_model_exp(c->m->x)->unembed_proxy != 0;
+    return NN_OK;
+}
+
+int nn_step_cancel(nn_ctx_t *c) {
+    if (!c) return fail(NN_E_ARG, "nn_step_cancel: NULL context");
+    const int rc = nn_exec_greedy_cancel(c->x, g_err, sizeof g_err);
+    drop_logits(c);
+    return rc;
+}
+
 struct nn_gen {
     nn_model_t *m;
     const nn_gen_params_t *p;

@@ -143,7 +143,7 @@ Design points:
 
 1. Admit queued requests while a context has no request, in arrival order; render and tokenize their prompts and place each in a context (the prompt cache, below).
 2. Prefill prompt tokens, earliest admitted prompts first: all of them while no request is generating, otherwise up to 256, so a long prompt takes several rounds. A prompt's last slice gives its first token.
-3. Step every request that is generating. When any request has a speculative object, one `nn_spec_gen_step_batch` verifies the group and requests without one take part as one-row streams; otherwise `nn_step_batch` runs the group. Greedy requests take the GPU's pick; sampled ones read their own row logits.
+3. Step every request that is generating. When any request has a speculative object, one `nn_spec_gen_step_batch` verifies the group and requests without one take part as one-row streams; otherwise `nn_step_batch` runs the group. Greedy requests take the GPU's pick; sampled ones read their own row logits. A greedy request running alone keeps two steps in flight through `nn_step_submit`/`nn_step_wait` (the second submitted with token -1), as `nn_generate` does, so the GPU runs the next step while the CPU streams the current token; the in-flight steps are drained before the request joins a multi-request step, and cancelled when generation ends.
 4. Retire the requests whose generation ended (EOS, `max_tokens`, a stop string, the context end, a client that stopped reading) and free their contexts.
 
 The 256-token budget bounds how long new prompts hold up the running requests between two steps.
