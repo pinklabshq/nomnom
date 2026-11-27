@@ -2330,3 +2330,24 @@ Plain decode GPU ms by position: 15.61 / 17.69 / 18.77 / 21.13 at 64 / 4000 / 12
 | plain | 54.9 | 57.1 | 59.6 | 61.9 | 62.9 |
 
 The session's quiet runs at the same code (2026-11-26/27 entries above): plain tg128 66.8-67.7, `SPEC=1` 102.3-102.7, copy 117-123, chat 61.8-62.0. Against MLX's 25.2 and llama.cpp's 27.1 tok/s (2026-11-23): plain 2.6-2.7x and 2.4-2.5x, `SPEC=1` 3.9-4.1x and 3.6-3.8x, copy-heavy text 4.7-4.9x, 16 concurrent streams 7.1x MLX in aggregate.
+
+## 2026-11-27: core fixes: copied logits, handoff counters, finite sentinels, one draft plan per shared step (#102)
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, 20-core GPU, macOS 27.2; AC Power, `powermode 2`; agent builds and tests paused |
+| Commits | `13ecda6` against main `fc5c7b0` |
+| Method | `nomnom bench <model> --reps 3` and `NOMNOM_EXP_SPEC=1 nomnom bench <model> --reps 3`, A B B A; `NOMNOM_EXP_SPEC=1 nomnom serve <model> --parallel 8` with `loadgen_mix.py` (greedy, 768 tokens, even streams rewrite a C file, odd streams write an essay, aggregate including prefill), A B B A |
+
+| | `fc5c7b0` | `13ecda6` |
+|---|---|---|
+| tg128 plain | 69.03, 67.06 | 67.46, 66.97 |
+| tg128 `SPEC=1` | 102.71, 102.67 | 102.71, 102.92 |
+| 4 mixed speculative streams, aggregate | 86.1, 85.5 | 88.3, 88.7 |
+| 8 mixed speculative streams, aggregate | 96.9, 96.8 | 95.2, 95.9 |
+
+Correctness fixes, level on single-stream decode as expected. `nn_ctx_copy` now carries the source's logits (materializing lazy proxy logits first); a context reset zeroes the router's, argmax's and cooperative attention's handoff counters, and a failed multi-row step zeroes `argmax_rows`'; `t_exec_tiny` fails without the reset when the counters are left past every grid (a counter left at 3 passed by luck: the early "last" threadgroup usually still sees every logit). The argmax and proxy kernels use `-1e30` instead of `-INFINITY`.
+
+The batch draft plan is now exact under the cost table: a dynamic program over streams maximises the step's expected tokens per row cost, each stream verifying none or enough drafts to reach `SPEC_MIN` (checked against brute force on 400 cases; one stream reproduces the single-stream gate). On the mixed load it is +3% at 4 streams and level at 8; the token totals differ because batch composition changes multi-row summation order.
+
+Not a bug: the reported out-of-bounds read in `unembed_topk_merge` (and the same pattern in `dflash_topk_merge`) cannot happen. In the merge loop `ap + bp == o < K`, so `bp < K` at every load; Metal shader validation on the K = 64 case reports nothing. No guard was added.
