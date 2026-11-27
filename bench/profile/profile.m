@@ -504,11 +504,13 @@ static void usage(void) {
         stderr,
         "usage: profile <model.nnq> [--pos P[,P...] (64,2000)] [--tokens N (32)] [--warmup N (8)]\n"
         "               [--chunk T (512)] [--reps R (8)] [--bw GB/s (242)] [--rows R[,R...]] [--text F[,F...]]\n"
-        "               [--pf-pos P[,P...] (0)]\n"
+        "               [--pf-pos P[,P...] (0)] [--rows-consecutive]\n"
         "Per kernel group GPU time of decode steps from each position P (medians over N tokens) and of one\n"
         "T-token prefill chunk at each --pf-pos position (medians over R runs); with --rows, R tokens at the first P\n"
         "through the prefill path with every row's logits, and as multi-row steps of one and of R sequences. With\n"
-        "--text, sequences are the files' tokens (sequence i: file i mod n from its own offset).\n");
+        "--text, sequences are the files' tokens (sequence i: file i mod n from its own offset).\n"
+        "--rows-consecutive measures only the one-sequence steps (no R independent contexts at P), which fit\n"
+        "the GPU's working set at long positions.\n");
 }
 
 static int parse_int(const char *s, int lo, int hi, int *out) {
@@ -523,7 +525,7 @@ int main(int argc, char **argv) {
     @autoreleasepool {
         const char *path = NULL;
         int pos[MAX_POS] = {64, 2000}, npos = 2, ntok = 32, warm = 8, chunk = 512, reps = 8, bad = 0;
-        int rows[MAX_POS], nrows = 0, pfpos[MAX_POS] = {0}, npf = 1;
+        int rows[MAX_POS], nrows = 0, rows_consec = 0, pfpos[MAX_POS] = {0}, npf = 1;
         double bw = 242;
         for (int i = 1; i < argc && !bad; i++) {
             const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
@@ -539,6 +541,8 @@ int main(int argc, char **argv) {
                 snprintf(buf, sizeof buf, "%s", argv[++i]);
                 for (char *s = strtok(buf, ","); s && !bad; s = strtok(NULL, ","))
                     bad = npf == MAX_POS || parse_int(s, 0, 30000, &pfpos[npf++]);
+            } else if (!strcmp(a, "--rows-consecutive")) {
+                rows_consec = 1;
             } else if (!strcmp(a, "--rows") && v) {
                 char buf[256];
                 snprintf(buf, sizeof buf, "%s", argv[++i]);
@@ -692,7 +696,7 @@ int main(int argc, char **argv) {
             if (!head || !p.rows_scratch || !con.snap[0]) return 1;
             for (int i = 0; i < NN_ROWS_MAX; i++) con.c[i] = &p.c;
         }
-        for (int i = 0; i < rmax; i++) {
+        for (int i = 0; i < (rows_consec ? 0 : rmax); i++) {
             ind.c[i] = calloc(1, sizeof(nn_ctx_bufs_t));
             ind.snap[i] = malloc(p.c.conv_bytes);
             if (!ind.c[i] || !ind.snap[i] || nn_ctx_bufs_init(ind.c[i], p.g, &p.w->dm, ind_ctx, err, sizeof err) ||
@@ -710,28 +714,33 @@ int main(int argc, char **argv) {
             seq_ids(ids, R, at, 0);
             rows_save(&con, R);
             step_t s;
-            if (nn_ctx_bufs_trace(&p.c, p.g, &p.w->dm, 1) != NN_OK || prefill_rows(&p, ids, R, head, 0, &s)) return 1;
-            double experts = distinct_experts(&p, at, R);
-            nn_ctx_bufs_trace(&p.c, p.g, &p.w->dm, 0);
-            p.c.trace_h = p.c.trace_route = p.c.trace_ph = p.c.trace_pr = nil;
-            for (int i = 0; i < 1 + 2 * reps; i++) {
+            double experts = 0;
+            /* the prefill-path rows trace every position's state (VISITS x ctx x D floats), which does not fit
+             * past about 12,000 positions; --rows-consecutive leaves them out */
+            if (!rows_consec) {
+                if (nn_ctx_bufs_trace(&p.c, p.g, &p.w->dm, 1) != NN_OK || prefill_rows(&p, ids, R, head, 0, &s)) return 1;
+                experts = distinct_experts(&p, at, R);
+                nn_ctx_bufs_trace(&p.c, p.g, &p.w->dm, 0);
+                p.c.trace_h = p.c.trace_route = p.c.trace_ph = p.c.trace_pr = nil;
+                for (int i = 0; i < 1 + 2 * reps; i++) {
+                    rows_restore(&con, R);
+                    const int m = i - 1;
+                    if (prefill_rows(&p, ids, R, head, m >= 0 && (m & 1), &s)) return 1;
+                    if (m < 0) continue;
+                    if (m & 1) split[m / 2] = s;
+                    else plain[m / 2] = s;
+                }
                 rows_restore(&con, R);
-                const int m = i - 1;
-                if (prefill_rows(&p, ids, R, head, m >= 0 && (m & 1), &s)) return 1;
-                if (m < 0) continue;
-                if (m & 1) split[m / 2] = s;
-                else plain[m / 2] = s;
+                reduce(plain, split, reps, &t);
+                for (int i = 0; i < R; i++) ts[i] = (int32_t)at + i;
+                count(p.w, ts, R, 1, experts, R, bsum, fsum);
+                printf("## Prefill path, %d rows at positions %lld-%lld with every row's logits (median of %d runs, %.2f "
+                       "distinct experts per visit)\n\n",
+                       R, (long long)at, (long long)at + R - 1, reps, experts);
+                print_table(&t, bsum, fsum, bw, 1);
+                printf("%d rows: %.3f ms against %d decode steps %.3f ms (%.2fx), %.1f tok/s.\n\n", R, t.gpu, R, R * dec_ms,
+                       t.gpu / (R * dec_ms), R / (t.gpu / 1e3));
             }
-            rows_restore(&con, R);
-            reduce(plain, split, reps, &t);
-            for (int i = 0; i < R; i++) ts[i] = (int32_t)at + i;
-            count(p.w, ts, R, 1, experts, R, bsum, fsum);
-            printf("## Prefill path, %d rows at positions %lld-%lld with every row's logits (median of %d runs, %.2f "
-                   "distinct experts per visit)\n\n",
-                   R, (long long)at, (long long)at + R - 1, reps, experts);
-            print_table(&t, bsum, fsum, bw, 1);
-            printf("%d rows: %.3f ms against %d decode steps %.3f ms (%.2fx), %.1f tok/s.\n\n", R, t.gpu, R, R * dec_ms,
-                   t.gpu / (R * dec_ms), R / (t.gpu / 1e3));
             if (R < 2) continue;
 
             nn_rows_pipes_t rp;
@@ -739,7 +748,7 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "profile: %s\n", err);
                 return 1;
             }
-            for (int c = 0; c < 2; c++) {
+            for (int c = 0; c < (rows_consec ? 1 : 2); c++) {
                 rows_t *r = c ? &ind : &con;
                 for (int i = 0; i < R; i++) ts[i] = c ? (int32_t)r->c[i]->pos : (int32_t)at + i;
                 for (int i = 0; c && i < R; i++) seq_ids(&ids[i], 1, ts[i], (uint64_t)i + 1);
@@ -786,7 +795,7 @@ int main(int argc, char **argv) {
             }
             printf("\n");
         }
-        for (int i = 0; i < rmax; i++) {
+        for (int i = 0; i < (rows_consec ? 0 : rmax); i++) {
             nn_ctx_bufs_free(ind.c[i]);
             free(ind.c[i]);
             free(ind.snap[i]);

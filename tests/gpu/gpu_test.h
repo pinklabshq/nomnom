@@ -379,13 +379,19 @@ static inline int gt_finish(const char *suite) {
  * fails (exits 1), as `make mutate` requires, only when every one is caught. */
 static inline int
 gt_suites(const char *name, int (*suite)(int), int none, int n, const int *muts, const char *const *what) {
+    /* each run's buffers are released before the next: a mutate pass reruns the whole suite per mutant */
     if (!gt_mutate) {
-        suite(none);
+        @autoreleasepool {
+            suite(none);
+        }
         return gt_finish(name);
     }
     int all = 1;
     for (int i = 0; i < n; i++) {
-        const int f = suite(muts[i]);
+        int f;
+        @autoreleasepool {
+            f = suite(muts[i]);
+        }
         printf("%s --mutate: %s %s\n", name, what[i], f ? "killed" : "SURVIVED");
         all &= f != 0;
     }
