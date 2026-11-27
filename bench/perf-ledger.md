@@ -2615,3 +2615,21 @@ Loop-core MLP layers produced `y` f32 with `rmsnorm_w`, then launched `moe_ybf_r
 | 16 | 73.51, 73.15 | 72.87, 71.90 |
 
 Decode at R = 1 (16.27-16.98 vs 16.52-16.75) and prefill (589.1-589.3 vs 589.1-589.3 tok/s) are unchanged. The 48 launches and the y pack read/write are inside run-to-run spread; the step is dominated by expert weights and the MMA input waste, not dispatch count. Not merged.
+
+## 2026-11-28: sharing prefill slices between waiting prompts (#89 part 2 attempt, killed)
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, 20-core GPU, macOS 27.2; battery power |
+| Commits | branch `prefill-fair` `0071eed` against main `ae7d558`, not merged |
+| Method | `serve ~/models/inkling-2-mini-q4.nnq --ctx 4096 --parallel 8`, one 1,234-token prompt sent first and seven 25-token prompts 20 ms later, streaming client times the first delta; A B B A; also one 1,234-token prompt alone, three repetitions |
+
+`prefill` gave the whole budget to the earliest prompt; a short prompt behind a long one waited for the whole long prefill. The experiment shares the per-turn budget equally among waiting prompts.
+
+| first token, s | one long alone | 7 shorts behind it | long in that run |
+|---|---:|---:|---:|
+| main | 2.29 (2.34, 2.29, 2.28) | 3.38-3.47 | 3.37-3.47 |
+| 256-token slice | 2.50 (2.54, 2.50, 2.50) | 2.33-2.36 | 3.85-3.87 |
+| 512-token slice | 2.32 (2.32, 2.28, 2.29) | 3.47 | 3.53 |
+
+A 256-token share gives the queued shorts 30% lower TTFT but costs the lone long prompt 9%; a 512-token slice removes both the cost and the gain. The shorts still wait about 2.3 s, far from the issue's 300 ms target, because they are admitted while the long prompt is already inside a blocking prefill call; real packing of several prompts into one prefill batch, not slice sharing, is what part 2 needs. Not merged.
