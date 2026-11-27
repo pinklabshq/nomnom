@@ -2508,3 +2508,26 @@ End to end it loses. With `NOMNOM_EXP_SPEC=1` on `nomnom bench --reps 3` (AC, A 
 Quality at 0.30 was inside the balanced tier, which is not the blocker: GSM8K 96/100 against the SPEC=1 run's 98/100, HumanEval 83/100 against 83/100, IFEval 90/100 against 88/100, needle 7/9 at 32k against 8/9, and toolcall 21/30 (no baseline). A renormalization to 1 initially collapsed GSM8K to 17/100 because the router's weights sum to `route_scale` (8); the final code preserves each row's pre-prune total and the 96/100 above is with that fix.
 
 Killed: the verify step gains 6-7% but speculative decoding loses 15%, and a threshold low enough to leave acceptance untouched prunes almost nothing. The branch is kept for the record, not merged. The R = 4 target of #84 (25 ms) remains; this route does not reach it.
+
+## 2026-11-28: DFlash 2 hybrid behind SPEC=3 on the speculative workloads (parked)
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, 20-core GPU, macOS 27.2; battery power for the workload A/B (marked), AC for the static bench numbers quoted elsewhere |
+| Commits | branch `spec-dflash3` `43981be` (feature `70f10c9`) against main `3b60236`, not merged |
+| Method | `NOMNOM_EXP_SPEC={1,3} build/nomnom serve ~/models/inkling-2-mini-q4-dflash.nnq --port 8096 --ctx 32768 --parallel 1`, `tools/eval/spec_workloads.py --url http://127.0.0.1:8096 --label {s1a,s3a,s3b,s1b} --reps 1 --only copy,edit,chat,prose1,prose2`, A B B A; the 8.8K prefill check used `nomnom bench --prompt-tokens 8800 --decode 1` |
+
+| decode tok/s | copy | edit | chat | prose1 | prose2 |
+|---|---:|---:|---:|---:|---:|
+| SPEC=1, A (`s1a`) | 145.4 | 60.5 | 62.2 | 61.7 | 64.5 |
+| SPEC=3, B (`s3a`) | 141.5 | 59.5 | 62.3 | 62.6 | 63.6 |
+| SPEC=3, B (`s3b`) | 141.6 | 59.9 | 62.1 | 63.5 | 64.9 |
+| SPEC=1, A (`s1b`) | 147.9 | 60.5 | 62.4 | 62.9 | 63.9 |
+
+SPEC=3 is level on chat (62.1-62.3 against 62.2-62.4), +1-2% on the prose prompts, -1% on edit and -2 to -4% on copy. It does not meet the issue's done-when (chat/prose above plain, copy no worse than SPEC=1).
+
+The drafter was barely used: on copy 39 calls and 34 verify steps, 44 of 141 drafts accepted (31%); on edit 9 calls, on chat 6, on prose 2 and 1, with **0** verify steps on the last four. The gate correctly declined after its probes: 31% acceptance on 8-row verify costs 2.7 decode steps, so it needs about 3.7 accepted tokens per step, and a short copy burst does not reach that. The probes themselves cost the copy workload its 2-4%: the first step bets one draft, and every failed probe backs off to at most one per 192 speculative steps. Errors: none.
+
+The exactness layer is sound. `t_dflash` compares the converted drafter with the torch reference and covers asynchronous ingestion, overwritten captures, truncation, copy and windowed prefill; `t_specdflash` runs SPEC=3 through the public API, requires greedy tokens identical to SPEC=0 on three tiny prompts, and checks the mirror across copy, appended prompt, batched row and reset; `make check` is 46/46 with every kernel covered. A raw completion prompt with a strong DFlash acceptance earlier ran 30.7 -> 49.4 tok/s on battery, but the chat-template and spec workloads do not reproduce it, so it is not a result.
+
+Parked, not merged. The next attempt at DFlash should wait for the verify step itself to get cheaper (#84); at 8 rows it is 44.5 ms against a 16.8 ms decode, and no scheduling can make 31% acceptance pay for that. What did not help: lowering the calibration prior or trusting the selector confidence directly (overconfident, 0-of-6 first steps); the logistic + per-position calibration and the single-draft probe are what keep it from being worse than SPEC=1, but they do not create a gain on these workloads.
