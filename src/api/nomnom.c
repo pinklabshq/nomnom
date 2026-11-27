@@ -646,7 +646,7 @@ void nn_spec_push(nn_spec_t *sp, int32_t id) {
 }
 
 /* the drafts stream sp can verify in c's next step, at most its rows allow, with *rate the chance each is
- * accepted given the ones before it were */
+ * accepted given the ones before it were; a NULL spec has no drafts */
 static int spec_drafts(nn_spec_t *sp, nn_ctx_t *c, int32_t *drafts, int *mlen, double *rate) {
     nn_exec_ctx_t *x = c->x;
     const nn_exp_t *exp = nn_exec_model_exp(c->m->x);
@@ -655,67 +655,43 @@ static int spec_drafts(nn_spec_t *sp, nn_ctx_t *c, int32_t *drafts, int *mlen, d
     if (max_rows > rb_max) max_rows = rb_max;
     if (max_rows > room) max_rows = room;
     if (max_rows > NN_ROWS_MAX) max_rows = NN_ROWS_MAX;
-    int avail = 0;
     *mlen = 0;
+    if (!sp) return 0;
+    int avail = 0;
     if (!sp->off && !sp->rows_off && max_rows >= 2) avail = nn_ngram_draft(sp->gram, drafts, (int)max_rows - 1, mlen);
     if (avail) *rate = nn_ngram_next_rate(sp->gram, *mlen);
     return avail;
 }
 
-static int nn_spec_step(nn_spec_t *sp, nn_ctx_t *c, int32_t last, nn_spec_emit_t *out) {
-    if (!sp || !c || !out) return fail(NN_E_ARG, "nn_spec_step: NULL argument");
-    nn_exec_ctx_t *x = c->x;
-    nn_exec_model_t *xm = c->m->x;
-    spec_seed(sp);
-    const int64_t pos = nn_exec_ctx_pos(x), cap = nn_exec_ctx_capacity(x);
-    if (pos >= cap) return fail(NN_E_CTX, "nn_spec_step: the context is full");
-    *out = (nn_spec_emit_t){.start = pos};
-    drop_logits(c);
-
-    int32_t drafts[NN_ROWS_MAX - 1], pick[NN_ROWS_MAX];
-    int mlen = 0;
-    double rate = 0.5;
-    const int avail = spec_drafts(sp, c, drafts, &mlen, &rate);
-    const int n = avail ? nn_spec_pick_drafts(avail, rate, nn_exec_model_exp(xm)->spec_min) : 0;
-    if (avail && !n) nn_ngram_refuse(sp->gram, mlen);
-
-    if (n > 0) {
-        nn_exec_row_t rows[NN_ROWS_MAX];
-        rows[0] = (nn_exec_row_t){x, last};
-        for (int i = 0; i < n; i++) rows[i + 1] = (nn_exec_row_t){x, drafts[i]};
-        const int rc = spec_rows_capture(xm, rows, n + 1, pick);
-        if (rc == NN_OK) {
-            nn_spec_plan_greedy(&out->plan, drafts, n, pick);
-            out->multirow = 1;
-            c->st.spec_steps++;
-            c->st.spec_drafted += n;
-            c->st.spec_accepted += out->plan.accepted;
-            nn_ngram_record(sp->gram, mlen, n, out->plan.accepted);
-            return NN_OK;
-        }
-        if (rc != NN_E_UNSUPPORTED) return rc;
-        sp->rows_off = 1;
+static void spec_account(nn_ctx_t *c, nn_spec_t *sp, const nn_spec_emit_t *out) {
+    if (!out->plan.drafted) {
+        c->st.spec_plain++;
+        return;
     }
-
-    const int rc = nn_exec_run(x, &last, 1, NULL, g_err, sizeof g_err);
-    if (rc != NN_OK) return rc;
-    c->have_logits = 1;
-    out->plan.tok[0] = nn_argmax(nn_exec_logits(x), nn_exec_model_info(xm)->vocab);
-    out->plan.n = 1;
-    c->st.spec_plain++;
-    return NN_OK;
+    c->st.spec_steps++;
+    c->st.spec_drafted += out->plan.drafted;
+    c->st.spec_accepted += out->plan.accepted;
+    if (sp) nn_ngram_record(sp->gram, out->mlen, out->plan.drafted, out->plan.accepted);
 }
 
-int nn_spec_step_batch(nn_spec_t **sps, nn_ctx_t **cs, const int32_t *last, nn_spec_emit_t *outs, int n) {
-    if (!sps || !cs || !last || !outs) return fail(NN_E_ARG, "nn_spec_step_batch: NULL argument");
+/* Plans the streams' drafts and runs their rows. outs[i] keeps stream i's rows and drafts; pick holds the
+ * GPU argmax of every row. A NULL spec is a stream with no drafts. With one stream and no drafts, greedy
+ * uses the GPU-picked decode step and sampled the full-logit nn_exec_run. */
+static int spec_exec_batch(nn_spec_t **sps,
+                           nn_ctx_t **cs,
+                           const int *sampled,
+                           const int32_t *last,
+                           nn_spec_emit_t *outs,
+                           int32_t *pick,
+                           int n) {
+    if (!sps || !cs || !last || !outs || !pick) return fail(NN_E_ARG, "nn_spec_step_batch: NULL argument");
     if (n < 1 || n > NN_ROWS_MAX) {
         snprintf(g_err, sizeof g_err, "nn_spec_step_batch: %d streams is outside [1, %d]", n, NN_ROWS_MAX);
         return NN_E_ARG;
     }
-    if (n == 1) return nn_spec_step(sps[0], cs[0], last[0], &outs[0]);
     int64_t pos[NN_ROWS_MAX];
     for (int i = 0; i < n; i++) {
-        if (!sps[i] || !cs[i]) return fail(NN_E_ARG, "nn_spec_step_batch: NULL stream or context");
+        if (!cs[i]) return fail(NN_E_ARG, "nn_spec_step_batch: NULL context");
         for (int j = 0; j < i; j++)
             if (cs[j] == cs[i]) return fail(NN_E_ARG, "nn_spec_step_batch: a context appears twice");
         if (cs[i]->m != cs[0]->m) return fail(NN_E_ARG, "nn_spec_step_batch: contexts of different models");
@@ -738,40 +714,89 @@ int nn_spec_step_batch(nn_spec_t **sps, nn_ctx_t **cs, const int32_t *last, nn_s
     /* only a stream the single-stream gate also declines learns from the decline: the shared step can
      * also drop drafts for the row cap */
     for (int i = 0; i < n; i++)
-        if (avail[i] && !nd[i] && !nn_spec_pick_drafts(avail[i], rate[i], spec_min))
+        if (sps[i] && avail[i] && !nd[i] && !nn_spec_pick_drafts(avail[i], rate[i], spec_min))
             nn_ngram_refuse(sps[i]->gram, mlen[i]);
+    for (int i = 0; i < n; i++) {
+        outs[i].mlen = mlen[i];
+        outs[i].plan.drafted = nd[i];
+        if (nd[i]) memcpy(outs[i].drafts, drafts[i], (size_t)nd[i] * sizeof *drafts[i]);
+    }
+
+    if (n == 1) {
+        nn_ctx_t *c = cs[0];
+        nn_exec_ctx_t *x = c->x;
+        drop_logits(c);
+        outs[0].row0 = 0;
+        if (nd[0] > 0) {
+            nn_exec_row_t rows[NN_ROWS_MAX];
+            rows[0] = (nn_exec_row_t){x, last[0]};
+            for (int i = 0; i < nd[0]; i++) rows[i + 1] = (nn_exec_row_t){x, drafts[0][i]};
+            const int rc = spec_rows_capture(m->x, rows, nd[0] + 1, pick);
+            if (rc == NN_OK) {
+                outs[0].multirow = 1;
+                return NN_OK;
+            }
+            if (rc != NN_E_UNSUPPORTED) return rc;
+            if (sps[0]) sps[0]->rows_off = 1;
+            nd[0] = 0;
+            outs[0].plan.drafted = 0;
+        }
+        int rc;
+        if (sampled && sampled[0]) {
+            rc = nn_exec_run(x, &last[0], 1, NULL, g_err, sizeof g_err);
+        } else {
+            rc = nn_exec_greedy_submit(x, last[0], g_err, sizeof g_err);
+            if (rc == NN_OK) rc = nn_exec_greedy_wait(x, pick, g_err, sizeof g_err);
+        }
+        if (rc != NN_OK) return rc;
+        c->have_logits = 1;
+        c->lazy_logits = (!sampled || !sampled[0]) && nn_exec_model_exp(m->x)->unembed_proxy != 0;
+        return NN_OK;
+    }
 
     nn_exec_row_t rows[NN_ROWS_MAX];
-    int32_t pick[NN_ROWS_MAX];
-    int row0[NN_ROWS_MAX], nr = 0, verify = 0;
+    int nr = 0, verify = 0;
     for (int i = 0; i < n; i++) {
-        row0[i] = nr;
+        outs[i].row0 = nr;
         rows[nr++] = (nn_exec_row_t){cs[i]->x, last[i]};
         for (int k = 0; k < nd[i]; k++) rows[nr++] = (nn_exec_row_t){cs[i]->x, drafts[i][k]};
         verify |= nd[i] > 0;
+        outs[i].multirow = nd[i] > 0;
         drop_logits(cs[i]);
     }
-    const int rc0 = verify ? spec_rows_capture(m->x, rows, nr, pick)
-                           : nn_exec_step_rows(m->x, rows, nr, NULL, pick, g_err, sizeof g_err);
-    if (rc0 == NN_E_UNSUPPORTED)
+    const int rc = verify ? spec_rows_capture(m->x, rows, nr, pick)
+                          : nn_exec_step_rows(m->x, rows, nr, NULL, pick, g_err, sizeof g_err);
+    if (rc == NN_E_UNSUPPORTED)
         return fail(NN_E_UNSUPPORTED,
                     "nn_spec_step_batch: multi-row steps unsupported though nn_spec_new admitted the model");
-    if (rc0 != NN_OK) return rc0;
+    return rc;
+}
+
+int nn_spec_step(nn_spec_t *sp, nn_ctx_t *c, int32_t last, nn_spec_emit_t *out) {
+    if (!c || !out) return fail(NN_E_ARG, "nn_spec_step: NULL argument");
+    nn_spec_t *sps[1] = {sp};
+    nn_ctx_t *cs[1] = {c};
+    int32_t lasts[1] = {last};
+    nn_spec_emit_t one;
+    const int rc = nn_spec_step_batch(sps, cs, lasts, &one, 1);
+    if (rc == NN_OK) *out = one;
+    return rc;
+}
+
+int nn_spec_step_batch(nn_spec_t **sps, nn_ctx_t **cs, const int32_t *last, nn_spec_emit_t *outs, int n) {
+    int32_t pick[NN_ROWS_MAX];
+    const int rc = spec_exec_batch(sps, cs, NULL, last, outs, pick, n);
+    if (rc != NN_OK) return rc;
     for (int i = 0; i < n; i++) {
         nn_ctx_t *c = cs[i];
-        if (nd[i]) {
-            nn_spec_plan_greedy(&outs[i].plan, drafts[i], nd[i], pick + row0[i]);
-            outs[i].multirow = 1;
-            c->st.spec_steps++;
-            c->st.spec_drafted += nd[i];
-            c->st.spec_accepted += outs[i].plan.accepted;
-            nn_ngram_record(sps[i]->gram, mlen[i], nd[i], outs[i].plan.accepted);
+        if (outs[i].plan.drafted) {
+            nn_spec_plan_greedy(&outs[i].plan, outs[i].drafts, outs[i].plan.drafted, pick + outs[i].row0);
         } else {
-            outs[i].plan.tok[0] = pick[row0[i]];
+            outs[i].plan.tok[0] = pick[outs[i].row0];
             outs[i].plan.n = 1;
             c->have_logits = 1;
-            c->st.spec_plain++;
         }
+        spec_account(c, sps[i], &outs[i]);
     }
     return NN_OK;
 }
@@ -788,24 +813,54 @@ int nn_spec_finish(nn_ctx_t *c, const nn_spec_emit_t *out, int emitted) {
     return NN_OK;
 }
 
-int nn_spec_gen_step(nn_spec_t *sp, nn_ctx_t *c, nn_gen_t *g, int32_t last, int32_t *next, int *done) {
-    if (!sp || !c || !g || !next || !done) return fail(NN_E_ARG, "nn_spec_gen_step: NULL argument");
-    nn_spec_emit_t e;
-    int rc = nn_spec_step(sp, c, last, &e);
-    if (rc != NN_OK) return rc;
-    int emitted = 0, stop = 0;
-    while (emitted < e.plan.n) {
-        const int32_t id = e.plan.tok[emitted++];
-        rc = nn_gen_push(g, id, &stop);
-        if (rc == NN_OK) nn_spec_push(sp, id);
-        if (rc != NN_OK || stop) break;
+typedef struct {
+    nn_gen_t *g;
+    nn_spec_t *sp;
+    nn_exec_model_t *xm;
+    int row0;
+} spec_sampled_ctx_t;
+
+/* Picks row's sampled token from the shared step's logits and pushes it before the next row is picked,
+ * so penalties see the same window as plain sampled decoding. */
+static int spec_sampled_pick(void *user, int row, int32_t *tok, int *done) {
+    spec_sampled_ctx_t *x = user;
+    const float *logits = nn_exec_rows_logits(x->xm, x->row0 + row);
+    if (!logits) return fail(NN_E_ARG, "sampled speculative verify lost its row logits");
+    const int32_t t = nn_gen_pick(x->g, logits);
+    *tok = t;
+    const int rc = nn_gen_push(x->g, t, done);
+    if (rc == NN_OK) nn_spec_push(x->sp, t);
+    return rc;
+}
+
+/* emits a plan already fixed by the target model's picks; *emitted counts a token even when pushing it
+ * fails, because the rollback must cover it */
+static int spec_emit_plan(nn_spec_t *sp, nn_gen_t *g, const nn_spec_plan_t *plan, int *emitted, int *stop) {
+    int rc = NN_OK;
+    while (*emitted < plan->n) {
+        const int32_t id = plan->tok[(*emitted)++];
+        int done = 0;
+        const int grc = nn_gen_push(g, id, &done);
+        if (grc == NN_OK) nn_spec_push(sp, id);
+        else rc = grc;
+        if (done) *stop = 1;
+        if (grc != NN_OK || done) break;
     }
-    const int frc = nn_spec_finish(c, &e, emitted);
-    if (rc == NN_OK) rc = frc;
+    return rc;
+}
+
+int nn_spec_gen_step(nn_spec_t *sp, nn_ctx_t *c, nn_gen_t *g, int32_t last, int32_t *next, int *done) {
+    if (!c || !g || !next || !done) return fail(NN_E_ARG, "nn_spec_gen_step: NULL argument");
+    nn_spec_t *sps[1] = {sp};
+    nn_ctx_t *cs[1] = {c};
+    nn_gen_t *gs[1] = {g};
+    int32_t lasts[1] = {last}, nx[1] = {last};
+    int dn[1] = {0}, rcs[1] = {NN_OK};
+    const int rc = nn_spec_gen_step_batch(sps, cs, gs, lasts, nx, dn, rcs, 1);
     if (rc != NN_OK) return rc;
-    *done = stop;
-    *next = e.plan.tok[emitted - 1];
-    return NN_OK;
+    *next = nx[0];
+    *done = dn[0];
+    return rcs[0];
 }
 
 int nn_spec_gen_step_batch(
@@ -816,32 +871,64 @@ int nn_spec_gen_step_batch(
         snprintf(g_err, sizeof g_err, "nn_spec_gen_step_batch: %d streams is outside [1, %d]", n, NN_ROWS_MAX);
         return NN_E_ARG;
     }
-    for (int i = 0; i < n; i++)
+    int sampled[NN_ROWS_MAX];
+    for (int i = 0; i < n; i++) {
         if (!gs[i]) return fail(NN_E_ARG, "nn_spec_gen_step_batch: NULL generation");
-    for (int i = 0; i < n; i++) rcs[i] = NN_OK;
+        sampled[i] = nn_gen_sampled(gs[i]);
+        rcs[i] = NN_OK;
+    }
     nn_spec_emit_t e[NN_ROWS_MAX];
-    const int rc = nn_spec_step_batch(sps, cs, last, e, n);
+    int32_t pick[NN_ROWS_MAX];
+    const int rc = spec_exec_batch(sps, cs, sampled, last, e, pick, n);
     if (rc != NN_OK) {
         for (int i = 0; i < n; i++) rcs[i] = rc;
         return rc;
     }
+    nn_model_t *m = cs[0]->m;
     int emitted[NN_ROWS_MAX] = {0}, stop[NN_ROWS_MAX] = {0};
     for (int i = 0; i < n; i++) {
-        while (emitted[i] < e[i].plan.n) {
-            const int32_t id = e[i].plan.tok[emitted[i]++];
-            const int grc = nn_gen_push(gs[i], id, &stop[i]);
-            if (grc == NN_OK) nn_spec_push(sps[i], id);
-            else if (rcs[i] == NN_OK) rcs[i] = grc;
-            if (grc != NN_OK || stop[i]) break;
+        if (!sampled[i]) {
+            if (e[i].plan.drafted) {
+                nn_spec_plan_greedy(&e[i].plan, e[i].drafts, e[i].plan.drafted, pick + e[i].row0);
+            } else {
+                e[i].plan.tok[0] = pick[e[i].row0];
+                e[i].plan.n = 1;
+            }
+            const int grc = spec_emit_plan(sps[i], gs[i], &e[i].plan, &emitted[i], &stop[i]);
+            if (grc != NN_OK) rcs[i] = grc;
+        } else if (e[i].plan.drafted) {
+            spec_sampled_ctx_t x = {gs[i], sps[i], m->x, e[i].row0};
+            const int grc = nn_spec_plan_sampled(&e[i].plan, e[i].drafts, e[i].plan.drafted, spec_sampled_pick, &x,
+                                                 &stop[i]);
+            emitted[i] = e[i].plan.n;
+            if (grc != NN_OK) rcs[i] = grc;
+        } else {
+            const float *logits = n == 1 ? nn_exec_logits(cs[i]->x) : nn_exec_rows_logits(m->x, e[i].row0);
+            if (!logits) {
+                rcs[i] = fail(NN_E_ARG, "sampled speculative step lost its row logits");
+            } else {
+                const int32_t id = nn_gen_pick(gs[i], logits);
+                e[i].plan.tok[0] = id;
+                e[i].plan.n = 1;
+                emitted[i] = 1;
+                const int grc = nn_gen_push(gs[i], id, &stop[i]);
+                if (grc == NN_OK) nn_spec_push(sps[i], id);
+                else rcs[i] = grc;
+            }
         }
+        spec_account(cs[i], sps[i], &e[i]);
     }
     for (int i = 0; i < n; i++) {
+        if (!emitted[i]) {
+            if (rcs[i] == NN_OK) rcs[i] = fail(NN_E_ARG, "nn_spec_gen_step_batch: no token emitted");
+            continue;
+        }
         const int frc = nn_spec_finish(cs[i], &e[i], emitted[i]);
         if (rcs[i] == NN_OK) rcs[i] = frc;
     }
     for (int i = 0; i < n; i++) {
         done[i] = stop[i];
-        next[i] = e[i].plan.tok[emitted[i] - 1];
+        next[i] = emitted[i] ? e[i].plan.tok[emitted[i] - 1] : last[i];
     }
     return NN_OK;
 }
@@ -897,7 +984,7 @@ int nn_generate(nn_ctx_t *c, const int32_t *prompt, size_t n, const nn_gen_param
     }
     const int sampled = nn_gen_sampled(g);
     nn_spec_t *sp = NULL;
-    if (!sampled) {
+    {
         /* the drafter indexes everything the context holds, not only this call's prompt */
         size_t held = 0;
         const int32_t *ids = spec_on(c->m) ? nn_ctx_tokens(c, &held) : NULL;

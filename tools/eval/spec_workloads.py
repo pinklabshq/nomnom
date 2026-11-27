@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Measure speculative decoding against plain decoding on five fixed workloads.
 
-Every request is a greedy chat completion with temperature 0 and
+Every request is a chat completion with temperature 0 (greedy) unless
+--temperature sets one, then sampled with a fixed seed (--seed), and
 reasoning_effort none, streamed with stream_options.include_usage.  The client
 timestamps the first delta that carries content or reasoning, so a sample
 records time to first token (TTFT), decode speed as
@@ -46,6 +47,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 DATA = HERE / "spec_data"
 DEFAULT_MODEL = "inkling-2-mini"
 TEMPERATURE = 0
+SEED = 1
 REASONING = "none"
 TIMEOUT = 1800
 DEFAULT_ORDER = ("copy", "edit", "chat", "prose1", "prose2")
@@ -194,7 +196,7 @@ def check_server(url, model):
 
 
 def request_payload(model, spec):
-    return {
+    payload = {
         "model": model,
         "messages": spec["messages"],
         "temperature": TEMPERATURE,
@@ -203,6 +205,9 @@ def request_payload(model, spec):
         "stream": True,
         "stream_options": {"include_usage": True},
     }
+    if TEMPERATURE > 0:
+        payload["seed"] = SEED
+    return payload
 
 
 def _failed(error, started):
@@ -415,6 +420,7 @@ def run(url, out, label, model, names, reps):
             "model": model,
             "request": {
                 "temperature": TEMPERATURE,
+                "seed": SEED if TEMPERATURE > 0 else None,
                 "max_tokens": spec["max_tokens"],
                 "reasoning_effort": REASONING,
                 "stream": True,
@@ -569,10 +575,16 @@ def main(argv=None):
     parser.add_argument("--order", default=",".join(DEFAULT_ORDER), help="run order (default: %(default)s)")
     parser.add_argument("--reps", type=int, default=3, help="repetitions per workload (default: %(default)s)")
     parser.add_argument("--label", default="run")
+    parser.add_argument("--temperature", type=float, default=0.0, help="0 = greedy (default)")
+    parser.add_argument("--seed", type=int, default=1, help="sampling seed when --temperature > 0")
     parser.add_argument("--model", default=DEFAULT_MODEL, help="expected model id (default: %(default)s)")
     parser.add_argument("--compare", nargs=2, metavar=("A", "B"))
     args = parser.parse_args(argv)
 
+    global TEMPERATURE, SEED
+    if args.temperature < 0:
+        raise SystemExit("--temperature must be at least 0")
+    TEMPERATURE, SEED = args.temperature, args.seed
     out = pathlib.Path(os.path.expanduser(args.out))
     names = _names(args.order)
     if args.only:

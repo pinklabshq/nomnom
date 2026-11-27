@@ -1,4 +1,4 @@
-/* spec - greedy speculative verify's token accounting, apart from the model step it comes from */
+/* spec - speculative verify token accounting and draft planning, apart from the model step it comes from */
 #ifndef NN_SPEC_H
 #define NN_SPEC_H
 
@@ -15,6 +15,21 @@ typedef struct {
 
 /* drafts[n] verified by pick[n + 1], each row's greedy target token. */
 void nn_spec_plan_greedy(nn_spec_plan_t *out, const int32_t *drafts, int n, const int32_t *pick);
+
+/* picks row's sampled target token and pushes it through the generation state, setting done when
+ * generation ends at it; tok must be set whenever a token was picked, even if the push then fails */
+typedef int (*nn_spec_sampled_pick_t)(void *user, int row, int32_t *tok, int *done);
+
+/* Sampled speculative verify: row 0 first, accepting draft i while row i picks drafts[i], and stopping
+ * at done, the first mismatch, or the bonus token of row n. Every picked token joins out before a push
+ * error is returned, so the caller can roll the step back after the tokens that were emitted. The
+ * callback's nonzero return stops the plan and is returned. */
+int nn_spec_plan_sampled(nn_spec_plan_t *out,
+                         const int32_t *drafts,
+                         int n,
+                         nn_spec_sampled_pick_t pick,
+                         void *user,
+                         int *done);
 
 /* verify cost relative to one decode step: measured at 2, 3, 4, 6, 8, 12 and 16 rows, linearly
  * interpolated between those points and extrapolated past 16 */

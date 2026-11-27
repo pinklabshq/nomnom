@@ -1,5 +1,5 @@
-/* spec - greedy speculative verify planning and the adaptive row-cost gate. The plan is the accepted
- * draft prefix followed by the target model's own bonus token; costs are relative to one decode step. */
+/* spec - speculative verify planning and the adaptive row-cost gate. Greedy's plan is the accepted draft
+ * prefix followed by the target model's own bonus token; costs are relative to one decode step. */
 #include "sample/spec.h"
 
 #include <math.h>
@@ -12,6 +12,28 @@ void nn_spec_plan_greedy(nn_spec_plan_t *out, const int32_t *drafts, int n, cons
     out->tok[out->n++] = pick[a];
     out->drafted = n;
     out->accepted = a;
+}
+
+int nn_spec_plan_sampled(nn_spec_plan_t *out,
+                         const int32_t *drafts,
+                         int n,
+                         nn_spec_sampled_pick_t pick,
+                         void *user,
+                         int *done) {
+    if (!out || !pick || n < 0 || n >= NN_SPEC_MAX_ROWS) return 1;
+    *out = (nn_spec_plan_t){.drafted = n};
+    if (done) *done = 0;
+    for (int row = 0;; row++) {
+        int32_t t = -1;
+        int d = 0;
+        const int rc = pick(user, row, &t, &d);
+        if (t < 0) return rc ? rc : 1;
+        out->tok[out->n++] = t;
+        const int match = row < n && t == drafts[row];
+        out->accepted += match;
+        if (done) *done = d;
+        if (rc || d || row == n || !match) return rc;
+    }
 }
 
 float nn_spec_step_cost(int rows) {

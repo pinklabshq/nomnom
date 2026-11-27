@@ -691,13 +691,11 @@ static void start(server_t *s, job_t *j) {
         finish(s, j, grc == NN_E_IO ? 500 : 400, grc, nn_last_error());
         return;
     }
-    if (!nn_gen_sampled(j->g)) {
-        const int src = nn_spec_new(&j->spec, s->m, j->ids, j->n_ids);
-        j->spec_on = j->spec != NULL;
-        if (src != NN_OK) {
-            finish(s, j, src == NN_E_IO ? 500 : 400, src, nn_last_error());
-            return;
-        }
+    const int src = nn_spec_new(&j->spec, s->m, j->ids, j->n_ids);
+    j->spec_on = j->spec != NULL;
+    if (src != NN_OK) {
+        finish(s, j, src == NN_E_IO ? 500 : 400, src, nn_last_error());
+        return;
     }
     j->parts = s->parts;
     if (j->tools_on)
@@ -800,7 +798,7 @@ static void step_spec(server_t *s, job_t *j) {
 
 static void step_some(server_t *s, const int *at, int n);
 
-/* one speculative step for n greedy jobs running together */
+/* one speculative step for n jobs running together; jobs without a spec verify no drafts */
 static void step_spec_batch(server_t *s, const int *at, int n) {
     nn_spec_t *sps[NN_BATCH_MAX];
     nn_ctx_t *ctxs[NN_BATCH_MAX];
@@ -846,13 +844,13 @@ static void step_some(server_t *s, const int *at, int n) {
         jobs[r] = s->slot[at[r]];
         ids[r] = jobs[r]->tok;
     }
-    int spec_all = 1;
-    for (int r = 0; r < n; r++) spec_all &= jobs[r]->spec != NULL;
+    int spec_any = 0;
+    for (int r = 0; r < n; r++) spec_any |= jobs[r]->spec != NULL;
     if (n == 1 && jobs[0]->spec) {
         step_spec(s, jobs[0]);
         return;
     }
-    if (spec_all) {
+    if (spec_any) {
         step_spec_batch(s, at, n);
         return;
     }

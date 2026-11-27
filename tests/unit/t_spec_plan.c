@@ -1,5 +1,5 @@
-/* t_spec_plan - greedy speculative verify emits the accepted draft prefix and the target model's bonus token;
- * the row-cost table; the single-stream draft gate; and the shared-step draft split, against brute force. */
+/* t_spec_plan - greedy and sampled speculative verify token accounting; the row-cost table; the
+ * single-stream draft gate; and the shared-step draft split, against brute force. */
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -14,6 +14,35 @@ static int same(const nn_spec_plan_t *p, const int32_t *ids, int n) {
     for (int i = 0; i < n; i++)
         if (p->tok[i] != ids[i]) return 0;
     return 1;
+}
+
+typedef struct {
+    const int32_t *ids;
+    const int *stop;
+    int at, rows[NN_SPEC_MAX_ROWS];
+} script_t;
+
+static int script_pick(void *user, int row, int32_t *tok, int *done) {
+    script_t *s = user;
+    s->rows[s->at++] = row;
+    *tok = s->ids[row];
+    *done = s->stop ? s->stop[row] : 0;
+    return 0;
+}
+
+static int rows_are(const script_t *s, const int *rows, int n) {
+    if (s->at != n) return 0;
+    for (int i = 0; i < n; i++)
+        if (s->rows[i] != rows[i]) return 0;
+    return 1;
+}
+
+static int fail_pick(void *user, int row, int32_t *tok, int *done) {
+    (void)user;
+    (void)row;
+    *tok = 55;
+    *done = 0;
+    return -7;
 }
 
 /* expected accepted drafts of d drafts each accepted with chance p given the ones before it */
@@ -45,6 +74,50 @@ int main(void) {
         nn_spec_plan_greedy(&p, drafts, 3, pick);
         CHECK(p.accepted == 3 && same(&p, (const int32_t[]){11, 12, 13, 44}, 4),
               "full acceptance emits every draft and the last row's bonus");
+    }
+    {
+        const int32_t ids[] = {40, 41, 42, 43};
+        script_t sc = {ids, NULL, 0, {0}};
+        nn_spec_plan_t p;
+        int done = -1;
+        CHECK(nn_spec_plan_sampled(&p, drafts, 3, script_pick, &sc, &done) == 0 && p.accepted == 0 &&
+                  p.drafted == 3 && same(&p, (const int32_t[]){40}, 1) && done == 0 &&
+                  rows_are(&sc, (const int[]){0}, 1),
+              "sampled rejection at the first draft emits only the sampled token");
+    }
+    {
+        const int32_t ids[] = {11, 12, 13, 44};
+        script_t sc = {ids, NULL, 0, {0}};
+        nn_spec_plan_t p;
+        int done = -1;
+        CHECK(nn_spec_plan_sampled(&p, drafts, 3, script_pick, &sc, &done) == 0 && p.accepted == 3 &&
+                  same(&p, (const int32_t[]){11, 12, 13, 44}, 4) && done == 0 &&
+                  rows_are(&sc, (const int[]){0, 1, 2, 3}, 4),
+              "sampled full acceptance emits every draft and the bonus in row order");
+    }
+    {
+        const int32_t ids[] = {11, 12, 13, 44};
+        const int stop[] = {0, 1, 0, 0};
+        script_t sc = {ids, stop, 0, {0}};
+        nn_spec_plan_t p;
+        int done = -1;
+        CHECK(nn_spec_plan_sampled(&p, drafts, 3, script_pick, &sc, &done) == 0 && p.accepted == 2 &&
+                  same(&p, (const int32_t[]){11, 12}, 2) && done == 1 && rows_are(&sc, (const int[]){0, 1}, 2),
+              "done inside an accepted sampled run stops emission there");
+    }
+    {
+        const int32_t ids[] = {11, 42, 13, 44};
+        script_t sc = {ids, NULL, 0, {0}};
+        nn_spec_plan_t p;
+        int done = -1;
+        CHECK(nn_spec_plan_sampled(&p, drafts, 3, script_pick, &sc, &done) == 0 && p.accepted == 1 &&
+                  same(&p, (const int32_t[]){11, 42}, 2) && rows_are(&sc, (const int[]){0, 1}, 2),
+              "sampled picks never continue past the first mismatch");
+    }
+    {
+        nn_spec_plan_t p;
+        CHECK(nn_spec_plan_sampled(&p, drafts, 3, fail_pick, NULL, NULL) == -7 && p.n == 1 && p.tok[0] == 55,
+              "a sampled token stays in the plan when pushing it fails");
     }
     CHECK(fabsf(nn_spec_step_cost(1) - 1.0f) < 1e-6f && fabsf(nn_spec_step_cost(2) - 1.44f) < 1e-6f &&
               fabsf(nn_spec_step_cost(3) - 1.69f) < 1e-6f && fabsf(nn_spec_step_cost(4) - 1.89f) < 1e-6f &&

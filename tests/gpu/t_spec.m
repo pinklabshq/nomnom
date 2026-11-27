@@ -1,8 +1,9 @@
-/* t_spec - greedy speculative decoding on tiny q4 checkpoints. Planted and repetitive prompts make the
- * prompt-lookup drafter draft; exact output is required at widths 2 to 4, while width 8 is a numerics
- * probe. A zero unembedding makes acceptance, rejection and stops inside a verify run deterministic, and
- * the random checkpoint checks long generations across the 1024-row local ring. Exits 77 when the Python
- * reference is unavailable. */
+/* t_spec - greedy and sampled speculative decoding on tiny q4 checkpoints. Planted and repetitive prompts
+ * make the prompt-lookup drafter draft; exact greedy output is required at widths 2 to 4, while width 8 is
+ * a numerics probe. A zero unembedding makes acceptance, rejection and stops inside a verify run
+ * deterministic and makes sampled output exactly comparable with plain sampling. The random checkpoint
+ * checks long generations across the 1024-row local ring. Exits 77 when the Python reference is
+ * unavailable. */
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -117,18 +118,28 @@ typedef struct {
     int64_t steps, drafted, accepted, plain, gen;
 } delta_t;
 
-static int one_gen(nn_ctx_t *c, const int32_t *prompt, int n, int max, int stop_after, rec_t *r, delta_t *d) {
+static int one_gen_params(nn_ctx_t *c,
+                          const int32_t *prompt,
+                          int n,
+                          const nn_gen_params_t *gp,
+                          int stop_after,
+                          rec_t *r,
+                          delta_t *d) {
     const nn_stats_t before = *nn_stats(c);
     memset(r, 0, sizeof *r);
     r->stop_after = stop_after;
-    nn_gen_params_t gp = {.max_tokens = max, .ignore_eos = 1};
     nn_ctx_reset(c);
-    const int rc = nn_generate(c, prompt, (size_t)n, &gp, record, r);
+    const int rc = nn_generate(c, prompt, (size_t)n, gp, record, r);
     const nn_stats_t after = *nn_stats(c);
     *d = (delta_t){after.spec_steps - before.spec_steps, after.spec_drafted - before.spec_drafted,
                    after.spec_accepted - before.spec_accepted, after.spec_plain - before.spec_plain,
                    after.gen_tokens - before.gen_tokens};
     return rc;
+}
+
+static int one_gen(nn_ctx_t *c, const int32_t *prompt, int n, int max, int stop_after, rec_t *r, delta_t *d) {
+    nn_gen_params_t gp = {.max_tokens = max, .ignore_eos = 1};
+    return one_gen_params(c, prompt, n, &gp, stop_after, r, d);
 }
 
 typedef struct {
@@ -186,6 +197,40 @@ static int same_rec(const rec_t *a, const rec_t *b) {
     for (int i = 0; i < a->n; i++)
         if (a->ids[i] != b->ids[i]) return 0;
     return 1;
+}
+
+/* Sampled generation with and without speculation on the zero checkpoint, whose logits are exactly zero
+ * on every path: every seed tried must give token-identical output, and seeds are tried in order until
+ * three of them had drafts accepted, so the accept path is exercised. */
+static void compare_sampled_zero(nn_ctx_t *plain,
+                                 nn_ctx_t *spec,
+                                 const int32_t *prompt,
+                                 int n,
+                                 nn_gen_params_t gp,
+                                 const char *name) {
+    int same = 1, rcs = 1, hits = 0, tried = 0;
+    int64_t steps = 0, drafted = 0, accepted = 0;
+    gp.max_tokens = 64;
+    gp.ignore_eos = 1;
+    for (uint64_t seed = 1; seed <= 64 && hits < 3; seed++, tried++) {
+        gp.seed = seed;
+        rec_t a, b;
+        delta_t da, db;
+        const int ra = one_gen_params(plain, prompt, n, &gp, 0, &a, &da);
+        const int rb = one_gen_params(spec, prompt, n, &gp, 0, &b, &db);
+        rcs &= ra == NN_OK && rb == NN_OK;
+        same &= same_rec(&a, &b) && nn_ctx_pos(plain) == nn_ctx_pos(spec) && da.gen == db.gen;
+        steps += db.steps;
+        drafted += db.drafted;
+        accepted += db.accepted;
+        hits += db.accepted > 0;
+    }
+    printf("%-52s info  %d seeds, verify %lld drafted %lld accepted %lld\n", name, tried, (long long)steps,
+           (long long)drafted, (long long)accepted);
+    expect(name, rcs && same, "%d seeds token-identical", tried);
+    char vname[128];
+    snprintf(vname, sizeof vname, "%s: drafts accepted", name);
+    expect(vname, hits == 3, "%d of %d seeds accepted drafts", hits, tried);
 }
 
 typedef struct {
@@ -282,6 +327,105 @@ static void batch_case(nn_model_t *bm,
     snprintf(vname, sizeof vname, "%s: verify steps have drafts", name);
     expect(vname, steps > 0 && drafted > 0, "verify %lld drafted %lld", (long long)steps, (long long)drafted);
     for (int i = 0; i < ns; i++) {
+        nn_spec_free(b[i].sp);
+        nn_gen_free(b[i].g);
+        nn_ctx_free(b[i].c);
+    }
+}
+
+/* two greedy and two sampled streams share one speculative batch, with one greedy stream's spec NULL;
+ * on the zero checkpoint every stream must match its own single-stream no-speculation generation exactly */
+static void mixed_batch_case(nn_model_t *bm, nn_ctx_t *plain, const int32_t *prompt, int n, int max, const char *name) {
+    nn_gen_params_t gp[4] = {
+        {.max_tokens = max, .ignore_eos = 1},
+        {.max_tokens = max, .ignore_eos = 1},
+        {.temp = 1.0f, .max_tokens = max, .ignore_eos = 1, .seed = 36781},
+        {.temp = 0.8f,
+         .rep_penalty = 1.3f,
+         .freq_penalty = 0.4f,
+         .presence_penalty = 0.2f,
+         .penalty_last_n = 64,
+         .max_tokens = max,
+         .ignore_eos = 1,
+         .seed = 175848},
+    };
+    rec_t want[4];
+    delta_t wd[4];
+    int64_t want_pos[4], want_gen[4];
+    int refs = 1;
+    for (int i = 0; i < 4; i++) {
+        refs &= one_gen_params(plain, prompt, n, &gp[i], 0, &want[i], &wd[i]) == NN_OK;
+        want_pos[i] = nn_ctx_pos(plain);
+        want_gen[i] = wd[i].gen;
+    }
+
+    bstream_t b[4] = {0};
+    nn_stats_t before[4] = {0};
+    int rc = NN_OK, ready = 0;
+    for (int i = 0; i < 4; i++) {
+        b[i].c = nn_ctx_new(bm);
+        if (!b[i].c) rc = NN_E_IO;
+        if (rc == NN_OK) rc = nn_prefill(b[i].c, prompt, (size_t)n, 0);
+        if (rc == NN_OK) rc = nn_gen_new(&b[i].g, bm, &gp[i], record, &b[i].rec);
+        if (i != 1 && rc == NN_OK) rc = nn_spec_new(&b[i].sp, bm, prompt, (size_t)n);
+        if (i != 1 && rc == NN_OK && !b[i].sp) rc = NN_E_UNSUPPORTED;
+        if (rc != NN_OK) break;
+        before[i] = *nn_stats(b[i].c);
+        const int32_t first = nn_gen_pick(b[i].g, nn_logits(b[i].c));
+        rc = nn_gen_push(b[i].g, first, &b[i].done);
+        if (rc == NN_OK) nn_spec_push(b[i].sp, first);
+        b[i].tok = first;
+        ready++;
+    }
+    while (rc == NN_OK) {
+        nn_spec_t *sps[4];
+        nn_ctx_t *cs[4];
+        nn_gen_t *gs[4];
+        int32_t last[4], next[4];
+        int done[4], rcs[4], idx[4], na = 0;
+        for (int i = 0; i < 4; i++)
+            if (!b[i].done) {
+                sps[na] = b[i].sp;
+                cs[na] = b[i].c;
+                gs[na] = b[i].g;
+                last[na] = b[i].tok;
+                idx[na] = i;
+                na++;
+            }
+        if (!na) break;
+        const int brc = nn_spec_gen_step_batch(sps, cs, gs, last, next, done, rcs, na);
+        if (brc != NN_OK) {
+            rc = brc;
+            break;
+        }
+        for (int q = 0; q < na; q++) {
+            bstream_t *x = &b[idx[q]];
+            if (rcs[q] != NN_OK && rc == NN_OK) rc = rcs[q];
+            if (done[q] || rcs[q] != NN_OK) x->done = 1;
+            else x->tok = next[q];
+        }
+    }
+    int64_t steps = 0, drafted = 0, accepted = 0;
+    int same = refs && ready == 4;
+    for (int i = 0; i < ready; i++) {
+        const int erc = nn_gen_end(b[i].g, rc);
+        if (rc == NN_OK) rc = erc;
+        const nn_stats_t after = *nn_stats(b[i].c);
+        steps += after.spec_steps - before[i].spec_steps;
+        drafted += after.spec_drafted - before[i].spec_drafted;
+        accepted += after.spec_accepted - before[i].spec_accepted;
+        b[i].pos = nn_ctx_pos(b[i].c);
+        b[i].gen = after.gen_tokens - before[i].gen_tokens;
+        same = same && same_rec(&b[i].rec, &want[i]) && b[i].pos == want_pos[i] && b[i].gen == want_gen[i];
+    }
+    printf("%-52s info  rc %d, verify %lld drafted %lld accepted %lld\n", name, rc, (long long)steps,
+           (long long)drafted, (long long)accepted);
+    expect(name, same && rc == NN_OK, "refs %d ready %d", refs, ready);
+    char vname[128];
+    snprintf(vname, sizeof vname, "%s: drafts accepted", name);
+    expect(vname, steps > 0 && drafted > 0 && accepted > 0, "verify %lld drafted %lld accepted %lld",
+           (long long)steps, (long long)drafted, (long long)accepted);
+    for (int i = 0; i < 4; i++) {
         nn_spec_free(b[i].sp);
         nn_gen_free(b[i].g);
         nn_ctx_free(b[i].c);
@@ -567,6 +711,16 @@ int main(int argc, char **argv) {
     fill_pattern(prompt, 64, 4, 1);
     compare_gen(rc0, rc1, prompt, 64, 96, 0, "random: repetitive generation is token-identical", &d);
 
+    fill_pattern(prompt, 64, 4, 0);
+    const nn_gen_params_t rgp = {.temp = 0.9f, .seed = 11, .max_tokens = 128, .ignore_eos = 1};
+    rec_t rr;
+    delta_t rd;
+    const int rrc = one_gen_params(rc1, prompt, 64, &rgp, 0, &rr, &rd);
+    int valid = rr.n > 0;
+    for (int i = 0; i < rr.n; i++) valid &= rr.ids[i] >= 0 && rr.ids[i] < nn_model_vocab(rs);
+    expect("random: sampled speculative generation runs", rrc == NN_OK && valid && rd.steps > 0,
+           "rc %d tokens %d verify %lld", rrc, rr.n, (long long)rd.steps);
+
     const int dn = drafting_prompt(rc0, prompt);
     expect("random: a prompt can seed the first draft", dn > 0, "n %d", dn);
     if (dn > 0) {
@@ -654,6 +808,23 @@ int main(int argc, char **argv) {
     nn_model_close(fp);
 
     fill_pattern(prompt, 32, 4, 0);
+    /* every draft of the all-zero prompt is token 0; with zero logits the candidate sets below keep it likely */
+    compare_sampled_zero(zc0, zc1, prompt, 32, (nn_gen_params_t){.temp = 1.0f, .top_k = 2},
+                         "zero: sampled temp 1.0 is token-identical");
+    compare_sampled_zero(zc0, zc1, prompt, 32,
+                         (nn_gen_params_t){.temp = 0.7f, .top_k = 3, .top_p = 0.9f, .min_p = 0.05f},
+                         "zero: sampled top-k top-p min-p is token-identical");
+    /* negative frequency and presence penalties raise each token by its count in the window, so whether
+     * the next draft is accepted depends on the window holding exactly the drafts accepted before it */
+    compare_sampled_zero(zc0, zc1, prompt, 32,
+                         (nn_gen_params_t){.temp = 0.8f,
+                                           .top_k = 4,
+                                           .rep_penalty = 1.3f,
+                                           .freq_penalty = -0.05f,
+                                           .presence_penalty = -0.2f,
+                                           .penalty_last_n = 64},
+                         "zero: sampled penalties are token-identical");
+    mixed_batch_case(zs, zc0, prompt, 32, 48, "zero: mixed greedy and sampled batch is exact");
     compare_gen(zc0, zc1, prompt, 32, 32, 0, "zero: full acceptance is token-identical", &d);
     expect("zero: drafts are fully accepted", d.drafted > 0 && d.accepted == d.drafted, "drafted %lld accepted %lld",
            (long long)d.drafted, (long long)d.accepted);

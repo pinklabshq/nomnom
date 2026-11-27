@@ -32,6 +32,7 @@ struct nn_exec_model {
     int live;                              /* contexts not yet freed */
     nn_rows_pipes_t rows[NN_ROWS_MAX + 1]; /* built on a step's first use of R rows */
     id<MTLBuffer> rows_buf;                /* multi-row step scratch for NN_ROWS_MAX rows */
+    int rows_n;                            /* rows in the latest successful multi-row step */
     id<MTLBuffer> rb;                      /* rollback capture of the latest consecutive step */
     uint64_t rb_seq;
     id<MTLBuffer> pf;   /* prefill scratch for chunks of pf_T tokens, sized for a request of pf_req */
@@ -1099,6 +1100,7 @@ static int step_rows(nn_exec_model_t *m,
     int32_t ids[NN_ROWS_MAX];
     for (int i = 0; i < n; i++) ids[i] = rows[i].tok;
     m->rb_seq++;
+    m->rows_n = 0;
     @autoreleasepool {
         /* every buffer the step binds is owned by the model or a context and outlives the wait */
         id<MTLCommandBuffer> cb = [m->gpu->queue commandBufferWithUnretainedReferences];
@@ -1142,6 +1144,7 @@ static int step_rows(nn_exec_model_t *m,
         }
     }
     if (rc == NN_OK) {
+        m->rows_n = n;
         for (int q = 0; q < nrb; q++) {
             nn_exec_ctx_t *c = rb[q].c;
             c->rb_valid = 1;
@@ -1169,6 +1172,12 @@ int nn_exec_step_rows(
 int nn_exec_step_rows_capture(
     nn_exec_model_t *m, const nn_exec_row_t *rows, int n, float *logits, int32_t *pick, char *err, size_t errlen) {
     return step_rows(m, rows, n, logits, pick, 1, err, errlen);
+}
+
+const float *nn_exec_rows_logits(nn_exec_model_t *m, int row) {
+    if (!m || !m->rows_buf || row < 0 || row >= m->rows_n) return NULL;
+    const nn_rows_layout_t L = nn_rows_layout(&m->w->dm, m->rows_n, m->ctx);
+    return (const float *)((const uint8_t *)m->rows_buf.contents + L.logits + (size_t)row * (size_t)m->info.vocab * 4);
 }
 
 int nn_exec_model_rows_ok(nn_exec_model_t *m) { return m && !nn_rows_unsupported(m->w); }

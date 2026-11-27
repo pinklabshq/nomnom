@@ -127,6 +127,10 @@ int nn_exec_step_rows(
 int nn_exec_step_rows_capture(
     nn_exec_model_t *m, const nn_exec_row_t *rows, int n, float *logits, int32_t *pick, char *err, size_t errlen);
 
+/* row's logits of the latest successful multi-row step, f32 [vocab] in the model's multi-row scratch;
+ * valid until the next multi-row step, NULL when there is none or row is outside it */
+const float *nn_exec_rows_logits(nn_exec_model_t *m, int row);
+
 /* nonzero when this file and the active knobs can run a multi-row step */
 int nn_exec_model_rows_ok(nn_exec_model_t *m);
 

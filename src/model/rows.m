@@ -690,7 +690,7 @@ void nn_rows_encode(id<MTLCommandBuffer> cb,
         layer(&x, nn_visit_layer(v), v, j);
     }
 
-    /* T7, T8 */
+    /* T7, T8: the unembedding writes every row's logits whether or not argmax_rows picks them */
     mark(&x, NN_PG_ATTN_RES);
     attn_res(&x, 0, x.nb + 1, w->out_query.buf, w->out_query.off, 1, P->yf, &w->norm);
     const gr_in_t head = {&w->unembed, P->yfp, P->logits};
