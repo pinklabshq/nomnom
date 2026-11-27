@@ -298,6 +298,16 @@ Every lossy setting ships with a tier. The tier is decided by `tools/eval/kl.sh 
 
 A precision or numerics change is judged against the recorded baseline in `bench/perf-ledger.md`: report the change in mean NLL and top-1 accuracy with the speedup.
 
+### 7.4 Replaying the draft gate offline: `make spec-replay`
+
+`build/spec_replay` (`bench/spec_replay/replay.c`) replays recorded generations through the prompt-lookup drafter and the gate without the GPU: it seeds the drafter with a prompt's ids, and at each step drafts, lets the gate pick how many drafts to verify, accepts those equal to the recorded continuation and emits the next recorded token, as a greedy speculative step would. It prints verify steps, drafted and accepted tokens, and the speedup over plain decoding under the gate's row-cost table. `tools/eval/spec_replay_ids.py` writes the ids from a `tools/eval/spec_workloads.py` result directory. On the 2026-11-27 copy workload the replay reproduced the server's verify steps and accepted drafts exactly, so drafter and gate changes can be compared in seconds before a GPU A/B; the cost table, not a timing, sets its speedup, so a GPU run still decides.
+
+```bash
+make spec-replay
+.venv/bin/python tools/eval/spec_replay_ids.py <results-dir> <ids-dir>
+build/spec_replay <ids-dir>/<label>_copy <ids-dir>/<label>_chat ...
+```
+
 ## 8. Where the time goes: `make profile`
 
 `make profile` builds `build/profile` (`bench/profile/profile.m`). It is not part of the CLI or the library: it links `src/model/graph.m` and `src/model/prefill.m` compiled with `NN_PROFILE`, which turns the group marks of `src/model/prof.h` into encoder boundaries. Without `NN_PROFILE` the marks expand to nothing; the library's objects are byte-identical with or without them.

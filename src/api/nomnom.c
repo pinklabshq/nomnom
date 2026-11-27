@@ -649,6 +649,7 @@ static int nn_spec_step(nn_spec_t *sp, nn_ctx_t *c, int32_t last, nn_spec_emit_t
     double rate = 0.5;
     const int avail = spec_drafts(sp, c, drafts, &mlen, &rate);
     const int n = avail ? nn_spec_pick_drafts(avail, rate, nn_exec_model_exp(xm)->spec_min) : 0;
+    if (avail && !n) nn_ngram_refuse(sp->gram, mlen);
 
     if (n > 0) {
         nn_exec_row_t rows[NN_ROWS_MAX];
@@ -704,7 +705,13 @@ int nn_spec_step_batch(nn_spec_t **sps, nn_ctx_t **cs, const int32_t *last, nn_s
         rate[i] = 0.0;
         avail[i] = spec_drafts(sps[i], cs[i], drafts[i], &mlen[i], &rate[i]);
     }
-    nn_spec_pick_batch(avail, rate, n, nn_exec_model_exp(m->x)->spec_min, nd);
+    const float spec_min = nn_exec_model_exp(m->x)->spec_min;
+    nn_spec_pick_batch(avail, rate, n, spec_min, nd);
+    /* only a stream the single-stream gate also declines learns from the decline: the shared step can
+     * also drop drafts for the row cap */
+    for (int i = 0; i < n; i++)
+        if (avail[i] && !nd[i] && !nn_spec_pick_drafts(avail[i], rate[i], spec_min))
+            nn_ngram_refuse(sps[i]->gram, mlen[i]);
 
     nn_exec_row_t rows[NN_ROWS_MAX];
     int32_t pick[NN_ROWS_MAX];

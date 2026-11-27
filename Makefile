@@ -55,7 +55,7 @@ GEN_OBJS += $(OBJ)/gen/metallib.o
 CFLAGS   += -DNN_HAVE_METALLIB
 endif
 
-.PHONY: all test debug asan mutate check fmt probes profile mtp-dump routes-dump clean
+.PHONY: all test debug asan mutate check fmt probes profile mtp-dump routes-dump spec-replay clean
 .DEFAULT_GOAL := all
 
 all: $(BUILD)/nomnom $(LIB)
@@ -204,6 +204,11 @@ $(BUILD)/profile: $(PROF_LINK)
 	$(CC) $(LDFLAGS) $^ $(FRAMEWORKS) -o $@
 
 profile: $(BUILD)/profile
+
+$(BUILD)/spec_replay: $(OBJ)/bench/spec_replay/replay.o $(LIB)
+	$(CC) $(LDFLAGS) $^ $(FRAMEWORKS) -o $@
+
+spec-replay: $(BUILD)/spec_replay
 
 $(BUILD)/mtp_dump: $(OBJ)/bench/mtp/dump.o $(LIB)
 	$(CC) $(LDFLAGS) $^ $(FRAMEWORKS) -o $@
