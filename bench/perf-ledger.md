@@ -2389,3 +2389,23 @@ Prefill is the stage that is ALU-sensitive: the same near-free decode in the MMA
 The automaton alone broke copy: 64 verify steps and 138 of 256 drafts accepted over 4,291 tokens, against 406 steps and 3,653 of 4,806. Replaying the recorded copy output offline reproduced both counts exactly. A long match (19 tokens) missed all 7 drafts at position 274, the 17+ bucket fell from its 0.9 prior to 0.43, and the gate, which learns only from what it verifies, never drafted a long match again. Relaxing a bucket toward its prior on every declined draft fixes it: copy +21% (123 -> 149 tok/s), 312 verify steps and 3,728 accepted. Offline the automaton drafts better than the n-gram index on copy (8.57 against 7.74 tokens per step with every draft verified) and finds more but less precise matches on edit (40% against 43% per draft). Refreshing the matched state's suffix-link ancestors recovered part of edit offline (modeled 1.033 -> 1.039 against the index's 1.047); live, edit is level. Chat produced different text (1,275 against 1,536 tokens), so its +2% compares different outputs. Bench: 19 verify steps, 88 of 98 drafts accepted, 36 plain steps, against 17, 85 of 97, 38: more verified tokens in the same 55 steps, 1% slower.
 
 What did not help: other bucket priors (0.5 everywhere, 0.7/0.8) and the old length buckets (capped at 8) all gave the same offline copy speedup once recovery was in; the bucket split matters little next to recovery.
+
+## 2026-11-27: active-range context state, background prefix-cache writer, incremental chat (#109)
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, 20-core GPU, macOS 27.2; AC Power, `powermode 2`; agent builds and tests paused |
+| Commits | `cache-109` against main `caf6fe7` |
+| Method | a harness timing `nn_ctx_copy`, `nn_ctx_save`, `nn_ctx_load` and `nn_ctx_snapshot` at ctx 16384 (median of 7/5/5/5), A B B A; `nomnom chat --stats -n 128` over six scripted turns, A B B A (the old binary's own TTFT; the new one's from the turn's start of context work to its first token); `nomnom serve --prefix-cache` with a 700-token greedy stream and, 4 s in, a 3,964-token prompt whose last 512-token boundary is saved, A B B A |
+
+| | `caf6fe7` | `cache-109` |
+|---|---|---|
+| copy at 512 / 4096 / 12000 positions | 6.74, 6.94 / 6.47, 6.52 / 6.55, 6.58 ms | 1.42, 1.47 / 3.25, 2.93 / 5.75, 5.03 ms |
+| save | 230.7, 209.3 / 188.8, 184.7 / 191.3, 207.0 ms | 25.3, 23.7 / 120.1, 87.2 / 407.8, 177.9 ms |
+| load | 65.1, 61.2 / 70.3, 63.5 / 64.5, 70.2 ms | 12.5, 12.5 / 29.8, 31.1 / 52.8, 48.3 ms |
+| capture only (`nn_ctx_snapshot`) | | 3.8, 4.1 / 15.8, 15.3 / 31.2, 29.5 ms |
+| snapshot file | 710.1 MB at every position | 106.1 / 307.4 / 566.5 MB |
+| chat TTFT, turns 1-6 | 171-180, 184, 239, 268, 292, 335 ms | 177-213, 135, 136, 145, 144, 128 ms |
+| serve: longest stream gap while the long prompt prefills and saves | 721, 703 ms | 577, 575 ms |
+
+At 512 positions copy is 4.7x faster, save 9x, load 5x and the file 6.7x smaller; past 12,000 positions most of the KV is in use and the gains shrink (load 1.3x). The 12,000-position save varies with the SSD (178-408 ms); the capture that the server now runs on its scheduler thread takes 30 ms there. Chat TTFT no longer grows with the conversation: turn 6 drops 335 -> 128 ms; the remaining ~130 ms is the latency of a short prefill call, not the history. In serve the save had added 130-145 ms to the longest gap of a concurrent stream; the remaining 575 ms is the 256-token prefill slice the scheduler interleaves, which this change does not touch.
