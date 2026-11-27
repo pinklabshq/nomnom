@@ -2351,3 +2351,23 @@ Correctness fixes, level on single-stream decode as expected. `nn_ctx_copy` now 
 The batch draft plan is now exact under the cost table: a dynamic program over streams maximises the step's expected tokens per row cost, each stream verifying none or enough drafts to reach `SPEC_MIN` (checked against brute force on 400 cases; one stream reproduces the single-stream gate). On the mixed load it is +3% at 4 streams and level at 8; the token totals differ because batch composition changes multi-row summation order.
 
 Not a bug: the reported out-of-bounds read in `unembed_topk_merge` (and the same pattern in `dflash_topk_merge`) cannot happen. In the merge loop `ap + bp == o < K`, so `bp < K` at every load; Metal shader validation on the K = 64 case reports nothing. No guard was added.
+
+## 2026-11-27: half2 NVFP4 decode upper bound (#107, killed)
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, 20-core GPU, macOS 27.2; AC Power, `powermode 2`; agent builds and tests paused |
+| Commits | main `fc5c7b0` and two timing-only variants of `src/gpu/kernels/quant.h` (not committed) |
+| Method | `build/profile <model> --bw 260 --pos 64,4000 --tokens 32 --warmup 8 --reps 3` and `nomnom bench <model> --reps 3`, base v1 v2 base |
+
+The issue predicted +3-8% on single-row decode from exact half2 NVFP4 inner products, from `aluprobe2`'s 674 Gweights/s for half math against 506 for float math. Those rates were measured on cache-resident weights; from DRAM the same probe read 465-468 against 471-478. To bound what any cheaper NVFP4 math can buy in the real decode graph, two wrong-output variants replaced the decoder: v1 decodes each half2 pair with one shift and one mask instead of `q_e2m1h8`'s two shifts, two masks and an or (about 80% less decode ALU), v2 additionally halves the dot products.
+
+| | GPU ms per token at 64 / 4000 | tg128 | prefill, one 512 chunk |
+|---|---|---|---|
+| base | 14.86, 15.01 / 16.93, 17.01 | 67.14, 67.29 | 607.9, 607.8 |
+| v1, near-free decode | 14.74 / 16.68 | 68.66 | 634.0 |
+| v2, v1 and half the dots | 14.75 / 16.68 | 68.72 | 633.2 |
+
+Removing almost all of the decode ALU buys decode +2.2%; halving the multiplies buys nothing more. An exact half2 scheme keeps today's decode and changes only the products, so it is bounded well below that 2.2%, under the prediction. Killed. The 16-row half of the issue was killed earlier (2026-11-27, 16-row dense GEMV).
+
+Prefill is the stage that is ALU-sensitive: the same near-free decode in the MMA staging gives +4.3%. No code layout can make the decode one rotate and one mask (a half needs the code's sign at bit 15 and its magnitude at bits 11-9; translates of that bit pattern cannot tile a 32-bit word), so a re-laid-out format saves at most one or two of the five operations per pair; that is a bound for the NNQ v4 work (#81), not a plan.
