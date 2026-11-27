@@ -2479,3 +2479,8 @@ The proposal: stagger streams across the three passes of the looped core (layers
 | code, depth-batched | 19.45 | 31.14 | 39.50 | 45.88 | 51.20 |
 
 Depth batching reads 3-5% more expert bytes (tokens at the same pass agree on experts slightly more than tokens at different passes), and each token would take three ticks instead of one step. Killed; no kernel work.
+
+## 2026-11-27: blocked issues (#70, #65)
+
+- #70, private vulnerability reporting: GitHub only offers it on public repositories (`PUT /repos/pinklabshq/nomnom/private-vulnerability-reporting` returns 404 while the repository is private). Blocked until the repository goes public; nothing to change in the code.
+- #65, the test suite on M1, M2 and M3: the only machine available to this run is the M4 Pro. Blocked on hardware; the kernel tests need no checkpoint, so whoever has those Macs can run `make check` there.
