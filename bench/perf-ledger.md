@@ -2371,3 +2371,21 @@ The issue predicted +3-8% on single-row decode from exact half2 NVFP4 inner prod
 Removing almost all of the decode ALU buys decode +2.2%; halving the multiplies buys nothing more. An exact half2 scheme keeps today's decode and changes only the products, so it is bounded well below that 2.2%, under the prediction. Killed. The 16-row half of the issue was killed earlier (2026-11-27, 16-row dense GEMV).
 
 Prefill is the stage that is ALU-sensitive: the same near-free decode in the MMA staging gives +4.3%. No code layout can make the decode one rotate and one mask (a half needs the code's sign at bit 15 and its magnitude at bits 11-9; translates of that bit pattern cannot tile a 32-bit word), so a re-laid-out format saves at most one or two of the five operations per pair; that is a bound for the NNQ v4 work (#81), not a plan.
+
+## 2026-11-27: suffix automaton drafter and decline recovery (#104, part 1)
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, 20-core GPU, macOS 27.2; AC Power, `powermode 2`; agent builds and tests paused |
+| Commits | `sam-104` against main `13ecda6` (engine of `96d4668`) |
+| Method | `NOMNOM_EXP_SPEC=1 nomnom bench <model> --reps 3`, A B B A; `NOMNOM_EXP_SPEC=1 nomnom serve <model>` with `tools/eval/spec_workloads.py --reps 1`, A B B A, then B twice more; `build/spec_replay` on the recorded outputs |
+
+| tok/s | bench tg128 | copy | edit | chat | prose1 | prose2 |
+|---|---|---:|---:|---:|---:|---:|
+| `13ecda6` | 102.79, 102.20, 102.62 | 121.8, 123.7 (123.5, 123.9 earlier) | 60.8, 60.9 | 61.8, 60.7 | 64.2, 62.2 | 64.3, 64.9 |
+| automaton alone | 100.87, 100.91 | 57.9, 57.8 | 60.1, 60.1 | 63.5, 63.4 | 64.1, 63.9 | 64.5, 64.4 |
+| automaton, refresh, recovery | 100.88, 100.85, 101.62 | 142.3, 149.4, 149.4 (134.0 in a disturbed run) | 61.1, 61.0, 61.0 | 62.8, 63.2, 63.0 | 63.4, 63.7, 63.6 | 65.1, 64.5, 64.8 |
+
+The automaton alone broke copy: 64 verify steps and 138 of 256 drafts accepted over 4,291 tokens, against 406 steps and 3,653 of 4,806. Replaying the recorded copy output offline reproduced both counts exactly. A long match (19 tokens) missed all 7 drafts at position 274, the 17+ bucket fell from its 0.9 prior to 0.43, and the gate, which learns only from what it verifies, never drafted a long match again. Relaxing a bucket toward its prior on every declined draft fixes it: copy +21% (123 -> 149 tok/s), 312 verify steps and 3,728 accepted. Offline the automaton drafts better than the n-gram index on copy (8.57 against 7.74 tokens per step with every draft verified) and finds more but less precise matches on edit (40% against 43% per draft). Refreshing the matched state's suffix-link ancestors recovered part of edit offline (modeled 1.033 -> 1.039 against the index's 1.047); live, edit is level. Chat produced different text (1,275 against 1,536 tokens), so its +2% compares different outputs. Bench: 19 verify steps, 88 of 98 drafts accepted, 36 plain steps, against 17, 85 of 97, 38: more verified tokens in the same 55 steps, 1% slower.
+
+What did not help: other bucket priors (0.5 everywhere, 0.7/0.8) and the old length buckets (capped at 8) all gave the same offline copy speedup once recovery was in; the bucket split matters little next to recovery.
