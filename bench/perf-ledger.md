@@ -2553,3 +2553,27 @@ Decode at R = 1 (16.58-16.75 ms) and prefill (587 tok/s) were unchanged. `t_rows
 The tensor units win even at half occupancy: the lane path replaces one 8x8 MMA with up to four scalar dots per weight, and the ALU cannot keep up with the B fragment's wasted half. The class-0 tiles are not the reason R = 4 is at 30 ms. What remains is w13 at 79% of its byte floor, w2 at 67% (the half-empty MMA), q/k/v at 61% and the launch-bound message gates and attn_res at 5-10%; no single kernel rewrite in this direction closes the gap to 25 ms. The R = 4 target stays open.
 
 What did not help: giving each warp eight rows sequentially (the measured variant) or one row (prototype, worse cache locality); both lose to the MMA.
+
+## 2026-11-28: local attention split and ATTN_COOP on the verify headroom (#84)
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, 20-core GPU, macOS 27.2; battery power (AC unavailable; the user allowed battery runs) |
+| Commits | main `8dc1b7d`; the split prototype is in worktree `perf-attn-split`, not committed/merged |
+| Method | `build/profile ~/models/inkling-2-mini-q4.nnq --bw 260 --pos 2000 --rows 4,8,16 --rows-consecutive --text ~/models/evals/corpus/short.txt --tokens 16 --warmup 4 --reps 3`, A B B A, under `~/.cache/nomnom/gpu.lock` |
+
+Plain decode at position 2004 has the local visits at 32% of their byte floor (2.01 ms against 0.65) because `attn_fused` runs one threadgroup per KV head. `ATTN_COOP=2` splits each local visit over two threadgroups per head and was measured against the default:
+
+| e00 | ATTN_COOP=0 | ATTN_COOP=2 |
+|---|---:|---:|
+| attention group, ms/token | 2.011, 2.021 | 1.606, 1.620 |
+| decode GPU, ms/token | 16.60, 16.22 | 15.89, 15.89 |
+| R = 4 attention | 3.57, 3.62 | 3.58, 3.63 |
+| R = 8 attention | 5.83, 6.03 | 5.92, 5.90 |
+| prefill, tok/s | 587.1 | 586.6 |
+
+The knob buys about 0.4-0.5 ms per decode token at this context (2.5-3%), no change at R = 4-16 and no prefill change. It is a lossy tier already documented as balanced (KL 0.0086, dNLL -0.10%); it stays opt-in and is not made the exact default.
+
+Forcing the split-K path for local visits at >= 512 keys (both the single-row graph path and the multi-row rows path) was worse or wrong. Single-row: attention 2.09/1.99 ms against 1.61/1.62 for coop, total decode 16.84/16.67 against 16.32/16.36. Multi-row: R4 30.54/30.85, R8 43.50/43.94, no gain. The rows split path also failed `t_exec_real` (4 of 9 top-1 misses across 1024 keys, max |dlogit| 11.4), so it is not usable without a ring/position fix; the worktree is not merged.
+
+What remains for R = 4: w13 at 79% of its floor, w2 at 67% (the half-empty MMA), q/k/v at 61%, and the launch-bound message gates/attn_res. The 25 ms target is still open.
