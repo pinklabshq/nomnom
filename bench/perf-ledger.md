@@ -2460,3 +2460,22 @@ Long-context attention group, ms per step (two runs each):
 Both lose or tie. The per-row kernels already get the rows' rereads from the cache: at 30,000 positions one row's attention is DRAM-bound (4.27 ms for 0.98 GB, 89% of the floor) and every further row costs about 2.4 ms, the same gigabyte at about 400 GB/s from the cache, so the step reads 150-155% of the DRAM floor's bytes per unit time. Reordering cannot improve on reuse the cache already provides. The shared kernels remove the rereads but run their rows one after another inside each threadgroup, with every row's q re-read from threadgroup memory per key and a quarter of the threadgroups; they become latency- and ALU-bound. What would actually cut the 39 ms of a 16-row step at 30,000 (a third of its 118 ms) is doing the group's math on simdgroup matrices, the rows times heads as the query side of one MMA per K tile, as `attn_prefill` does for prefill chunks, split over key chunks for parallelism. That is the next attempt; at 4,000 positions every layout is within noise of the per-row kernels.
 
 Kept from this work: `build/profile --rows-consecutive` measures the one-sequence steps without the R independent contexts and the prefill-path trace, which ran out of GPU memory past about 12,000 positions; and `tests/gpu/gpu_test.h` releases each suite run's buffers before the next, so `t_rows --mutate` peaks at 4.9 GB instead of 48.7 GB (the macOS memory limit killed it once the suite grew).
+
+## 2026-11-27: continuous depth batching of the loop core (#95, killed by measurement)
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, 20-core GPU, macOS 27.2; AC Power, `powermode 2` |
+| Commits | main `66516c7` |
+| Method | `build/routes_dump <model> <out> --text bench/data/{origin-of-species,sampler-c}.txt --tokens 2000 --window 2048`, then `tools/eval/loop_depth_union.py <out> 300` |
+
+The proposal: stagger streams across the three passes of the looped core (layers 6-17 run three times per token) so that one read of a loop layer serves cohorts at passes 1, 2 and 3 together, for "2-3x weight reuse". Counting reads shows there is none to gain: a batched step already reads each loop layer once per pass for all its streams, three reads per 3n tokens; depth batching also needs three reads (one per tick) for the same 3n tokens. The only possible difference is how many distinct experts each read covers, which the router traces measure: 3n tokens at random, widely spaced positions stand in for independent streams; per loop layer, a batched read is the union of their experts at one pass, a depth-batched read the union of three cohorts of n at passes 1, 2 and 3.
+
+| distinct experts per loop-layer read | 3 streams | 6 | 9 | 12 | 15 |
+|---|---|---|---|---|---|
+| prose, batched | 19.13 | 30.18 | 37.76 | 43.70 | 47.90 |
+| prose, depth-batched | 20.06 | 31.63 | 39.67 | 45.91 | 50.43 |
+| code, batched | 18.89 | 30.22 | 38.24 | 44.30 | 49.37 |
+| code, depth-batched | 19.45 | 31.14 | 39.50 | 45.88 | 51.20 |
+
+Depth batching reads 3-5% more expert bytes (tokens at the same pass agree on experts slightly more than tokens at different passes), and each token would take three ticks instead of one step. Killed; no kernel work.
