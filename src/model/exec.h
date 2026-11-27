@@ -57,10 +57,20 @@ int64_t nn_exec_ctx_kv_bytes(const nn_exec_ctx_t *c); /* KV cache plus conv stat
  * GPU. Both of one model, waits for any steps in flight. NN_E_GPU when src is invalid or the copy
  * fails, which leaves dst to be reset. */
 int nn_exec_ctx_copy(nn_exec_ctx_t *dst, nn_exec_ctx_t *src, char *err, size_t errlen);
-/* Writes the context's whole state and token history to path atomically. nn_exec_ctx_load reads it back,
- * after checking the model file, knobs, context size and state sizes; with want_ids it also checks those
- * are the context's tokens. */
-int nn_exec_ctx_save(nn_exec_ctx_t *c, const char *path, char *err, size_t errlen);
+/* The ids of the positions the context holds, in order, after waiting for any greedy step in flight;
+ * n is their count. NULL with err set when the context failed or its history is incomplete. The
+ * pointer is the context's and stays valid until the next call that changes it. */
+const int32_t *nn_exec_ctx_tokens(nn_exec_ctx_t *c, size_t *n, char *err, size_t errlen);
+/* Captures the context's whole state and token history into host memory as a version 2 snapshot:
+ * the KV rows in use, conv states, logits, position and ids. nn_exec_snap_write writes it to path
+ * atomically without touching the GPU or the context. nn_exec_ctx_load reads it back after checking
+ * the model file, knobs, context size and state sizes; with want_ids it also checks those are the
+ * context's tokens. A load that fails before overwriting leaves the context exactly as it was; a
+ * failure after overwriting starts resets it to position 0. */
+int nn_exec_ctx_snapshot(nn_exec_ctx_t *c, nn_snap_t **out, char *err, size_t errlen);
+int nn_exec_snap_write(const nn_snap_t *s, const char *path, char *err, size_t errlen);
+uint64_t nn_exec_snap_bytes(const nn_snap_t *s);
+void nn_exec_snap_free(nn_snap_t *s);
 int nn_exec_ctx_load(
     nn_exec_ctx_t *c, const char *path, const int32_t *want_ids, size_t want_n, char *err, size_t errlen);
 

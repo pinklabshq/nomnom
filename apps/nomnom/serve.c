@@ -44,6 +44,7 @@
 #define PF_SLICE 256
 #define SYS_CACHE_MIN 512 /* tokens */
 #define DISK_CACHE_STEP 512
+#define DISK_WRITE_CAP (1ull << 30)
 
 #define PUT(b, lit) http_put(b, lit, sizeof lit - 1)
 
@@ -57,6 +58,13 @@ static void on_signal(int sig) {
 enum { JOB_QUEUED, JOB_RUNNING, JOB_DONE };
 
 typedef struct server server_t;
+
+typedef struct disk_write {
+    struct disk_write *next;
+    char *path;
+    nn_snap_t *snap;
+    uint64_t bytes;
+} disk_write_t;
 
 typedef struct job {
     server_t *s;
@@ -112,6 +120,11 @@ struct server {
     int n_pool, batch; /* contexts per step: n_pool, or 1 when the file has no batched kernels */
     const char *prefix_dir;
     uint64_t prefix_budget;
+    pthread_mutex_t diskq_mu;
+    pthread_cond_t diskq_cv;
+    disk_write_t *diskq_head, *diskq_tail, *diskq_cur;
+    uint64_t diskq_bytes;
+    int diskq_closing;
     uint8_t model_key[NNQ_HEADER_SHA];
     uint64_t n_req, n_admitted;
     pthread_mutex_t mu;
@@ -334,12 +347,29 @@ static int disk_path(const server_t *s, const int32_t *ids, size_t n, char *out,
     return 1;
 }
 
-static size_t disk_load(server_t *s, job_t *j, int at, size_t above, char *hit, size_t cap, int *tried) {
+static int disk_write_pending_locked(const server_t *s, const char *path) {
+    if (s->diskq_cur && !strcmp(s->diskq_cur->path, path)) return 1;
+    for (const disk_write_t *w = s->diskq_head; w; w = w->next)
+        if (!strcmp(w->path, path)) return 1;
+    return 0;
+}
+
+static int disk_write_pending(server_t *s, const char *path) {
+    pthread_mutex_lock(&s->diskq_mu);
+    const int pending = disk_write_pending_locked(s, path);
+    pthread_mutex_unlock(&s->diskq_mu);
+    return pending;
+}
+
+/* the longest boundary on disk whose snapshot loads; *changed is nonzero when a failed probe changed the context */
+static size_t disk_load(server_t *s, job_t *j, int at, size_t above, char *hit, size_t cap, int *changed) {
+    *changed = 0;
     if (!s->prefix_dir) return 0;
+    const int64_t before = nn_ctx_pos(s->pool[at]);
     char path[4096];
     for (size_t n = j->n_ids / DISK_CACHE_STEP * DISK_CACHE_STEP; n > above; n -= DISK_CACHE_STEP) {
-        if (!disk_path(s, j->ids, n, path, sizeof path) || access(path, F_OK) != 0) continue;
-        *tried = 1;
+        if (!disk_path(s, j->ids, n, path, sizeof path) || disk_write_pending(s, path) || access(path, F_OK) != 0)
+            continue;
         const int rc = nn_ctx_load_prefix(s->pool[at], path, j->ids, n);
         if (rc == NN_OK) {
             snprintf(hit, cap, "%s", path);
@@ -347,6 +377,7 @@ static size_t disk_load(server_t *s, job_t *j, int at, size_t above, char *hit, 
         }
         if (rc == NN_E_FORMAT || rc == NN_E_ARG) unlink(path);
     }
+    *changed = nn_ctx_pos(s->pool[at]) != before;
     return 0;
 }
 
@@ -414,11 +445,81 @@ static void disk_touch(const char *path) {
     utime(path, &t);
 }
 
+/* writes queued snapshots in order, including every one left when the server closes */
+static void *disk_writer(void *arg) {
+    server_t *s = arg;
+    for (;;) {
+        pthread_mutex_lock(&s->diskq_mu);
+        while (!s->diskq_head && !s->diskq_closing) pthread_cond_wait(&s->diskq_cv, &s->diskq_mu);
+        disk_write_t *w = s->diskq_head;
+        if (!w) {
+            pthread_mutex_unlock(&s->diskq_mu);
+            break;
+        }
+        s->diskq_head = w->next;
+        if (!s->diskq_head) s->diskq_tail = NULL;
+        s->diskq_bytes -= w->bytes;
+        s->diskq_cur = w;
+        pthread_mutex_unlock(&s->diskq_mu);
+
+        const int rc = nn_snap_write(w->snap, w->path);
+        if (rc != NN_OK)
+            fprintf(stderr, "nomnom serve: could not write prefix snapshot %s: %s\n", w->path, nn_last_error());
+        disk_evict(s);
+        nn_snap_free(w->snap);
+
+        pthread_mutex_lock(&s->diskq_mu);
+        s->diskq_cur = NULL;
+        pthread_mutex_unlock(&s->diskq_mu);
+        free(w->path);
+        free(w);
+    }
+    return NULL;
+}
+
+static void disk_write_free(disk_write_t *w) {
+    nn_snap_free(w->snap);
+    free(w->path);
+    free(w);
+}
+
 static void disk_save(server_t *s, job_t *j, size_t n) {
     if (!s->prefix_dir || !n || n % DISK_CACHE_STEP) return;
     char path[4096];
-    if (!disk_path(s, j->ids, n, path, sizeof path)) return;
-    if (nn_ctx_save(s->pool[j->at], path) == NN_OK) disk_evict(s);
+    if (!disk_path(s, j->ids, n, path, sizeof path) || disk_write_pending(s, path)) return;
+    nn_snap_t *snap = NULL;
+    if (nn_ctx_snapshot(s->pool[j->at], &snap) != NN_OK) return;
+    disk_write_t *w = calloc(1, sizeof *w);
+    if (w) w->path = malloc(strlen(path) + 1);
+    if (!w || !w->path) {
+        free(w);
+        nn_snap_free(snap);
+        return;
+    }
+    snprintf(w->path, strlen(path) + 1, "%s", path);
+    w->snap = snap;
+    w->bytes = nn_snap_bytes(snap);
+
+    pthread_mutex_lock(&s->diskq_mu);
+    const int duplicate = disk_write_pending_locked(s, path);
+    const int over = w->bytes > DISK_WRITE_CAP || s->diskq_bytes > DISK_WRITE_CAP - w->bytes;
+    const int closing = s->diskq_closing;
+    const uint64_t queued = s->diskq_bytes;
+    if (!closing && !duplicate && !over) {
+        if (s->diskq_tail) s->diskq_tail->next = w;
+        else s->diskq_head = w;
+        s->diskq_tail = w;
+        s->diskq_bytes += w->bytes;
+        pthread_cond_signal(&s->diskq_cv);
+    }
+    pthread_mutex_unlock(&s->diskq_mu);
+    if (closing || duplicate || over) {
+        if (over && !duplicate && !closing)
+            fprintf(stderr, "nomnom serve: prefix snapshot %s (%llu bytes) skipped; %llu bytes queued (cap %llu)\n",
+                    path, (unsigned long long)w->bytes, (unsigned long long)queued,
+                    (unsigned long long)DISK_WRITE_CAP);
+        disk_write_free(w);
+    }
 }
 
 /* Gives job j a context. A context that holds a cached prompt which is a proper prefix of j's lends
@@ -435,15 +536,16 @@ static void place(server_t *s, job_t *j) {
     int i = spare(s, hit);
     if (i < 0) i = hit;
     if (hit >= 0) s->used[hit] = ++s->clock;
-    int disk_try = 0;
+    int disk_changed = 0;
     size_t disk_n = 0;
-    if (i >= 0) disk_n = disk_load(s, j, i, mem_n, dpath, sizeof dpath, &disk_try);
+    if (i >= 0) disk_n = disk_load(s, j, i, mem_n, dpath, sizeof dpath, &disk_changed);
     if (disk_n) {
         j->fed = disk_n;
         disk_touch(dpath);
     } else {
-        if (hit >= 0 && (!disk_try || i != hit) && (i == hit || nn_ctx_copy(s->pool[i], s->pool[hit]) == NN_OK))
-            j->fed = mem_n;
+        const int hit_intact = hit >= 0 && nn_ctx_pos(s->pool[hit]) == (int64_t)mem_n;
+        if (hit_intact && i == hit && !disk_changed) j->fed = mem_n;
+        else if (hit_intact && i != hit && nn_ctx_copy(s->pool[i], s->pool[hit]) == NN_OK) j->fed = mem_n;
         else if (i >= 0) nn_ctx_reset(s->pool[i]);
     }
     j->cached = j->fed;
@@ -1048,11 +1150,13 @@ int nn_serve(const nn_serve_opts_t *o, char *err, size_t errsz) {
     s.family = nn_model_family(s.m);
     int32_t *probe = NULL;
     size_t n_probe = 0;
-    int ret = -1, lfd = -1, sched = 0;
-    pthread_t sched_thread;
+    int ret = -1, lfd = -1, sched = 0, disk_thread_on = 0;
+    pthread_t sched_thread, disk_thread;
     pthread_mutex_init(&s.mu, NULL);
     pthread_cond_init(&s.work, NULL);
     pthread_cond_init(&s.idle, NULL);
+    pthread_mutex_init(&s.diskq_mu, NULL);
+    pthread_cond_init(&s.diskq_cv, NULL);
     if (s.prefix_dir && model_key_read(o->artifact, s.model_key, err, errsz) != 0) goto done;
     if (nn_tokenize(s.m, "", 0, &probe, &n_probe) != NN_OK) {
         snprintf(err, errsz, "%s", nn_last_error());
@@ -1072,6 +1176,14 @@ int nn_serve(const nn_serve_opts_t *o, char *err, size_t errsz) {
         snprintf(err, errsz, "listen on %s:%d: %s", o->host, o->port, strerror(errno));
         goto done;
     }
+    if (s.prefix_dir) {
+        disk_evict(&s);
+        if (pthread_create(&disk_thread, NULL, disk_writer, &s) != 0) {
+            snprintf(err, errsz, "could not start the prefix cache writer thread");
+            goto done;
+        }
+        disk_thread_on = 1;
+    }
     if (pthread_create(&sched_thread, NULL, scheduler, &s) != 0) {
         snprintf(err, errsz, "could not start the scheduler thread");
         goto done;
@@ -1081,7 +1193,6 @@ int nn_serve(const nn_serve_opts_t *o, char *err, size_t errsz) {
     sigemptyset(&sa.sa_mask);
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGTERM, &sa, NULL);
-    if (s.prefix_dir) disk_evict(&s);
     fprintf(stderr, "nomnom serve: %s (%s, ctx %lld, %d requests at a time) on http://%s:%d\n", o->artifact, s.family,
             (long long)o->ctx, s.n_pool, o->host, o->port);
     pthread_attr_t attr;
@@ -1121,6 +1232,13 @@ done:
     pthread_cond_signal(&s.work);
     pthread_mutex_unlock(&s.mu);
     if (sched) pthread_join(sched_thread, NULL);
+    if (disk_thread_on) {
+        pthread_mutex_lock(&s.diskq_mu);
+        s.diskq_closing = 1;
+        pthread_cond_signal(&s.diskq_cv);
+        pthread_mutex_unlock(&s.diskq_mu);
+        pthread_join(disk_thread, NULL);
+    }
     pthread_mutex_lock(&s.mu);
     while (s.conns > 0) wait_ms(&s.idle, &s.mu, 250);
     pthread_mutex_unlock(&s.mu);
@@ -1130,6 +1248,8 @@ done:
         nn_ctx_free(s.pool[i]);
     }
     nn_model_close(s.m);
+    pthread_cond_destroy(&s.diskq_cv);
+    pthread_mutex_destroy(&s.diskq_mu);
     pthread_cond_destroy(&s.idle);
     pthread_cond_destroy(&s.work);
     pthread_mutex_destroy(&s.mu);

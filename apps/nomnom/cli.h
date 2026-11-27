@@ -3,6 +3,7 @@
 
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 
 #include "nomnom/nomnom.h"
 
@@ -13,6 +14,30 @@ typedef struct {
     nn_gen_params_t gen;
     const char *stops[8];
 } cli_t;
+
+/* What a chat turn's prompt starts from in the live context. */
+typedef enum {
+    CHAT_START_RESET, /* prefill the whole prompt after a reset */
+    CHAT_START_HELD,  /* the live context already holds a prefix */
+    CHAT_START_SNAP,  /* copy the snapshot context, which holds a prefix */
+} chat_start_t;
+
+typedef struct {
+    chat_start_t kind;
+    size_t reused; /* prompt tokens the chosen start already holds */
+} chat_start_choice_t;
+
+/* Picks where a chat turn's prompt starts: of the live context's tokens and the snapshot context's,
+ * the one that is a prefix of the prompt and holds more of it (the live one on a tie, which needs no
+ * copy), else a reset. Either may hold the whole prompt: both keep the logits after their last token. */
+static inline chat_start_choice_t chat_start_choice(
+    const int32_t *held, size_t n_held, const int32_t *snap, size_t n_snap, const int32_t *ids, size_t n_ids) {
+    const int live = held && n_held <= n_ids && (n_held == 0 || memcmp(held, ids, n_held * sizeof *held) == 0);
+    const int copy = snap && n_snap && n_snap <= n_ids && memcmp(snap, ids, n_snap * sizeof *snap) == 0;
+    if (copy && (!live || n_snap > n_held)) return (chat_start_choice_t){CHAT_START_SNAP, n_snap};
+    if (live) return (chat_start_choice_t){CHAT_START_HELD, n_held};
+    return (chat_start_choice_t){CHAT_START_RESET, 0};
+}
 
 /* Tells a chat reply's reasoning from its answer by the special tokens that
  * open each part (nn_chat_render). */
@@ -29,6 +54,7 @@ typedef struct {
     reply_parts_t parts;
     char *answer;
     size_t len, cap;
+    double first; /* now_s() at the first generated token, 0 before it */
 } printer_t;
 
 double now_s(void);

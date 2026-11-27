@@ -171,8 +171,15 @@ int nn_ctx_copy(nn_ctx_t *dst, nn_ctx_t *src) {
     return NN_OK;
 }
 
-int nn_ctx_save(nn_ctx_t *c, const char *path) {
-    if (!c || !path) return fail(NN_E_ARG, "nn_ctx_save: NULL context or path");
+const int32_t *nn_ctx_tokens(nn_ctx_t *c, size_t *n) {
+    if (n) *n = 0;
+    if (!c || !n) return fail(NN_E_ARG, "nn_ctx_tokens: NULL context or count"), NULL;
+    return nn_exec_ctx_tokens(c->x, n, g_err, sizeof g_err);
+}
+
+int nn_ctx_snapshot(nn_ctx_t *c, nn_snap_t **out) {
+    if (!c || !out) return fail(NN_E_ARG, "nn_ctx_snapshot: NULL context or snapshot");
+    *out = NULL;
     const int drc = nn_exec_ctx_drain(c->x, g_err, sizeof g_err);
     if (drc != NN_OK) return drc;
     if (c->lazy_logits) {
@@ -180,7 +187,26 @@ int nn_ctx_save(nn_ctx_t *c, const char *path) {
         if (rc != NN_OK) return rc;
         c->lazy_logits = 0;
     }
-    return nn_exec_ctx_save(c->x, path, g_err, sizeof g_err);
+    return nn_exec_ctx_snapshot(c->x, out, g_err, sizeof g_err);
+}
+
+int nn_snap_write(const nn_snap_t *s, const char *path) {
+    if (!s || !path) return fail(NN_E_ARG, "nn_snap_write: NULL snapshot or path");
+    return nn_exec_snap_write(s, path, g_err, sizeof g_err);
+}
+
+uint64_t nn_snap_bytes(const nn_snap_t *s) { return nn_exec_snap_bytes(s); }
+
+void nn_snap_free(nn_snap_t *s) { nn_exec_snap_free(s); }
+
+int nn_ctx_save(nn_ctx_t *c, const char *path) {
+    if (!c || !path) return fail(NN_E_ARG, "nn_ctx_save: NULL context or path");
+    nn_snap_t *s = NULL;
+    const int rc = nn_ctx_snapshot(c, &s);
+    if (rc != NN_OK) return rc;
+    const int wrc = nn_snap_write(s, path);
+    nn_snap_free(s);
+    return wrc;
 }
 
 static int load_snapshot(nn_ctx_t *c, const char *path, const int32_t *ids, size_t n) {
@@ -565,10 +591,12 @@ static void spec_seed(nn_spec_t *sp) {
     sp->n_held = sp->a_held = 0;
 }
 
+static int spec_on(nn_model_t *m) { return nn_exec_model_exp(m->x)->spec && nn_exec_model_rows_ok(m->x); }
+
 int nn_spec_new(nn_spec_t **out, nn_model_t *m, const int32_t *prompt, size_t n) {
     *out = NULL;
     if (!m || (!prompt && n)) return fail(NN_E_ARG, "nn_spec_new: NULL model or prompt");
-    if (!nn_exec_model_exp(m->x)->spec || !nn_exec_model_rows_ok(m->x)) return NN_OK;
+    if (!spec_on(m)) return NN_OK;
     nn_spec_t *sp = calloc(1, sizeof *sp);
     if (!sp) return fail(NN_E_IO, "out of memory");
     sp->gram = nn_ngram_new(0, 0);
@@ -869,9 +897,15 @@ int nn_generate(nn_ctx_t *c, const int32_t *prompt, size_t n, const nn_gen_param
     }
     const int sampled = nn_gen_sampled(g);
     nn_spec_t *sp = NULL;
-    if (!sampled && (rc = nn_spec_new(&sp, c->m, prompt, n)) != NN_OK) {
-        nn_gen_free(g);
-        return rc;
+    if (!sampled) {
+        /* the drafter indexes everything the context holds, not only this call's prompt */
+        size_t held = 0;
+        const int32_t *ids = spec_on(c->m) ? nn_ctx_tokens(c, &held) : NULL;
+        rc = spec_on(c->m) && !ids ? NN_E_GPU : nn_spec_new(&sp, c->m, ids, held);
+        if (rc != NN_OK) {
+            nn_gen_free(g);
+            return rc;
+        }
     }
     if (sp) {
         rc = generate_spec(c, g, sp, t0);

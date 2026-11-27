@@ -183,6 +183,7 @@ void printer_init(printer_t *p, nn_model_t *m, int chat) {
 
 int print_token(void *user, int32_t id, const char *text, size_t len) {
     printer_t *p = user;
+    if (id >= 0 && !p->first) p->first = now_s();
     if (len && p->chat && p->parts.thinking) {
         if (p->tty) fprintf(p->out, "\033[2m%.*s\033[0m", (int)len, text);
     } else if (len) {

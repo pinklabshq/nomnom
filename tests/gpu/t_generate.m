@@ -7,12 +7,14 @@
  * argmax(nn_logits) decode steps, and its text equals nn_detokenize of its ids; max_tokens, callback stop,
  * continuation from the logits left behind, stop strings (including one split across tokens and one held
  * back to the end), the context end, sampling determinism, and that no callback text ends inside an
- * incomplete UTF-8 sequence. `nomnom ppl` must report the perplexity and top-1 accuracy of the same windows
- * scored through the public API. nn_ctx_copy must let a context continue another's prompt bit for bit, from
- * the source's logits or with more tokens, and
- * `nomnom serve` must answer a request that extends a cached prompt as it does without the cache, prefilling
- * only the new tokens, and end a stream that asks for usage with the usage chunk. Exits 77 without the
- * Python reference or the tokenizer files. */
+ * incomplete UTF-8 sequence. nn_ctx_tokens reports the prompt after a prefill and the prompt plus every
+ * token run after greedy and sampled generation. `nomnom ppl` must report the perplexity and top-1
+ * accuracy of the same windows scored through the public API. nn_ctx_copy must let a context continue
+ * another's prompt bit for bit, from the source's logits or with more tokens, and carry its token
+ * history, and `nomnom serve` must answer a request that extends a cached prompt as it does without the
+ * cache, prefilling only the new tokens, end a stream that asks for usage with the usage chunk, hit a disk
+ * snapshot left behind by a cleanly stopped server, and keep an in-memory hit when a corrupt longer disk snapshot
+ * is probed in the hit's own context. Exits 77 without the Python reference or the tokenizer files. */
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <math.h>
@@ -20,6 +22,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -27,6 +30,8 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include "format/nnq.h"
+#include "format/sha256.h"
 #include "nomnom/nomnom.h"
 
 #define PY ".venv/bin/python"
@@ -37,10 +42,11 @@ static int fails;
 
 #define CHECK(cond, ...)                                                                                               \
     do {                                                                                                               \
-        printf((cond) ? "ok   - " : "FAIL - ");                                                                        \
+        const int check_ok_ = (cond);                                                                                  \
+        printf(check_ok_ ? "ok   - " : "FAIL - ");                                                                     \
         printf(__VA_ARGS__);                                                                                           \
         printf("\n");                                                                                                  \
-        if (!(cond)) fails++;                                                                                          \
+        if (!check_ok_) fails++;                                                                                       \
     } while (0)
 
 static int sh(const char *cmd) {
@@ -263,6 +269,40 @@ static void test_generate(nn_model_t *m, nn_ctx_t *c) {
     CHECK(!memcmp(a.ids, ref, sizeof ref), "a penalty with penalty_last_n 0 changes nothing");
 }
 
+/* nn_ctx_tokens reports the ids of the positions a context holds: the prompt after a prefill, then
+ * the prompt and every token run, which is one fewer than generated. */
+static void test_ctx_tokens(nn_ctx_t *c) {
+    size_t n = 0;
+    nn_ctx_reset(c);
+    int rc = nn_prefill(c, prompt, N_PROMPT, 0);
+    const int32_t *held = rc == NN_OK ? nn_ctx_tokens(c, &n) : NULL;
+    CHECK(held && n == N_PROMPT && !memcmp(held, prompt, sizeof prompt), "ctx tokens after a prefill: %zu ids", n);
+
+    rec_t r;
+    nn_gen_params_t gp = {.max_tokens = N_GEN};
+    rc = gen(c, NULL, 0, &gp, &r, 0);
+    held = rc == NN_OK ? nn_ctx_tokens(c, &n) : NULL;
+    CHECK(held && r.n_ids > 0 && n == (size_t)N_PROMPT + (size_t)r.n_ids - 1 && !memcmp(held, prompt, sizeof prompt) &&
+              !memcmp(held + N_PROMPT, r.ids, ((size_t)r.n_ids - 1) * sizeof *r.ids),
+          "ctx tokens after greedy generation: the prompt plus every token run (%zu ids, %d generated)", n, r.n_ids);
+
+    gp = (nn_gen_params_t){.temp = 1.0f, .top_k = 200, .seed = 3, .max_tokens = 32};
+    nn_ctx_reset(c);
+    rc = nn_prefill(c, prompt, N_PROMPT, 0);
+    if (rc == NN_OK) rc = gen(c, NULL, 0, &gp, &r, 0);
+    held = rc == NN_OK ? nn_ctx_tokens(c, &n) : NULL;
+    CHECK(held && r.n_ids > 0 && n == (size_t)N_PROMPT + (size_t)r.n_ids - 1 && !memcmp(held, prompt, sizeof prompt) &&
+              !memcmp(held + N_PROMPT, r.ids, ((size_t)r.n_ids - 1) * sizeof *r.ids),
+          "ctx tokens after sampled generation: the prompt plus every token run (%zu ids, %d generated)", n, r.n_ids);
+
+    nn_ctx_reset(c);
+    n = 99;
+    held = nn_ctx_tokens(c, &n);
+    CHECK(held && n == 0 && nn_ctx_pos(c) == 0, "a reset context holds no tokens");
+    CHECK(!nn_ctx_tokens(NULL, &n) && strstr(nn_last_error(), "NULL context"),
+          "ctx tokens: a NULL context is an error: %s", nn_last_error());
+}
+
 /* The experimental proxy must reproduce greedy decoding exactly at K = 64 on the tiny fixture, while a
  * file without the proxy refuses the knob instead of silently taking the slow path. */
 static void test_unembed_proxy(const char *proxy_nnq, const char *plain_nnq, const char *augmented_nnq) {
@@ -372,6 +412,11 @@ static void test_copy(const char *nnq) {
     CHECK(rc == NN_OK && nn_ctx_pos(b) == 40 && nn_logits(b) && !memcmp(nn_logits(b), nn_logits(a), V * 4) &&
               nn_logits_row(b, 39) == nn_logits(b),
           "copy: position and the source's logits");
+    {
+        size_t nb = 0;
+        const int32_t *tb = rc == NN_OK ? nn_ctx_tokens(b, &nb) : NULL;
+        CHECK(tb && nb == 40 && !memcmp(tb, ids, 40 * sizeof *ids), "copy: the token history comes along");
+    }
     rec_t rcopy, rsrc;
     nn_ctx_t *cont = rc == NN_OK ? nn_ctx_new(m) : NULL;
     int crc = cont ? nn_ctx_copy(cont, a) : NN_E_GPU;
@@ -437,33 +482,185 @@ static void json_text(const char *s, char *out, size_t cap) {
     snprintf(out, cap, "%.*s", (int)(n < cap ? n : cap - 1), p ? p : "");
 }
 
-/* nomnom serve with its prompt caches: B, then A (a prefix of B), then B again, which must start
- * from A's cached context and answer as the first time; A's second run uses the disk snapshot */
-static void test_serve_cache(const char *cli, const char *nnq, const char *dir) {
-    char port_s[16], log[1200], prefix[1200], clean[1400], a[1024], b[1100], exact[600], body[2048], r1[16384],
-        r2[16384], r3[16384], t1[8192], t3[8192];
-    const int port = 20000 + (int)(getpid() % 20000);
+
+static uint64_t le64_at(const uint8_t *p) {
+    uint64_t x = 0;
+    for (int i = 0; i < 8; i++) x |= (uint64_t)p[i] << (8 * i);
+    return x;
+}
+
+static int model_key_read(const char *path, uint8_t out[NNQ_HEADER_SHA]) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    uint8_t pre[NNQ_PREAMBLE];
+    int ok = fread(pre, 1, sizeof pre, f) == sizeof pre && !memcmp(pre, "NNQ3", 4);
+    if (ok) {
+        const uint64_t hlen = le64_at(pre + 8);
+        ok = hlen <= INT64_MAX - NNQ_PREAMBLE && fseeko(f, (off_t)(NNQ_PREAMBLE + hlen), SEEK_SET) == 0 &&
+             fread(out, 1, NNQ_HEADER_SHA, f) == NNQ_HEADER_SHA;
+    }
+    fclose(f);
+    return ok ? 0 : -1;
+}
+
+static void hash_u64(nn_sha256_t *h, uint64_t x) {
+    uint8_t b[8];
+    for (int i = 0; i < 8; i++) b[i] = (uint8_t)(x >> (8 * i));
+    nn_sha256_update(h, b, sizeof b);
+}
+
+/* the server's snapshot path for ids[0..n), so the test can corrupt exactly that entry */
+static int serve_snapshot_path(nn_model_t *m, const char *nnq, const char *dir, int64_t ctx, const int32_t *ids,
+                               size_t n, char *out, size_t cap) {
+    uint8_t key[NNQ_HEADER_SHA];
+    if (model_key_read(nnq, key) != 0) return 0;
+    nn_sha256_t h;
+    nn_sha256_init(&h);
+    nn_sha256_update(&h, key, sizeof key);
+    hash_u64(&h, (uint64_t)ctx);
+    const char *knobs = nn_model_knobs(m);
+    hash_u64(&h, strlen(knobs));
+    nn_sha256_update(&h, knobs, strlen(knobs));
+    hash_u64(&h, n);
+    nn_sha256_update(&h, ids, n * sizeof *ids);
+    uint8_t d[32];
+    nn_sha256_final(&h, d);
+    const int k = snprintf(out, cap, "%s/", dir);
+    if (k < 0 || (size_t)k + 64 >= cap) return 0;
+    for (int i = 0; i < 32; i++) snprintf(out + k + 2 * i, 3, "%02x", d[i]);
+    return 1;
+}
+
+/* the detokenized first n ids when re-tokenizing them gives exactly those ids back */
+static char *roundtrip_prefix(nn_model_t *m, const int32_t *ids, size_t min, size_t max, size_t *out_n) {
+    for (size_t n = min; n <= max; n++) {
+        char *text = NULL;
+        size_t len = 0;
+        if (nn_detokenize(m, ids, n, &text, &len) != NN_OK) continue;
+        int32_t *back = NULL;
+        size_t bn = 0;
+        const int same = text && nn_tokenize(m, text, len, &back, &bn) == NN_OK && bn == n &&
+                         !memcmp(back, ids, n * sizeof *ids);
+        free(back);
+        if (same) {
+            *out_n = n;
+            return text;
+        }
+        free(text);
+    }
+    return NULL;
+}
+
+static int serve_start(const char *cli, const char *nnq, int port, int ctx, int parallel, const char *prefix,
+                       const char *log, pid_t *out) {
+    char port_s[16], ctx_s[16], parallel_s[16];
     snprintf(port_s, sizeof port_s, "%d", port);
-    snprintf(log, sizeof log, "%s/t_generate_serve.log", dir);
-    snprintf(prefix, sizeof prefix, "%s/t_generate_prefix", dir);
-    snprintf(clean, sizeof clean, "rm -rf '%s'", prefix);
-    if (sh(clean) != 0) return;
-    char *const argv[] = {(char *)cli, "serve",      (char *)nnq, "--port",         port_s, "--ctx",
-                          "1024",      "--parallel", "3",         "--prefix-cache", prefix, NULL};
+    snprintf(ctx_s, sizeof ctx_s, "%d", ctx);
+    snprintf(parallel_s, sizeof parallel_s, "%d", parallel);
+    char *argv[16];
+    int n = 0;
+    argv[n++] = (char *)cli;
+    argv[n++] = "serve";
+    argv[n++] = (char *)nnq;
+    argv[n++] = "--port";
+    argv[n++] = port_s;
+    argv[n++] = "--ctx";
+    argv[n++] = ctx_s;
+    argv[n++] = "--parallel";
+    argv[n++] = parallel_s;
+    if (prefix) {
+        argv[n++] = "--prefix-cache";
+        argv[n++] = (char *)prefix;
+    }
+    argv[n] = NULL;
     posix_spawn_file_actions_t fa;
     posix_spawn_file_actions_init(&fa);
     posix_spawn_file_actions_addopen(&fa, 2, log, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    extern char **environ;
+    const int rc = posix_spawn(out, cli, &fa, NULL, argv, environ);
+    posix_spawn_file_actions_destroy(&fa);
+    return rc == 0 ? 0 : -1;
+}
+
+static int serve_ready(int port) {
+    char r[512];
+    for (int i = 0; i < 200; i++) {
+        if (http_post(port, "/health", NULL, r, sizeof r) == 0 && strstr(r, "\"ok\"")) return 1;
+        usleep(50000);
+    }
+    return 0;
+}
+
+static int serve_stop(pid_t pid) {
+    kill(pid, SIGINT);
+    int st = 0;
+    waitpid(pid, &st, 0);
+    return WIFEXITED(st) && WEXITSTATUS(st) == 0;
+}
+
+typedef struct {
+    int port, rc;
+    const char *body;
+    atomic_int ready;
+} hold_post_t;
+
+/* a streaming request whose headers say the scheduler has admitted it; the stream then stays open */
+static void *post_hold(void *p) {
+    hold_post_t *j = p;
+    j->rc = -1;
+    const int fd = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons((uint16_t)j->port)};
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (fd < 0 || connect(fd, (struct sockaddr *)&a, sizeof a) != 0) {
+        if (fd >= 0) close(fd);
+        return NULL;
+    }
+    char head[256];
+    const int hl = snprintf(head, sizeof head, "POST /v1/completions HTTP/1.1\r\nContent-Length: %zu\r\n\r\n",
+                            strlen(j->body));
+    if (send(fd, head, (size_t)hl, 0) == hl && send(fd, j->body, strlen(j->body), 0) == (ssize_t)strlen(j->body)) {
+        char buf[1024];
+        int state = 0;
+        for (ssize_t k; (k = recv(fd, buf, sizeof buf, 0)) > 0;) {
+            for (ssize_t q = 0; q < k && !atomic_load_explicit(&j->ready, memory_order_acquire); q++) {
+                const char ch = buf[q];
+                if ((state == 0 || state == 2) && ch == '\r') state++;
+                else if ((state == 1 || state == 3) && ch == '\n') state++;
+                else state = ch == '\r';
+                if (state == 4) atomic_store_explicit(&j->ready, 1, memory_order_release);
+            }
+        }
+        j->rc = 0;
+    }
+    close(fd);
+    return NULL;
+}
+
+static int hold_ready(hold_post_t *j) {
+    for (int i = 0; i < 200; i++) {
+        if (atomic_load_explicit(&j->ready, memory_order_acquire)) return 1;
+        usleep(1000);
+    }
+    return 0;
+}
+
+/* nomnom serve with its prompt caches: B, then A (a prefix of B), then B again, which must start
+ * from A's cached context and answer as the first time; A's second run uses the disk snapshot */
+static void test_serve_cache(const char *cli, const char *nnq, const char *dir) {
+    char log[1200], restart_log[1200], prefix[1200], clean[1400], a[1024], b[1100], exact[600], body[2048],
+        r1[16384], r2[16384], r3[16384], t1[8192], t3[8192];
+    const int port = 20000 + (int)(getpid() % 20000);
+    snprintf(log, sizeof log, "%s/t_generate_serve.log", dir);
+    snprintf(restart_log, sizeof restart_log, "%s/t_generate_serve_restart.log", dir);
+    snprintf(prefix, sizeof prefix, "%s/t_generate_prefix", dir);
+    snprintf(clean, sizeof clean, "rm -rf '%s'", prefix);
+    if (sh(clean) != 0) return;
     pid_t pid;
-    if (posix_spawn(&pid, cli, &fa, NULL, argv, NULL) != 0) {
+    if (serve_start(cli, nnq, port, 1024, 3, prefix, log, &pid) != 0) {
         CHECK(0, "serve: could not start %s", cli);
         return;
     }
-    posix_spawn_file_actions_destroy(&fa);
-    int up = 0;
-    for (int i = 0; i < 200 && !up; i++) {
-        up = http_post(port, "/health", NULL, r1, sizeof r1) == 0 && strstr(r1, "\"ok\"");
-        if (!up) usleep(50000);
-    }
+    const int up = serve_ready(port);
     size_t n = 0;
     for (int i = 0; i < 300; i++) n += (size_t)snprintf(a + n, sizeof a - n, "%s%c", i ? "," : "", "abcdefgh"[i % 8]);
     snprintf(b, sizeof b, "%s,z,y", a);
@@ -499,10 +696,127 @@ static void test_serve_cache(const char *cli, const char *nnq, const char *dir) 
     const char *usage = strstr(r1, "\"choices\":[],\"usage\":"), *done = strstr(r1, "data: [DONE]");
     CHECK(ok && usage && done && usage < done && json_int(usage, "\"completion_tokens\":") == 4,
           "serve: a stream with include_usage ends with the usage chunk before [DONE]");
-    kill(pid, SIGINT);
-    int st = 0;
-    waitpid(pid, &st, 0);
-    CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0, "serve: exits cleanly on SIGINT");
+    CHECK(serve_stop(pid), "serve: exits cleanly on SIGINT");
+
+    if (serve_start(cli, nnq, port, 1024, 3, prefix, restart_log, &pid) != 0) {
+        CHECK(0, "serve: could not restart %s", cli);
+        return;
+    }
+    const int up_restart = serve_ready(port);
+    snprintf(body, sizeof body, "{\"prompt\":\"%s\",\"max_tokens\":4}", a);
+    const int rok = up_restart && http_post(port, "/v1/completions", body, r2, sizeof r2) == 0;
+    CHECK(rok && json_int(r2, "\"prompt_tokens\":") == pa && json_int(r2, "\"cached_tokens\":") == disk,
+          "serve: a fresh server process hits the flushed disk snapshot (%ld of %ld)",
+          json_int(r2, "\"cached_tokens\":"), pa);
+    CHECK(serve_stop(pid), "serve: the restarted server exits cleanly on SIGINT");
+}
+
+/* a corrupt disk snapshot probed in the memory hit's own context must not destroy that hit */
+static void test_serve_probe_fallback(const char *cli, const char *nnq, const char *dir) {
+    char log[1200], prefix[1200], clean[1400], seed[2400], body[4096], hold_a[4096], hold_b[4096], r0[16384],
+        rh[16384], r1[16384], t0[8192], t1[8192], path512[4096], path1024[4096];
+    const int port = 20000 + (int)(getpid() % 20000);
+    snprintf(log, sizeof log, "%s/t_generate_serve_probe.log", dir);
+    snprintf(prefix, sizeof prefix, "%s/t_generate_probe_prefix", dir);
+    snprintf(clean, sizeof clean, "rm -rf '%s'", prefix);
+    if (sh(clean) != 0) return;
+
+    nn_model_t *m = NULL;
+    if (nn_model_open(nnq, NULL, &m) != NN_OK) {
+        CHECK(0, "serve probe: open %s: %s", nnq, nn_last_error());
+        return;
+    }
+    size_t seed_len = 0;
+    for (int i = 0; i < 1100; i++) {
+        if (i) seed[seed_len++] = ',';
+        seed[seed_len++] = "abcdefgh"[i % 8];
+    }
+    seed[seed_len] = 0;
+    int32_t *ids = NULL;
+    size_t n_ids = 0, target_n = 0, hit_n = 0;
+    char *target = NULL, *hit = NULL;
+    const int tokenized = nn_tokenize(m, seed, seed_len, &ids, &n_ids) == NN_OK;
+    if (tokenized && n_ids >= 1200) target = roundtrip_prefix(m, ids, 1025, 1200, &target_n);
+    if (target) hit = roundtrip_prefix(m, ids, 600, 1023, &hit_n);
+    int in_vocab = 1;
+    for (size_t i = 0; i < target_n; i++) in_vocab &= ids[i] >= 0 && ids[i] < nn_model_vocab(m);
+    const int have_prompt = target && hit && target_n > 1024 && hit_n < 1024 && in_vocab;
+    CHECK(have_prompt, "serve probe: build a token-exact prompt pair (%zu tokens in the seed)", n_ids);
+    if (!have_prompt) goto done;
+    if (!serve_snapshot_path(m, nnq, prefix, 2048, ids, 512, path512, sizeof path512) ||
+        !serve_snapshot_path(m, nnq, prefix, 2048, ids, 1024, path1024, sizeof path1024)) {
+        CHECK(0, "serve probe: compute the snapshot paths");
+        goto done;
+    }
+
+    pid_t pid;
+    if (serve_start(cli, nnq, port, 2048, 3, prefix, log, &pid) != 0) {
+        CHECK(0, "serve probe: could not start %s", cli);
+        goto done;
+    }
+    const int up = serve_ready(port);
+    snprintf(body, sizeof body, "{\"prompt\":\"%s\",\"max_tokens\":8}", target);
+    const int base_ok = up && http_post(port, "/v1/completions", body, r0, sizeof r0) == 0;
+    json_text(r0, t0, sizeof t0);
+    CHECK(base_ok && t0[0] && json_int(r0, "\"completion_tokens\":") == 8, "serve probe: the baseline prompt answers");
+
+    int made = 0;
+    for (int i = 0; i < 100 && !made; i++) {
+        made = access(path1024, F_OK) == 0;
+        if (!made) usleep(50000);
+    }
+    CHECK(made, "serve probe: the background writer wrote the 1024-token snapshot");
+    int corrupted = 0;
+    if (made) {
+        FILE *f = fopen(path1024, "w");
+        corrupted = f && fwrite("corrupt", 1, 7, f) == 7;
+        if (f) corrupted &= fclose(f) == 0;
+    }
+    CHECK(corrupted, "serve probe: corrupt the longer snapshot");
+
+    snprintf(body, sizeof body, "{\"prompt\":\"%s\",\"max_tokens\":8}", hit);
+    const int hit_ok = corrupted && http_post(port, "/v1/completions", body, rh, sizeof rh) == 0 &&
+                       json_int(rh, "\"completion_tokens\":") == 8;
+    int short_made = 0;
+    for (int i = 0; i < 100 && hit_ok && !short_made; i++) {
+        short_made = access(path512, F_OK) == 0;
+        if (!short_made) usleep(50000);
+    }
+    int short_corrupt = 0;
+    if (short_made) {
+        FILE *f = fopen(path512, "w");
+        short_corrupt = f && fwrite("corrupt", 1, 7, f) == 7;
+        if (f) short_corrupt &= fclose(f) == 0;
+    }
+    CHECK(short_corrupt, "serve probe: corrupt the shorter snapshot before the occupying requests");
+
+    snprintf(hold_a, sizeof hold_a, "{\"prompt\":\"%s\",\"max_tokens\":512,\"stream\":true}", hit);
+    snprintf(hold_b, sizeof hold_b, "{\"prompt\":\"%s\",\"max_tokens\":512,\"stream\":true}", hit);
+    hold_post_t ha = {.port = port, .rc = -1, .body = hold_a}, hb = {.port = port, .rc = -1, .body = hold_b};
+    atomic_init(&ha.ready, 0);
+    atomic_init(&hb.ready, 0);
+    pthread_t ta, tb;
+    const int ca = hit_ok && short_corrupt ? pthread_create(&ta, NULL, post_hold, &ha) : -1;
+    const int ready_a = ca == 0 && hold_ready(&ha);
+    const int cb = ready_a ? pthread_create(&tb, NULL, post_hold, &hb) : -1;
+    const int ready_b = cb == 0 && hold_ready(&hb);
+
+    snprintf(body, sizeof body, "{\"prompt\":\"%s\",\"max_tokens\":8}", target);
+    const int probe_ok = ready_b && http_post(port, "/v1/completions", body, r1, sizeof r1) == 0;
+    json_text(r1, t1, sizeof t1);
+    CHECK(probe_ok && json_int(r1, "\"cached_tokens\":") == (long)hit_n && !strcmp(t0, t1),
+          "serve: a corrupt longer disk snapshot keeps the memory hit (%ld of %zu cached)",
+          json_int(r1, "\"cached_tokens\":"), hit_n);
+
+    CHECK(serve_stop(pid), "serve probe: exits cleanly on SIGINT");
+    if (ca == 0) pthread_join(ta, NULL);
+    if (cb == 0) pthread_join(tb, NULL);
+
+done:
+    free(target);
+    free(hit);
+    free(ids);
+    nn_model_close(m);
 }
 
 typedef struct {
@@ -731,6 +1045,7 @@ int main(int argc, char **argv) {
         nn_ctx_t *c = nn_ctx_new(m);
         test_text(m);
         test_generate(m, c);
+        test_ctx_tokens(c);
         nn_ctx_free(c);
         nn_model_close(m);
     }
@@ -740,6 +1055,7 @@ int main(int argc, char **argv) {
     snprintf(def, sizeof def, "%s/tests", build);
     test_ppl(cli, nnq, def);
     test_serve_cache(cli, nnq, def);
+    test_serve_probe_fallback(cli, nnq, def);
     test_serve_spec(cli, zeroq, def);
     printf("t_generate: %s\n", fails ? "FAILED" : "all passed");
     return fails ? 1 : 0;

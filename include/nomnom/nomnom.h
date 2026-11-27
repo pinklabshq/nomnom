@@ -30,6 +30,7 @@ enum {
 
 typedef struct nn_model nn_model_t;
 typedef struct nn_ctx nn_ctx_t;
+typedef struct nn_snap nn_snap_t;
 
 typedef struct {
     int64_t ctx; /* positions of each of the model's contexts; 0 = 4096, at most 32768 */
@@ -122,15 +123,32 @@ void nn_ctx_reset(nn_ctx_t *c);
  * src. NN_E_ARG for NULL, equal or foreign contexts; NN_E_GPU when src needs a
  * reset or the copy fails, which leaves dst to be reset. */
 int nn_ctx_copy(nn_ctx_t *dst, nn_ctx_t *src);
-/* Saves the context's whole state to path atomically: KV caches, conv states, logits,
- * position and the ids of the tokens run. nn_ctx_load reads it back into a context of
- * the same model and context size, validates the model file, experimental knobs and
+/* The ids of the positions the context holds, in order, after waiting for any
+ * step in flight; *n gets their count. NULL with nn_last_error set when the
+ * context failed or its history is incomplete. The pointer stays valid until
+ * the next call that changes the context. */
+const int32_t *nn_ctx_tokens(nn_ctx_t *c, size_t *n);
+/* Saves the context's whole state to path atomically: the KV rows in use, conv states,
+ * logits, position and the ids of the tokens run. nn_ctx_load reads it back into a context
+ * of the same model and context size, validates the model file, experimental knobs and
  * state sizes, and restores the logits; a mismatch is NN_E_FORMAT, except a context
  * size mismatch, which is NN_E_ARG. nn_ctx_load_prefix additionally requires the
- * stored ids to be ids[0..n). IO errors are NN_E_IO and GPU errors NN_E_GPU. */
+ * stored ids to be ids[0..n). A load that fails before overwriting leaves the context
+ * exactly as it was (position, logits and state); a failure after overwriting starts
+ * resets it to position 0. IO errors are NN_E_IO and GPU errors NN_E_GPU. */
 int nn_ctx_save(nn_ctx_t *c, const char *path);
 int nn_ctx_load(nn_ctx_t *c, const char *path);
 int nn_ctx_load_prefix(nn_ctx_t *c, const char *path, const int32_t *ids, size_t n);
+/* Captures c's state into host memory: the KV rows in use, conv states, logits
+ * (materializing lazy proxy logits first, as nn_ctx_save does), position and token ids.
+ * One GPU blit; no file IO. NN_E_GPU and NN_E_ARG as nn_ctx_save. */
+int nn_ctx_snapshot(nn_ctx_t *c, nn_snap_t **out);
+/* Writes s to path atomically (temporary file, fsync, rename, fsync of the directory).
+ * Touches no GPU state and no context, so it may run on another thread while the model's
+ * contexts run; errors are reported through that thread's nn_last_error. NN_E_IO. */
+int nn_snap_write(const nn_snap_t *s, const char *path);
+uint64_t nn_snap_bytes(const nn_snap_t *s); /* file size the snapshot writes */
+void nn_snap_free(nn_snap_t *s);
 
 /* Text functions need the model file's tokenizer region and return
  * NN_E_UNSUPPORTED (NULL for nn_chat_render) without one. ids/text are

@@ -669,6 +669,21 @@ int main(int argc, char **argv) {
     compare_gen(zc0, zc1, partial, 8, 3, 0, "zero: partial acceptance is token-identical", &d);
     expect("zero: at the 0.5 prior the gate verifies one of three drafts", d.steps == 1 && d.drafted == 1 && d.accepted == 1,
            "verify %lld drafted %lld accepted %lld", (long long)d.steps, (long long)d.drafted, (long long)d.accepted);
+    {
+        rec_t r;
+        memset(&r, 0, sizeof r);
+        const nn_gen_params_t gp = {.max_tokens = 3, .ignore_eos = 1};
+        nn_ctx_reset(zc1);
+        const nn_stats_t before = *nn_stats(zc1);
+        int rc = nn_prefill(zc1, partial, 8, 0);
+        if (rc == NN_OK) rc = nn_generate(zc1, NULL, 0, &gp, record, &r);
+        const nn_stats_t after = *nn_stats(zc1);
+        expect("zero: a continuation without a prompt drafts from the tokens the context holds",
+               rc == NN_OK && r.n == 3 && after.spec_steps - before.spec_steps == 1 &&
+                   after.spec_drafted - before.spec_drafted == 1,
+               "rc %d tokens %d verify %lld drafted %lld", rc, r.n, (long long)(after.spec_steps - before.spec_steps),
+               (long long)(after.spec_drafted - before.spec_drafted));
+    }
     compare_gen(zc0, zc1, partial, 8, 2, 0, "zero: max_tokens stops inside partial acceptance", &d);
     expect("zero: the stopped step still verifies its draft",
            d.steps == 1 && d.drafted == 1 && d.accepted == 1, "verify %lld drafted %lld accepted %lld",

@@ -26,10 +26,13 @@ static int push(history_t *h, const char *role, const char *content) {
 
 static void pop(history_t *h) { free((char *)h->msgs[--h->n].content); }
 
-/* One reply per user turn. Contexts cannot drop positions, so every turn
- * resets the context and prefills the whole conversation again: the prefill
- * cost grows with the history. */
-static int turn(nn_model_t *m, nn_ctx_t *c, history_t *h, const cli_t *o) {
+/* One reply per user turn. The rendered prompt is the whole conversation, but
+ * only its tail is prefilled when the live context's tokens are a prefix of
+ * it, or when the snapshot taken after the previous turn's prompt is; only a
+ * context that matches neither is reset and prefilled whole. The snapshot is
+ * refreshed with this turn's prompt before generation, since the template can
+ * render the previous answer without the reasoning the model generated. */
+static int turn(nn_model_t *m, nn_ctx_t *c, nn_ctx_t **snap_p, history_t *h, const cli_t *o) {
     char *text = nn_chat_render(m, h->msgs, h->n, o->effort);
     if (!text) {
         fprintf(stderr, "chat template: %s\n", nn_last_error());
@@ -43,27 +46,67 @@ static int turn(nn_model_t *m, nn_ctx_t *c, history_t *h, const cli_t *o) {
         fprintf(stderr, "tokenize: %s\n", nn_last_error());
         return -1;
     }
-    nn_ctx_reset(c);
-    printer_t pr;
-    printer_init(&pr, m, 1);
-    rc = nn_generate(c, ids, n_ids, &o->gen, print_token, &pr);
-    free(ids);
-    fputc('\n', stdout);
-    fflush(stdout);
-    if (rc == NN_E_CTX && nn_ctx_pos(c) == 0) {
+    const double t0 = now_s();
+    double first = 0;
+    size_t n_held = 0, n_snap = 0;
+    const int32_t *held = nn_ctx_tokens(c, &n_held);
+    nn_ctx_t *snap = *snap_p;
+    const int32_t *snap_ids = snap ? nn_ctx_tokens(snap, &n_snap) : NULL;
+    const chat_start_choice_t start = chat_start_choice(held, n_held, snap_ids, n_snap, ids, n_ids);
+    size_t reused = start.reused;
+    if (start.kind == CHAT_START_SNAP) {
+        if (nn_ctx_copy(c, snap) != NN_OK) {
+            if (o->stats)
+                fprintf(stderr, "chat: snapshot copy failed, prefilling the whole prompt: %s\n", nn_last_error());
+            nn_ctx_reset(c);
+            reused = 0;
+            nn_ctx_free(snap);
+            *snap_p = NULL;
+        }
+    } else if (start.kind == CHAT_START_RESET) {
+        nn_ctx_reset(c);
+    }
+    rc = n_ids > reused ? nn_prefill(c, ids + reused, n_ids - reused, 0) : NN_OK;
+    if (rc == NN_E_CTX) {
         fprintf(stderr, "the conversation (%zu tokens) no longer fits the context; start a new chat\n", n_ids);
         pop(h);
-    } else if (rc != NN_OK && rc != NN_E_CTX) {
-        fprintf(stderr, "generate failed: %s\n", nn_last_error());
-        free(pr.answer);
+    } else if (rc != NN_OK) {
+        fprintf(stderr, "prefill failed: %s\n", nn_last_error());
+        free(ids);
         return -1;
-    } else if (push(h, "assistant", pr.answer ? pr.answer : "") != 0) {
-        fprintf(stderr, "out of memory\n");
+    } else {
+        const int snap_holds = start.kind == CHAT_START_SNAP && reused == n_ids;
+        if (*snap_p && !snap_holds && nn_ctx_copy(*snap_p, c) != NN_OK) {
+            if (o->stats) fprintf(stderr, "chat: prompt snapshot refresh failed, dropping it: %s\n", nn_last_error());
+            nn_ctx_free(*snap_p);
+            *snap_p = NULL;
+        }
+        printer_t pr;
+        printer_init(&pr, m, 1);
+        rc = nn_generate(c, NULL, 0, &o->gen, print_token, &pr);
+        first = pr.first;
+        fputc('\n', stdout);
+        fflush(stdout);
+        if (rc != NN_OK && rc != NN_E_CTX) {
+            fprintf(stderr, "generate failed: %s\n", nn_last_error());
+            free(pr.answer);
+            free(ids);
+            return -1;
+        }
+        if (push(h, "assistant", pr.answer ? pr.answer : "") != 0) {
+            fprintf(stderr, "out of memory\n");
+            free(pr.answer);
+            free(ids);
+            return -1;
+        }
         free(pr.answer);
-        return -1;
     }
-    free(pr.answer);
-    if (o->stats) print_stats(nn_stats(c));
+    free(ids);
+    if (o->stats) {
+        fprintf(stderr, "chat: reused %zu of %zu prompt tokens, first token after %.1f ms\n", reused, n_ids,
+                first > 0 ? (first - t0) * 1e3 : 0.0);
+        print_stats(nn_stats(c));
+    }
     return 0;
 }
 
@@ -92,6 +135,10 @@ int cmd_chat(int argc, char **argv) {
         nn_model_close(m);
         return 1;
     }
+    nn_ctx_t *snap = nn_ctx_new(m);
+    if (!snap && o.stats)
+        fprintf(stderr, "chat: no context for a prompt snapshot, so a turn starts from the live context only: %s\n",
+                nn_last_error());
     history_t h = {0};
     int ret = 0;
     if (o.system && push(&h, "system", o.system) != 0) ret = 1;
@@ -108,11 +155,12 @@ int cmd_chat(int argc, char **argv) {
         while (len && (line[len - 1] == '\n' || line[len - 1] == '\r')) line[--len] = 0;
         if (!len) continue;
         if (!strcmp(line, "/quit") || !strcmp(line, "/exit")) break;
-        if (push(&h, "user", line) != 0 || turn(m, c, &h, &o) != 0) ret = 1;
+        if (push(&h, "user", line) != 0 || turn(m, c, &snap, &h, &o) != 0) ret = 1;
     }
     free(line);
     while (h.n) pop(&h);
     free(h.msgs);
+    nn_ctx_free(snap);
     nn_ctx_free(c);
     nn_model_close(m);
     return ret;
