@@ -2531,3 +2531,25 @@ The drafter was barely used: on copy 39 calls and 34 verify steps, 44 of 141 dra
 The exactness layer is sound. `t_dflash` compares the converted drafter with the torch reference and covers asynchronous ingestion, overwritten captures, truncation, copy and windowed prefill; `t_specdflash` runs SPEC=3 through the public API, requires greedy tokens identical to SPEC=0 on three tiny prompts, and checks the mirror across copy, appended prompt, batched row and reset; `make check` is 46/46 with every kernel covered. A raw completion prompt with a strong DFlash acceptance earlier ran 30.7 -> 49.4 tok/s on battery, but the chat-template and spec workloads do not reproduce it, so it is not a result.
 
 Parked, not merged. The next attempt at DFlash should wait for the verify step itself to get cheaper (#84); at 8 rows it is 44.5 ms against a 16.8 ms decode, and no scheduling can make 31% acceptance pay for that. What did not help: lowering the calibration prior or trusting the selector confidence directly (overconfident, 0-of-6 first steps); the logistic + per-position calibration and the single-draft probe are what keep it from being worse than SPEC=1, but they do not create a gain on these workloads.
+
+## 2026-11-28: lane-dot w2 tiles for small expert tiles (#84 attempt, killed)
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, 20-core GPU, macOS 27.2; battery power (AC unavailable; the user allowed battery runs) |
+| Commits | branch `perf-w2lane` `41b29e9` against main `8b8f195`, not merged |
+| Method | `build/profile ~/models/inkling-2-mini-q4.nnq --bw 260 --pos 2000 --rows 4,8,16 --rows-consecutive --text ~/models/evals/corpus/short.txt --tokens 16 --warmup 4 --reps 3`, A B B A (main, lane, lane, main) |
+
+A tile of at most four entries cannot fill the MMA's eight input rows, so half its multiply work is discarded. The lane path gives one warp an output row, walks K once and decodes each weight byte for all four entries, which `act` packs two per word. Each weight row is read once per tile instead of once per half-empty fragment.
+
+| consecutive rows at position 2000 | lane ms | main ms | change |
+|---|---:|---:|---:|
+| 4 | 35.61, 35.68 | 30.63, 29.79 | +18% slower |
+| 8 | 48.93, 48.95 | 43.87, 43.72 | +12% slower |
+| 16 | 79.22, 79.47 | 72.26, 73.48 | +9% slower |
+
+Decode at R = 1 (16.58-16.75 ms) and prefill (587 tok/s) were unchanged. `t_rows` passes on both expert formats, including the new kernel's class-0 tiles.
+
+The tensor units win even at half occupancy: the lane path replaces one 8x8 MMA with up to four scalar dots per weight, and the ALU cannot keep up with the B fragment's wasted half. The class-0 tiles are not the reason R = 4 is at 30 ms. What remains is w13 at 79% of its byte floor, w2 at 67% (the half-empty MMA), q/k/v at 61% and the launch-bound message gates and attn_res at 5-10%; no single kernel rewrite in this direction closes the gap to 25 ms. The R = 4 target stays open.
+
+What did not help: giving each warp eight rows sequentially (the measured variant) or one row (prototype, worse cache locality); both lose to the MMA.
