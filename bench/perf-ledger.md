@@ -2430,3 +2430,33 @@ At 512 positions copy is 4.7x faster, save 9x, load 5x and the file 6.7x smaller
 Sampled copy-heavy text speculates as greedy does: at temperature 0.6, 3,742 of 3,885 drafts accepted over 307 verify steps, +158%; at 1.0 +150%. Sampled edit, chat and prose produce different text under the two builds (multi-row logits differ from decode in f32 summation order, so the same seed diverges), so those columns compare different outputs; they are level within that. Greedy is unchanged: the first A B B A pass had one slow workload in each B run (copy 135.0, chat 60.1), the B A B A recheck is level everywhere, and the token streams were identical in every run. The single-stream greedy plain step now takes the GPU's pick instead of a CPU argmax over the full logits; expected 0.5-0.8 ms per plain step, measured level (bench `SPEC=1` 101.35, 100.53 against 101.16, 100.87). Mixed batches: a group with a sampled request used to drop speculation for every stream in it; now the greedy copy streams keep verifying. 4 streams 82.7, 82.7 -> 86.6, 87.4; 8 streams 84.3, 94.2 -> 94.0, 97.1 (aggregate including the 1,500-token copy prompts' prefill).
 
 Exactness: on the zero-unembedding checkpoint, sampled generation with and without speculation is token-identical over every seed tried, at temperature 1 with top-k 2, with top-k/top-p/min-p, and with negative frequency and presence penalties that make acceptance depend on the penalty window's exact contents (t_spec).
+
+## 2026-11-27: shared-KV and row-ordered global split attention in multi-row steps (#106, both killed)
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, 20-core GPU, macOS 27.2; AC Power, `powermode 2`; agent builds and tests paused |
+| Commits | `attn-106` (shared kernels) and `attn-106b` (row-fastest grid) against main `d39ed15`, each also built with sharing off as the baseline |
+| Method | `build/profile <model> --bw 260 --pos P --tokens 4 --warmup 2 --reps 3 --rows 4,8,16 --rows-consecutive --text README.md`, off on on off at P = 4000, 12000, 30000 |
+
+Global visits past 1024 keys run the decode split kernels once per verify row, so an R-row step of one sequence names R times the context's global KV. Two ways to read it once:
+
+- **Shared threadgroups** (`attn_dec_qk_rows_shared`, `attn_dec_pv_rows_shared`): one threadgroup per (chunk, kv head, group of up to 4 consecutive rows with the same chunk size) loads each K and V row once and runs every row's arithmetic in the per-row kernels' order; bit-identical outputs (t_rows, 248 comparisons).
+- **Row-fastest grid**: the per-row kernels unchanged, the grid reordered to (row, kv head, chunk) so the rows reading one chunk run back to back.
+
+Long-context attention group, ms per step (two runs each):
+
+| | 4 rows | 8 rows | 16 rows |
+|---|---|---|---|
+| per-row, 4000 positions | 1.94, 1.95 | 3.78, 3.82 | 7.45, 7.48 |
+| shared, 4000 | 3.31, 3.34 | 6.12, 6.12 | 11.70, 11.71 |
+| row-fastest, 4000 | 2.34, 1.99 | 3.87, 3.87 | 7.53, 7.58 |
+| per-row, 12000 | 4.46, 4.69 | 8.76, 8.76 | 18.04, 17.21 |
+| shared, 12000 | 6.89, 6.55 | 12.56, 12.39 | 24.79, 24.29 |
+| per-row, 30000 | 10.17, 10.08 | 19.95, 19.80 | 39.15, 39.46 |
+| shared, 30000 | 14.31, 14.35 | 27.46, 27.45 | 53.96, 53.96 |
+| row-fastest, 30000 | 10.35, 10.29 | 20.65, 20.67 | 40.60, 40.43 |
+
+Both lose or tie. The per-row kernels already get the rows' rereads from the cache: at 30,000 positions one row's attention is DRAM-bound (4.27 ms for 0.98 GB, 89% of the floor) and every further row costs about 2.4 ms, the same gigabyte at about 400 GB/s from the cache, so the step reads 150-155% of the DRAM floor's bytes per unit time. Reordering cannot improve on reuse the cache already provides. The shared kernels remove the rereads but run their rows one after another inside each threadgroup, with every row's q re-read from threadgroup memory per key and a quarter of the threadgroups; they become latency- and ALU-bound. What would actually cut the 39 ms of a 16-row step at 30,000 (a third of its 118 ms) is doing the group's math on simdgroup matrices, the rows times heads as the query side of one MMA per K tile, as `attn_prefill` does for prefill chunks, split over key chunks for parallelism. That is the next attempt; at 4,000 positions every layout is within noise of the per-row kernels.
+
+Kept from this work: `build/profile --rows-consecutive` measures the one-sequence steps without the R independent contexts and the prefill-path trace, which ran out of GPU memory past about 12,000 positions; and `tests/gpu/gpu_test.h` releases each suite run's buffers before the next, so `t_rows --mutate` peaks at 4.9 GB instead of 48.7 GB (the macOS memory limit killed it once the suite grew).
