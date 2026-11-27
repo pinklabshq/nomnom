@@ -2409,3 +2409,24 @@ What did not help: other bucket priors (0.5 everywhere, 0.7/0.8) and the old len
 | serve: longest stream gap while the long prompt prefills and saves | 721, 703 ms | 577, 575 ms |
 
 At 512 positions copy is 4.7x faster, save 9x, load 5x and the file 6.7x smaller; past 12,000 positions most of the KV is in use and the gains shrink (load 1.3x). The 12,000-position save varies with the SSD (178-408 ms); the capture that the server now runs on its scheduler thread takes 30 ms there. Chat TTFT no longer grows with the conversation: turn 6 drops 335 -> 128 ms; the remaining ~130 ms is the latency of a short prefill call, not the history. In serve the save had added 130-145 ms to the longest gap of a concurrent stream; the remaining 575 ms is the 256-token prefill slice the scheduler interleaves, which this change does not touch.
+
+## 2026-11-27: sampled speculative decoding and mixed greedy/sampled batches (#103)
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, 20-core GPU, macOS 27.2; AC Power, `powermode 2`; agent builds and tests paused |
+| Commits | `spec-103` (`29a0297`) against main `caf6fe7` |
+| Method | `NOMNOM_EXP_SPEC=1 nomnom serve <model>` with `tools/eval/spec_workloads.py --reps 1 --temperature T --seed 7`, A B B A per temperature, greedy again B A B A; `nomnom bench --reps 3` with `SPEC=1`, A B B A; `nomnom serve --parallel 8` with `loadgen_mix.py ... 0.7 mixed` (even streams greedy copy, odd streams essays at temperature 0.7, aggregate including prefill), A B B A |
+
+| tok/s | copy | edit | chat | prose1 | prose2 |
+|---|---:|---:|---:|---:|---:|
+| temperature 0.6, `caf6fe7` (no speculation when sampled) | 55.7, 55.9 | 58.0, 57.8 | 59.7, 59.3 | 63.8, 63.7 | 64.4, 64.6 |
+| temperature 0.6, `spec-103` | 143.9, 144.1 | 58.4, 57.8 | 62.5, 61.9 | 63.0, 61.8 | 64.0, 61.3 |
+| temperature 1.0, `caf6fe7` | 55.2, 56.3 | 57.7, 58.4 | 61.2, 61.3 | 62.4, 62.6 | 64.1, 64.0 |
+| temperature 1.0, `spec-103` | 137.8, 138.0 | 58.5, 58.6 | 60.6, 60.8 | 61.7, 62.1 | 63.2, 63.3 |
+| greedy, `caf6fe7` | 149.1, 149.3, 149.0, 148.2 | 60.9, 61.0, 60.8, 60.8 | 62.8, 62.9, 62.7, 62.7 | 63.5, 63.4, 63.5, 63.2 | 64.4, 64.5, 64.7, 64.2 |
+| greedy, `spec-103` | 149.2, 135.0, 149.0, 149.1 | 60.9, 59.8, 60.8, 60.9 | 60.1, 62.9, 62.8, 62.8 | 60.7, 63.8, 63.4, 63.6 | 61.2, 64.6, 64.4, 64.3 |
+
+Sampled copy-heavy text speculates as greedy does: at temperature 0.6, 3,742 of 3,885 drafts accepted over 307 verify steps, +158%; at 1.0 +150%. Sampled edit, chat and prose produce different text under the two builds (multi-row logits differ from decode in f32 summation order, so the same seed diverges), so those columns compare different outputs; they are level within that. Greedy is unchanged: the first A B B A pass had one slow workload in each B run (copy 135.0, chat 60.1), the B A B A recheck is level everywhere, and the token streams were identical in every run. The single-stream greedy plain step now takes the GPU's pick instead of a CPU argmax over the full logits; expected 0.5-0.8 ms per plain step, measured level (bench `SPEC=1` 101.35, 100.53 against 101.16, 100.87). Mixed batches: a group with a sampled request used to drop speculation for every stream in it; now the greedy copy streams keep verifying. 4 streams 82.7, 82.7 -> 86.6, 87.4; 8 streams 84.3, 94.2 -> 94.0, 97.1 (aggregate including the 1,500-token copy prompts' prefill).
+
+Exactness: on the zero-unembedding checkpoint, sampled generation with and without speculation is token-identical over every seed tried, at temperature 1 with top-k 2, with top-k/top-p/min-p, and with negative frequency and presence penalties that make acceptance depend on the penalty window's exact contents (t_spec).
