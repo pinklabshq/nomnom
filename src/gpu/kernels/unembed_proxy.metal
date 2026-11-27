@@ -64,6 +64,9 @@ kernel void unembed_proxy(device const uchar *codes [[buffer(NN_UPROXY_BUF_CODES
     }
 }
 
+/* below every proxy and softcapped logit; fast math rules out infinities (docs/kernels.md §1.2) */
+constant constexpr float utopk_low = -1.0e30f;
+
 static inline bool utopk_better(float v, uint i, float bv, uint bi) {
     if (v != bv) return v > bv;
     return up_mutate ? i > bi : i < bi;
@@ -102,7 +105,7 @@ kernel void unembed_topk(device const float *logits [[buffer(NN_UTOPK_BUF_LOGITS
     }
     for (uint j = 0; j < NN_UTOPK_LOCAL; j++) {
         const uint q = ti * NN_UTOPK_LOCAL + j;
-        tv[q] = (int)j < n ? lv[j] : -INFINITY;
+        tv[q] = (int)j < n ? lv[j] : utopk_low;
         tu[q] = (int)j < n ? li[j] : 0xffffffffu;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -146,7 +149,7 @@ kernel void unembed_topk_merge(device float *vals [[buffer(NN_UTOPK_BUF_VALS)]],
     const uint K = (uint)a.K;
     for (uint p = (uint)a.nslices + ti; p < width; p += NN_UTOPK_TG)
         for (uint j = 0; j < K; j++) {
-            vals[(ulong)p * NN_UTOPK_MAX_K + j] = -INFINITY;
+            vals[(ulong)p * NN_UTOPK_MAX_K + j] = utopk_low;
             ids[(ulong)p * NN_UTOPK_MAX_K + j] = 0xffffffffu;
         }
     threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
@@ -224,14 +227,14 @@ kernel void unembed_rerank(device const uchar *w [[buffer(NN_URERANK_BUF_W)]],
         v = bf16_round(v);
         v = a.softcap * precise::tanh(v / a.softcap);
         const int pos = first + (int)sub;
-        if (cid[sub] == 0xffffffffu) v = -INFINITY;
+        if (cid[sub] == 0xffffffffu) v = utopk_low;
         exact[pos] = v;
         rv[pos] = v;
         ri[pos] = cid[sub];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
     if (ti == 0) {
-        float best = -INFINITY;
+        float best = utopk_low;
         uint besti = 0xffffffffu;
         for (int i = 0; i < a.K; i++) {
             const uint id = ri[i];

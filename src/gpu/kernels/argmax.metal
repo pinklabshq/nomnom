@@ -1,6 +1,9 @@
 #include "gpu/kernels/common.h"
 #include "gpu/kernels/rows.h"
 
+/* below every softcapped logit; fast math rules out infinities (docs/kernels.md §1.2) */
+constant constexpr float argmax_low = -1.0e30f;
+
 static inline bool argmax_better(float v, uint i, float bv, uint bi) { return v > bv || (v == bv && i < bi); }
 
 /* the threadgroup's best (value, index) pair, in thread 0; argmax_better is a total order, so the
@@ -44,7 +47,7 @@ static inline void argmax_slices(device const float *logits,
                                  uint si) {
     static_assert(NN_ARGMAX_TGS <= NN_ARGMAX_TG, "one thread per slice in the final reduction");
     const uint len = (V + nb - 1) / nb, lo = b * len, hi = min(V, lo + len);
-    float best = -INFINITY;
+    float best = argmax_low;
     uint besti = 0xFFFFFFFFu;
     for (uint i = lo + ti; i < hi; i += NN_ARGMAX_TG) {
         const float v = logits[i];
@@ -70,7 +73,7 @@ static inline void argmax_slices(device const float *logits,
     threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
     if (!*last) return;
 
-    best = ti < nb ? part->v[ti] : -INFINITY;
+    best = ti < nb ? part->v[ti] : argmax_low;
     besti = ti < nb ? part->i[ti] : 0xFFFFFFFFu;
     argmax_reduce(best, besti, bv, bi, ti, sl, si);
     if (ti == 0) {

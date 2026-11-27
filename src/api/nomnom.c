@@ -154,8 +154,21 @@ void nn_ctx_reset(nn_ctx_t *c) {
 int nn_ctx_copy(nn_ctx_t *dst, nn_ctx_t *src) {
     if (!dst || !src || dst == src || dst->m != src->m)
         return fail(NN_E_ARG, "nn_ctx_copy: two different contexts of one model are needed");
+    if (src->lazy_logits) {
+        const int drc = nn_exec_ctx_drain(src->x, g_err, sizeof g_err);
+        if (drc != NN_OK) return drc;
+        const int rc = nn_exec_greedy_fill_logits(src->x, g_err, sizeof g_err);
+        if (rc != NN_OK) return rc;
+        src->lazy_logits = 0;
+    }
     drop_logits(dst);
-    return nn_exec_ctx_copy(dst->x, src->x, g_err, sizeof g_err);
+    const int rc = nn_exec_ctx_copy(dst->x, src->x, g_err, sizeof g_err);
+    if (rc != NN_OK) return rc;
+    if (src->have_logits) {
+        dst->have_logits = 1;
+        dst->last_row = src->last_row;
+    }
+    return NN_OK;
 }
 
 int nn_ctx_save(nn_ctx_t *c, const char *path) {
@@ -604,7 +617,9 @@ void nn_spec_push(nn_spec_t *sp, int32_t id) {
     if (nn_ngram_push(sp->gram, &id, 1) != 0) sp->off = 1;
 }
 
-static int spec_pick(nn_spec_t *sp, nn_ctx_t *c, int32_t *drafts, int *mlen, double *rate) {
+/* the drafts stream sp can verify in c's next step, at most its rows allow, with *rate the chance each is
+ * accepted given the ones before it were */
+static int spec_drafts(nn_spec_t *sp, nn_ctx_t *c, int32_t *drafts, int *mlen, double *rate) {
     nn_exec_ctx_t *x = c->x;
     const nn_exp_t *exp = nn_exec_model_exp(c->m->x);
     int64_t max_rows = exp->spec_w;
@@ -615,9 +630,8 @@ static int spec_pick(nn_spec_t *sp, nn_ctx_t *c, int32_t *drafts, int *mlen, dou
     int avail = 0;
     *mlen = 0;
     if (!sp->off && !sp->rows_off && max_rows >= 2) avail = nn_ngram_draft(sp->gram, drafts, (int)max_rows - 1, mlen);
-    if (!avail) return 0;
-    *rate = nn_ngram_next_rate(sp->gram, *mlen);
-    return nn_spec_pick_drafts(avail, *rate, exp->spec_min);
+    if (avail) *rate = nn_ngram_next_rate(sp->gram, *mlen);
+    return avail;
 }
 
 static int nn_spec_step(nn_spec_t *sp, nn_ctx_t *c, int32_t last, nn_spec_emit_t *out) {
@@ -633,7 +647,8 @@ static int nn_spec_step(nn_spec_t *sp, nn_ctx_t *c, int32_t last, nn_spec_emit_t
     int32_t drafts[NN_ROWS_MAX - 1], pick[NN_ROWS_MAX];
     int mlen = 0;
     double rate = 0.5;
-    const int n = spec_pick(sp, c, drafts, &mlen, &rate);
+    const int avail = spec_drafts(sp, c, drafts, &mlen, &rate);
+    const int n = avail ? nn_spec_pick_drafts(avail, rate, nn_exec_model_exp(xm)->spec_min) : 0;
 
     if (n > 0) {
         nn_exec_row_t rows[NN_ROWS_MAX];
@@ -681,14 +696,15 @@ int nn_spec_step_batch(nn_spec_t **sps, nn_ctx_t **cs, const int32_t *last, nn_s
     }
     nn_model_t *m = cs[0]->m;
     int32_t drafts[NN_ROWS_MAX][NN_ROWS_MAX - 1];
-    int nd[NN_ROWS_MAX], mlen[NN_ROWS_MAX];
+    int avail[NN_ROWS_MAX], nd[NN_ROWS_MAX], mlen[NN_ROWS_MAX];
     double rate[NN_ROWS_MAX];
     for (int i = 0; i < n; i++) {
         spec_seed(sps[i]);
         outs[i] = (nn_spec_emit_t){.start = pos[i]};
-        nd[i] = spec_pick(sps[i], cs[i], drafts[i], &mlen[i], &rate[i]);
+        rate[i] = 0.0;
+        avail[i] = spec_drafts(sps[i], cs[i], drafts[i], &mlen[i], &rate[i]);
     }
-    nn_spec_trim_drafts(nd, rate, n, nn_exec_model_exp(m->x)->spec_min);
+    nn_spec_pick_batch(avail, rate, n, nn_exec_model_exp(m->x)->spec_min, nd);
 
     nn_exec_row_t rows[NN_ROWS_MAX];
     int32_t pick[NN_ROWS_MAX];

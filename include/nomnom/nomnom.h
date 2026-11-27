@@ -116,9 +116,11 @@ int64_t nn_ctx_pos(const nn_ctx_t *c); /* tokens held in the KV cache */
 void nn_ctx_reset(nn_ctx_t *c);
 /* Makes dst, a context of the same model, hold what src holds: its KV caches,
  * conv states and position, copied on the GPU, so dst can continue from src's
- * tokens without running them again (a prompt-prefix cache). dst has no
- * logits afterwards. NN_E_ARG for NULL, equal or foreign contexts; NN_E_GPU
- * when src needs a reset or the copy fails, which leaves dst to be reset. */
+ * tokens without running them again (a prompt-prefix cache). dst also takes
+ * src's latest logits, so nn_logits(dst) and nn_generate(dst, NULL, 0, ...)
+ * continue as src would; nn_logits_row of a prefill's earlier rows stays with
+ * src. NN_E_ARG for NULL, equal or foreign contexts; NN_E_GPU when src needs a
+ * reset or the copy fails, which leaves dst to be reset. */
 int nn_ctx_copy(nn_ctx_t *dst, nn_ctx_t *src);
 /* Saves the context's whole state to path atomically: KV caches, conv states, logits,
  * position and the ids of the tokens run. nn_ctx_load reads it back into a context of

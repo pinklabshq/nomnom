@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <stdarg.h>
 #include <fcntl.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -236,6 +237,16 @@ static void reset_state(nn_exec_ctx_t *c) {
 void nn_exec_ctx_reset(nn_exec_ctx_t *c) {
     drain(c);
     reset_state(c);
+}
+
+void nn_exec_ctx_fault(nn_exec_ctx_t *c) {
+    drain(c);
+    uint8_t *ar = c->b.arena.contents;
+    const uint32_t mid = 1u << 30; /* past every grid: no threadgroup would ever be the last */
+    for (size_t i = 0; i < c->b.ar.coop_done_bytes; i += 4) memcpy(ar + c->b.ar.coop_done + i, &mid, 4);
+    memcpy(ar + c->b.ar.route + offsetof(nn_route, done), &mid, 4);
+    memcpy(ar + c->b.ar.amax + offsetof(nn_argmax_part, done), &mid, 4);
+    c->failed = 1;
 }
 
 int64_t nn_exec_ctx_pos(const nn_exec_ctx_t *c) { return c->b.pos; }
@@ -951,6 +962,15 @@ static int step_rows(nn_exec_model_t *m,
         for (int i = 0; i < n; i++) hist_push(rows[i].c, rows[i].tok);
         [cb commit];
         [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) {
+            /* argmax_rows' handoff counters live in the shared scratch; a step that failed mid-kernel can
+             * leave them counting (nn_ctx_bufs_reset does the same for each context's own) */
+            const nn_rows_layout_t F = nn_rows_layout(&m->w->dm, NN_ROWS_MAX, m->ctx);
+            uint8_t *sc = m->rows_buf.contents;
+            for (int r = 0; r < NN_ROWS_MAX; r++)
+                memset(sc + F.amax + (size_t)r * sizeof(nn_argmax_part) + offsetof(nn_argmax_part, done), 0,
+                       sizeof(uint32_t));
+        }
         for (int i = 0; i < n; i++) {
             nn_exec_ctx_t *c = rows[i].c;
             c->lslot = (int)((c->b.pos - 1) % 2);

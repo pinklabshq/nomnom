@@ -101,7 +101,8 @@ NN_ABI_SIZE(nn_msg_args, 24);
  * ring[ring_slot] = the first index of the largest of logits f32 [V]; ring int32.
  * Grid: NN_ARGMAX_TGS threadgroups of NN_ARGMAX_TG threads. Threadgroup b leaves the best of its
  * contiguous slice of V in part, and the threadgroup that finishes last (part->done, a device-scope
- * counter as the router's) reduces the slices: zero done once at allocation, argmax leaves it zero.
+ * counter as the router's) reduces the slices: zero done at allocation and after a command buffer that
+ * failed mid-kernel (a context reset, or the failed multi-row step), argmax leaves it zero.
  * argmax_rows does the same for each row r of logits f32 [R][V], writing ring[ring_slot + r] with
  * part[r] as that row's slices. Grid: (NN_ARGMAX_TGS, R) threadgroups of NN_ARGMAX_TG threads. Its
  * mutation is NN_FC_ROWS_MUTATE. */
@@ -294,8 +295,8 @@ enum { NN_QFMT_NVFP4 = 0, NN_QFMT_MXFP8 = 1 };
 
 /* Router output, read by the expert kernels on the GPU. ids ascend (the reference's topk is
  * unsorted, ambiguity 21; ascending ids give HF's eager expert-loop summation order). z holds the
- * router logits; done is the router's cross-threadgroup counter: zero it once at allocation, the
- * router leaves it zero. */
+ * router logits; done is the router's cross-threadgroup counter: zero it at allocation and on a context
+ * reset (a command buffer that failed mid-kernel can leave it counting), the router leaves it zero. */
 typedef struct {
     int32_t ids[NN_MOE_MAX_K];
     float w[NN_MOE_MAX_K];

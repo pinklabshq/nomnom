@@ -48,32 +48,42 @@ int nn_spec_pick_drafts(int avail, double p, float min_accepted) {
     return best;
 }
 
-int nn_spec_verify_pays(int rows, int drafted, double rate, float min_accepted) {
-    const double accepted = rate * drafted;
-    return accepted >= min_accepted && 1.0 + accepted > (double)nn_spec_step_cost(rows);
-}
-
-void nn_spec_trim_drafts(int *drafted, const double *rate, int n, float min_accepted) {
-    int total = n;
-    for (int i = 0; i < n; i++) total += drafted[i];
-    while (total > NN_SPEC_MAX_ROWS) {
-        int worst = -1;
-        double worst_marg = 0;
-        for (int i = 0; i < n; i++) {
-            if (!drafted[i]) continue;
-            const double marg = pow(rate[i], drafted[i]);
-            if (worst < 0 || marg < worst_marg || (marg == worst_marg && drafted[i] > drafted[worst])) {
-                worst = i;
-                worst_marg = marg;
+void nn_spec_pick_batch(const int *avail, const double *p, int n, float min_accepted, int *drafted) {
+    enum { M = NN_SPEC_MAX_ROWS };
+    /* best[i][m]: the most expected accepted drafts streams 0..i-1 yield with m drafts in all; take[i][m]:
+     * stream i-1's share of that best. A stream's count must yield min_accepted or be zero. */
+    double best[M + 1][M + 1];
+    int take[M + 1][M + 1];
+    const int room = M - n;
+    for (int m = 0; m <= room; m++) best[0][m] = m ? -1.0 : 0.0;
+    for (int i = 1; i <= n; i++) {
+        for (int m = 0; m <= room; m++) {
+            best[i][m] = best[i - 1][m];
+            take[i][m] = 0;
+            double e = 0.0, pk = 1.0;
+            for (int d = 1; d <= avail[i - 1] && d <= m; d++) {
+                pk *= p[i - 1];
+                e += pk;
+                if (e < (double)min_accepted || best[i - 1][m - d] < 0.0) continue;
+                if (best[i - 1][m - d] + e > best[i][m]) {
+                    best[i][m] = best[i - 1][m - d] + e;
+                    take[i][m] = d;
+                }
             }
         }
-        if (worst < 0) break;
-        drafted[worst]--;
-        total--;
-        if (drafted[worst] &&
-            !nn_spec_verify_pays(drafted[worst] + 1, drafted[worst], rate[worst], min_accepted)) {
-            total -= drafted[worst];
-            drafted[worst] = 0;
+    }
+    int pick = 0;
+    double pick_v = (double)n / (double)nn_spec_step_cost(n);
+    for (int m = 1; m <= room; m++) {
+        if (best[n][m] < 0.0) continue;
+        const double v = ((double)n + best[n][m]) / (double)nn_spec_step_cost(n + m);
+        if (v > pick_v) {
+            pick_v = v;
+            pick = m;
         }
+    }
+    for (int i = n; i >= 1; i--) {
+        drafted[i - 1] = take[i][pick];
+        pick -= take[i][pick];
     }
 }

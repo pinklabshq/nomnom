@@ -1,7 +1,7 @@
 /* t_ctx_save - persistent context snapshots on the tiny random checkpoint: a prefilled context saves,
  * a fresh context loads it, their next-step logits and greedy continuations are bit-identical, ids are
- * verified, and a snapshot rejects a context of another size. Exits 77 when the Python reference is
- * unavailable. */
+ * verified, a copy after lazy proxy generation carries the exact logits, and a snapshot rejects a context of
+ * another size. Exits 77 when the Python reference is unavailable. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -171,6 +171,11 @@ int main(int argc, char **argv) {
     memset(&rp, 0, sizeof rp);
     const int grc = pa ? nn_generate(pa, prompt, N_PROMPT, &gp, record, &rp) : -1;
     CHECK(prc == NN_OK && grc == NN_OK, "proxy generation before saving: %s", nn_last_error());
+    nn_ctx_t *pc = pm ? nn_ctx_new(pm) : NULL;
+    const int pcopy = grc == NN_OK && pc ? nn_ctx_copy(pc, pa) : -1;
+    CHECK(pcopy == NN_OK && same_logits(pc, pa, vocab), "a copy after lazy proxy generation takes the exact logits: %s",
+          nn_last_error());
+    nn_ctx_free(pc);
     const int psave = grc == NN_OK ? nn_ctx_save(pa, path3) : -1;
     const int pload = psave == NN_OK ? nn_ctx_load(pb, path3) : -1;
     CHECK(psave == NN_OK && pload == NN_OK && nn_ctx_pos(pb) == nn_ctx_pos(pa) && same_logits(pa, pb, vocab),

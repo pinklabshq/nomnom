@@ -510,6 +510,19 @@ static void run_prefill(nn_model_t *m, int chunk, const fixture_t *fx, const flo
 }
 
 /* prefill paths and context bookkeeping must reproduce the decode loop bit for bit (token by token) */
+/* nn_generate's callback: the ids it generates */
+typedef struct {
+    int32_t ids[64];
+    int n;
+} gen_ids_t;
+
+static int collect(void *user, int32_t id, const char *text, size_t len) {
+    (void)text, (void)len;
+    gen_ids_t *g = user;
+    if (id >= 0 && g->n < 64) g->ids[g->n++] = id;
+    return 0;
+}
+
 static void run_api(nn_model_t *m, const fixture_t *fx, const float *ref) {
     const int T = fx->T, Vu = fx->Vu;
     const size_t row = (size_t)Vu * 4;
@@ -574,6 +587,27 @@ static void run_api(nn_model_t *m, const fixture_t *fx, const float *ref) {
         rc = nn_step_batch(m, both + 1, last, 1, NULL);
         same = rc == NN_OK && !memcmp(nn_logits(c2), ref + (size_t)(T - 1) * (size_t)Vu, row);
         expect("batch: without next", same, "rc %d", rc);
+    }
+
+    /* a reset after a command buffer failed mid-kernel: the router's and argmax's handoff counters must
+     * start from zero again, or their last threadgroup is never found */
+    nn_exec_ctx_fault(nn_ctx_exec(c));
+    expect("a faulted context refuses steps", nn_decode_step(c, fx->ids[0]) == NN_E_GPU, "%s", nn_last_error());
+    nn_ctx_reset(c);
+    rc = nn_prefill(c, fx->ids, (size_t)T - 1, 0);
+    if (rc == NN_OK) rc = nn_decode_step(c, fx->ids[T - 1]);
+    same = rc == NN_OK && !memcmp(nn_logits(c), ref + (size_t)(T - 1) * (size_t)Vu, row);
+    expect("reset after a mid-kernel failure: decode == fixture", same, "rc %d", rc);
+    if (c2) {
+        const nn_gen_params_t gp = {.max_tokens = 12, .ignore_eos = 1};
+        gen_ids_t ga = {0}, gb = {0};
+        nn_exec_ctx_fault(nn_ctx_exec(c));
+        nn_ctx_reset(c);
+        nn_ctx_reset(c2);
+        rc = nn_generate(c, fx->ids, (size_t)T / 2, &gp, collect, &ga);
+        if (rc == NN_OK) rc = nn_generate(c2, fx->ids, (size_t)T / 2, &gp, collect, &gb);
+        expect("reset after a mid-kernel failure: GPU greedy picks == a clean context's",
+               rc == NN_OK && ga.n == 12 && gb.n == 12 && !memcmp(ga.ids, gb.ids, sizeof ga.ids[0] * 12), "rc %d", rc);
     }
     nn_ctx_free(c2);
     nn_ctx_free(c);
@@ -781,19 +815,6 @@ static void run_rows(const char *nnq, const fixture_t *fx, const float *ref) {
     free(got);
     for (int i = 0; i < NN_ROWS_MAX; i++) nn_exec_ctx_free(c[i]);
     nn_exec_model_close(m);
-}
-
-/* nn_generate's callback: the ids it generates */
-typedef struct {
-    int32_t ids[64];
-    int n;
-} gen_ids_t;
-
-static int collect(void *user, int32_t id, const char *text, size_t len) {
-    (void)text, (void)len;
-    gen_ids_t *g = user;
-    if (id >= 0 && g->n < 64) g->ids[g->n++] = id;
-    return 0;
 }
 
 #define BATCH_STREAMS 24

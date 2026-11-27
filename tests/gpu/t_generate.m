@@ -8,7 +8,8 @@
  * continuation from the logits left behind, stop strings (including one split across tokens and one held
  * back to the end), the context end, sampling determinism, and that no callback text ends inside an
  * incomplete UTF-8 sequence. `nomnom ppl` must report the perplexity and top-1 accuracy of the same windows
- * scored through the public API. nn_ctx_copy must let a context continue another's prompt bit for bit, and
+ * scored through the public API. nn_ctx_copy must let a context continue another's prompt bit for bit, from
+ * the source's logits or with more tokens, and
  * `nomnom serve` must answer a request that extends a cached prompt as it does without the cache, prefilling
  * only the new tokens, and end a stream that asks for usage with the usage chunk. Exits 77 without the
  * Python reference or the tokenizer files. */
@@ -368,7 +369,18 @@ static void test_copy(const char *nnq) {
     rec_t ra, rb;
     int rc = a && b && full && foreign ? nn_prefill(a, ids, 40, 0) : NN_E_GPU;
     if (rc == NN_OK) rc = nn_ctx_copy(b, a);
-    CHECK(rc == NN_OK && nn_ctx_pos(b) == 40 && !nn_logits(b), "copy: position, no logits");
+    CHECK(rc == NN_OK && nn_ctx_pos(b) == 40 && nn_logits(b) && !memcmp(nn_logits(b), nn_logits(a), V * 4) &&
+              nn_logits_row(b, 39) == nn_logits(b),
+          "copy: position and the source's logits");
+    rec_t rcopy, rsrc;
+    nn_ctx_t *cont = rc == NN_OK ? nn_ctx_new(m) : NULL;
+    int crc = cont ? nn_ctx_copy(cont, a) : NN_E_GPU;
+    if (crc == NN_OK) crc = gen(cont, NULL, 0, &gp, &rcopy, 0);
+    if (crc == NN_OK) crc = gen(full, ids, 40, &gp, &rsrc, 0);
+    CHECK(crc == NN_OK && rcopy.n_ids == 16 && rsrc.n_ids == 16 && !memcmp(rcopy.ids, rsrc.ids, sizeof rsrc.ids[0] * 16),
+          "copy: generation continues from the copied logits without a prompt: %s", nn_last_error());
+    nn_ctx_free(cont);
+    nn_ctx_reset(full);
     if (rc == NN_OK) rc = nn_prefill(b, ids + 40, 8, 0);
     if (rc == NN_OK) rc = nn_prefill(full, ids, 48, 0);
     CHECK(rc == NN_OK && !memcmp(nn_logits(b), nn_logits(full), V * 4), "copy + suffix == whole prompt, bit for bit");

@@ -32,9 +32,9 @@ void nn_spec_push(nn_spec_t *sp, int32_t id);
 int nn_spec_gen_step(nn_spec_t *sp, nn_ctx_t *c, nn_gen_t *g, int32_t last, int32_t *next, int *done);
 
 /* One verify step for n independent greedy streams (1 <= n <= NN_ROWS_MAX): each stream's rows are its
- * last token followed by the drafts its own gate chooses, capped together at NN_ROWS_MAX. outs[i] is the
- * acceptance plan of stream i; streams without drafts emit only their row's greedy pick. The gate's row
- * cost is the stream's own row count, an approximation of the shared step's cost. */
+ * last token followed by the drafts nn_spec_pick_batch gives it for the whole step's expected tokens per
+ * row cost, at most NN_ROWS_MAX rows together. outs[i] is the acceptance plan of stream i; streams
+ * without drafts emit only their row's greedy pick. */
 int nn_spec_step_batch(nn_spec_t **sps, nn_ctx_t **cs, const int32_t *last, nn_spec_emit_t *outs, int n);
 /* Rolls c's verify back after emitted of its plan's tokens have been taken, and counts them as generated. */
 int nn_spec_finish(nn_ctx_t *c, const nn_spec_emit_t *out, int emitted);

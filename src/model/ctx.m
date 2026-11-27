@@ -1,5 +1,6 @@
 #include "model/ctx.h"
 
+#include <stddef.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -49,6 +50,10 @@ static nn_arena_t arena_layout(const nn_dims_t *m, int64_t ctx) {
     a.att_stats = nn_take(&top, nn_attn_stats_bytes((int32_t)H));
     a.att_part = nn_take(&top, nn_attn_part_bytes((int32_t)H, (int32_t)m->d));
     a.att_coop = nn_take(&top, nn_attn_coop_bytes((int32_t)H, (int32_t)m->d, (int32_t)m->G));
+    size_t cstats, cpart, cdone;
+    nn_attn_coop_layout((int32_t)H, (int32_t)m->d, NN_AF_COOP_MAXS, &cstats, &cpart, &cdone);
+    a.coop_done = a.att_coop + cdone;
+    a.coop_done_bytes = (size_t)m->G * 4;
     a.route = nn_take(&top, sizeof(nn_route));
     a.amax = nn_take(&top, sizeof(nn_argmax_part));
     a.total = top;
@@ -113,6 +118,13 @@ void nn_ctx_bufs_free(nn_ctx_bufs_t *c) {
 void nn_ctx_bufs_reset(nn_ctx_bufs_t *c) {
     /* §3.6: short convs start from zero history at sequence start */
     memset(c->conv.contents, 0, c->conv_bytes);
+    /* Kernels that hand off to their last threadgroup through a device counter leave it at zero when
+     * they finish; a command buffer that failed mid-kernel can leave it counting, and the next step's
+     * last threadgroup would never be found. */
+    uint8_t *ar = c->arena.contents;
+    memset(ar + c->ar.coop_done, 0, c->ar.coop_done_bytes);
+    memset(ar + c->ar.route + offsetof(nn_route, done), 0, sizeof(uint32_t));
+    memset(ar + c->ar.amax + offsetof(nn_argmax_part, done), 0, sizeof(uint32_t));
     c->pos = 0;
 }
 

@@ -45,6 +45,9 @@ const void *nn_exec_model_tok_blob(const nn_exec_model_t *m, size_t *len);
 int nn_exec_ctx_new(nn_exec_ctx_t **out, nn_exec_model_t *m, char *err, size_t errlen);
 void nn_exec_ctx_free(nn_exec_ctx_t *c);
 void nn_exec_ctx_reset(nn_exec_ctx_t *c);
+/* Tests: leaves c as a command buffer that failed mid-kernel would, marked failed with every
+ * last-threadgroup handoff counter of its arena counting. */
+void nn_exec_ctx_fault(nn_exec_ctx_t *c);
 /* waits for every greedy step in flight; NN_E_GPU when one fails */
 int nn_exec_ctx_drain(nn_exec_ctx_t *c, char *err, size_t errlen);
 int64_t nn_exec_ctx_pos(const nn_exec_ctx_t *c);

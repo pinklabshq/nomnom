@@ -371,14 +371,6 @@ static void batch_limits_case(nn_model_t *bm, nn_ctx_t *plain, const int32_t *pr
     }
 }
 
-static void trim_gate_case(const char *name) {
-    int nd[4] = {2, 5, 5, 5};
-    const double rate[4] = {0.48, 0.9, 0.9, 0.9};
-    nn_spec_trim_drafts(nd, rate, 4, 0.5f);
-    expect(name, nd[0] == 0 && nd[1] == 4 && nd[2] == 4 && nd[3] == 4, "drafts %d %d %d %d", nd[0], nd[1],
-           nd[2], nd[3]);
-}
-
 /* four identical width-16 streams would take 64 rows uncapped; repeated full-row verifies teach the
  * gate to ask for 15 drafts each, so the shared 16-row step must trim them to 12 drafts in all */
 static void row_cap_case(nn_model_t *bm, const char *name) {
@@ -668,7 +660,6 @@ int main(int argc, char **argv) {
     batch_case(zs, zc0, zc1, prompt, 32, 32, 4, "zero: four batched speculative streams are exact");
     batch_case(zwide, zc0, zc1, prompt, 32, 32, 4, "zero: width-16 batched streams are exact");
     batch_limits_case(zs, zc0, prompt, 32, "zero: max_tokens frees one batched stream mid-run");
-    trim_gate_case("zero: shared row trim respects the draft gate");
     row_cap_case(zwide, "zero: width-16 batched streams share the row cap");
 
     fill_pattern(prompt, 32, 2, 1);

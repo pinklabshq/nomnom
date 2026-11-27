@@ -21,6 +21,7 @@ typedef struct {
     size_t S, emb, xa, xg, u, qg, k0, v0, dk, dv, q, lrel, o, x2, x2g, y, act, msgs, z, yf, logits, ids;
     size_t yfsnap, xh, proxy_logits, topk_vals, topk_ids, cand_vals, cand_ids, cand_exact;
     size_t att_logits, att_stats, att_part, att_coop, route, amax;
+    size_t coop_done, coop_done_bytes; /* attn_coop's per-head handoff counters, inside att_coop */
     size_t total;
 } nn_arena_t;
 
