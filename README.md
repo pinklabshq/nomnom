@@ -59,27 +59,31 @@ With `NOMNOM_EXP_SPEC=1` the decoder drafts continuations by prompt lookup and v
 | 8 | 140.5-143.4 | 17.6-17.9 |
 | 16 | 178.6-179.8 | 11.2 |
 
-### Serving on a 24 GB Mac (real prompts, one and four streams)
+### Serving on a 24 GB Mac (4-bit, real prompts, one and four streams)
 
 The tables above are microbenchmarks. A separate serving run on the same machine
-measured real French prose, 2K context, 256 greedy output tokens and each
-engine's own speculative path: four requests one after another for single
-stream, the same four at once for four streams. Splash 1.7.3 used DFlash2,
-MTPLX 2.13.3 used MTP, nomnom used prompt lookup. The table is the median of
-repeated runs; the per-run spread is in the full record.
+measured real French prose, 2K context, 256 greedy output tokens and a
+4-bit-class build of every engine, each with its own speculative path: nomnom
+prompt lookup, Splash DFlash2, MTPLX MTP, MLX-Serve DSpark, oMLX MTP, llama.cpp
+n-gram lookup. MLX-LM has no draft model for this checkpoint and ran plain. The
+table is the median of repeated runs; per-run spread, memory flags and failed
+loads are in the full record.
 
-| Engine | Weights | Single stream (tok/s) | Four streams (tok/s) |
-|---|---:|---:|---:|
-| **nomnom** | q4, 14.71 GB | **68.0** | **60.8** |
-| Splash 1.7.3 | IQ4_NL, 17.63 GB, 36-40% of experts streamed from SSD | 40.7 | 38.6 |
-| MTPLX 2.13.3 | FP16, 18.84 GB | 37.1 | refused (507) |
+| Engine | 4-bit build | Spec path | Single (tok/s) | Four streams (tok/s) |
+|---|---|---|---:|---:|
+| **nomnom** | NVFP4, 14.71 GB | prompt lookup | **68.0** | **60.8** |
+| MLX-Serve 26.11.4 | oQ4e, 16.21 GB | DSpark | 48.4 | 37.0 |
+| oMLX 0.8.4 | oQ4e, 16.21 GB | MTP | 46.2 | 45.2 |
+| MTPLX 2.13.3 | NVFP4, 16.02 GB | MTP | 41.6 | refused (507) |
+| Splash 1.7.3 | IQ4_NL, 17.63 GB | DFlash2 | 40.7 | 38.6 |
+| llama.cpp `1f8baae` | IQ4_NL, 17.63 GB | n-gram lookup | 25.5 | 46.6 |
+| MLX-LM 0.32.3 | affine 4-bit, 17.33 GB | none | 24.4 | 19.5 |
 
-nomnom is about 1.7x faster single-stream and 1.6x faster with four streams
-here, not 4x. The 4x figure compared a speculative synthetic `tg128` run
-(102.5 tok/s) with a plain MLX run (25.2 tok/s). MLX-Serve's 8-bit build could
-not load on 24 GB, oMLX was not measured locally, and the current MLX and
-llama.cpp builds do not load Inkling-2-Mini. Protocol, per-prompt spread,
-thermal repeats and the failed loads:
+Against the strongest 4-bit competitor on each metric, nomnom is 1.4x
+single-stream (MLX-Serve, 48.4) and 1.3x four-stream (llama.cpp, 46.6). Against
+Splash it is 1.7x and 1.6x. It is not 4x. The 4x figure compared a speculative
+synthetic `tg128` run (102.5 tok/s) with a plain MLX run (25.2 tok/s). Protocol,
+per-prompt spread, thermal repeats and the per-engine memory flags:
 [bench/results/2026-11-28-serving-24gb.md](bench/results/2026-11-28-serving-24gb.md).
 
 ### nomnom by milestone

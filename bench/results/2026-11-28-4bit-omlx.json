@@ -1,0 +1,149 @@
+{
+ "tag": "omlx-4bit",
+ "url": "http://127.0.0.1:8095",
+ "model": "inkling-2-mini-oq4e",
+ "reps": 2,
+ "chunk_chars": 3000,
+ "max_tokens": 256,
+ "protocol": "4 disjoint prose windows per rep, 256 greedy tokens; single = 4 sequential requests, 4-stream = 4 concurrent; prompts never reused; warmup discarded",
+ "runs": [
+  {
+   "rep": 0,
+   "mode": "single",
+   "requests": [
+    {
+     "ttft": 5.972654819488525,
+     "end": 5.972654819488525,
+     "tokens": 256
+    },
+    {
+     "ttft": 8.430660963058472,
+     "end": 8.430660963058472,
+     "tokens": 256
+    },
+    {
+     "ttft": 10.605841875076294,
+     "end": 10.605841875076294,
+     "tokens": 256
+    },
+    {
+     "ttft": 7.587334871292114,
+     "end": 7.587334871292114,
+     "tokens": 256
+    }
+   ],
+   "decode_all": [],
+   "decode_mean": null,
+   "decode_median": null,
+   "ttft_mean": 8.149123132228851
+  },
+  {
+   "rep": 0,
+   "mode": "4-stream",
+   "requests": [
+    {
+     "ttft": 5.042207956314087,
+     "end": 5.042207956314087,
+     "tokens": 256
+    },
+    {
+     "ttft": 11.358940839767456,
+     "end": 11.358940839767456,
+     "tokens": 256
+    },
+    {
+     "ttft": 17.70647406578064,
+     "end": 17.70647406578064,
+     "tokens": 256
+    },
+    {
+     "ttft": 22.612934112548828,
+     "end": 22.612934112548828,
+     "tokens": 256
+    }
+   ],
+   "per_stream": [],
+   "per_stream_median": null,
+   "aggregate": 45.28191242565381,
+   "ttft_median": 14.532707452774048,
+   "ttft_max": 22.612934112548828,
+   "wall": 22.6138858795166,
+   "tokens": [
+    256,
+    256,
+    256,
+    256
+   ],
+   "errors": []
+  },
+  {
+   "rep": 1,
+   "mode": "single",
+   "requests": [
+    {
+     "ttft": 8.610445022583008,
+     "end": 8.610445022583008,
+     "tokens": 256
+    },
+    {
+     "ttft": 8.708070039749146,
+     "end": 8.708070039749146,
+     "tokens": 256
+    },
+    {
+     "ttft": 8.911972045898438,
+     "end": 8.911972045898438,
+     "tokens": 256
+    },
+    {
+     "ttft": 6.955559015274048,
+     "end": 6.955559015274048,
+     "tokens": 256
+    }
+   ],
+   "decode_all": [],
+   "decode_mean": null,
+   "decode_median": null,
+   "ttft_mean": 8.29651153087616
+  },
+  {
+   "rep": 1,
+   "mode": "4-stream",
+   "requests": [
+    {
+     "ttft": 11.850170135498047,
+     "end": 11.850170135498047,
+     "tokens": 256
+    },
+    {
+     "ttft": 21.991750240325928,
+     "end": 21.991750240325928,
+     "tokens": 256
+    },
+    {
+     "ttft": 5.997754812240601,
+     "end": 5.997754812240601,
+     "tokens": 256
+    },
+    {
+     "ttft": 15.947703838348389,
+     "end": 15.947703838348389,
+     "tokens": 256
+    }
+   ],
+   "per_stream": [],
+   "per_stream_median": null,
+   "aggregate": 46.561679409197495,
+   "ttft_median": 13.898936986923218,
+   "ttft_max": 21.991750240325928,
+   "wall": 21.99233388900757,
+   "tokens": [
+    256,
+    256,
+    256,
+    256
+   ],
+   "errors": []
+  }
+ ]
+}

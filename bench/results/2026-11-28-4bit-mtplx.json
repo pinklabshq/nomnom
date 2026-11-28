@@ -1,0 +1,142 @@
+{
+ "tag": "mtplx-4bit",
+ "url": "http://127.0.0.1:8100",
+ "model": "mtplx-inkling-2-mini-bare-speed",
+ "reps": 2,
+ "chunk_chars": 3000,
+ "max_tokens": 256,
+ "protocol": "4 disjoint prose windows per rep, 256 greedy tokens; single = 4 sequential requests, 4-stream = 4 concurrent; prompts never reused; warmup discarded",
+ "runs": [
+  {
+   "rep": 0,
+   "mode": "single",
+   "requests": [
+    {
+     "ttft": 1.9677491188049316,
+     "end": 7.445563077926636,
+     "tokens": 256
+    },
+    {
+     "ttft": 1.806746006011963,
+     "end": 8.753973007202148,
+     "tokens": 256
+    },
+    {
+     "ttft": null,
+     "end": null,
+     "tokens": null
+    },
+    {
+     "ttft": null,
+     "end": null,
+     "tokens": null
+    }
+   ],
+   "decode_all": [
+    46.55141666054061,
+    36.70529262341851
+   ],
+   "decode_mean": 41.628354641979556,
+   "decode_median": 41.628354641979556,
+   "ttft_mean": 1.8872475624084473
+  },
+  {
+   "rep": 0,
+   "mode": "4-stream",
+   "requests": [
+    {
+     "ttft": null,
+     "end": null,
+     "tokens": null
+    },
+    {
+     "ttft": null,
+     "end": null,
+     "tokens": null
+    },
+    {
+     "ttft": null,
+     "end": null,
+     "tokens": null
+    },
+    {
+     "ttft": null,
+     "end": null,
+     "tokens": null
+    }
+   ],
+   "per_stream": [],
+   "per_stream_median": null,
+   "aggregate": null,
+   "ttft_median": null,
+   "ttft_max": null,
+   "wall": 0.015577077865600586,
+   "tokens": [],
+   "errors": []
+  },
+  {
+   "rep": 1,
+   "mode": "single",
+   "requests": [
+    {
+     "ttft": null,
+     "end": null,
+     "tokens": null
+    },
+    {
+     "ttft": null,
+     "end": null,
+     "tokens": null
+    },
+    {
+     "ttft": null,
+     "end": null,
+     "tokens": null
+    },
+    {
+     "ttft": null,
+     "end": null,
+     "tokens": null
+    }
+   ],
+   "decode_all": [],
+   "decode_mean": null,
+   "decode_median": null,
+   "ttft_mean": null
+  },
+  {
+   "rep": 1,
+   "mode": "4-stream",
+   "requests": [
+    {
+     "ttft": null,
+     "end": null,
+     "tokens": null
+    },
+    {
+     "ttft": null,
+     "end": null,
+     "tokens": null
+    },
+    {
+     "ttft": null,
+     "end": null,
+     "tokens": null
+    },
+    {
+     "ttft": null,
+     "end": null,
+     "tokens": null
+    }
+   ],
+   "per_stream": [],
+   "per_stream_median": null,
+   "aggregate": null,
+   "ttft_median": null,
+   "ttft_max": null,
+   "wall": 0.014978170394897461,
+   "tokens": [],
+   "errors": []
+  }
+ ]
+}

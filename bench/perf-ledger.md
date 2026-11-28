@@ -2651,3 +2651,25 @@ A 256-token share gives the queued shorts 30% lower TTFT but costs the lone long
 | MLX 4-bit / llama.cpp IQ4_NL | 17.31 / 17.63 GB | 25.2 / 27.1 (2026-11-23 plain, not rerun) | - |
 
 A cooled pair, five-minute idle before each, gave nomnom 84.7 single / 63.8 four against Splash 35.3 / 38.4; a later hot pair gave 57.3 / 50.0 against 40.7 / 38.6. The honest range is 1.4-2.4x single and 1.3-1.7x four. The public claim is "about 1.5-1.7x on real prose", not 4x. The 4x figure was 102.5 synthetic `tg128` with SPEC divided by 25.2 plain MLX `tg128`, a speculative synthetic workload against a non-speculative one. Full protocol, per-run spread and commands: `bench/results/2026-11-28-serving-24gb.md`. Raw records: `bench/results/2026-11-28-*.json`.
+
+## 2026-11-28: matched 4-bit serving comparison (supersedes the mixed-format pass)
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, 20-core GPU, macOS 27.2; AC power, 100%, `powermode 2` |
+| Commits | `b7a691f` (nomnom); Splash 1.7.3; MTPLX 2.13.3; MLX-Serve 26.11.4; oMLX 0.8.4; llama.cpp `1f8baae`; MLX-LM 0.32.3.dev28 |
+| Method | Every engine on a 4-bit-class build, four disjoint 3,000-character prose windows, 256 greedy tokens, 2K context, raw `/v1/completions`, each engine's own speculative path. Single = four sequential requests; four streams = the same four at once. Warmup discarded, prompts never reused. Client `bench/serving_bench.py`; oMLX `bench/omlx_nonstream.py` because it buffers SSE. |
+
+| Engine | 4-bit build | Spec | Single tok/s | Four streams tok/s |
+|---|---|---:|---:|---:|
+| nomnom | NVFP4 14.71 GB | prompt lookup | 68.0 (57.0-87.6, n=12) | 60.8 (44.7-65.0, n=3) |
+| MLX-Serve | oQ4e 16.21 GB | DSpark block 8 | 48.4 (48.1-48.9, n=8) | 37.0 (36.4-37.7, n=2) |
+| oMLX | oQ4e 16.21 GB | MTP | 46.2 (40.6-59.0, n=4) | 45.2 (non-stream) |
+| MTPLX | NVFP4 16.02 GB | MTP | 41.6 (36.7-46.6, n=2; third 96 tokens, fourth 507) | refused 507 |
+| Splash | IQ4_NL 17.63 GB | DFlash2 | 40.7 (27.8-47.0, n=8) | 38.6 (37.0-40.1, n=2) |
+| llama.cpp | IQ4_NL 17.63 GB | n-gram lookup | 25.5 (22.2-28.2, n=8) | 46.6 (40.2-53.1, n=2) |
+| MLX-LM | affine 4-bit 17.33 GB | none | 24.4 (24.1-24.5, n=8) | 19.5 (19.3-19.8, n=2) |
+
+Against the strongest 4-bit competitor on each metric, nomnom is 1.40x single (MLX-Serve 48.4) and 1.30x four-stream (llama.cpp 46.6); against Splash 1.67x and 1.58x. The 4x figure was synthetic SPEC `tg128` 102.5 against plain MLX `tg128` 25.2. The earlier mixed-format table in this ledger (MTPLX FP16, MLX-Serve 8-bit) is superseded; its nomnom/Splash numbers still match this run.
+
+Memory flags that were required: MLX-Serve `--skip-mem-preflight --os-reserve-gib 0 --prefill-chunk 256` (18.0 GB preflight vs 17.7 GB free); oMLX `--memory-guard-gb 20` (default guard ceiling 15.8 GB for a 17.16 GB model); llama.cpp `--cache-type-k q4_0 --cache-type-v q4_0` for four 2K slots; MLX-LM `--kv-bits 8 --prefill-step-size 128 --prompt-cache-size 1` to avoid a Metal OOM. MTPLX's 4-bit pack still refuses a second concurrent request. Full protocol and per-engine caveats: `bench/results/2026-11-28-serving-24gb.md`. Raw records: `bench/results/2026-11-28-4bit-*.json` and `2026-11-28-fair-24gb-*.json`.

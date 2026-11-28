@@ -1,0 +1,80 @@
+{
+ "singles": [
+  {
+   "wall": 4.431141138076782,
+   "tokens": 256,
+   "ttft": 0.09,
+   "total": 4.43,
+   "gen_s": 4.34,
+   "decode": 58.99,
+   "text": "fecundity.\n\nThe variability of domestica"
+  },
+  {
+   "wall": 6.181028127670288,
+   "tokens": 256,
+   "ttft": 0.06,
+   "total": 6.18,
+   "gen_s": 6.11,
+   "decode": 41.88,
+   "text": "en Street, \u00e0\nLondres, \u00e9tait occup\u00e9e par "
+  },
+  {
+   "wall": 6.451766014099121,
+   "tokens": 256,
+   "ttft": 0.15,
+   "total": 6.45,
+   "gen_s": 6.3,
+   "decode": 40.63,
+   "text": "n'\u00e9tait pas une vie\nde luxe. Il ne poss\u00e9"
+  },
+  {
+   "wall": 5.150604724884033,
+   "tokens": 256,
+   "ttft": 0.07,
+   "total": 5.15,
+   "gen_s": 5.07,
+   "decode": 50.47,
+   "text": "ou, les verres \u00e0 pied, les carafes, les "
+  }
+ ],
+ "streams": [
+  {
+   "wall": 4.3589630126953125,
+   "tokens": 256,
+   "ttft": 0.06,
+   "total": 4.35,
+   "gen_s": 4.29,
+   "decode": 59.63,
+   "text": "fecundity.\n\nThe variability of domestica"
+  },
+  {
+   "wall": 16.974167823791504,
+   "tokens": 256,
+   "ttft": 10.81,
+   "total": 16.96,
+   "gen_s": 6.16,
+   "decode": 41.58,
+   "text": "en Street, \u00e0\nLondres, \u00e9tait occup\u00e9e par "
+  },
+  {
+   "wall": 10.816889762878418,
+   "tokens": 256,
+   "ttft": 4.35,
+   "total": 10.81,
+   "gen_s": 6.46,
+   "decode": 39.64,
+   "text": "n'\u00e9tait pas une vie\nde luxe. Il ne poss\u00e9"
+  },
+  {
+   "wall": 22.674317836761475,
+   "tokens": 256,
+   "ttft": 16.96,
+   "total": 22.67,
+   "gen_s": 5.7,
+   "decode": 44.9,
+   "text": "ou, les verres \u00e0 pied, les carafes, les "
+  }
+ ],
+ "wall": 22.674630880355835,
+ "aggregate": 45.16060285184807
+}
