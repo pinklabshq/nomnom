@@ -1,11 +1,10 @@
 class Nomnom < Formula
   desc "Inference engine for Apple Silicon"
   homepage "https://github.com/pinklabshq/nomnom"
-  url "https://github.com/pinklabshq/nomnom/releases/download/v0.2.0/nomnom-darwin-arm64.tar.gz"
-  sha256 "67d43591acfb1a91be7608d9ec9ec60a937d189950a23e6e6e2f559e10af4fa2"
-  version "0.2.0"
-  # PolyForm Noncommercial 1.0.0; not an SPDX identifier.
-  license :cannot_represent
+  url "https://github.com/pinklabshq/nomnom/releases/download/v0.2.1/nomnom-darwin-arm64.tar.gz"
+  sha256 "43702d8d4a938b0d0f625c7062abc82941ccaa7f35c4ec4e29659c27d8445629"
+  version "0.2.1"
+  license "Elastic-2.0"
 
   depends_on arch: :arm64
   depends_on macos: :sequoia

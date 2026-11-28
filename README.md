@@ -1,6 +1,6 @@
 # nomnom
 
-[![License: PolyForm Noncommercial 1.0.0](https://img.shields.io/badge/License-PolyForm_Noncommercial_1.0.0-blue.svg)](LICENSE)
+[![License: Elastic 2.0](https://img.shields.io/badge/License-Elastic_2.0-blue.svg)](LICENSE)
 [![ci](https://github.com/pinklabshq/nomnom/actions/workflows/ci.yml/badge.svg)](https://github.com/pinklabshq/nomnom/actions/workflows/ci.yml)
 
 nomnom is an inference engine for Apple Silicon, written in C11, Objective-C and Metal. It runs transformer models directly on the GPU instead of through a general graph framework: one model format, one process, no Python at runtime.
@@ -178,4 +178,4 @@ Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
 
 ## License
 
-[PolyForm Noncommercial 1.0.0](LICENSE). The source may be read, changed and shared for any noncommercial purpose. Commercial use requires a separate license from the copyright holder. This is a source-available license, not an OSI-approved open source license.
+[Elastic License 2.0](LICENSE). You can use, copy, modify and distribute nomnom for any purpose, including commercial use. You may not provide it to third parties as a hosted or managed service that gives them access to a substantial part of its functionality. This is a source-available license, not an OSI-approved open source license.

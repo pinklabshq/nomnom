@@ -1,8 +1,8 @@
 {
   "name": "@pinklabshq/nomnom",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Inference engine for Apple Silicon",
-  "license": "PolyForm-Noncommercial-1.0.0",
+  "license": "Elastic-2.0",
   "os": [
     "darwin"
   ],

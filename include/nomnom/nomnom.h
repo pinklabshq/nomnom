@@ -13,7 +13,7 @@
 extern "C" {
 #endif
 
-#define NOMNOM_VERSION "0.2.0"
+#define NOMNOM_VERSION "0.2.1"
 
 #define NN_BATCH_MAX 16 /* contexts one nn_step_batch call runs */
 
