@@ -20,6 +20,7 @@ The first run downloads and caches the model. Later runs open the cache and star
 Homebrew:
 
 ```bash
+brew trust pinklabshq/nomnom
 brew install pinklabshq/nomnom/nomnom
 ```
 

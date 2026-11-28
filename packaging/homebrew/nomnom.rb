@@ -8,7 +8,7 @@ class Nomnom < Formula
   license :cannot_represent
 
   depends_on arch: :arm64
-  depends_on macos: ">= :sequoia"
+  depends_on macos: :sequoia
 
   def install
     bin.install "nomnom"
