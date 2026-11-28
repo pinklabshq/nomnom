@@ -2,6 +2,12 @@
 
 Recorded benchmark runs, one JSON file per engine per run. The protocol that produces them is [docs/benchmarking.md](../../docs/benchmarking.md); a number that is not recorded here is not published.
 
+Serving runs (real prompts, one and four concurrent requests, each engine's
+speculative path) are recorded in
+[2026-11-28-serving-24gb.md](2026-11-28-serving-24gb.md). They use the client
+[../serving_bench.py](../serving_bench.py) and the `2026-11-28-*.json` files in
+this directory, and are not the `pp512`/`tg128` protocol below.
+
 ## File name
 
 `<YYYY-MM-DD>-<chip>-<RAM>-<engine>.json`, for example `2026-11-23-m4pro-24gb-nomnom.json`.

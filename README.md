@@ -26,7 +26,7 @@ Inkling-2-Mini on an Apple M4 Pro with 24 GB, macOS 27.2, AC power, high-power m
 | llama.cpp | `1f8baae` | GGUF IQ4_NL ([ggml-org/Inkling-2-Mini-GGUF](https://huggingface.co/ggml-org/Inkling-2-Mini-GGUF)), 17.63 GB | 261.2 | 27.1 | not reported |
 | Ollama | 0.40.17 | nvfp4 (Ollama library, the only published variant), 20.2 GB | does not load | does not load | — |
 
-nomnom decodes 2.1x faster than llama.cpp and 2.3x faster than MLX, and prefills 2.1x and 1.25x faster. Notes from the runs:
+On the plain synthetic `tg128` protocol, nomnom decodes 2.1x faster than llama.cpp and 2.3x faster than MLX, and prefills 2.1x and 1.25x faster. These are microbenchmark ratios, not chat rates; see the serving run below. Notes from the runs:
 
 - **Memory.** On a 24 GB Mac the GPU may use 19.07 GB. MLX peaked at 18.7 GB and warns that the model is close to that limit. llama.cpp ran its benchmark, but `llama-cli` failed with a GPU out-of-memory error at a 4096-token context and worked at 1024. Ollama refuses to load the model: "model requires 18.8 GiB but only 17.3 GiB are available". nomnom runs contexts up to 32,768 tokens at 16.2 GB.
 - **Formats differ.** Each engine runs its own 4-bit build of the same checkpoint, so the weights are not bit-identical across engines. The sizes above are the files each engine loads.
@@ -58,6 +58,29 @@ With `NOMNOM_EXP_SPEC=1` the decoder drafts continuations by prompt lookup and v
 |---|---|---|
 | 8 | 140.5-143.4 | 17.6-17.9 |
 | 16 | 178.6-179.8 | 11.2 |
+
+### Serving on a 24 GB Mac (real prompts, one and four streams)
+
+The tables above are microbenchmarks. A separate serving run on the same machine
+measured real French prose, 2K context, 256 greedy output tokens and each
+engine's own speculative path: four requests one after another for single
+stream, the same four at once for four streams. Splash 1.7.3 used DFlash2,
+MTPLX 2.13.3 used MTP, nomnom used prompt lookup. The table is the median of
+repeated runs; the per-run spread is in the full record.
+
+| Engine | Weights | Single stream (tok/s) | Four streams (tok/s) |
+|---|---:|---:|---:|
+| **nomnom** | q4, 14.71 GB | **68.0** | **60.8** |
+| Splash 1.7.3 | IQ4_NL, 17.63 GB, 36-40% of experts streamed from SSD | 40.7 | 38.6 |
+| MTPLX 2.13.3 | FP16, 18.84 GB | 37.1 | refused (507) |
+
+nomnom is about 1.7x faster single-stream and 1.6x faster with four streams
+here, not 4x. The 4x figure compared a speculative synthetic `tg128` run
+(102.5 tok/s) with a plain MLX run (25.2 tok/s). MLX-Serve's 8-bit build could
+not load on 24 GB, oMLX was not measured locally, and the current MLX and
+llama.cpp builds do not load Inkling-2-Mini. Protocol, per-prompt spread,
+thermal repeats and the failed loads:
+[bench/results/2026-11-28-serving-24gb.md](bench/results/2026-11-28-serving-24gb.md).
 
 ### nomnom by milestone
 

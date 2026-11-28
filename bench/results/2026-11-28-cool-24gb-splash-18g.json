@@ -1,0 +1,90 @@
+{
+ "tag": "splash-18g-cool",
+ "url": "http://127.0.0.1:8097",
+ "model": "local/inkling-2-mini",
+ "reps": 1,
+ "chunk_chars": 3000,
+ "max_tokens": 256,
+ "protocol": "4 disjoint prose windows per rep, 256 greedy tokens; single = 4 sequential requests, 4-stream = 4 concurrent; prompts never reused; warmup discarded",
+ "runs": [
+  {
+   "rep": 0,
+   "mode": "single",
+   "requests": [
+    {
+     "ttft": 1.8335011005401611,
+     "end": 11.259721994400024,
+     "tokens": 256
+    },
+    {
+     "ttft": 1.9706449508666992,
+     "end": 10.315747022628784,
+     "tokens": 256
+    },
+    {
+     "ttft": 2.2228481769561768,
+     "end": 8.585785150527954,
+     "tokens": 256
+    },
+    {
+     "ttft": 1.9706041812896729,
+     "end": 5.948505163192749,
+     "tokens": 256
+    }
+   ],
+   "decode_all": [
+    27.052198635203233,
+    30.556846136473467,
+    40.07583307191837,
+    64.10415974658196
+   ],
+   "decode_mean": 40.44725939754426,
+   "decode_median": 35.31633960419592,
+   "ttft_mean": 1.9993996024131775
+  },
+  {
+   "rep": 0,
+   "mode": "4-stream",
+   "requests": [
+    {
+     "ttft": 0.15958499908447266,
+     "end": 6.843800067901611,
+     "tokens": 256
+    },
+    {
+     "ttft": 11.852319240570068,
+     "end": 19.13812017440796,
+     "tokens": 256
+    },
+    {
+     "ttft": 19.545079946517944,
+     "end": 26.64518904685974,
+     "tokens": 256
+    },
+    {
+     "ttft": 7.319246292114258,
+     "end": 11.219098329544067,
+     "tokens": 256
+    }
+   ],
+   "per_stream": [
+    38.14958037326074,
+    34.9995837541605,
+    35.91494107995106,
+    65.387096113538
+   ],
+   "per_stream_median": 37.0322607266059,
+   "aggregate": 38.429448301565614,
+   "ttft_median": 9.585782766342163,
+   "ttft_max": 19.545079946517944,
+   "wall": 26.64623212814331,
+   "tokens": [
+    256,
+    256,
+    256,
+    256
+   ],
+   "errors": []
+  }
+ ]
+}

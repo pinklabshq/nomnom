@@ -2633,3 +2633,21 @@ Decode at R = 1 (16.27-16.98 vs 16.52-16.75) and prefill (589.1-589.3 vs 589.1-5
 | 512-token slice | 2.32 (2.32, 2.28, 2.29) | 3.47 | 3.53 |
 
 A 256-token share gives the queued shorts 30% lower TTFT but costs the lone long prompt 9%; a 512-token slice removes both the cost and the gain. The shorts still wait about 2.3 s, far from the issue's 300 ms target, because they are admitted while the long prompt is already inside a blocking prefill call; real packing of several prompts into one prefill batch, not slice sharing, is what part 2 needs. Not merged.
+
+## 2026-11-28: fair serving comparison, 24 GB M4 Pro (Splash, MTPLX, MLX-Serve)
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, 20-core GPU, macOS 27.2; AC power, 100%, `powermode 2` |
+| Commits | `b7a691f` |
+| Method | Real prose from `~/models/evals/corpus/short.txt`, four disjoint 3,000-character windows per repetition, 256 greedy output tokens, raw `/v1/completions`, context 2,048. Single = four requests sequentially, decode after the first token. Four streams = the same four at once, completion tokens / wall (includes prefill and queueing). Warmup discarded, prompts never reused. Client: `bench/serving_bench.py`. Engines: `NOMNOM_EXP_SPEC=1 build/nomnom serve ... --parallel 4`; `splash serve --draft-model ... --max-memory 18G --max-concurrent-requests 4`; `mtplx serve --generation-mode mtp`. |
+
+| Engine | Weights | Single tok/s | Four streams tok/s |
+|---|---:|---:|---:|
+| nomnom, prompt lookup | q4, 14.71 GB | 68.0 (57.0-87.6, n=12) | 60.8 (44.7-65.0, n=3) |
+| Splash 1.7.3, DFlash2 | IQ4_NL, 17.63 GB; 36% of expert slots streamed at 18G | 40.7 (27.8-47.0, n=8) | 38.6 (37.0-40.1, n=2) |
+| MTPLX 2.13.3, MTP | FP16, 18.84 GB | 37.1 (32.6-52.9, n=3; one prompt refused 507) | refused (507) / truncated |
+| MLX-Serve 26.11.4, drafter | 8-bit, 18.1 GB | did not load: needs 20.5 GB free, 17.7 available | - |
+| MLX 4-bit / llama.cpp IQ4_NL | 17.31 / 17.63 GB | 25.2 / 27.1 (2026-11-23 plain, not rerun) | - |
+
+A cooled pair, five-minute idle before each, gave nomnom 84.7 single / 63.8 four against Splash 35.3 / 38.4; a later hot pair gave 57.3 / 50.0 against 40.7 / 38.6. The honest range is 1.4-2.4x single and 1.3-1.7x four. The public claim is "about 1.5-1.7x on real prose", not 4x. The 4x figure was 102.5 synthetic `tg128` with SPEC divided by 25.2 plain MLX `tg128`, a speculative synthetic workload against a non-speculative one. Full protocol, per-run spread and commands: `bench/results/2026-11-28-serving-24gb.md`. Raw records: `bench/results/2026-11-28-*.json`.
