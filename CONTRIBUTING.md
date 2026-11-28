@@ -66,4 +66,4 @@ Open a [bug report](https://github.com/pinklabshq/nomnom/issues/new?template=bug
 
 ## License
 
-By contributing, you agree that your contributions are licensed under the MIT License that covers the project.
+By contributing, you agree that your contributions are licensed under the PolyForm Noncommercial License 1.0.0 that covers the project. The project is source-available, not an OSI-approved open source project; do not contribute code you cannot license on those terms.

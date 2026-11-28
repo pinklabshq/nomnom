@@ -1,0 +1,35 @@
+{
+  "name": "@pinklabshq/nomnom",
+  "version": "0.2.0",
+  "description": "Inference engine for Apple Silicon",
+  "license": "PolyForm-Noncommercial-1.0.0",
+  "os": [
+    "darwin"
+  ],
+  "cpu": [
+    "arm64"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "bin": {
+    "nomnom": "bin/nomnom.js"
+  },
+  "files": [
+    "bin",
+    "install.js",
+    "checksums.json",
+    "README.md"
+  ],
+  "scripts": {
+    "postinstall": "node install.js"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/pinklabshq/nomnom.git"
+  },
+  "homepage": "https://github.com/pinklabshq/nomnom#readme",
+  "bugs": {
+    "url": "https://github.com/pinklabshq/nomnom/issues"
+  }
+}

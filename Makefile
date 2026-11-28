@@ -24,6 +24,11 @@ CFLAGS     := $(OPT) $(SAN) -std=c11 $(WARN) -Iinclude -Isrc -MMD -MP
 OBJCFLAGS  := -fobjc-arc
 LDFLAGS    := $(SAN)
 FRAMEWORKS := -framework Metal -framework Foundation
+PREFIX     ?= /usr/local
+VERSION    := $(shell awk -F'"' '/NOMNOM_VERSION /{print $$2}' include/nomnom/nomnom.h)
+DIST_DIR   := $(BUILD)/dist
+DIST_PKG   := nomnom-$(VERSION)
+DIST_ASSET := nomnom-darwin-arm64.tar.gz
 
 OBJ := $(BUILD)/obj
 GEN := $(BUILD)/gen
@@ -44,9 +49,10 @@ REF_OBJS := $(patsubst %.c,$(OBJ)/%.o,$(REF_SRCS))
 
 UNIT_SRCS := $(wildcard tests/unit/t_*.c)
 GPU_SRCS  := $(wildcard tests/gpu/t_*.m)
-UNIT_BINS := $(patsubst tests/unit/%.c,$(BUILD)/tests/%,$(UNIT_SRCS))
+MODEL_TEST := $(BUILD)/tests/t_model
+UNIT_BINS := $(filter-out $(MODEL_TEST),$(patsubst tests/unit/%.c,$(BUILD)/tests/%,$(UNIT_SRCS)))
 GPU_BINS  := $(patsubst tests/gpu/%.m,$(BUILD)/tests/%,$(GPU_SRCS))
-TEST_BINS := $(UNIT_BINS) $(GPU_BINS)
+TEST_BINS := $(UNIT_BINS) $(GPU_BINS) $(MODEL_TEST)
 TEST_OBJS := $(patsubst %.c,$(OBJ)/%.o,$(UNIT_SRCS)) $(patsubst %.m,$(OBJ)/%.o,$(GPU_SRCS))
 
 METAL_CC := $(shell xcrun --find metal 2>/dev/null)
@@ -55,10 +61,27 @@ GEN_OBJS += $(OBJ)/gen/metallib.o
 CFLAGS   += -DNN_HAVE_METALLIB
 endif
 
-.PHONY: all test debug asan mutate check fmt probes profile mtp-dump routes-dump spec-replay clean
+.PHONY: all install dist test debug asan mutate check fmt probes profile mtp-dump routes-dump spec-replay clean
 .DEFAULT_GOAL := all
 
 all: $(BUILD)/nomnom $(LIB)
+
+install: $(BUILD)/nomnom $(LIB)
+	install -d $(DESTDIR)$(PREFIX)/bin $(DESTDIR)$(PREFIX)/include/nomnom $(DESTDIR)$(PREFIX)/lib
+	install -m 755 $(BUILD)/nomnom $(DESTDIR)$(PREFIX)/bin/nomnom
+	install -m 644 include/nomnom/nomnom.h $(DESTDIR)$(PREFIX)/include/nomnom/nomnom.h
+	install -m 644 $(LIB) $(DESTDIR)$(PREFIX)/lib/libnomnom.a
+
+dist: $(BUILD)/nomnom $(LIB)
+	@test -n "$(VERSION)" || { echo "NOMNOM_VERSION is missing from include/nomnom/nomnom.h" >&2; exit 1; }
+	rm -rf $(DIST_DIR)
+	mkdir -p $(DIST_DIR)/$(DIST_PKG)/include/nomnom
+	cp $(BUILD)/nomnom $(DIST_DIR)/$(DIST_PKG)/nomnom
+	cp $(LIB) $(DIST_DIR)/$(DIST_PKG)/libnomnom.a
+	cp include/nomnom/nomnom.h $(DIST_DIR)/$(DIST_PKG)/include/nomnom/nomnom.h
+	cp LICENSE README.md $(DIST_DIR)/$(DIST_PKG)/
+	COPYFILE_DISABLE=1 tar -C $(DIST_DIR) -czf $(DIST_DIR)/$(DIST_ASSET) $(DIST_PKG)
+	@shasum -a 256 $(DIST_DIR)/$(DIST_ASSET)
 
 # A pattern rule with two targets runs its recipe once for both, so a parallel
 # build generates them once (make 3.81 has no grouped targets).
@@ -103,6 +126,10 @@ $(BUILD)/nomnom: $(CLI_OBJS) $(LIB)
 	$(CC) $(LDFLAGS) $(CLI_OBJS) $(LIB) $(FRAMEWORKS) -o $@
 
 $(UNIT_BINS): $(BUILD)/tests/%: $(OBJ)/tests/unit/%.o $(REF) $(LIB)
+	@mkdir -p $(dir $@)
+	$(CC) $(LDFLAGS) $^ $(FRAMEWORKS) -o $@
+
+$(BUILD)/tests/t_model: $(OBJ)/tests/unit/t_model.o $(OBJ)/apps/nomnom/model.o $(REF) $(LIB)
 	@mkdir -p $(dir $@)
 	$(CC) $(LDFLAGS) $^ $(FRAMEWORKS) -o $@
 

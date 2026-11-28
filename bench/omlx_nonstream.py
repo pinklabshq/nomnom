@@ -22,6 +22,8 @@ import urllib.request
 
 CHUNK_CHARS = 3000
 MAX_TOKENS = 256
+DEFAULT_CORPUS = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                              'data', 'short.txt')
 
 
 def one(url, model, prompt, timeout):
@@ -50,7 +52,7 @@ def main():
     parser.add_argument('model')
     parser.add_argument('--reps', type=int, default=1)
     parser.add_argument('--out')
-    parser.add_argument('--corpus', default='~/models/evals/corpus/short.txt')
+    parser.add_argument('--corpus', default=DEFAULT_CORPUS)
     parser.add_argument('--timeout', type=float, default=900)
     args = parser.parse_args()
 

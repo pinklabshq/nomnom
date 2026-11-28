@@ -8,6 +8,7 @@
 int cmd_serve(int argc, char **argv) {
     nn_serve_opts_t so = {
         .host = "127.0.0.1", .port = 8080, .ctx = 16384, .parallel = NN_BATCH_MAX, .prefix_cache_gb = 8};
+    const char *model = NULL;
     int bad = 0;
     for (int i = 0; i < argc && !bad; i++) {
         const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
@@ -18,17 +19,25 @@ int cmd_serve(int argc, char **argv) {
         else if (!strcmp(a, "--ignore-tools")) so.ignore_tools = 1;
         else if (!strcmp(a, "--prefix-cache") && v) so.prefix_cache = argv[++i];
         else if (!strcmp(a, "--prefix-cache-gb") && v) bad = cli_i64(a, argv[++i], 1, 1024, &so.prefix_cache_gb);
-        else if (a[0] != '-' && !so.artifact) so.artifact = a;
+        else if (!strcmp(a, "--model") && v) {
+            if (model) {
+                fprintf(stderr, "--model given twice\n");
+                bad = 1;
+            } else {
+                model = argv[++i];
+            }
+        } else if (a[0] != '-' && !model) model = a;
         else {
             cli_bad_arg(a);
             bad = 1;
         }
     }
-    if (!bad && !so.artifact) fprintf(stderr, "missing <model.nnq>\n");
-    if (bad || !so.artifact) {
+    if (!bad && !model) fprintf(stderr, "missing model\n");
+    if (bad || !model) {
         fprintf(stderr,
-                "usage: nomnom serve <model.nnq> [--host 127.0.0.1] [--port 8080] [--ctx 16384] "
+                "usage: nomnom serve (--model <model> | <model.nnq>) [--host 127.0.0.1] [--port 8080] [--ctx 16384] "
                 "[--parallel %d] [--ignore-tools] [--prefix-cache DIR] [--prefix-cache-gb 8]\n"
+                "model: inkling-2-mini, an org/repo id, or a .nnq path.\n"
                 "--parallel: contexts of --ctx positions, fewer when they do not fit in the GPU's working set; "
                 "one per request decoded at once, the others cache recent prompts\n"
                 "--ignore-tools: answer requests that define tools as plain chat, without calling them\n"
@@ -37,6 +46,9 @@ int cmd_serve(int argc, char **argv) {
                 NN_BATCH_MAX);
         return 2;
     }
+    char model_path[NN_MODEL_PATH_MAX];
+    if (cli_resolve_model(model, model_path, sizeof model_path) != 0) return 1;
+    so.artifact = model_path;
     char err[1024];
     if (nn_serve(&so, err, sizeof err) != 0) {
         fprintf(stderr, "serve: %s\n", err);

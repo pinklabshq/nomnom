@@ -49,9 +49,10 @@ static void power_source(char *out, size_t n) {
 
 static void usage(void) {
     fprintf(stderr,
-            "usage: nomnom bench <model.nnq> [--prompt-tokens N (512)] [--decode N (128)]\n"
+            "usage: nomnom bench (--model <model> | <model.nnq>) [--prompt-tokens N (512)] [--decode N (128)]\n"
             "                    [--reps R (3, at most %d)] [--json]\n"
             "                    [--streams N,N,... [--text FILE]...]\n"
+            "model: inkling-2-mini, an org/repo id, or a .nnq path.\n"
             "Prefill and TTFT run an N-token prompt in an empty context; decode generates from a one-token "
             "prompt. One warm-up rep, then the median of R reps; token ids are synthetic.\n"
             "--streams runs each N (1..%d) concurrent greedy streams instead: N prompts of --prompt-tokens "
@@ -204,7 +205,7 @@ static int run_streams(nn_model_t *m,
 }
 
 int cmd_bench(int argc, char **argv) {
-    const char *path = NULL, *texts[MAX_TEXTS];
+    const char *path = NULL, *model = NULL, *texts[MAX_TEXTS];
     int pp = 0, tg = 128, reps = 3, json = 0, ns[MAX_LIST], nn = 0, nt = 0;
     int bad = 0;
     for (int i = 0; i < argc && !bad; i++) {
@@ -215,18 +216,27 @@ int cmd_bench(int argc, char **argv) {
         else if (!strcmp(a, "--json")) json = 1;
         else if (!strcmp(a, "--streams") && v) bad = parse_list(a, argv[++i], ns, &nn);
         else if (!strcmp(a, "--text") && v && nt < MAX_TEXTS) texts[nt++] = argv[++i];
+        else if (!strcmp(a, "--model") && v) model = argv[++i];
         else if (a[0] != '-' && !path) path = a;
         else {
             cli_bad_arg(a);
             bad = 1;
         }
     }
-    if (!bad && !path) fprintf(stderr, "missing <model.nnq>\n");
+    if (model && path) {
+        fprintf(stderr, "give the model once (--model or a positional path)\n");
+        bad = 1;
+    }
+    if (!path) path = model;
+    if (!bad && !path) fprintf(stderr, "missing model\n");
     if (!bad && nt && !nn) fprintf(stderr, "--text needs --streams\n");
     if (bad || !path || (nt && !nn)) {
         usage();
         return 2;
     }
+    char model_path[NN_MODEL_PATH_MAX];
+    if (cli_resolve_model(path, model_path, sizeof model_path) != 0) return 1;
+    path = model_path;
     if (!pp) pp = nn ? 32 : 512;
     char chip[128], os[64], power[64];
     uint64_t mem = 0;

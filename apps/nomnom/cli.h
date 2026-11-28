@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "model.h"
 #include "nomnom/nomnom.h"
 
 typedef struct {
@@ -88,5 +89,10 @@ int cmd_chat(int argc, char **argv);
 int cmd_bench(int argc, char **argv);
 int cmd_ppl(int argc, char **argv);
 int cmd_serve(int argc, char **argv);
+int cmd_pull(int argc, char **argv);
+int cmd_list(int argc, char **argv);
+
+/* Resolves a model spec to a .nnq path, printing the resolver's error on failure. */
+int cli_resolve_model(const char *spec, char *out, size_t outsz);
 
 #endif

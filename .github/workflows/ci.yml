@@ -1,6 +1,13 @@
 name: ci
-# Manual only: macOS minutes on a private repo bill at 10x, so CI runs on demand.
-on: workflow_dispatch
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build-test:
     # macos-15: kernels target Metal 3.2 (macOS 15 SDK).

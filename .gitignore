@@ -7,3 +7,10 @@ __pycache__/
 # model checkpoints and packed artifacts (GB-scale, fetched by the user)
 models/
 *.nnq
+
+# local tooling and launch material
+.claude/
+openspec/
+brand/build/
+bench/social/reference-*.png
+bench/social/reference-*.jpg

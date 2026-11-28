@@ -59,6 +59,15 @@ if [ "$dry" -eq 1 ]; then
     exit 0
 fi
 
+asset=${ASSET:-}
+if [ -z "$asset" ]; then
+    make dist
+    asset="$(pwd)/build/dist/nomnom-darwin-arm64.tar.gz"
+fi
+[ -f "$asset" ] || die "missing release asset: $asset"
+sha=$(shasum -a 256 "$asset" | awk '{print $1}')
+
 git tag -a "$tag" -m "nomnom $version"
 git push origin "$tag"
-gh release create "$tag" --title "nomnom $version" --notes-file "$notes"
+gh release create "$tag" --title "nomnom $version" --notes-file "$notes" "$asset"
+printf 'release: uploaded %s\nrelease: sha256 %s\n' "$asset" "$sha"

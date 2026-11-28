@@ -118,12 +118,16 @@ int cmd_chat(int argc, char **argv) {
         bad = 1;
     }
     if (bad) {
-        fprintf(stderr, "usage: nomnom chat <model.nnq> [--system <text>] [--effort <level>] [-n N (0 = until EOS)]\n"
-                        "                   [--temp T] [--top-k K] [--top-p P] [--min-p M] [--seed S]\n"
-                        "                   [--stop <text>]... [--ctx C] [--stats]\n"
+        fprintf(stderr, "usage: nomnom chat (--model <model> | <model.nnq>) [--system <text>] [--effort <level>]\n"
+                        "                   [-n N (0 = until EOS)] [--temp T] [--top-k K] [--top-p P] [--min-p M]\n"
+                        "                   [--seed S] [--stop <text>]... [--ctx C] [--stats]\n"
+                        "model: inkling-2-mini, an org/repo id, or a .nnq path.\n"
                         "Reads one user turn per line; /quit or end of input leaves.\n");
         return 2;
     }
+    char model_path[NN_MODEL_PATH_MAX];
+    if (cli_resolve_model(o.model, model_path, sizeof model_path) != 0) return 1;
+    o.model = model_path;
     nn_model_t *m = NULL;
     if (nn_model_open(o.model, &o.open, &m) != NN_OK) {
         fprintf(stderr, "model load failed: %s\n", nn_last_error());

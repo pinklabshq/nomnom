@@ -9,6 +9,7 @@
 #include <unistd.h>
 
 #include "cli.h"
+#include "model.h"
 
 double now_s(void) { return (double)clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) * 1e-9; }
 
@@ -107,7 +108,13 @@ int parse_common(cli_t *o, int argc, char **argv, int32_t max_tokens) {
         if (OPT("--prompt")) o->prompt = v;
         else if (OPT("--system")) o->system = v;
         else if (OPT("--effort")) o->effort = v;
-        else if (OPT("-n") || OPT("--max-tokens")) rc = cli_i32(a, v, 0, INT32_MAX, &o->gen.max_tokens);
+        else if (OPT("--model")) {
+            if (o->model) {
+                fprintf(stderr, "--model given twice\n");
+                return -1;
+            }
+            o->model = v;
+        } else if (OPT("-n") || OPT("--max-tokens")) rc = cli_i32(a, v, 0, INT32_MAX, &o->gen.max_tokens);
         else if (OPT("--temp")) rc = cli_f32(a, v, 0, INFINITY, &o->gen.temp);
         else if (OPT("--top-k")) rc = cli_i32(a, v, 0, INT32_MAX, &o->gen.top_k);
         else if (OPT("--top-p")) rc = cli_f32(a, v, 0, 1, &o->gen.top_p);
@@ -132,7 +139,16 @@ int parse_common(cli_t *o, int argc, char **argv, int32_t max_tokens) {
     }
     o->gen.stop = o->stops;
     if (!o->model) {
-        fprintf(stderr, "missing <model.nnq>\n");
+        fprintf(stderr, "missing model: pass --model <name|org/repo|path> or a .nnq path\n");
+        return -1;
+    }
+    return 0;
+}
+
+int cli_resolve_model(const char *spec, char *out, size_t outsz) {
+    char err[NN_MODEL_ERR_MAX];
+    if (nn_model_resolve(spec, out, outsz, err, sizeof err) != 0) {
+        fprintf(stderr, "model: %s\n", err);
         return -1;
     }
     return 0;

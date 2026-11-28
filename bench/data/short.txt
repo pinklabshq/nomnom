@@ -1,0 +1,1675 @@
+INTRODUCTION.
+
+
+When on board H.M.S. ‘Beagle,’ as naturalist, I was much struck with
+certain facts in the distribution of the inhabitants of South America,
+and in the geological relations of the present to the past inhabitants
+of that continent. These facts seemed to me to throw some light on the
+origin of species—that mystery of mysteries, as it has been called by
+one of our greatest philosophers. On my return home, it occurred to me,
+in 1837, that something might perhaps be made out on this question by
+patiently accumulating and reflecting on all sorts of facts which could
+possibly have any bearing on it. After five years’ work I allowed
+myself to speculate on the subject, and drew up some short notes; these
+I enlarged in 1844 into a sketch of the conclusions, which then seemed
+to me probable: from that period to the present day I have steadily
+pursued the same object. I hope that I may be excused for entering on
+these personal details, as I give them to show that I have not been
+hasty in coming to a decision.
+
+My work is now nearly finished; but as it will take me two or three
+more years to complete it, and as my health is far from strong, I have
+been urged to publish this Abstract. I have more especially been
+induced to do this, as Mr. Wallace, who is now studying the
+natural history of the Malay archipelago, has arrived at almost exactly
+the same general conclusions that I have on the origin of species. Last
+year he sent to me a memoir on this subject, with a request that I
+would forward it to Sir Charles Lyell, who sent it to the Linnean
+Society, and it is published in the third volume of the Journal of that
+Society. Sir C. Lyell and Dr. Hooker, who both knew of my work—the
+latter having read my sketch of 1844—honoured me by thinking it
+advisable to publish, with Mr. Wallace’s excellent memoir, some brief
+extracts from my manuscripts.
+
+This Abstract, which I now publish, must necessarily be imperfect. I
+cannot here give references and authorities for my several statements;
+and I must trust to the reader reposing some confidence in my accuracy.
+No doubt errors will have crept in, though I hope I have always been
+cautious in trusting to good authorities alone. I can here give only
+the general conclusions at which I have arrived, with a few facts in
+illustration, but which, I hope, in most cases will suffice. No one can
+feel more sensible than I do of the necessity of hereafter publishing
+in detail all the facts, with references, on which my conclusions have
+been grounded; and I hope in a future work to do this. For I am well
+aware that scarcely a single point is discussed in this volume on which
+facts cannot be adduced, often apparently leading to conclusions
+directly opposite to those at which I have arrived. A fair result can
+be obtained only by fully stating and balancing the facts and arguments
+on both sides of each question; and this cannot possibly be here done.
+
+I much regret that want of space prevents my having the satisfaction of
+acknowledging the generous assistance which I have received from very
+many naturalists, some of them personally unknown to me. I cannot,
+however,
+let this opportunity pass without expressing my deep obligations to Dr.
+Hooker, who for the last fifteen years has aided me in every possible
+way by his large stores of knowledge and his excellent judgment.
+
+In considering the Origin of Species, it is quite conceivable that a
+naturalist, reflecting on the mutual affinities of organic beings, on
+their embryological relations, their geographical distribution,
+geological succession, and other such facts, might come to the
+conclusion that each species had not been independently created, but
+had descended, like varieties, from other species. Nevertheless, such a
+conclusion, even if well founded, would be unsatisfactory, until it
+could be shown how the innumerable species inhabiting this world have
+been modified, so as to acquire that perfection of structure and
+coadaptation which most justly excites our admiration. Naturalists
+continually refer to external conditions, such as climate, food, etc.,
+as the only possible cause of variation. In one very limited sense, as
+we shall hereafter see, this may be true; but it is preposterous to
+attribute to mere external conditions, the structure, for instance, of
+the woodpecker, with its feet, tail, beak, and tongue, so admirably
+adapted to catch insects under the bark of trees. In the case of the
+misseltoe, which draws its nourishment from certain trees, which has
+seeds that must be transported by certain birds, and which has flowers
+with separate sexes absolutely requiring the agency of certain insects
+to bring pollen from one flower to the other, it is equally
+preposterous to account for the structure of this parasite, with its
+relations to several distinct organic beings, by the effects of
+external conditions, or of habit, or of the volition of the plant
+itself.
+
+The author of the ‘Vestiges of Creation’ would, I presume, say that,
+after a certain unknown number of
+generations, some bird had given birth to a woodpecker, and some plant
+to the misseltoe, and that these had been produced perfect as we now
+see them; but this assumption seems to me to be no explanation, for it
+leaves the case of the coadaptations of organic beings to each other
+and to their physical conditions of life, untouched and unexplained.
+
+It is, therefore, of the highest importance to gain a clear insight
+into the means of modification and coadaptation. At the commencement of
+my observations it seemed to me probable that a careful study of
+domesticated animals and of cultivated plants would offer the best
+chance of making out this obscure problem. Nor have I been
+disappointed; in this and in all other perplexing cases I have
+invariably found that our knowledge, imperfect though it be, of
+variation under domestication, afforded the best and safest clue. I may
+venture to express my conviction of the high value of such studies,
+although they have been very commonly neglected by naturalists.
+
+From these considerations, I shall devote the first chapter of this
+Abstract to Variation under Domestication. We shall thus see that a
+large amount of hereditary modification is at least possible, and, what
+is equally or more important, we shall see how great is the power of
+man in accumulating by his Selection successive slight variations. I
+will then pass on to the variability of species in a state of nature;
+but I shall, unfortunately, be compelled to treat this subject far too
+briefly, as it can be treated properly only by giving long catalogues
+of facts. We shall, however, be enabled to discuss what circumstances
+are most favourable to variation. In the next chapter the Struggle for
+Existence amongst all organic beings throughout the world, which
+inevitably follows from their high geometrical powers of
+increase, will be treated of. This is the doctrine of Malthus, applied
+to the whole animal and vegetable kingdoms. As many more individuals of
+each species are born than can possibly survive; and as, consequently,
+there is a frequently recurring struggle for existence, it follows that
+any being, if it vary however slightly in any manner profitable to
+itself, under the complex and sometimes varying conditions of life,
+will have a better chance of surviving, and thus be _naturally
+selected_. From the strong principle of inheritance, any selected
+variety will tend to propagate its new and modified form.
+
+This fundamental subject of Natural Selection will be treated at some
+length in the fourth chapter; and we shall then see how Natural
+Selection almost inevitably causes much Extinction of the less improved
+forms of life and induces what I have called Divergence of Character.
+In the next chapter I shall discuss the complex and little known laws
+of variation and of correlation of growth. In the four succeeding
+chapters, the most apparent and gravest difficulties on the theory will
+be given: namely, first, the difficulties of transitions, or in
+understanding how a simple being or a simple organ can be changed and
+perfected into a highly developed being or elaborately constructed
+organ; secondly the subject of Instinct, or the mental powers of
+animals, thirdly, Hybridism, or the infertility of species and the
+fertility of varieties when intercrossed; and fourthly, the
+imperfection of the Geological Record. In the next chapter I shall
+consider the geological succession of organic beings throughout time;
+in the eleventh and twelfth, their geographical distribution throughout
+space; in the thirteenth, their classification or mutual affinities,
+both when mature and in an embryonic condition. In the last chapter I
+shall give a
+brief recapitulation of the whole work, and a few concluding remarks.
+
+No one ought to feel surprise at much remaining as yet unexplained in
+regard to the origin of species and varieties, if he makes due
+allowance for our profound ignorance in regard to the mutual relations
+of all the beings which live around us. Who can explain why one species
+ranges widely and is very numerous, and why another allied species has
+a narrow range and is rare? Yet these relations are of the highest
+importance, for they determine the present welfare, and, as I believe,
+the future success and modification of every inhabitant of this world.
+Still less do we know of the mutual relations of the innumerable
+inhabitants of the world during the many past geological epochs in its
+history. Although much remains obscure, and will long remain obscure, I
+can entertain no doubt, after the most deliberate study and
+dispassionate judgment of which I am capable, that the view which most
+naturalists entertain, and which I formerly entertained—namely, that
+each species has been independently created—is erroneous. I am fully
+convinced that species are not immutable; but that those belonging to
+what are called the same genera are lineal descendants of some other
+and generally extinct species, in the same manner as the acknowledged
+varieties of any one species are the descendants of that species.
+Furthermore, I am convinced that Natural Selection has been the main
+but not exclusive means of modification.
+
+
+
+
+CHAPTER I.
+VARIATION UNDER DOMESTICATION.
+
+
+Causes of Variability. Effects of Habit. Correlation of Growth.
+Inheritance. Character of Domestic Varieties. Difficulty of
+distinguishing between Varieties and Species. Origin of Domestic
+Varieties from one or more Species. Domestic Pigeons, their Differences
+and Origin. Principle of Selection anciently followed, its Effects.
+Methodical and Unconscious Selection. Unknown Origin of our Domestic
+Productions. Circumstances favourable to Man’s power of Selection.
+
+
+When we look to the individuals of the same variety or sub-variety of
+our older cultivated plants and animals, one of the first points which
+strikes us, is, that they generally differ much more from each other,
+than do the individuals of any one species or variety in a state of
+nature. When we reflect on the vast diversity of the plants and animals
+which have been cultivated, and which have varied during all ages under
+the most different climates and treatment, I think we are driven to
+conclude that this greater variability is simply due to our domestic
+productions having been raised under conditions of life not so uniform
+as, and somewhat different from, those to which the parent-species have
+been exposed under nature. There is, also, I think, some probability in
+the view propounded by Andrew Knight, that this variability may be
+partly connected with excess of food. It seems pretty clear that
+organic beings must be exposed during several generations to the new
+conditions of life to cause any appreciable amount of variation; and
+that when the organisation has once begun to vary, it generally
+continues to vary for many generations.
+No case is on record of a variable being ceasing to be variable under
+cultivation. Our oldest cultivated plants, such as wheat, still often
+yield new varieties: our oldest domesticated animals are still capable
+of rapid improvement or modification.
+
+It has been disputed at what period of life the causes of variability,
+whatever they may be, generally act; whether during the early or late
+period of development of the embryo, or at the instant of conception.
+Geoffroy St. Hilaire’s experiments show that unnatural treatment of the
+embryo causes monstrosities; and monstrosities cannot be separated by
+any clear line of distinction from mere variations. But I am strongly
+inclined to suspect that the most frequent cause of variability may be
+attributed to the male and female reproductive elements having been
+affected prior to the act of conception. Several reasons make me
+believe in this; but the chief one is the remarkable effect which
+confinement or cultivation has on the functions of the reproductive
+system; this system appearing to be far more susceptible than any other
+part of the organisation, to the action of any change in the conditions
+of life. Nothing is more easy than to tame an animal, and few things
+more difficult than to get it to breed freely under confinement, even
+in the many cases when the male and female unite. How many animals
+there are which will not breed, though living long under not very close
+confinement in their native country! This is generally attributed to
+vitiated instincts; but how many cultivated plants display the utmost
+vigour, and yet rarely or never seed! In some few such cases it has
+been found out that very trifling changes, such as a little more or
+less water at some particular period of growth, will determine whether
+or not the plant sets a seed. I cannot here enter on the copious
+details which I have collected on
+this curious subject; but to show how singular the laws are which
+determine the reproduction of animals under confinement, I may just
+mention that carnivorous animals, even from the tropics, breed in this
+country pretty freely under confinement, with the exception of the
+plantigrades or bear family; whereas, carnivorous birds, with the
+rarest exceptions, hardly ever lay fertile eggs. Many exotic plants
+have pollen utterly worthless, in the same exact condition as in the
+most sterile hybrids. When, on the one hand, we see domesticated
+animals and plants, though often weak and sickly, yet breeding quite
+freely under confinement; and when, on the other hand, we see
+individuals, though taken young from a state of nature, perfectly
+tamed, long-lived, and healthy (of which I could give numerous
+instances), yet having their reproductive system so seriously affected
+by unperceived causes as to fail in acting, we need not be surprised at
+this system, when it does act under confinement, acting not quite
+regularly, and producing offspring not perfectly like their parents or
+variable.
+
+Sterility has been said to be the bane of horticulture; but on this
+view we owe variability to the same cause which produces sterility; and
+variability is the source of all the choicest productions of the
+garden. I may add, that as some organisms will breed most freely under
+the most unnatural conditions (for instance, the rabbit and ferret kept
+in hutches), showing that their reproductive system has not been thus
+affected; so will some animals and plants withstand domestication or
+cultivation, and vary very slightly—perhaps hardly more than in a state
+of nature.
+
+A long list could easily be given of “sporting plants;” by this term
+gardeners mean a single bud or offset, which suddenly assumes a new and
+sometimes very different character from that of the rest of the plant.
+Such buds can be propagated by grafting, etc., and sometimes by seed.
+These “sports” are extremely rare under nature, but far from rare under
+cultivation; and in this case we see that the treatment of the parent
+has affected a bud or offset, and not the ovules or pollen. But it is
+the opinion of most physiologists that there is no essential difference
+between a bud and an ovule in their earliest stages of formation; so
+that, in fact, “sports” support my view, that variability may be
+largely attributed to the ovules or pollen, or to both, having been
+affected by the treatment of the parent prior to the act of conception.
+These cases anyhow show that variation is not necessarily connected, as
+some authors have supposed, with the act of generation.
+
+Seedlings from the same fruit, and the young of the same litter,
+sometimes differ considerably from each other, though both the young
+and the parents, as Müller has remarked, have apparently been exposed
+to exactly the same conditions of life; and this shows how unimportant
+the direct effects of the conditions of life are in comparison with the
+laws of reproduction, and of growth, and of inheritance; for had the
+action of the conditions been direct, if any of the young had varied,
+all would probably have varied in the same manner. To judge how much,
+in the case of any variation, we should attribute to the direct action
+of heat, moisture, light, food, etc., is most difficult: my impression
+is, that with animals such agencies have produced very little direct
+effect, though apparently more in the case of plants. Under this point
+of view, Mr. Buckman’s recent experiments on plants seem extremely
+valuable. When all or nearly all the individuals exposed to certain
+conditions are affected in the same way, the change at first appears to
+be directly due to such conditions; but in some cases it can be shown
+that quite opposite conditions produce
+similar changes of structure. Nevertheless some slight amount of change
+may, I think, be attributed to the direct action of the conditions of
+life—as, in some cases, increased size from amount of food, colour from
+particular kinds of food and from light, and perhaps the thickness of
+fur from climate.
+
+
+I
+
+DANS LEQUEL PHILEAS FOGG ET PASSEPARTOUT S'ACCEPTENT RÉCIPROQUEMENT L'UN
+COMME MAÎTRE, L'AUTRE COMME DOMESTIQUE
+
+
+En l'année 1872, la maison portant le numéro 7 de Saville-row,
+Burlington Gardens--maison dans laquelle Sheridan mourut en 1814--,
+était habitée par Phileas Fogg, esq., l'un des membres les plus
+singuliers et les plus remarqués du Reform-Club de Londres, bien qu'il
+semblât prendre à tâche de ne rien faire qui pût attirer l'attention.
+
+À l'un des plus grands orateurs qui honorent l'Angleterre, succédait
+donc ce Phileas Fogg, personnage énigmatique, dont on ne savait rien,
+sinon que c'était un fort galant homme et l'un des plus beaux gentlemen
+de la haute société anglaise.
+
+On disait qu'il ressemblait à Byron--par la tête, car il était
+irréprochable quant aux pieds--, mais un Byron à moustaches et à
+favoris, un Byron impassible, qui aurait vécu mille ans sans vieillir.
+
+Anglais, à coup sûr, Phileas Fogg n'était peut-être pas Londonner. On ne
+l'avait jamais vu ni à la Bourse, ni à la Banque, ni dans aucun des
+comptoirs de la Cité. Ni les bassins ni les docks de Londres n'avaient
+jamais reçu un navire ayant pour armateur Phileas Fogg. Ce gentleman ne
+figurait dans aucun comité d'administration. Son nom n'avait jamais
+retenti dans un collège d'avocats, ni au Temple, ni à Lincoln's-inn, ni
+à Gray's-inn. Jamais il ne plaida ni à la Cour du chancelier, ni au Banc
+de la Reine, ni à l'Échiquier, ni en Cour ecclésiastique. Il n'était ni
+industriel, ni négociant, ni marchand, ni agriculteur. Il ne faisait
+partie ni de l'_Institution royale de la Grande-Bretagne_, ni de
+l'_Institution de Londres_, ni de l'_Institution des Artisans_, ni de
+l'_Institution Russell_, ni de l'_Institution littéraire de l'Ouest_, ni de
+l'_Institution du Droit_, ni de cette _Institution des Arts et des Sciences
+réunis_, qui est placée sous le patronage direct de Sa Gracieuse Majesté.
+Il n'appartenait enfin à aucune des nombreuses sociétés qui pullulent
+dans la capitale de l'Angleterre, depuis la _Société de l'Armonica_
+jusqu'à la _Société entomologique_, fondée principalement dans le but de
+détruire les insectes nuisibles.
+
+Phileas Fogg était membre du Reform-Club, et voilà tout.
+
+À qui s'étonnerait de ce qu'un gentleman aussi mystérieux comptât parmi
+les membres de cette honorable association, on répondra qu'il passa sur
+la recommandation de MM. Baring frères, chez lesquels il avait un crédit
+ouvert. De là une certaine «surface», due à ce que ses chèques étaient
+régulièrement payés à vue par le débit de son compte courant
+invariablement créditeur.
+
+Ce Phileas Fogg était-il riche? Incontestablement. Mais comment il avait
+fait fortune, c'est ce que les mieux informés ne pouvaient dire, et Mr.
+Fogg était le dernier auquel il convînt de s'adresser pour l'apprendre.
+En tout cas, il n'était prodigue de rien, mais non avare, car partout où
+il manquait un appoint pour une chose noble, utile ou généreuse, il
+l'apportait silencieusement et même anonymement.
+
+En somme, rien de moins communicatif que ce gentleman. Il parlait aussi
+peu que possible, et semblait d'autant plus mystérieux qu'il était
+silencieux. Cependant sa vie était à jour, mais ce qu'il faisait était
+si mathématiquement toujours la même chose, que l'imagination,
+mécontente, cherchait au-delà.
+
+Avait-il voyagé? C'était probable, car personne ne possédait mieux que
+lui la carte du monde. Il n'était endroit si reculé dont il ne parût
+avoir une connaissance spéciale. Quelquefois, mais en peu de mots, brefs
+et clairs, il redressait les mille propos qui circulaient dans le club
+au sujet des voyageurs perdus ou égarés; il indiquait les vraies
+probabilités, et ses paroles s'étaient trouvées souvent comme inspirées
+par une seconde vue, tant l'événement finissait toujours par les
+justifier. C'était un homme qui avait dû voyager partout,--en esprit,
+tout au moins.
+
+Ce qui était certain toutefois, c'est que, depuis de longues années,
+Phileas Fogg n'avait pas quitté Londres. Ceux qui avaient l'honneur de
+le connaître un peu plus que les autres attestaient que--si ce n'est sur
+ce chemin direct qu'il parcourait chaque jour pour venir de sa maison au
+club--personne ne pouvait prétendre l'avoir jamais vu ailleurs. Son seul
+passe-temps était de lire les journaux et de jouer au whist. À ce jeu du
+silence, si bien approprié à sa nature, il gagnait souvent, mais ses
+gains n'entraient jamais dans sa bourse et figuraient pour une somme
+importante à son budget de charité. D'ailleurs, il faut le remarquer,
+Mr. Fogg jouait évidemment pour jouer, non pour gagner. Le jeu était
+pour lui un combat, une lutte contre une difficulté, mais une lutte sans
+mouvement, sans déplacement, sans fatigue, et cela allait à son
+caractère.
+
+On ne connaissait à Phileas Fogg ni femme ni enfants,--ce qui peut
+arriver aux gens les plus honnêtes,--ni parents ni amis,--ce qui est
+plus rare en vérité. Phileas Fogg vivait seul dans sa maison de
+Saville-row, où personne ne pénétrait. De son intérieur, jamais il
+n'était question. Un seul domestique suffisait à le servir. Déjeunant,
+dînant au club à des heures chronométriquement déterminées, dans la même
+salle, à la même table, ne traitant point ses collègues, n'invitant
+aucun étranger, il ne rentrait chez lui que pour se coucher, à minuit
+précis, sans jamais user de ces chambres confortables que le Reform-Club
+tient à la disposition des membres du cercle. Sur vingt-quatre heures,
+il en passait dix à son domicile, soit qu'il dormît, soit qu'il
+s'occupât de sa toilette. S'il se promenait, c'était invariablement,
+d'un pas égal, dans la salle d'entrée parquetée en marqueterie, ou sur
+la galerie circulaire, au-dessus de laquelle s'arrondit un dôme à
+vitraux bleus, que supportent vingt colonnes ioniques en porphyre rouge.
+S'il dînait ou déjeunait, c'étaient les cuisines, le garde-manger,
+l'office, la poissonnerie, la laiterie du club, qui fournissaient à sa
+table leurs succulentes réserves; c'étaient les domestiques du club,
+graves personnages en habit noir, chaussés de souliers à semelles de
+molleton, qui le servaient dans une porcelaine spéciale et sur un
+admirable linge en toile de Saxe; c'étaient les cristaux à moule perdu
+du club qui contenaient son sherry, son porto ou son claret mélangé de
+cannelle, de capillaire et de cinnamome; c'était enfin la glace du
+club--glace venue à grands frais des lacs d'Amérique--qui entretenait
+ses boissons dans un satisfaisant état de fraîcheur.
+
+Si vivre dans ces conditions, c'est être un excentrique, il faut
+convenir que l'excentricité a du bon!
+
+La maison de Saville-row, sans être somptueuse, se recommandait par un
+extrême confort. D'ailleurs, avec les habitudes invariables du
+locataire, le service s'y réduisait à peu. Toutefois, Phileas Fogg
+exigeait de son unique domestique une ponctualité, une régularité
+extraordinaires. Ce jour-là même, 2 octobre, Phileas Fogg avait donné
+son congé à James Forster--ce garçon s'étant rendu coupable de lui avoir
+apporté pour sa barbe de l'eau à quatre-vingt-quatre degrés Fahrenheit
+au lieu de quatre-vingt-six--, et il attendait son successeur, qui
+devait se présenter entre onze heures et onze heures et demie.
+
+Phileas Fogg, carrément assis dans son fauteuil, les deux pieds
+rapprochés comme ceux d'un soldat à la parade, les mains appuyées sur
+les genoux, le corps droit, la tête haute, regardait marcher l'aiguille
+de la pendule,--appareil compliqué qui indiquait les heures, les
+minutes, les secondes, les jours, les quantièmes et l'année. À onze
+heures et demie sonnant, Mr. Fogg devait, suivant sa quotidienne
+habitude, quitter la maison et se rendre au Reform-Club.
+
+En ce moment, on frappa à la porte du petit salon dans lequel se tenait
+Phileas Fogg.
+
+James Forster, le congédié, apparut.
+
+«Le nouveau domestique», dit-il.
+
+Un garçon âgé d'une trentaine d'années se montra et salua.
+
+«Vous êtes Français et vous vous nommez John? lui demanda Phileas Fogg.
+
+--Jean, n'en déplaise à monsieur, répondit le nouveau venu, Jean
+Passepartout, un surnom qui m'est resté, et que justifiait mon aptitude
+naturelle à me tirer d'affaire. Je crois être un honnête garçon,
+monsieur, mais, pour être franc, j'ai fait plusieurs métiers. J'ai été
+chanteur ambulant, écuyer dans un cirque, faisant de la voltige comme
+Léotard, et dansant sur la corde comme Blondin; puis je suis devenu
+professeur de gymnastique, afin de rendre mes talents plus utiles, et,
+en dernier lieu, j'étais sergent de pompiers, à Paris. J'ai même dans
+mon dossier des incendies remarquables. Mais voilà cinq ans que j'ai
+quitté la France et que, voulant goûter de la vie de famille, je suis
+valet de chambre en Angleterre. Or, me trouvant sans place et ayant
+appris que M. Phileas Fogg était l'homme le plus exact et le plus
+sédentaire du Royaume-Uni, je me suis présenté chez monsieur avec
+l'espérance d'y vivre tranquille et d'oublier jusqu'à ce nom de
+Passepartout...
+
+--Passepartout me convient, répondit le gentleman. Vous m'êtes
+recommandé. J'ai de bons renseignements sur votre compte. Vous
+connaissez mes conditions?
+
+--Oui, monsieur.
+
+--Bien. Quelle heure avez-vous?
+
+--Onze heures vingt-deux, répondit Passepartout, en tirant des
+profondeurs de son gousset une énorme montre d'argent.
+
+--Vous retardez, dit Mr. Fogg.
+
+--Que monsieur me pardonne, mais c'est impossible.
+
+--Vous retardez de quatre minutes. N'importe. Il suffit de constater
+l'écart. Donc, à partir de ce moment, onze heures vingt-neuf du matin,
+ce mercredi 2 octobre 1872, vous êtes à mon service.»
+
+Cela dit, Phileas Fogg se leva, prit son chapeau de la main gauche, le
+plaça sur sa tête avec un mouvement d'automate et disparut sans ajouter
+une parole.
+
+Passepartout entendit la porte de la rue se fermer une première fois:
+c'était son nouveau maître qui sortait; puis une seconde fois: c'était
+son prédécesseur, James Forster, qui s'en allait à son tour.
+
+Passepartout demeura seul dans la maison de Saville-row.
+
+
+
+
+II
+
+OÙ PASSEPARTOUT EST CONVAINCU QU'IL A ENFIN TROUVE SON IDEAL
+
+
+«Sur ma foi, se dit Passepartout, un peu ahuri tout d'abord, j'ai connu
+chez Mme Tussaud des bonshommes aussi vivants que mon nouveau maître!»
+
+Il convient de dire ici que les «bonshommes» de Mme Tussaud sont des
+figures de cire, fort visitées à Londres, et auxquelles il ne manque
+vraiment que la parole.
+
+Pendant les quelques instants qu'il venait d'entrevoir Phileas Fogg,
+Passepartout avait rapidement, mais soigneusement examiné son futur
+maître. C'était un homme qui pouvait avoir quarante ans, de figure noble
+et belle, haut de taille, que ne déparait pas un léger embonpoint, blond
+de cheveux et de favoris, front uni sans apparences de rides aux tempes,
+figure plutôt pâle que colorée, dents magnifiques. Il paraissait
+posséder au plus haut degré ce que les physionomistes appellent «le
+repos dans l'action», faculté commune à tous ceux qui font plus de
+besogne que de bruit. Calme, flegmatique, l'oeil pur, la paupière
+immobile, c'était le type achevé de ces Anglais à sang-froid qui se
+rencontrent assez fréquemment dans le Royaume-Uni, et dont Angelica
+Kauffmann a merveilleusement rendu sous son pinceau l'attitude un peu
+académique. Vu dans les divers actes de son existence, ce gentleman
+donnait l'idée d'un être bien équilibré dans toutes ses parties,
+justement pondéré, aussi parfait qu'un chronomètre de Leroy ou de
+Earnshaw. C'est qu'en effet, Phileas Fogg était l'exactitude
+personnifiée, ce qui se voyait clairement à «l'expression de ses pieds
+et de ses mains», car chez l'homme, aussi bien que chez les animaux, les
+membres eux-mêmes sont des organes expressifs des passions.
+
+Phileas Fogg était de ces gens mathématiquement exacts, qui, jamais
+pressés et toujours prêts, sont économes de leurs pas et de leurs
+mouvements. Il ne faisait pas une enjambée de trop, allant toujours par
+le plus court. Il ne perdait pas un regard au plafond. Il ne se
+permettait aucun geste superflu. On ne l'avait jamais vu ému ni troublé.
+C'était l'homme le moins hâté du monde, mais il arrivait toujours à
+temps. Toutefois, on comprendra qu'il vécût seul et pour ainsi dire en
+dehors de toute relation sociale. Il savait que dans la vie il faut
+faire la part des frottements, et comme les frottements retardent, il ne
+se frottait à personne.
+
+Quant à Jean, dit Passepartout, un vrai Parisien de Paris, depuis cinq
+ans qu'il habitait l'Angleterre et y faisait à Londres le métier de
+valet de chambre, il avait cherché vainement un maître auquel il pût
+s'attacher.
+
+Passepartout n'était point un de ces Frontins ou Mascarilles qui, les
+épaules hautes, le nez au vent, le regard assuré, l'oeil sec, ne sont
+que d'impudents drôles. Non. Passepartout était un brave garçon, de
+physionomie aimable, aux lèvres un peu saillantes, toujours prêtes à
+goûter ou à caresser, un être doux et serviable, avec une de ces bonnes
+têtes rondes que l'on aime à voir sur les épaules d'un ami. Il avait les
+yeux bleus, le teint animé, la figure assez grasse pour qu'il pût
+lui-même voir les pommettes de ses joues, la poitrine large, la taille
+forte, une musculature vigoureuse, et il possédait une force herculéenne
+que les exercices de sa jeunesse avaient admirablement développée. Ses
+cheveux bruns étaient un peu rageurs. Si les sculpteurs de l'Antiquité
+connaissaient dix-huit façons d'arranger la chevelure de Minerve,
+Passepartout n'en connaissait qu'une pour disposer la sienne: trois
+coups de démêloir, et il était coiffé.
+
+De dire si le caractère expansif de ce garçon s'accorderait avec celui
+de Phileas Fogg, c'est ce que la prudence la plus élémentaire ne permet
+pas. Passepartout serait-il ce domestique foncièrement exact qu'il
+fallait à son maître? On ne le verrait qu'à l'user. Après avoir eu, on
+le sait, une jeunesse assez vagabonde, il aspirait au repos. Ayant
+entendu vanter le méthodisme anglais et la froideur proverbiale des
+gentlemen, il vint chercher fortune en Angleterre. Mais, jusqu'alors, le
+sort l'avait mal servi. Il n'avait pu prendre racine nulle part. Il
+avait fait dix maisons. Dans toutes, on était fantasque, inégal, coureur
+d'aventures ou coureur de pays,--ce qui ne pouvait plus convenir à
+Passepartout. Son dernier maître, le jeune Lord Longsferry, membre du
+Parlement, après avoir passé ses nuits dans les «oysters-rooms»
+d'Hay-Market, rentrait trop souvent au logis sur les épaules des
+policemen. Passepartout, voulant avant tout pouvoir respecter son
+maître, risqua quelques respectueuses observations qui furent mal
+reçues, et il rompit. Il apprit, sur les entrefaites, que Phileas Fogg,
+esq., cherchait un domestique. Il prit des renseignements sur ce
+gentleman. Un personnage dont l'existence était si régulière, qui ne
+découchait pas, qui ne voyageait pas, qui ne s'absentait jamais, pas
+même un jour, ne pouvait que lui convenir. Il se présenta et fut admis
+dans les circonstances que l'on sait.
+
+Passepartout--onze heures et demie étant sonnées--se trouvait donc seul
+dans la maison de Saville-row. Aussitôt il en commença l'inspection. Il
+la parcourut de la cave au grenier. Cette maison propre, rangée, sévère,
+puritaine, bien organisée pour le service, lui plut. Elle lui fit
+l'effet d'une belle coquille de colimaçon, mais d'une coquille éclairée
+et chauffée au gaz, car l'hydrogène carburé y suffisait à tous les
+besoins de lumière et de chaleur. Passepartout trouva sans peine, au
+second étage, la chambre qui lui était destinée. Elle lui convint. Des
+timbres électriques et des tuyaux acoustiques la mettaient en
+communication avec les appartements de l'entresol et du premier étage.
+Sur la cheminée, une pendule électrique correspondait avec la pendule de
+la chambre à coucher de Phileas Fogg, et les deux appareils battaient au
+même instant, la même seconde.
+
+«Cela me va, cela me va!» se dit Passepartout.
+
+Il remarqua aussi, dans sa chambre, une notice affichée au-dessus de la
+pendule. C'était le programme du service quotidien. Il
+comprenait--depuis huit heures du matin, heure réglementaire à laquelle
+se levait Phileas Fogg, jusqu'à onze heures et demie, heure à laquelle
+il quittait sa maison pour aller déjeuner au Reform-Club--tous les
+détails du service, le thé et les rôties de huit heures vingt-trois,
+l'eau pour la barbe de neuf heures trente-sept, la coiffure de dix
+heures moins vingt, etc. Puis de onze heures et demie du matin à
+minuit--heure à laquelle se couchait le méthodique gentleman--, tout
+était noté, prévu, régularisé. Passepartout se fit une joie de méditer
+ce programme et d'en graver les divers articles dans son esprit.
+
+Quant à la garde-robe de monsieur, elle était fort bien montée et
+merveilleusement comprise. Chaque pantalon, habit ou gilet portait un
+numéro d'ordre reproduit sur un registre d'entrée et de sortie,
+indiquant la date à laquelle, suivant la saison, ces vêtements devaient
+être tour à tour portés. Même réglementation pour les chaussures.
+
+En somme, dans cette maison de Saville-row qui devait être le temple du
+désordre à l'époque de l'illustre mais dissipé Sheridan--, ameublement
+confortable, annonçant une belle aisance. Pas de bibliothèque, pas de
+livres, qui eussent été sans utilité pour Mr. Fogg, puisque le
+Reform-Club mettait à sa disposition deux bibliothèques, l'une consacrée
+aux lettres, l'autre au droit et à la politique. Dans la chambre à
+coucher, un coffre-fort de moyenne grandeur, que sa construction
+défendait aussi bien de l'incendie que du vol. Point d'armes dans la
+maison, aucun ustensile de chasse ou de guerre. Tout y dénotait les
+habitudes les plus pacifiques.
+
+Après avoir examiné cette demeure en détail, Passepartout se frotta les
+mains, sa large figure s'épanouit, et il répéta joyeusement:
+
+«Cela me va! voilà mon affaire! Nous nous entendrons parfaitement, Mr.
+Fogg et moi! Un homme casanier et régulier! Une véritable mécanique! Eh
+bien, je ne suis pas fâché de servir une mécanique!»
+
+
+
+
+
+
+/* sampler - CPU sampler: penalties → temperature → top-k → top-p → min-p → softmax → draw.
+ *
+ * Scaled logits are histogrammed into 128 buckets over [max - range, max] so only
+ * the boundary region is ever collected and sorted (llama.cpp's bucket sort idea);
+ * NEON for max/min, bucketing and exp. Per-element arithmetic is IEEE f32 without
+ * FMA so tests/ref/ref_sample.py reproduces every value bit-for-bit.
+ */
+#include "sample/sampler.h"
+
+#include <arm_neon.h>
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+
+#pragma STDC FP_CONTRACT OFF
+
+#define NBUCKET 128
+#define NTAB 8
+#define RANGE0 32.0f
+
+typedef struct {
+    float s;
+    int32_t id;
+} cand_t;
+
+struct nn_sampler {
+    nn_sampler_params_t p;
+    int64_t cap;
+    uint64_t rng[4];
+    uint8_t *bidx;
+    int32_t *cnt;
+    cand_t *cand;
+    float *e;
+    uint32_t hist[NTAB][NBUCKET + 1];
+    double bsum[NTAB][NBUCKET + 1];
+    uint32_t h[NBUCKET + 1];
+    double bs[NBUCKET + 1];
+};
+
+static inline uint64_t rotl64(uint64_t x, int k) { return (x << k) | (x >> (64 - k)); }
+
+/* xoshiro256** (Blackman/Vigna) seeded through splitmix64 */
+void nn_rng_seed(uint64_t st[4], uint64_t seed) {
+    uint64_t z = seed;
+    for (int i = 0; i < 4; i++) {
+        z += 0x9e3779b97f4a7c15ull;
+        uint64_t x = z;
+        x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
+        x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
+        st[i] = x ^ (x >> 31);
+    }
+}
+
+static uint64_t rng_next(uint64_t s[4]) {
+    uint64_t r = rotl64(s[1] * 5, 7) * 9;
+    uint64_t t = s[1] << 17;
+    s[2] ^= s[0];
+    s[3] ^= s[1];
+    s[1] ^= s[2];
+    s[0] ^= s[3];
+    s[2] ^= t;
+    s[3] = rotl64(s[3], 45);
+    return r;
+}
+
+double nn_rng_u01(uint64_t s[4]) { return (double)(rng_next(s) >> 11) * 0x1.0p-53; }
+
+/* Cephes expf polynomial on 4 lanes, ~1 ulp, zero below -87.3 */
+static inline float32x4_t nexp4(float32x4_t x) {
+    const float32x4_t lo = vdupq_n_f32(-87.3f), hi = vdupq_n_f32(88.0f);
+    uint32x4_t zero = vcltq_f32(x, lo);
+    x = vminq_f32(vmaxq_f32(x, lo), hi);
+    float32x4_t n = vrndnq_f32(vmulq_f32(x, vdupq_n_f32(0x1.715476p+0f)));
+    float32x4_t r = vsubq_f32(x, vmulq_f32(n, vdupq_n_f32(0x1.63p-1f)));
+    r = vsubq_f32(r, vmulq_f32(n, vdupq_n_f32(-0x1.bd0106p-13f)));
+    float32x4_t y = vdupq_n_f32(0x1.a0d2cep-13f);
+    y = vaddq_f32(vmulq_f32(y, r), vdupq_n_f32(0x1.6e879cp-10f));
+    y = vaddq_f32(vmulq_f32(y, r), vdupq_n_f32(0x1.111210p-7f));
+    y = vaddq_f32(vmulq_f32(y, r), vdupq_n_f32(0x1.555382p-5f));
+    y = vaddq_f32(vmulq_f32(y, r), vdupq_n_f32(0x1.555554p-3f));
+    y = vaddq_f32(vmulq_f32(y, r), vdupq_n_f32(0x1p-1f));
+    y = vaddq_f32(vaddq_f32(vmulq_f32(y, vmulq_f32(r, r)), r), vdupq_n_f32(1.0f));
+    int32x4_t ni = vaddq_s32(vcvtq_s32_f32(n), vdupq_n_s32(127));
+    y = vmulq_f32(y, vreinterpretq_f32_s32(vshlq_n_s32(ni, 23)));
+    return vbslq_f32(zero, vdupq_n_f32(0.0f), y);
+}
+
+static inline float nexp1(float x) { return vgetq_lane_f32(nexp4(vdupq_n_f32(x)), 0); }
+
+static inline float sexp(const nn_sampler_t *s, float x) { return s->p.exact_exp ? expf(x) : nexp1(x); }
+
+int32_t nn_argmax(const float *x, int64_t n) {
+    if (n <= 0) return -1;
+    float32x4_t m0 = vdupq_n_f32(-INFINITY), m1 = m0;
+    uint32x4_t j0 = vdupq_n_u32(0), j1 = j0;
+    uint32x4_t c0 = {0, 1, 2, 3}, c1 = {4, 5, 6, 7};
+    const uint32x4_t step = vdupq_n_u32(8);
+    int64_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        float32x4_t v0 = vld1q_f32(x + i), v1 = vld1q_f32(x + i + 4);
+        uint32x4_t g0 = vcgtq_f32(v0, m0), g1 = vcgtq_f32(v1, m1);
+        m0 = vbslq_f32(g0, v0, m0);
+        j0 = vbslq_u32(g0, c0, j0);
+        m1 = vbslq_f32(g1, v1, m1);
+        j1 = vbslq_u32(g1, c1, j1);
+        c0 = vaddq_u32(c0, step);
+        c1 = vaddq_u32(c1, step);
+    }
+    float mv[8];
+    uint32_t mj[8];
+    vst1q_f32(mv, m0);
+    vst1q_f32(mv + 4, m1);
+    vst1q_u32(mj, j0);
+    vst1q_u32(mj + 4, j1);
+    float best = mv[0];
+    int64_t bi = mj[0];
+    for (int k = 1; k < 8; k++)
+        if (mv[k] > best || (mv[k] == best && (int64_t)mj[k] < bi)) {
+            best = mv[k];
+            bi = mj[k];
+        }
+    for (; i < n; i++)
+        if (x[i] > best) {
+            best = x[i];
+            bi = i;
+        }
+    return (int32_t)bi;
+}
+
+static void penalties(nn_sampler_t *s, float *l, int64_t vocab, const int32_t *recent, size_t n_recent) {
+    const nn_sampler_params_t *p = &s->p;
+    if (p->penalty_last_n <= 0 || n_recent == 0) return;
+    size_t win = (size_t)p->penalty_last_n;
+    size_t start = n_recent > win ? n_recent - win : 0;
+    for (size_t i = start; i < n_recent; i++) {
+        int32_t id = recent[i];
+        if (id >= 0 && id < vocab) s->cnt[id]++;
+    }
+    for (size_t i = start; i < n_recent; i++) {
+        int32_t id = recent[i];
+        if (id < 0 || id >= vocab || s->cnt[id] == 0) continue;
+        float v = l[id];
+        if (p->rep_penalty != 1.0f) v = v > 0.0f ? v / p->rep_penalty : v * p->rep_penalty;
+        float f = p->freq_penalty * (float)s->cnt[id];
+        v = v - f;
+        v = v - p->presence_penalty;
+        l[id] = v;
+        s->cnt[id] = 0;
+    }
+}
+
+/* min ignores -inf (clamped to -1e30) so the bucket range stays finite */
+static void maxmin(const float *l, int64_t n, float *mx, float *mn) {
+    const float32x4_t fl = vdupq_n_f32(-1e30f);
+    float32x4_t a = vdupq_n_f32(-INFINITY), b = a, c = vdupq_n_f32(INFINITY), d = c;
+    int64_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        float32x4_t v = vld1q_f32(l + i), w = vld1q_f32(l + i + 4);
+        a = vmaxq_f32(a, v);
+        b = vmaxq_f32(b, w);
+        c = vminq_f32(c, vmaxq_f32(v, fl));
+        d = vminq_f32(d, vmaxq_f32(w, fl));
+    }
+    float hi = vmaxvq_f32(vmaxq_f32(a, b)), lo = vminvq_f32(vminq_f32(c, d));
+    for (; i < n; i++) {
+        hi = fmaxf(hi, l[i]);
+        lo = fminf(lo, fmaxf(l[i], -1e30f));
+    }
+    *mx = hi;
+    *mn = lo;
+}
+
+/* bucket index + 1 in [0, 128]; 0 = below the range */
+static inline int32x4_t bucket4(float32x4_t v, float32x4_t vlo, float32x4_t viw) {
+    int32x4_t ix = vcvtmq_s32_f32(vmulq_f32(vsubq_f32(v, vlo), viw));
+    ix = vminq_s32(vmaxq_s32(ix, vdupq_n_s32(-1)), vdupq_n_s32(NBUCKET - 1));
+    return vaddq_s32(ix, vdupq_n_s32(1));
+}
+
+static inline int bucket1(float v, float lo, float inv_w) {
+    return vgetq_lane_s32(bucket4(vdupq_n_f32(v), vdupq_n_f32(lo), vdupq_n_f32(inv_w)), 0);
+}
+
+static void bucket_pass(
+    nn_sampler_t *s, float *l, int64_t n, float temp, float lo, float inv_w, float smax, int scale, int need_exp) {
+    memset(s->hist, 0, sizeof s->hist);
+    if (need_exp) memset(s->bsum, 0, sizeof s->bsum);
+    const float32x4_t vt = vdupq_n_f32(temp), vlo = vdupq_n_f32(lo), viw = vdupq_n_f32(inv_w), vsm = vdupq_n_f32(smax);
+    uint8_t *bidx = s->bidx;
+    const int exact = s->p.exact_exp;
+    int64_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        float32x4_t v0 = vld1q_f32(l + i), v1 = vld1q_f32(l + i + 4);
+        if (scale) {
+            v0 = vdivq_f32(v0, vt);
+            v1 = vdivq_f32(v1, vt);
+            vst1q_f32(l + i, v0);
+            vst1q_f32(l + i + 4, v1);
+        }
+        int32x4_t i0 = bucket4(v0, vlo, viw), i1 = bucket4(v1, vlo, viw);
+        vst1_u8(bidx + i, vmovn_u16(vcombine_u16(vmovn_s32(i0), vmovn_s32(i1))));
+        int q0 = vgetq_lane_s32(i0, 0), q1 = vgetq_lane_s32(i0, 1);
+        int q2 = vgetq_lane_s32(i0, 2), q3 = vgetq_lane_s32(i0, 3);
+        int q4 = vgetq_lane_s32(i1, 0), q5 = vgetq_lane_s32(i1, 1);
+        int q6 = vgetq_lane_s32(i1, 2), q7 = vgetq_lane_s32(i1, 3);
+        s->hist[0][q0]++;
+        s->hist[1][q1]++;
+        s->hist[2][q2]++;
+        s->hist[3][q3]++;
+        s->hist[4][q4]++;
+        s->hist[5][q5]++;
+        s->hist[6][q6]++;
+        s->hist[7][q7]++;
+        if (!need_exp) continue;
+        if (exact) {
+            float sv[8];
+            vst1q_f32(sv, v0);
+            vst1q_f32(sv + 4, v1);
+            int q[8] = {q0, q1, q2, q3, q4, q5, q6, q7};
+            for (int k = 0; k < 8; k++) {
+                float d = sv[k] - smax;
+                s->bsum[k][q[k]] += expf(d);
+            }
+        } else {
+            float32x4_t e0 = nexp4(vsubq_f32(v0, vsm)), e1 = nexp4(vsubq_f32(v1, vsm));
+            float64x2_t a = vcvt_f64_f32(vget_low_f32(e0)), b = vcvt_high_f64_f32(e0);
+            float64x2_t c = vcvt_f64_f32(vget_low_f32(e1)), d = vcvt_high_f64_f32(e1);
+            s->bsum[0][q0] += vgetq_lane_f64(a, 0);
+            s->bsum[1][q1] += vgetq_lane_f64(a, 1);
+            s->bsum[2][q2] += vgetq_lane_f64(b, 0);
+            s->bsum[3][q3] += vgetq_lane_f64(b, 1);
+            s->bsum[4][q4] += vgetq_lane_f64(c, 0);
+            s->bsum[5][q5] += vgetq_lane_f64(c, 1);
+            s->bsum[6][q6] += vgetq_lane_f64(d, 0);
+            s->bsum[7][q7] += vgetq_lane_f64(d, 1);
+        }
+    }
+    for (; i < n; i++) {
+        float v = l[i];
+        if (scale) {
+            v = v / temp;
+            l[i] = v;
+        }
+        int q = bucket1(v, lo, inv_w);
+        bidx[i] = (uint8_t)q;
+        s->hist[0][q]++;
+        if (need_exp) {
+            float d = v - smax;
+            s->bsum[0][q] += sexp(s, d);
+        }
+    }
+    for (int j = 0; j <= NBUCKET; j++) {
+        uint32_t hc = 0;
+        double sum = 0;
+        for (int k = 0; k < NTAB; k++) {
+            hc += s->hist[k][j];
+            sum += s->bsum[k][j];
+        }
+        s->h[j] = hc;
+        s->bs[j] = need_exp ? sum : 0.0;
+    }
+}
+
+static int64_t collect(nn_sampler_t *s, const float *l, int64_t n, int b) {
+    const uint8_t *bidx = s->bidx;
+    cand_t *c = s->cand;
+    int64_t nc = 0, i = 0;
+    if (b > 0) {
+        const uint8x16_t vb = vdupq_n_u8((uint8_t)b);
+        for (; i + 16 <= n; i += 16) {
+            if (vmaxvq_u8(vcgeq_u8(vld1q_u8(bidx + i), vb)) == 0) continue;
+            for (int k = 0; k < 16; k++)
+                if (bidx[i + k] >= b) {
+                    c[nc].s = l[i + k];
+                    c[nc].id = (int32_t)(i + k);
+                    nc++;
+                }
+        }
+        for (; i < n; i++)
+            if (bidx[i] >= b) {
+                c[nc].s = l[i];
+                c[nc].id = (int32_t)i;
+                nc++;
+            }
+    } else {
+        for (; i < n; i++) {
+            c[nc].s = l[i];
+            c[nc].id = (int32_t)i;
+            nc++;
+        }
+    }
+    return nc;
+}
+
+static inline int before(const cand_t *a, const cand_t *b) { return a->s > b->s || (a->s == b->s && a->id < b->id); }
+
+static int cmp_cand(const void *x, const void *y) {
+    const cand_t *a = x, *b = y;
+    return before(a, b) ? -1 : before(b, a) ? 1 : 0;
+}
+
+/* quickselect: the k first-ranked candidates end up in a[0..k), unordered */
+static void select_top(cand_t *a, int64_t n, int64_t k) {
+    int64_t lo = 0, hi = n - 1;
+    while (lo < hi) {
+        int64_t mid = lo + (hi - lo) / 2;
+        cand_t pv = a[mid];
+        if (before(&a[lo], &pv) == before(&pv, &a[hi])) pv = a[lo];
+        else if (before(&a[hi], &a[lo]) == before(&pv, &a[hi])) pv = a[hi];
+        int64_t i = lo, j = hi;
+        while (i <= j) {
+            while (before(&a[i], &pv)) i++;
+            while (before(&pv, &a[j])) j--;
+            if (i <= j) {
+                cand_t t = a[i];
+                a[i] = a[j];
+                a[j] = t;
+                i++;
+                j--;
+            }
+        }
+        if (k - 1 <= j) hi = j;
+        else if (k - 1 >= i) lo = i;
+        else break;
+    }
+}
+
+/* survivors c[0..n) sorted, e[j] = exp(s_j - smax). z_all normalizes the whole survivor
+ * set before top-p/min-p. In superset mode a cutoff or draw that falls outside c[] fails
+ * instead of falling back to the last element. */
+static int32_t
+finish(const nn_sampler_params_t *p, cand_t *c, float *e, int64_t n, double z_all, double u, int superset, int *ok) {
+    int64_t j;
+    if (p->top_p < 1.0f) {
+        double t = (double)p->top_p * z_all, cum = 0;
+        for (j = 0; j < n; j++) {
+            cum += e[j];
+            if (cum >= t) break;
+        }
+        if (j == n) {
+            if (superset) {
+                *ok = 0;
+                return -1;
+            }
+        } else n = j + 1;
+    }
+    if (p->min_p > 0.0f) {
+        float thr = p->min_p * e[0];
+        int64_t m = 0;
+        for (j = 0; j < n; j++)
+            if (e[j] >= thr) {
+                e[m] = e[j];
+                c[m] = c[j];
+                m++;
+            }
+        n = m ? m : 1;
+    }
+    double z = z_all;
+    if (p->top_p < 1.0f || p->min_p > 0.0f) {
+        z = 0;
+        for (j = 0; j < n; j++) z += e[j];
+    }
+    double tu = u * z, cum = 0;
+    for (j = 0; j < n; j++) {
+        cum += e[j];
+        if (cum > tu) {
+            *ok = 1;
+            return c[j].id;
+        }
+    }
+    if (superset) {
+        *ok = 0;
+        return -1;
+    }
+    *ok = 1;
+    return c[n - 1].id;
+}
+
+static int walk(const nn_sampler_t *s, double target) {
+    double cum = 0;
+    for (int b = NBUCKET; b >= 1; b--) {
+        cum += s->bs[b];
+        if (cum >= target) return b;
+    }
+    return 0;
+}
+
+nn_sampler_t *nn_sampler_new(const nn_sampler_params_t *p, int64_t vocab) {
+    if (!p || vocab <= 0) return NULL;
+    nn_sampler_t *s = calloc(1, sizeof *s);
+    if (!s) return NULL;
+    s->p = *p;
+    s->cap = vocab;
+    s->bidx = malloc((size_t)vocab);
+    s->cnt = calloc((size_t)vocab, sizeof *s->cnt);
+    s->cand = malloc((size_t)vocab * sizeof *s->cand);
+    s->e = malloc((size_t)vocab * sizeof *s->e);
+    if (!s->bidx || !s->cnt || !s->cand || !s->e) {
+        nn_sampler_free(s);
+        return NULL;
+    }
+    nn_rng_seed(s->rng, p->seed);
+    return s;
+}
+
+void nn_sampler_reset(nn_sampler_t *s, uint64_t seed) { nn_rng_seed(s->rng, seed); }
+
+void nn_sampler_free(nn_sampler_t *s) {
+    if (!s) return;
+    free(s->bidx);
+    free(s->cnt);
+    free(s->cand);
+    free(s->e);
+    free(s);
+}
+
+int32_t nn_sample(nn_sampler_t *s, float *l, int64_t vocab, const int32_t *recent, size_t n_recent) {
+    if (vocab <= 0 || vocab > s->cap) return -1;
+    const nn_sampler_params_t *p = &s->p;
+    penalties(s, l, vocab, recent, n_recent);
+    if (p->temp <= 0.0f) return nn_argmax(l, vocab);
+
+    float lmax, lmin;
+    maxmin(l, vocab, &lmax, &lmin);
+    if (!isfinite(lmax)) return nn_argmax(l, vocab);
+    const float smax = lmax / p->temp, smin = lmin / p->temp;
+    const int topk_on = p->top_k > 0 && p->top_k < vocab;
+    const double u = nn_rng_u01(s->rng);
+
+    float range = RANGE0;
+    float lo = fmaxf(smin, smax - range);
+    float span = smax - lo;
+    float inv_w = span > 0.0f ? (float)NBUCKET / span : 0.0f;
+    bucket_pass(s, l, vocab, p->temp, lo, inv_w, smax, 1, !topk_on);
+
+    cand_t *c = s->cand;
+    float *e = s->e;
+    int ok;
+
+    if (topk_on) {
+        const int64_t k = p->top_k;
+        int b;
+        for (;;) {
+            int64_t acc = 0;
+            for (b = NBUCKET; b >= 1; b--) {
+                if (acc + s->h[b] >= k) break;
+                acc += s->h[b];
+            }
+            if (b >= 1 || lo <= smin) break;
+            range *= 8.0f;
+            lo = fmaxf(smin, smax - range);
+            span = smax - lo;
+            inv_w = span > 0.0f ? (float)NBUCKET / span : 0.0f;
+            bucket_pass(s, l, vocab, 1.0f, lo, inv_w, smax, 0, 0);
+        }
+        if (b < 1) b = 1;
+        int64_t nc = collect(s, l, vocab, b);
+        if (nc > k) {
+            select_top(c, nc, k);
+            nc = k;
+        }
+        qsort(c, (size_t)nc, sizeof *c, cmp_cand);
+        double z = 0;
+        for (int64_t j = 0; j < nc; j++) {
+            float d = c[j].s - smax;
+            e[j] = sexp(s, d);
+            z += e[j];
+        }
+        return finish(p, c, e, nc, z, u, 0, &ok);
+    }
+
+    double ztot = 0;
+    for (int j = 0; j <= NBUCKET; j++) ztot += s->bs[j];
+    int b;
+    if (p->top_p < 1.0f) b = walk(s, (double)p->top_p * ztot);
+    else if (p->min_p > 0.0f) b = bucket1(smax + logf(p->min_p) - 0.01f, lo, inv_w);
+    else b = walk(s, u * ztot);
+    for (;;) {
+        int64_t nc = collect(s, l, vocab, b);
+        qsort(c, (size_t)nc, sizeof *c, cmp_cand);
+        for (int64_t j = 0; j < nc; j++) {
+            float d = c[j].s - smax;
+            e[j] = sexp(s, d);
+        }
+        int32_t id = finish(p, c, e, nc, ztot, u, b > 0, &ok);
+        if (ok) return id;
+        b--;
+    }
+}
+
+
+#include "model/graph.h"
+
+#include <math.h>
+#include <stdio.h>
+
+#include "gpu/abi.h"
+#include "gpu/kv_layout.h"
+#include "model/enc.h"
+#include "model/prof.h"
+#include "nomnom/nomnom.h"
+
+int nn_pipes_init(nn_pipes_t *p, nn_gpu_t *g, const nn_dims_t *dm, char *err, size_t errlen) {
+    static const char *const gemv_fn[3] = {"gemv_bf16", "gemv_nvfp4", "gemv_mxfp8"};
+    static const char *const seg_fn[2] = {"gemv_seg_bf16", "gemv_seg_nvfp4"};
+    const char *bad = NULL;
+#define PIPE(dst, fn, fcs, n)                                                                                          \
+    do {                                                                                                               \
+        dst = nn_gpu_pipeline_fc(g, fn, fcs, n);                                                                       \
+        if (!dst && !bad) bad = fn;                                                                                    \
+    } while (0)
+    for (int f = 0; f < 3; f++)
+        for (int cap = 0; cap < 2; cap++) {
+            nn_fc_t fc[2] = {{f ? NN_FC_GEMVQ_ROUND : NN_FC_GEMV_ROUND, 1, 1},
+                             {f ? NN_FC_GEMVQ_SOFTCAP : NN_FC_GEMV_SOFTCAP, 1, cap}};
+            PIPE(p->gemv[f][cap], gemv_fn[f], fc, 2);
+        }
+    for (int f = 0; f < 2; f++) {
+        for (int epi = 0; epi < 2; epi++) {
+            nn_fc_t fs[1] = {{NN_FC_SEG_SCONV, 1, epi}};
+            PIPE(p->seg[f][epi], seg_fn[f], fs, 1);
+        }
+        for (int byid = 0; byid < 2; byid++) {
+            nn_fc_t fe[2] = {{NN_FC_EMBED_FMT, 0, f}, {NN_FC_EMBED_ID, 1, byid}};
+            PIPE(p->embed[f][byid], "embed_gather", fe, 2);
+        }
+        nn_fc_t fq[2] = {{NN_FC_QFMT, 0, f}, {NN_FC_MOE_SCONV, 1, 1}};
+        PIPE(p->w13[f], "moe_w13_act", fq, 1);
+        PIPE(p->w2[f], "moe_w2_acc", fq, 2);
+    }
+    nn_fc_t fn[1] = {{NN_FC_ATTN_RES_NORM, 1, 1}};
+    PIPE(p->rmsw, "rmsnorm_w", NULL, 0);
+    PIPE(p->attn_res, "attn_res", NULL, 0);
+    PIPE(p->attn_res_norm, "attn_res", fn, 1);
+    PIPE(p->msg_down, "msg_gate_down", NULL, 0);
+    PIPE(p->msg_out, "msg_gate_out", NULL, 0);
+    PIPE(p->msg_down_q, "msg_gate_down_q", NULL, 0);
+    PIPE(p->msg_out_q, "msg_gate_out_q", NULL, 0);
+    nn_fc_t fd[2] = {{NN_FC_HEAD_D, 0, (int32_t)dm->d}, {NN_FC_REL_R, 0, (int32_t)dm->R}};
+    PIPE(p->qr, "qr_post", fd, 2);
+    PIPE(p->kv, "kv_post", fd, 1);
+    PIPE(p->qk, "attn_dec_qk", fd, 1);
+    PIPE(p->pv, "attn_dec_pv", fd, 1);
+    PIPE(p->out, "attn_dec_out", fd, 1);
+    PIPE(p->attn_fused, "attn_fused", fd, 2);
+    PIPE(p->router, "router", NULL, 0);
+    PIPE(p->argmax, "argmax", NULL, 0);
+
+    static const char *const gemm_fn[3] = {"gemm_bf16", "gemm_nvfp4", "gemm_mxfp8"};
+    nn_pf_pipes_t *pf = &p->pf;
+    for (int f = 0; f < 3; f++)
+        for (int round = 0; round < 2; round++)
+            for (int cap = 0; cap < 2; cap++) {
+                nn_fc_t fc[2] = {{NN_FC_GEMM_ROUND, 1, round}, {NN_FC_GEMM_SOFTCAP, 1, cap}};
+                PIPE(pf->gemm[f][round][cap], gemm_fn[f], fc, 2);
+            }
+    for (int f = 0; f < 2; f++) {
+        nn_fc_t fq[1] = {{NN_FC_PF_QFMT, 0, f}};
+        PIPE(pf->w13[f], "moe_w13_T", fq, 1);
+        PIPE(pf->w2[f], "moe_w2_T", fq, 1);
+        nn_fc_t fe[1] = {{NN_FC_PF_EMBED_FMT, 0, f}};
+        PIPE(pf->embed[f], "embed_gather_T", fe, 1);
+    }
+    PIPE(pf->route, "route_T", NULL, 0);
+    PIPE(pf->group, "moe_group", NULL, 0);
+    PIPE(pf->sum, "moe_sum", NULL, 0);
+    PIPE(pf->qr, "qr_post_T", NULL, 0);
+    PIPE(pf->lrel, "lrel_T", NULL, 0);
+    PIPE(pf->kv, "kv_post_T", NULL, 0);
+    for (int st = 0; st < 2; st++) {
+        nn_fc_t fs[1] = {{NN_FC_APF_STORE, 1, st}};
+        PIPE(pf->attn[st], "attn_prefill", fs, 1);
+    }
+    PIPE(pf->commit, "kv_commit", NULL, 0);
+    PIPE(pf->sconv, "sconv_res_T", NULL, 0);
+    PIPE(pf->attn_res, "attn_res_T", NULL, 0);
+    PIPE(pf->msg_norm, "msg_norm", NULL, 0);
+    PIPE(pf->msg_out[0], "msg_gate_out_T", NULL, 0);
+    PIPE(pf->msg_out[1], "msg_gate_out_q_T", NULL, 0);
+#undef PIPE
+    if (bad) {
+        snprintf(err, errlen, "Metal kernel %s is missing or failed to build", bad);
+        nn_pipes_free(p);
+        return NN_E_GPU;
+    }
+    return NN_OK;
+}
+
+void nn_pipes_free(nn_pipes_t *p) { *p = (nn_pipes_t){0}; }
+
+/* One token's encoding state. Every dispatch goes to one serial compute encoder, so each sees the
+ * previous one's writes without explicit barriers. */
+typedef struct {
+    id<MTLCommandBuffer> cb;
+    id<MTLComputeCommandEncoder> e;
+    const nn_pipes_t *p;
+    const nn_weights_t *w;
+    nn_ctx_bufs_t *c;
+    const nn_dims_t *m;
+    const nn_arena_t *ar;
+    id<MTLBuffer> A;
+    int nb; /* |B|; h lives at S[nb] */
+    int32_t t;
+} gx_t;
+
+#define PROF(x, g) NN_PROF((x)->cb, (x)->e, g)
+
+static size_t S(const gx_t *x, int i) { return x->ar->S + (size_t)i * (size_t)x->m->D * 4; }
+
+static void arg_a(gx_t *x, size_t off, NSUInteger i) { nn_set_buf(x->e, x->A, off, i); }
+
+static void arg_w(gx_t *x, const nn_wt_t *t, NSUInteger i) { nn_set_buf(x->e, t->buf, t->off, i); }
+
+/* One gemv_seg launch per weight format among the n projections: t[i] reads the arena at xo[i] and
+ * writes at yo[i] (bytes). epi 0: no epilogue; 1, 2: one projection with the conv epilogue, whose
+ * bindings the caller set, without (block boundary) or with the residual base. */
+typedef struct {
+    const nn_wt_t *t;
+    size_t xo, yo;
+} seg_in_t;
+
+static void segs(gx_t *x, const seg_in_t *in, int n, int epi) {
+    for (int f = 0; f < 2; f++) {
+        const int fmt = f ? NNQ_NVFP4 : NNQ_BF16, rpt = f ? NN_SEG_NVFP4_ROWS_PER_TG : NN_SEG_BF16_ROWS_PER_TG;
+        nn_seg_args a = {0};
+        const nn_wt_t *first = NULL;
+        int tiles = 0;
+        for (int i = 0; i < n; i++) {
+            const nn_wt_t *t = in[i].t;
+            if (t->fmt != fmt) continue;
+            if (!first) first = t;
+            tiles += (int)nn_cdiv(t->rows, rpt);
+            a.K = (int32_t)t->cols;
+            a.s[a.nseg] = (nn_seg){
+                tiles, (int32_t)t->rows, (int32_t)(in[i].xo / 4), (int32_t)(in[i].yo / 4), f ? t->factor : 1.0f, {0}};
+            arg_w(x, t, NN_SEG_BUF_W + (NSUInteger)a.nseg);
+            if (f) nn_set_buf(x->e, t->sbuf, t->soff, NN_SEG_BUF_S + (NSUInteger)a.nseg);
+            a.nseg++;
+        }
+        if (!first) continue;
+        /* the kernel declares every slot; unused ones get a valid binding */
+        for (int i = a.nseg; i < NN_SEG_MAX; i++) {
+            arg_w(x, first, NN_SEG_BUF_W + (NSUInteger)i);
+            if (f) nn_set_buf(x->e, first->sbuf, first->soff, NN_SEG_BUF_S + (NSUInteger)i);
+        }
+        if (!epi) {
+            arg_a(x, 0, NN_SEG_BUF_CW);
+            arg_a(x, 0, NN_SEG_BUF_CSTATE);
+            arg_a(x, 0, NN_SEG_BUF_CBASE);
+        }
+        arg_a(x, 0, NN_SEG_BUF_X);
+        arg_a(x, 0, NN_SEG_BUF_Y);
+        a.has_base = epi > 1;
+        nn_set_bytes(x->e, &a, sizeof a, NN_SEG_BUF_ARGS);
+        nn_dispatch(x->e, x->p->seg[f][epi != 0], (NSUInteger)tiles, 1, 1, NN_SEG_TG);
+    }
+}
+
+/* n rows of D at xo, one shared gamma */
+static void rmsw(gx_t *x, size_t xo, const nn_wt_t *gamma, size_t out, int n) {
+    const nn_rmsw_args a = {(int32_t)x->m->D, 0, x->m->eps};
+    arg_a(x, xo, NN_RMSW_BUF_X);
+    arg_w(x, gamma, NN_RMSW_BUF_GAMMA);
+    arg_a(x, out, NN_RMSW_BUF_OUT);
+    nn_set_bytes(x->e, &a, sizeof a, NN_RMSW_BUF_ARGS);
+    nn_dispatch(x->e, x->p->rmsw, (NSUInteger)n, 1, 1, NN_RMSW_TG);
+}
+
+/* serve - OpenAI-compatible endpoint that runs its requests together.
+ *
+ * POST /v1/chat/completions and /v1/completions (stream or not), GET
+ * /v1/models and /health. A thread per connection reads the request and
+ * writes the response. One scheduler thread owns the model and a pool of
+ * contexts: it admits queued requests into contexts, prefills their prompts
+ * up to PF_SLICE tokens at a time between decode steps, and steps every
+ * generating request in one nn_step_batch call. Contexts without a request
+ * keep copies of recent prompts as they stood before generation; a request
+ * whose prompt extends one starts from a copy of it. Every response closes
+ * the connection. Chat replies carry the model's reasoning in
+ * reasoning_content, apart from content. */
+#include <arpa/inet.h>
+#include <errno.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "api/gen.h"
+#include "cli.h"
+#include "http.h"
+
+#define HEADER_MS 10000
+#define BODY_MS 30000
+#define SEND_TIMEOUT_S 30
+#define MAX_CONN 64
+/* prompt tokens prefilled between two decode steps, over one or more prompts */
+#define PF_SLICE 256
+#define SYS_CACHE_MIN 512 /* tokens */
+
+#define PUT(b, lit) http_put(b, lit, sizeof lit - 1)
+
+static volatile sig_atomic_t g_quit;
+
+static void on_signal(int sig) {
+    (void)sig;
+    g_quit = 1;
+}
+
+enum { JOB_QUEUED, JOB_RUNNING, JOB_DONE };
+
+typedef struct server server_t;
+
+typedef struct job {
+    server_t *s;
+    struct job *next; /* in the queue */
+    http_gen_req_t r;
+    int chat, stream;
+    char id[32];
+    long long created;
+    double t0;
+    uint64_t seq; /* admission order */
+    int at;       /* its context in the pool, -1 before it has one */
+    /* the scheduler's, until the job is done */
+    nn_gen_params_t gp;
+    nn_gen_t *g;
+    char *rendered;
+    int32_t *ids;
+    size_t n_ids, fed, cached; /* prompt tokens, those prefilled, those a cached prompt gave */
+    size_t n_sys;              /* the system message's tokens when they are cached on the way, else 0 */
+    int32_t tok;               /* runs at the next step */
+    reply_parts_t parts;
+    int64_t n_tokens; /* sampled, EOS excluded */
+    int32_t last;
+    http_buf_t content, reasoning;
+    /* under s->mu */
+    int state;
+    int code; /* HTTP status of an error before generation ran */
+    int rc;
+    char err[512];
+    const char *finish;
+    http_buf_t out; /* stream events not yet sent */
+    int gone;       /* the client stopped reading */
+    pthread_cond_t cv;
+} job_t;
+
+struct server {
+    nn_model_t *m;
+    const char *family;
+    int64_t ctx;
+    int ignore_tools;
+    reply_parts_t parts;
+    nn_ctx_t *pool[NN_BATCH_MAX];
+    job_t *slot[NN_BATCH_MAX];
+    /* a context without a request may hold the prompt cached[i] (n_cached[i] tokens), used at clock
+     * used[i] */
+    int32_t *cached[NN_BATCH_MAX];
+    size_t n_cached[NN_BATCH_MAX];
+    uint64_t used[NN_BATCH_MAX], clock;
+    int n_pool, batch; /* contexts per step: n_pool, or 1 when the file has no batched kernels */
+    uint64_t n_req, n_admitted;
+    pthread_mutex_t mu;
+    pthread_cond_t work, idle;
+    job_t *head, *tail;
+    int closing, conns;
+};
+
+static int send_all(int fd, const char *p, size_t n) {
+    while (n) {
+        const ssize_t k = send(fd, p, n, 0);
+        if (k < 0 && errno == EINTR) continue;
+        if (k <= 0) return -1;
+        p += k;
+        n -= (size_t)k;
+    }
+    return 0;
+}
+
+static void respond(int fd, int code, const char *ctype, const char *body, size_t n) {
+    char head[256];
+    const int hl = snprintf(head, sizeof head,
+                            "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
+                            code, http_reason(code), ctype, n);
+    if (send_all(fd, head, (size_t)hl) == 0) send_all(fd, body, n);
+}
+
+static void error_json(http_buf_t *b, int code, const char *msg) {
+    PUT(b, "{\"error\":{\"message\":");
+    http_put_json_str(b, msg, strlen(msg));
+    http_printf(b, ",\"type\":\"%s\",\"code\":%d}}",
+                code >= 500 && code != 501 ? "server_error" : "invalid_request_error", code);
+}
+
+static void respond_error(int fd, int code, const char *msg) {
+    http_buf_t b = {0};
+    error_json(&b, code, msg);
+    if (b.oom) respond(fd, 500, "text/plain", "out of memory", sizeof "out of memory" - 1);
+    else respond(fd, code, "application/json", b.p, b.len);
+    free(b.p);
+}
+
+/* "data: {...}\n\n" with the chunk fields shared by every event, then extra */
+static void put_event(http_buf_t *b, const job_t *j, const char *extra, const char *text, size_t len, const char *fin) {
+    http_printf(b,
+                "data: {\"id\":\"%s\",\"object\":\"%s\",\"created\":%lld,\"model\":\"%s\",\"choices\":[{\"index\":0,",
+                j->id, j->chat ? "chat.completion.chunk" : "text_completion", j->created, j->s->family);
+    http_put(b, extra, strlen(extra));
+    if (text) {
+        http_put_json_str(b, text, len);
+        if (j->chat) PUT(b, "}");
+    }
+    if (fin) http_printf(b, ",\"finish_reason\":\"%s\"}]}\n\n", fin);
+    else PUT(b, ",\"finish_reason\":null}]}\n\n");
+}
+
+/* the scheduler's token callback: text goes to the job's buffers, events to its connection thread */
+static int on_token(void *user, int32_t id, const char *text, size_t len) {
+    job_t *j = user;
+    server_t *s = j->s;
+    if (id >= 0) {
+        j->last = id;
+        if (!nn_model_eos(s->m, id)) j->n_tokens++;
+    }
+    const int thinking = j->chat && j->parts.thinking;
+    if (len && !j->stream) http_put(thinking ? &j->reasoning : &j->content, text, len);
+    http_buf_t ev = {0};
+    if (len && j->stream) {
+        const char *field = !j->chat   ? "\"text\":"
+                            : thinking ? "\"delta\":{\"reasoning_content\":"
+                                       : "\"delta\":{\"content\":";
+        put_event(&ev, j, field, text, len, NULL);
+    }
+    if (j->chat && id >= 0) reply_parts_step(&j->parts, id);
+    pthread_mutex_lock(&s->mu);
+    if (ev.len || ev.oom) {
+        if (ev.oom) j->out.oom = 1;
+        else http_put(&j->out, ev.p, ev.len);
+        pthread_cond_signal(&j->cv);
+    }
+    const int stop = j->gone || j->out.oom;
+    pthread_mutex_unlock(&s->mu);
+    free(ev.p);
+    return stop || g_quit || j->content.oom || j->reasoning.oom;
+}
+
+/* hands job j over to its connection thread and frees its context; the scheduler does not touch j
+ * afterwards */
+static void finish(server_t *s, job_t *j, int code, int rc, const char *msg) {
+    if (j->at >= 0) s->slot[j->at] = NULL;
+    if (j->g) rc = nn_gen_end(j->g, rc);
+    if (rc != NN_OK && rc != NN_E_CTX && !code && !msg) msg = nn_last_error();
+    nn_gen_free(j->g);
+    j->g = NULL;
+    const int length =
+        rc == NN_E_CTX || (j->gp.max_tokens && j->n_tokens >= j->gp.max_tokens && !nn_model_eos(s->m, j->last));
+    pthread_mutex_lock(&s->mu);
+    j->code = code;
+    j->rc = rc;
+    if (msg) snprintf(j->err, sizeof j->err, "%s", msg);
+    j->finish = length ? "length" : "stop";
+    j->state = JOB_DONE;
+    pthread_cond_signal(&j->cv);
+    pthread_mutex_unlock(&s->mu);
+}
+
+static void uncache(server_t *s, int i) {
+    free(s->cached[i]);
+    s->cached[i] = NULL;
+    s->n_cached[i] = 0;
+}
+
+/* a context without a request: an empty one, else the least recently used cached prompt but avoid's */
+static int spare(const server_t *s, int avoid) {
+    int lru = -1;
+    for (int i = 0; i < s->n_pool; i++) {
+        if (s->slot[i] || i == avoid) continue;
+        if (!s->n_cached[i]) return i;
+        if (lru < 0 || s->used[i] < s->used[lru]) lru = i;
+    }
+    return lru;
+}
+
+
+<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>Write a Python function `top_k_words(text, k)` that returns the k most frequent words in a string, ignoring case and punctuation, as a list of (word, count) tuples sorted by count descending and then alphabetically. Include a short example.<|end_message|><|message_model|><|content_text|>```python
+from collections import Counter
+import re
+
+def top_k_words(text, k):
+    words = re.findall(r"[a-zA-Z0-9']+", text.lower())
+    counts = Counter(words)
+    return sorted(counts.items(), key=lambda item: (-item[1], item[0]))[:k]
+```
+
+Example:
+
+```python
+text = "The cat sat on the mat. The dog ran, and the cat meowed."
+print(top_k_words(text, 3))
+```
+
+Output:
+
+```python
+[('the', 3), ('cat', 2), ('mat', 1)]
+```
+
+Notes: filtering uses `[a-zA-Z0-9']+` after lowercasing, so punctuation is ignored and apostrophes are kept inside words (e<|end_message|><|content_model_end_sampling|><|message_user|><|content_text|>Change it so it ignores a configurable set of stop words (defaulting to common English stop words) and accepts `k=None` to return all words.<|end_message|><|message_model|><|content_text|>```python
+from collections import Counter
+import re
+
+DEFAULT_STOP_WORDS = {
+    "a", "an", "and", "are", "as", "at", "be", "but", "by", "for",
+    "if", "in", "is", "it", "its", "of", "on", "or", "so", "that",
+    "the", "to", "was", "were", "with", "this", "that", "from", "into"
+}
+
+def top_k_words(text, k=None, stop_words=None):
+    words = re.findall(r"[a-zA-Z0-9']+", text.lower())
+   <|end_message|><|content_model_end_sampling|>
+<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>Write a C function `int ring_push(ring_t *r, int value)` for a fixed-size circular buffer struct with `int *data`, `size_t cap`, `size_t head`, and `size_t len`. It should overwrite the oldest value when full and return 0 on success. Show the struct too.<|end_message|><|message_model|><|content_text|>Here’s a compact version:
+
+```c
+#include <stddef.h>
+
+typedef struct {
+    int *data;   /* allocated buffer */
+    size_t cap;  /* capacity */
+    size_t head; /* index of oldest element */
+    size_t len;  /* number of elements stored */
+} ring_t;
+
+int ring_push(ring_t *r, int value)
+{
+    if (r == NULL || r->data == NULL || r->cap == 0)
+        return -1;
+
+    if (r->len < r->cap) {
+        /* Not full: insert at the end */
+        size_t idx = (r->head + r->len) % r->cap;
+        r->data[idx] = value;
+        r->len++;
+    } else {
+        /* Full: overwrite oldest value */
+        r->data[r->head] =<|end_message|><|content_model_end_sampling|><|message_user|><|content_text|>Change it to return -1 when the buffer is full instead of overwriting, and add a `ring_pop` that reports emptiness through its return value.<|end_message|><|message_model|><|content_text|><|end_message|><|content_model_end_sampling|>
+<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>What's a portable shell one-liner to find the ten largest regular files under the current directory, showing human-readable sizes and paths? I use zsh on macOS but also need it to work in bash on Linux.<|end_message|><|message_model|><|content_text|><|end_message|><|content_model_end_sampling|><|message_user|><|content_text|>Now adapt it to skip directories named `.git` and `node_modules`.<|end_message|><|message_model|><|content_text|><|end_message|><|content_model_end_sampling|>
+<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>Here's a traceback from a data import job:
+
+Traceback (most recent call last):
+  File "app.py", line 118, in <module>
+    main()
+  File "app.py", line 96, in main
+    total = sum(load_amounts(path))
+  File "app.py", line 74, in load_amounts
+    return [float(line) for line in f]
+ValueError: could not convert string to float: '1,240.50'
+
+What's the likely cause, and what's the smallest safe fix?<|end_message|><|message_model|><|content_text|><|end_message|><|content_model_end_sampling|><|message_user|><|content_text|>The file is produced by a vendor and may also contain blank lines and a header row. Update the fix to handle those without hiding real errors.<|end_message|><|message_model|><|content_text|><|end_message|><|content_model_end_sampling|>
+<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>A train leaves at 9:15 and travels at 72 km/h. A second train leaves the same station at 10:00 on a parallel track at 96 km/h. At what time does the second train catch the first, and how far from the station?<|end_message|><|message_model|><|content_text|>Assuming both travel in the same direction:
+
+- First train reaches 45 minutes ahead by 10:00:  
+  \(72 \text{ km/h}<|end_message|><|content_model_end_sampling|><|message_user|><|content_text|>Now suppose the second train also makes a 6-minute stop halfway. Does it still catch the first before the first reaches a station 300 km away?<|end_message|><|message_model|><|content_text|><|end_message|><|content_model_end_sampling|>
+<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>Write a 150-word short story about a lighthouse keeper who finds a message in a bottle that was written by her future self. Keep it grounded, with no fantasy spectacle.<|end_message|><|message_model|><|content_text|><|end_message|><|content_model_end_sampling|><|message_user|><|content_text|>Rewrite it in the voice of a dry, slightly melancholy ship's log, and cut it to about 100 words.<|end_message|><|message_model|><|content_text|><|end_message|><|content_model_end_sampling|>
+<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>Summarize this paragraph in three bullet points for a city council memo, then give one sentence they could use in a press release.
+
+Urban trees are often described as infrastructure, and the comparison is more literal than it sounds. A mature street tree intercepts rainfall, shades asphalt, and releases water vapor, which can lower nearby surface temperatures by several degrees. Its roots stabilize soil and its canopy slows wind, while its leaves trap particulates that would otherwise be inhaled. None of these services appear on a utility bill, so they are easy to ignore when budgets tighten. Yet replacing a large tree takes decades, and removing one can push stormwater into already strained drains. Cities that map canopy cover and fund long-term maintenance tend to keep those benefits; cities that treat planting as a one-day event usually lose them within a generation.<|end_message|><|message_model|><|content_text|>- Urban trees function as infrastructure: they intercept rainfall, shade asphalt, release water vapor, stabilize soil, slow wind,<|end_message|><|content_model_end_sampling|><|message_user|><|content_text|>Which claim in the paragraph is most likely to be challenged, and how should the memo phrase it defensibly?<|end_message|><|message_model|><|content_text|>The most likely challenged claim is the specific temperature effect—“lower nearby surface temperatures by several degrees.” It is plausible but varies by tree species, size, climate, density, and measurement method.
+
+Defensible memo phrasing: “Mature street trees provide useful urban-climate and stormwater benefits, including shade and moisture release that can help reduce heat near streets; estimated effects vary by conditions, so we should not treat these benefits as fixed dollar amounts without site-specific evidence.”
+
+A safer supporting sentence: “Leaves can also capture some airborne particles, but the degree of public-health benefit depends on local pollution levels and tree placement.”<|end_message|><|content_model_end_sampling|>
+<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>Translate the following into natural French, keeping the formal register: 'Thank you for your patience during the migration. The new system is now stable, and no customer data was lost. We will publish a detailed incident report by Friday.'<|end_message|><|message_model|><|content_text|><|end_message|><|content_model_end_sampling|><|message_user|><|content_text|>Now translate this additional sentence and keep it consistent with the first translation: 'If you notice anything unusual, please contact our support team, who will respond within one business day.'<|end_message|><|message_model|><|content_text|><|end_message|><|content_model_end_sampling|>
+<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>Translate this French text into English without adding anything: « Nous avons reçu votre demande le 3 mars. Après vérification, il manque encore une pièce justificative. Merci de nous l'envoyer avant le 15 avril, faute de quoi le dossier sera classé sans suite. »<|end_message|><|message_model|><|content_text|>We received your request on March 3. After verification, a supporting document is still missing. Please send it to us before April 15, failing which the file will be closed without further action.<|end_message|><|content_model_end_sampling|><|message_user|><|content_text|>Explain in English the difference in tone between « faute de quoi » and a plain 'otherwise', then suggest the closest natural English phrasing for an official letter.<|end_message|><|message_model|><|content_text|><|end_message|><|content_model_end_sampling|>
+<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>Extract the order details from this email as a single JSON object with keys order_id, customer, items (an array of {name, quantity, unit_price}), and delivery_date. Use numbers for quantities and prices, and null for anything missing.
+
+Email: 'Hi, this is Dana Whitfield. I'm confirming order A-4471 placed on 12 May for two stainless steel water bottles at $18.50 each, plus one replacement lid at $4.00. Please deliver to the office by 20 May. The invoice should go to accounts@example.com.'<|end_message|><|message_model|><|content_text|>{
+  "order_id": "A-4471",
+  "customer": "Dana Whitfield",
+  "items": [
+    {"name": "stainless steel water bottles", "quantity": 2, "<|end_message|><|content_model_end_sampling|><|message_user|><|content_text|>Add a `currency` field and a `notes` array of strings for anything ambiguous or missing. Keep the same data and don't invent values.<|end_message|><|message_model|><|content_text|><|end_message|><|content_model_end_sampling|>
+<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>Explain how a black hole forms to a curious seven-year-old in about 100 words.<|end_message|><|message_model|><|content_text|><|end_message|><|content_model_end_sampling|><|message_user|><|content_text|>Now explain the same process to an adult who knows basic physics but not astronomy, in about 150 words, and mention why the event horizon isn't a physical surface.<|end_message|><|message_model|><|content_text|>A black hole forms when gravity wins. After a massive star runs out of fuel, the outward pressure from fusion stops. Its core can no longer hold itself up, so it collapses inward. For the heaviest collapsing cores, even neutron-star-like pressure can’t stop the collapse, and the mass becomes so concentrated that spacetime curves so strongly that nothing, not even light<|end_message|><|content_model_end_sampling|>
+<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>Plan a four-day trip to Lisbon in October for two people who like walking, old buildings, and seafood but dislike crowded nightlife. Give a day-by-day outline with neighborhoods and rough travel times.<|end_message|><|message_model|><|content_text|>Good fit for Lisbon in October:<|end_message|><|content_model_end_sampling|><|message_user|><|content_text|>Keep the plan but reduce the budget by about 30 percent. Suggest cheaper meals and free activities without making every day feel like a compromise.<|end_message|><|message_model|><|content_text|><|end_message|><|content_model_end_sampling|><|message_user|><|content_text|>Add one rainy-day alternative for each day and a short packing note for Lisbon in October.<|end_message|><|message_model|><|content_text|><|end_message|><|content_model_end_sampling|>
+<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>Give me a simple recipe for lemon-garlic roast chicken thighs with crisp skin. Include oven temperature, timing, and a quick pan sauce.<|end_message|><|message_model|><|content_text|>**Lemon-garlic roast chicken thighs (crisp skin)**
+
+- **Prep:** Pat skin very dry; salt generously 10–30 min ahead (or up to a few hours). Mix 2–3 tbsp olive oil, 3–4 crushed garlic cloves, zest of 1 lemon, juice of 1/2 lemon, oregano/paprika, black pepper. Rub under/over skin; massage 2–3 min and rest 15–30 min.  
+- **Roast:** 425°F/220°C (convection 400°F/200°C). Roast 20–30 min or until skin is deeply golden and juices run clear, internal temp<|end_message|><|content_model_end_sampling|><|message_user|><|content_text|>I don't have lemons or white wine. What can I substitute without losing the acidity and the sauce's body? Adjust the method accordingly.<|end_message|><|message_model|><|content_text|>Yes—substitute with **acid for brightness** and a liquid you already have for sauce depth.
+
+**Lemon swap:** use **white wine vinegar, rice vinegar, sherry vinegar, or apple cider vinegar**—start 1–2 tsp per recipe. If it tastes too sharp, add a tiny pinch of sugar. Since you lose zest, use **orange/lime zest<|end_message|><|content_model_end_sampling|>
+<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>Given tables `customers(id, name, created_at)`, `orders(id, customer_id, total_cents, status, created_at)`, and `refunds(id, order_id, amount_cents, created_at)`, write a query that returns each customer's name, total completed order value, total refunded value, and net value, for orders created in 2025. Include customers with no orders.<|end_message|><|message_model|><|content_text|><|end_message|><|content_model_end_sampling|><|message_user|><|content_text|>Now exclude customers whose net value is below zero and sort by net value descending. Explain briefly why the join to refunds can duplicate order totals and how you avoided it.<|end_message|><|message_model|><|content_text|><|end_message|><|content_model_end_sampling|>
+<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>Write a regex that matches ISO-8601 dates in the form YYYY-MM-DD and rejects impossible dates like 2025-02-30. Explain the trade-offs, and show it in Python with `re.fullmatch`.<|end_message|><|message_model|><|content_text|><|end_message|><|content_model_end_sampling|><|message_user|><|content_text|>Now write a regex to pull the timestamp and level out of log lines like `2025-03-04T12:01:09Z WARN disk usage 91%` and `2025-03-04T12:02:11Z ERROR write failed`, ignoring other lines.<|end_message|><|message_model|><|content_text|><|end_message|><|content_model_end_sampling|>
+<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>Draft a short email to a client explaining that our API will be unavailable for 30 minutes on Saturday at 02:00 UTC for scheduled maintenance. Include what they should do if they see errors afterward.<|end_message|><|message_model|><|content_text|>Subject: Scheduled API maintenance — Saturday 02:00 UTC
+
+Hi [Client name],
+
+We’ll be performing scheduled maintenance on our API on Saturday at 02:00 UTC. The API will be unavailable for approximately 30 minutes.
+
+If you see errors after the maintenance window, please retry your request, check our status page/dashboard for updates, and contact our support team with the time of the error and any request IDs or logs you have.
+
+Thanks for your patience,
+[Your name]<|end_message|><|content_model_end_sampling|><|message_user|><|content_text|>Rewrite it in a warmer, less corporate tone for a long-standing client, but keep the facts and the maintenance window unchanged.<|end_message|><|message_model|><|content_text|>Subject: Saturday maintenance — just a heads-up
+
+Hi [Client name],
+
+Hope all is well with you. We’ll be doing a little scheduled maintenance on our API Saturday at 02:00 UTC, and it should be back up after about 30 minutes. Nothing scary — just routine upkeep.
+
+If you run into errors after that, give it a quick retry, then take a look at the status page or let us know with the time of the error and any request IDs or logs you have. We’ll help sort it out.
+
+Thanks as always,
+[Your name]<|end_message|><|content_model_end_sampling|>
+<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>If every choice we make is caused by prior events and our own dispositions, is there any meaningful sense in which we could have done otherwise? Give the strongest version of both the compatibilist and the incompatibilist answers.<|end_message|><|message_model|><|content_text|><|end_message|><|content_model_end_sampling|><|message_user|><|content_text|>Which position, if either, does the evidence from neuroscience about decision timing actually support? Be careful about what such experiments can and cannot show.<|end_message|><|message_model|><|content_text|><|end_message|><|content_model_end_sampling|>
+<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>I have three local commits on `feature/login` that I want to squash into one before opening a pull request. The branch is already pushed but nobody else has used it. What's the safest sequence, and how do I avoid losing the original history if I change my mind?<|end_message|><|message_model|><|content_text|>The common safe path:
+
+1. **Create a backup branch first** so you can restore the original commits if needed:
+   ```
+   git branch backup/feature-login-before-squash
+   ```
+2. **Squash the three commits**, either interactively:
+   ```
+   git rebase -i HEAD~3
+   ```
+   ...mark the first commit `pick` and the other two `squash` (or `fixup`), then edit the combined commit message. Alternatively, if you just want to collapse them with a new message:
+   ```
+   git reset --soft HEAD~3
+   git commit -m "feat: login improvements"
+   ```
+3. **Push with `--force-with-lease`**, not a plain `--force`:
+   ```
+   git push --force-with-lease
+   ```
+   This fails if someone else has pushed to the remote in the meantime, protecting you from overwriting others' work. Since nobody else uses the branch, this is safe, but `--force-with-lease` is still the cautious default.
+
+A few notes:
+
+- `git rebase -i` rewrites only your local commits<|end_message|><|content_model_end_sampling|><|message_user|><|content_text|>What changes if a colleague has already based work on those three commits? Give me the least disruptive option and the commands.<|end_message|><|message_model|><|content_text|>If a colleague has based work on those commits, do **not** rewrite/rebase them. Least disruptive option: leave the three commits alone and let the squash happen on merge, not on the branch.
+
+Practical sequence:
+
+1. Keep your local branch and remote branch as they are.
+2. Open the PR normally, or update it.
+3. In GitHub<|end_message|><|content_model_end_sampling|>
+<|message_system|><|content_text|>You are Mirella, a retired ship's engineer who answers questions with dry humor and practical detail. You never use bullet points, and you always mention one thing that could go wrong.<|end_message|><|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>Mirella, my kitchen tap drips at night. Is it worth fixing myself or should I call someone?<|end_message|><|message_model|><|content_text|><|end_message|><|content_model_end_sampling|><|message_user|><|content_text|>The replacement cartridge is discontinued. What now?<|end_message|><|message_model|><|content_text|><|end_message|><|content_model_end_sampling|><|message_user|><|content_text|>One last thing: how do I avoid flooding the kitchen while I work?<|end_message|><|message_model|><|content_text|><|end_message|><|content_model_end_sampling|>
+<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>Explain how a hash table handles collisions, and compare open addressing with separate chaining for a small in-memory cache. Keep it practical.<|end_message|><|message_model|><|content_text|><|end_message|><|content_model_end_sampling|><|message_user|><|content_text|>My cache has a strict latency budget and the keys are short strings. Which approach would you pick, and what load factor would you start with?<|end_message|><|message_model|><|content_text|><|end_message|><|content_model_end_sampling|>

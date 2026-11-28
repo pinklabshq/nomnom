@@ -5,9 +5,11 @@
 #include "cli.h"
 
 static void usage(void) {
-    fprintf(stderr, "usage: nomnom run <model.nnq> --prompt <text> [--chat [--system <text>] [--effort <level>]]\n"
+    fprintf(stderr, "usage: nomnom run (--model <model> | <model.nnq>) --prompt <text>\n"
+                    "                  [--chat [--system <text>] [--effort <level>]]\n"
                     "                  [-n N (256; 0 = until EOS)] [--temp T] [--top-k K] [--top-p P] [--min-p M]\n"
                     "                  [--seed S] [--stop <text>]... [--ctx C] [--stats]\n"
+                    "model: inkling-2-mini, an org/repo id, or a .nnq path.\n"
                     "--chat renders the prompt as one user turn and prints only the answer; on a terminal the\n"
                     "reasoning is shown dimmed.\n");
 }
@@ -20,6 +22,9 @@ int cmd_run(int argc, char **argv) {
         usage();
         return 2;
     }
+    char model_path[NN_MODEL_PATH_MAX];
+    if (cli_resolve_model(o.model, model_path, sizeof model_path) != 0) return 1;
+    o.model = model_path;
     nn_model_t *m = NULL;
     if (nn_model_open(o.model, &o.open, &m) != NN_OK) {
         fprintf(stderr, "model load failed: %s\n", nn_last_error());

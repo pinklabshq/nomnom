@@ -10,8 +10,9 @@
 
 static void usage(void) {
     fprintf(stderr,
-            "usage: nomnom ppl <model.nnq> [<text-file>] [--ctx N (2048)] [--chunk N (512)] [--ref-fixtures DIR] "
-            "[--save-ref DIR [--topk K (64)] | --kl DIR] [--json]\n"
+            "usage: nomnom ppl (--model <model> | <model.nnq>) [<text-file>] [--ctx N (2048)] [--chunk N (512)] "
+            "[--ref-fixtures DIR] [--save-ref DIR [--topk K (64)] | --kl DIR] [--json]\n"
+            "model: inkling-2-mini, an org/repo id, or a .nnq path.\n"
             "Perplexity of the text over non-overlapping windows of N tokens, each from an empty context: every row "
             "of a window predicts the next token of that window. --chunk sets the tokens per nn_prefill call. "
             "--ref-fixtures compares the logits of a tools/ref fixture (ids.i32, logits.f32, meta.txt) with the "
@@ -363,7 +364,7 @@ print_kl(const kl_sum_t *o, const dist_t *d, const ref_dist_t *r, const int32_t 
 }
 
 int cmd_ppl(int argc, char **argv) {
-    const char *path = NULL, *text = NULL, *ref = NULL, *save_dir = NULL, *kl_dir = NULL;
+    const char *path = NULL, *model = NULL, *text = NULL, *ref = NULL, *save_dir = NULL, *kl_dir = NULL;
     int ctx = 2048, chunk = 512, topk = 64, json = 0, bad = 0;
     for (int i = 0; i < argc && !bad; i++) {
         const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
@@ -374,20 +375,29 @@ int cmd_ppl(int argc, char **argv) {
         else if (!strcmp(a, "--kl") && v) kl_dir = argv[++i];
         else if (!strcmp(a, "--topk") && v) bad = cli_i32(a, argv[++i], 1, 1024, &topk);
         else if (!strcmp(a, "--json")) json = 1;
-        else if (a[0] != '-' && !path) path = a;
+        else if (!strcmp(a, "--model") && v) model = argv[++i];
+        else if (a[0] != '-' && !path && !model) path = a;
         else if (a[0] != '-' && !text) text = a;
         else {
             cli_bad_arg(a);
             bad = 1;
         }
     }
-    if (!bad && (!path || (!text && !ref))) fprintf(stderr, "missing <model.nnq> and a text file or --ref-fixtures\n");
+    if (model && path) {
+        fprintf(stderr, "give the model once (--model or a positional path)\n");
+        bad = 1;
+    }
+    if (!path) path = model;
+    if (!bad && (!path || (!text && !ref))) fprintf(stderr, "missing model, and a text file or --ref-fixtures\n");
     const int dist_bad = (save_dir || kl_dir) && (!text || (save_dir && kl_dir));
     if (!bad && path && (text || ref) && dist_bad) fprintf(stderr, "--save-ref or --kl (not both) needs a text file\n");
     if (bad || !path || (!text && !ref) || dist_bad) {
         usage();
         return 2;
     }
+    char model_path[NN_MODEL_PATH_MAX];
+    if (cli_resolve_model(path, model_path, sizeof model_path) != 0) return 1;
+    path = model_path;
 
     size_t tlen = 0;
     char *buf = text ? cli_read_file(text, &tlen) : NULL;

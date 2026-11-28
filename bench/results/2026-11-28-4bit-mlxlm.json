@@ -1,7 +1,7 @@
 {
  "tag": "mlxlm-4bit",
  "url": "http://127.0.0.1:8081",
- "model": "/Users/pavanmanish/models/inkling-2-mini-mlx-4bit",
+ "model": "~/models/inkling-2-mini-mlx-4bit",
  "reps": 2,
  "chunk_chars": 3000,
  "max_tokens": 256,

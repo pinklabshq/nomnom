@@ -243,7 +243,9 @@ The evaluation text is in `bench/data/` (`bench/data/README.md` lists sources an
 
 ### 7.1 The evaluation corpus and `tools/eval/kl.sh`
 
-Lossy changes are judged by KL against references saved from the q4 build, on a fixed corpus kept outside git in `~/models/evals/corpus/` (its `README.txt` lists the sources): the first 18 KB of `origin-of-species.txt`, `tour-du-monde-fr.txt`, `sampler-c.txt`, the first 8 KB of `src/model/graph.m` and of `apps/nomnom/serve.c` (all from commit `99b0ca2`), and 20 chat conversations whose assistant turns were sampled once from q4 at temperature 1 with fixed seeds (`tools/eval/make_chat_corpus.py`, saved in `~/models/evals/chat-corpus/`). `short.txt` is the five joined with blank lines; `long-origin.txt` is the whole of `origin-of-species.txt` for long contexts.
+Lossy changes are judged by KL against references saved from the q4 build, on a fixed corpus: [bench/data/short.txt](../bench/data/short.txt) is the first 18 KB of `origin-of-species.txt`, `tour-du-monde-fr.txt`, `sampler-c.txt`, the first 8 KB of `src/model/graph.m` and of `apps/nomnom/serve.c` (all from commit `99b0ca2`), and 20 chat conversations whose assistant turns were sampled once from q4 at temperature 1 with fixed seeds (`tools/eval/make_chat_corpus.py`), joined with blank lines. `bench/data/README.md` lists the sources, and `long` runs the whole of `bench/data/origin-of-species.txt`. A change to the corpus gets a new file name.
+
+`tools/eval/make_corpus.sh` copies the tracked `short.txt` and the long-context text into `~/models/evals/corpus/`, the directory `kl.sh` reads (`EVAL_DIR` overrides it).
 
 ```bash
 tools/eval/kl.sh save ~/models/inkling-2-mini-q4.nnq decode prefill long   # once, writes ~/models/evals/ref-q4-99b0ca2/
