@@ -71,17 +71,17 @@ loads are in the full record.
 
 | Engine | 4-bit build | Spec path | Single (tok/s) | Four streams (tok/s) |
 |---|---|---|---:|---:|
-| **nomnom** | NVFP4, 14.71 GB | prompt lookup | **68.0** | **60.8** |
+| **nomnom** | NVFP4, 14.71 GB | prompt lookup | **76.7** | **64.1** |
 | MLX-Serve 26.11.4 | oQ4e, 16.21 GB | DSpark | 48.4 | 37.0 |
 | oMLX 0.8.4 | oQ4e, 16.21 GB | MTP | 46.2 | 45.2 |
 | MTPLX 2.13.3 | NVFP4, 16.02 GB | MTP | 41.6 | refused (507) |
-| Splash 1.7.3 | IQ4_NL, 17.63 GB | DFlash2 | 40.7 | 38.6 |
+| Splash 1.7.3 | IQ4_NL, 17.63 GB | DFlash2 | 39.8 | 37.5 |
 | llama.cpp `1f8baae` | IQ4_NL, 17.63 GB | n-gram lookup | 25.5 | 46.6 |
 | MLX-LM 0.32.3 | affine 4-bit, 17.33 GB | none | 24.4 | 19.5 |
 
-Against the strongest 4-bit competitor on each metric, nomnom is 1.4x
-single-stream (MLX-Serve, 48.4) and 1.3x four-stream (llama.cpp, 46.6). Against
-Splash it is 1.7x and 1.6x. It is not 4x. The 4x figure compared a speculative
+Against the strongest 4-bit competitor on each metric, nomnom is 1.6x
+single-stream (MLX-Serve, 48.4) and 1.4x four-stream (llama.cpp, 46.6). Against
+Splash it is 1.9x and 1.7x. It is not 4x. The 4x figure compared a speculative
 synthetic `tg128` run (102.5 tok/s) with a plain MLX run (25.2 tok/s). Protocol,
 per-prompt spread, thermal repeats and the per-engine memory flags:
 [bench/results/2026-11-28-serving-24gb.md](bench/results/2026-11-28-serving-24gb.md).
