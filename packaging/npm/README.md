@@ -7,6 +7,6 @@ npm install -g @pinklabshq/nomnom
 nomnom serve --model inkling-2-mini
 ```
 
-This package downloads the `nomnom-darwin-arm64.tar.gz` release asset on install and verifies its SHA-256. See the [main README](https://github.com/pinklabshq/nomnom#readme) for the server, model cache and commands.
+This package downloads the `nomnom-darwin-arm64.tar.gz` release asset on first run and verifies its SHA-256. See the [main README](https://github.com/pinklabshq/nomnom#readme) for the server, model cache and commands.
 
 Requires macOS 15 or later on Apple Silicon with at least 24 GB of memory. Licensed under the Elastic License 2.0.
