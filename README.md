@@ -83,8 +83,7 @@ Against the strongest 4-bit competitor on each metric, nomnom is 1.6x
 single-stream (MLX-Serve, 48.4) and 1.4x four-stream end-to-end (llama.cpp,
 46.6). Counting only the decode window, nomnom's four-stream aggregate is 70.7
 against MLX-Serve's 48.5 and llama.cpp's 47.3, about 1.5x. Against Splash it is
-1.9x and 1.7x. It is not 4x. The 4x figure compared a speculative
-synthetic `tg128` run (102.5 tok/s) with a plain MLX run (25.2 tok/s). Protocol,
+1.9x and 1.7x. Protocol,
 per-prompt spread, thermal repeats and the per-engine memory flags:
 [bench/results/2026-11-28-serving-24gb.md](bench/results/2026-11-28-serving-24gb.md).
 
