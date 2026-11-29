@@ -66,4 +66,4 @@ Open a [bug report](https://github.com/pinklabshq/nomnom/issues/new?template=bug
 
 ## License
 
-By contributing, you agree that your contributions are licensed under the Elastic License 2.0 that covers the project. The project is source-available, not an OSI-approved open source project; do not contribute code you cannot license on those terms.
+By contributing, you agree that your contributions are licensed under the project's [MIT License](LICENSE). Do not contribute code you cannot license on those terms.
