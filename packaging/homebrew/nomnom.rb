@@ -4,7 +4,7 @@ class Nomnom < Formula
   url "https://github.com/pinklabshq/nomnom/releases/download/v0.2.1/nomnom-darwin-arm64.tar.gz"
   sha256 "43702d8d4a938b0d0f625c7062abc82941ccaa7f35c4ec4e29659c27d8445629"
   version "0.2.1"
-  license "Elastic-2.0"
+  license "MIT"
 
   depends_on arch: :arm64
   depends_on macos: :sequoia

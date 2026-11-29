@@ -2,7 +2,7 @@
   "name": "@pinklabshq/nomnom",
   "version": "0.2.1",
   "description": "Inference engine for Apple Silicon",
-  "license": "Elastic-2.0",
+  "license": "MIT",
   "os": [
     "darwin"
   ],
