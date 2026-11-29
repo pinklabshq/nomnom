@@ -24,15 +24,9 @@ brew trust pinklabshq/nomnom
 brew install pinklabshq/nomnom/nomnom
 ```
 
-npm:
+Homebrew installs a prebuilt macOS arm64 binary; no compiler is needed. To install without a package manager, download [`nomnom-darwin-arm64.tar.gz`](https://github.com/pinklabshq/nomnom/releases/latest/download/nomnom-darwin-arm64.tar.gz) from the latest release, unpack it, and put `nomnom` on your `PATH`.
 
-```bash
-npm install -g @pinklabshq/nomnom
-```
-
-Both install a prebuilt macOS arm64 binary; no compiler is needed. To install without a package manager, download [`nomnom-darwin-arm64.tar.gz`](https://github.com/pinklabshq/nomnom/releases/latest/download/nomnom-darwin-arm64.tar.gz) from the latest release, unpack it, and put `nomnom` on your `PATH`.
-
-Upgrade with `brew upgrade nomnom` or `npm update -g @pinklabshq/nomnom`.
+Upgrade with `brew upgrade nomnom`.
 
 Requirements: Apple Silicon, macOS 15 or later, and at least 24 GB of memory.
 
@@ -150,7 +144,7 @@ make check    # test, mutation pass, then the suite under ASan and UBSan
 make fmt      # clang-format (brew install clang-format)
 ```
 
-The build needs Xcode Command Line Tools; they are only needed for building from source, not for the Homebrew or npm install.
+The build needs Xcode Command Line Tools; they are only needed for building from source, not for the Homebrew install.
 
 The Python reference tooling is only for tests and fixture generation:
 
