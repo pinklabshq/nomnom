@@ -345,10 +345,10 @@ NN_ABI_SIZE(nn_router_args, 48);
 #define NN_ROUTER_ROWS_PER_TG (NN_ROUTER_TG / 32)
 
 /* ---- moe_w13_act, moe_w2_acc (M4-M5) ----------------------------------------
- * Expert e of the layer is the block at w + e * expert_stride holding w13 [2I, D] (gate/up rows
- * interleaved, ambiguity 6) and w2 [D, I], codes and scales at the given byte offsets. factor f32
- * [E] holds the launched matrix's f_e (w13 and w2 have their own amax and denominator; NVFP4 only,
- * bind any buffer for MXFP8). Slot j of the route uses expert ids[j].
+ * Part p of expert e is at w + off_p + e * stride_p bytes: w13 [2I, D] (gate/up rows interleaved,
+ * ambiguity 6), its scales, w2 [D, I] and its scales. factor f32 [E] holds the launched matrix's
+ * f_e (w13 and w2 have their own amax and denominator; NVFP4 only, bind any buffer for MXFP8).
+ * Slot j of the route uses expert ids[j].
  * D % 32 == 0, I % 32 == 0, k <= NN_MOE_MAX_K.
  * moe_w13_act: act[j, i] = bf16(softcap(g, 4) sigmoid(g) softcap(u, 25)), g = bf16(W13 row 2i . y),
  *   u = bf16(W13 row 2i+1 . y). y f32 [D], act f32 [k, I].
@@ -366,9 +366,10 @@ enum {
 };
 typedef struct {
     int32_t D, I, k;
-    uint32_t expert_stride, w13_off, w13_scale_off, w2_off, w2_scale_off;
+    uint32_t w13_off, w13_stride, w13_scale_off, w13_scale_stride;
+    uint32_t w2_off, w2_stride, w2_scale_off, w2_scale_stride;
 } nn_moe_args;
-NN_ABI_SIZE(nn_moe_args, 32);
+NN_ABI_SIZE(nn_moe_args, 44);
 
 #define NN_MOE_TG 128
 #define NN_MOE_W13_ROWS_PER_TG 32
@@ -698,9 +699,9 @@ static inline int32_t nn_moe_max_tiles(int32_t T, int32_t k, int32_t E) {
 }
 
 /* ---- moe_w13_T, moe_w2_T, moe_sum (M4-M5 over T tokens) -------------------------------------------
- * Experts as for moe_w13_act / moe_w2_acc (expert_stride, offsets, factor f32 [E] of the launched
- * matrix). Tile i = tiles[i] of moe_group; threadgroups past hdr.ntiles return, so the grid may be
- * the indirect one or (nn_moe_max_tiles, ncol, 1).
+ * Experts as for moe_w13_act / moe_w2_acc (per-part offsets and strides, factor f32 [E] of the
+ * launched matrix). Tile i = tiles[i] of moe_group; threadgroups past hdr.ntiles return, so the grid
+ * may be the indirect one or (nn_moe_max_tiles, ncol, 1).
  * moe_w13_T: act[p, i] = bf16(softcap(g, 4) sigmoid(g) softcap(u, 25)) for the tile's entries p, g and
  *   u the bf16 W13 rows 2i, 2i + 1 . y[list[p] / k]. y f32 [T, D] at ld ldx; act bf16 bits [T k, I].
  *   Grid x: tile, y: ceil(2I / NN_MOET_BN).
@@ -723,9 +724,10 @@ enum {
 };
 typedef struct {
     int32_t D, I, k, ldx, ldo;
-    uint32_t expert_stride, w13_off, w13_scale_off, w2_off, w2_scale_off;
+    uint32_t w13_off, w13_stride, w13_scale_off, w13_scale_stride;
+    uint32_t w2_off, w2_stride, w2_scale_off, w2_scale_stride;
 } nn_moet_args;
-NN_ABI_SIZE(nn_moet_args, 40);
+NN_ABI_SIZE(nn_moet_args, 52);
 
 #define NN_MOE_SUM_TG 128
 
@@ -1002,10 +1004,11 @@ enum {
 };
 typedef struct {
     int32_t D, I, k;
-    uint32_t expert_stride, w13_off, w13_scale_off, w2_off, w2_scale_off, conv_off;
-    int32_t R, E, ncol13, ncol2, cap, pad[2];
+    uint32_t w13_off, w13_stride, w13_scale_off, w13_scale_stride;
+    uint32_t w2_off, w2_stride, w2_scale_off, w2_scale_stride, conv_off;
+    int32_t R, E, ncol13, ncol2, cap;
 } nn_moer_args;
-NN_ABI_SIZE(nn_moer_args, 64);
+NN_ABI_SIZE(nn_moer_args, 68);
 
 #define NN_MOEW2R_ROWS_PER_TG 32
 #define NN_MOESR_TG 256

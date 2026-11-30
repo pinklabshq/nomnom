@@ -527,18 +527,20 @@ static void moe(rx_t *x, const nn_layer_wt_t *L, int v) {
     nn_moer_args ma = {(int32_t)m->D,
                        (int32_t)m->I,
                        k,
-                       L->stride,
                        L->w13_off,
+                       L->w13_stride,
                        L->w13_soff,
+                       L->w13_sstride,
                        L->w2_off,
+                       L->w2_stride,
                        L->w2_soff,
+                       L->w2_sstride,
                        (uint32_t)x->c[0]->conv_off[v][NN_CONV_MLP],
                        x->R,
                        E,
                        (int32_t)(2 * m->I / NN_MOE_W13_ROWS_PER_TG),
                        (int32_t)(m->D / NN_MOEW2R_ROWS_PER_TG),
-                       0,
-                       {0}};
+                       0};
     mark(x, NN_PG_MOE_GROUP);
     sx(x, P->rids, NN_MOER_BUF_IDS);
     sx(x, P->hdr, NN_MOER_BUF_HDR);

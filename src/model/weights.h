@@ -63,11 +63,12 @@ typedef struct {
     nn_wt_t ctl_down[4], ctl_forget[4], ctl_gain[4]; /* q (controllers.attn, ambiguity 12), k, v, mlp */
     /* bytes from one controller's data / scales to the next one's: [0] down, [1] forget and gain */
     uint32_t ctl_stride[2], ctl_sstride[2];
-    int xfmt;                               /* NN_QFMT_* */
-    __unsafe_unretained id<MTLBuffer> xbuf; /* expert e at xoff + e * stride */
+    int xfmt; /* NN_QFMT_* */
+    __unsafe_unretained id<MTLBuffer> xbuf;
     uint64_t xoff;
     nn_wt_t factors; /* NVFP4: f32 [2, E], row 0 w13, row 1 w2 */
-    uint32_t stride, w13_off, w13_soff, w2_off, w2_soff;
+    uint32_t w13_off, w13_stride, w13_soff, w13_sstride;
+    uint32_t w2_off, w2_stride, w2_soff, w2_sstride;
 } nn_layer_wt_t;
 
 typedef struct nn_weights {

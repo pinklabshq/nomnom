@@ -76,9 +76,19 @@ encode_moe(id<MTLComputeCommandEncoder> enc, const layer_t *L, run_t *R, int ind
     }
 
     const nn_moe_args *la = &L->x.args;
-    const nn_moet_args ma = {
-        la->D,      la->I,           la->k, (int32_t)D, (int32_t)D, la->expert_stride, la->w13_off, la->w13_scale_off,
-        la->w2_off, la->w2_scale_off};
+    const nn_moet_args ma = {la->D,
+                             la->I,
+                             la->k,
+                             (int32_t)D,
+                             (int32_t)D,
+                             la->w13_off,
+                             la->w13_stride,
+                             la->w13_scale_off,
+                             la->w13_scale_stride,
+                             la->w2_off,
+                             la->w2_stride,
+                             la->w2_scale_off,
+                             la->w2_scale_stride};
     const NSUInteger maxt = (NSUInteger)nn_moe_max_tiles((int32_t)T, k, E);
     for (int s = 0; s < 2; s++) {
         if (s + 4 < first || s + 4 > last) continue;

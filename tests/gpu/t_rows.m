@@ -422,18 +422,20 @@ static void case_moe(int fmt, const char *what, int64_t D, int64_t I, int E, int
     const nn_moer_args ma = {(int32_t)D,
                              (int32_t)I,
                              k,
-                             L.args.expert_stride,
                              L.args.w13_off,
+                             L.args.w13_stride,
                              L.args.w13_scale_off,
+                             L.args.w13_scale_stride,
                              L.args.w2_off,
+                             L.args.w2_stride,
                              L.args.w2_scale_off,
+                             L.args.w2_scale_stride,
                              64,
                              R,
                              E,
                              (int32_t)(2 * I / NN_MOE_W13_ROWS_PER_TG),
                              (int32_t)(D / NN_MOEW2R_ROWS_PER_TG),
-                             0,
-                             {0}};
+                             0};
     {
         const uint32_t n4 = (uint32_t)(R * D / 4);
         id<MTLBuffer> packed = gt_buf(NULL, (size_t)(R * D) * 2);

@@ -52,8 +52,9 @@ gq_nvfp4_mat(id<MTLBuffer> codes, id<MTLBuffer> scales, int g, int64_t N, int64_
                          f};
 }
 
-/* One MoE layer's experts: E blocks of w13 codes | w13 scales | w2 codes | w2 scales at the offsets in
- * args (16-byte aligned), and each expert's w13 and w2 NVFP4 factors f13, f2 f32 [E]. */
+/* One MoE layer's experts as four separate part arrays with distinct strides, every part base 16-byte
+ * aligned as the uint4 code loads require, and each expert's
+ * w13 and w2 NVFP4 factors f13, f2 f32 [E]. */
 typedef struct {
     int fmt, E, k;
     int64_t D, I;
@@ -64,18 +65,25 @@ typedef struct {
 static inline uint32_t gq_align16(int64_t n) { return (uint32_t)((n + 15) & ~15); }
 
 static inline gq_layer_t gq_layer_new(int fmt, int64_t D, int64_t I, int E, int k) {
-    gq_layer_t L = {fmt, E, k, D, I, {(int32_t)D, (int32_t)I, k, 0, 0, 0, 0, 0}, nil, nil, nil};
-    L.args.w13_scale_off = (uint32_t)gq_code_bytes(fmt, 2 * I, D);
-    L.args.w2_off = gq_align16(L.args.w13_scale_off + gq_scale_bytes(fmt, 2 * I, D));
-    L.args.w2_scale_off = L.args.w2_off + (uint32_t)gq_code_bytes(fmt, D, I);
-    L.args.expert_stride = gq_align16(L.args.w2_scale_off + gq_scale_bytes(fmt, D, I));
-    L.blk = gt_buf(NULL, (size_t)E * L.args.expert_stride);
+    gq_layer_t L = {fmt, E, k, D, I, {.D = (int32_t)D, .I = (int32_t)I, .k = k}, nil, nil, nil};
+    const int64_t c13 = gq_code_bytes(fmt, 2 * I, D), s13 = gq_scale_bytes(fmt, 2 * I, D);
+    const int64_t c2 = gq_code_bytes(fmt, D, I), s2 = gq_scale_bytes(fmt, D, I);
+    L.args.w13_stride = (uint32_t)c13;
+    L.args.w13_scale_stride = (uint32_t)s13;
+    L.args.w2_stride = (uint32_t)c2;
+    L.args.w2_scale_stride = (uint32_t)s2;
+    L.args.w13_off = 32;
+    L.args.w13_scale_off = gq_align16(L.args.w13_off + (int64_t)E * L.args.w13_stride + 16);
+    L.args.w2_off = gq_align16(L.args.w13_scale_off + (int64_t)E * L.args.w13_scale_stride + 32);
+    L.args.w2_scale_off = gq_align16(L.args.w2_off + (int64_t)E * L.args.w2_stride + 48);
+    const size_t total = (size_t)L.args.w2_scale_off + (size_t)E * L.args.w2_scale_stride + 64;
+    L.blk = gt_buf(NULL, total);
     for (int e = 0; e < E; e++) {
-        uint8_t *b = (uint8_t *)L.blk.contents + (size_t)e * L.args.expert_stride;
-        gq_fill_codes(fmt, b, gq_code_bytes(fmt, 2 * I, D));
-        gq_fill_scales(fmt, b + L.args.w13_scale_off, gq_scale_bytes(fmt, 2 * I, D));
-        gq_fill_codes(fmt, b + L.args.w2_off, gq_code_bytes(fmt, D, I));
-        gq_fill_scales(fmt, b + L.args.w2_scale_off, gq_scale_bytes(fmt, D, I));
+        uint8_t *b = (uint8_t *)L.blk.contents;
+        gq_fill_codes(fmt, b + L.args.w13_off + (size_t)e * L.args.w13_stride, c13);
+        gq_fill_scales(fmt, b + L.args.w13_scale_off + (size_t)e * L.args.w13_scale_stride, s13);
+        gq_fill_codes(fmt, b + L.args.w2_off + (size_t)e * L.args.w2_stride, c2);
+        gq_fill_scales(fmt, b + L.args.w2_scale_off + (size_t)e * L.args.w2_scale_stride, s2);
     }
     /* f_e = amax_e / denominator with the tiny checkpoint's distinct w13 / w2 denominators */
     float f13[NN_ROUTER_MAX_E], f2[NN_ROUTER_MAX_E];
@@ -90,10 +98,21 @@ static inline gq_layer_t gq_layer_new(int fmt, int64_t D, int64_t I, int E, int 
 
 /* expert e's w13 [2I, D] or (w2) w2 [D, I] */
 static inline nn_ref_qmat gq_expert(const gq_layer_t *L, int e, int w2) {
-    const uint8_t *b = (const uint8_t *)L->blk.contents + (size_t)e * L->args.expert_stride;
+    const uint8_t *b = (const uint8_t *)L->blk.contents;
     const float *f = (w2 ? L->f2 : L->f13).contents;
-    if (w2) return (nn_ref_qmat){L->fmt, L->D, L->I, b + L->args.w2_off, b + L->args.w2_scale_off, f[e]};
-    return (nn_ref_qmat){L->fmt, 2 * L->I, L->D, b, b + L->args.w13_scale_off, f[e]};
+    if (w2)
+        return (nn_ref_qmat){L->fmt,
+                             L->D,
+                             L->I,
+                             b + L->args.w2_off + (size_t)e * L->args.w2_stride,
+                             b + L->args.w2_scale_off + (size_t)e * L->args.w2_scale_stride,
+                             f[e]};
+    return (nn_ref_qmat){L->fmt,
+                         2 * L->I,
+                         L->D,
+                         b + L->args.w13_off + (size_t)e * L->args.w13_stride,
+                         b + L->args.w13_scale_off + (size_t)e * L->args.w13_scale_stride,
+                         f[e]};
 }
 
 /* An expert activation got must be bf16(p(g', u')), p evaluated to within 1e-6 relative (f32
