@@ -119,8 +119,8 @@ Design:
 | `attn_dec_pv` | `attn_dec.metal` | yes, long context | merges all chunk stats and the sink into the global max and denominator, then `p = bf16(exp(l - M) / Z)` and the chunk's partial `sum p v` |
 | `attn_dec_out` | `attn_dec.metal` | yes, long context | sums the partials: `out = bf16(bf16(o) * sigmoid(gate))`, the `wo` input |
 | `attn_fused` | `attn_fused.metal` | yes, up to 1024 keys | all five of the above in one launch, one threadgroup per KV head |
-| `attn_coop_qk` | `attn_coop.metal` | with `ATTN_COOP`, local visits of 512+ keys | `attn_fused`'s q and bias preparation, KV append (last slice) and logits for one slice of the window, plus the slice's (max, sum exp) |
-| `attn_coop_pv` | `attn_coop.metal` | with `ATTN_COOP`, local visits of 512+ keys | merges the slices' stats, `p = bf16(exp(l - M) / Z)` and the slice's partial `sum p v`; the last threadgroup of a head sums the partials and applies the gate |
+| `attn_coop_qk` | `attn_coop.metal` | local visits of 512+ keys, two slices per KV head | `attn_fused`'s q and bias preparation, KV append (last slice) and logits for one slice of the window, plus the slice's (max, sum exp) |
+| `attn_coop_pv` | `attn_coop.metal` | local visits of 512+ keys, two slices per KV head | merges the slices' stats, `p = bf16(exp(l - M) / Z)` and the slice's partial `sum p v`; the last threadgroup of a head sums the partials and applies the gate |
 
 Design:
 - **Two passes, because probabilities are rounded after normalization.** The reference computes the softmax (with the sink) in f32 and casts the normalized probabilities to bf16 before multiplying by V (`docs/inkling2.md` §6). That rounding needs the final max and denominator before any `p` exists, so an online (single-pass, rescaling) softmax cannot reproduce it. `attn_dec_qk` writes the bf16 logits and per-chunk stats; `attn_dec_pv` first merges every chunk's stats, so its probabilities are final and the partial sums need no rescaling.

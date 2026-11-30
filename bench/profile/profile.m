@@ -123,7 +123,6 @@ typedef struct {
     nn_pipes_t pipes;
     nn_ctx_bufs_t c;
     id<MTLBuffer> scratch, rows_scratch;
-    nn_exp_t exp;
     double tick;
 } prof_t;
 
@@ -574,10 +573,8 @@ int main(int argc, char **argv) {
             if (pos[i] + warm + 2 * ntok + 1 > ctx) ctx = pos[i] + warm + 2 * ntok + 1;
         for (int i = 0; i < npf; i++)
             if (pfpos[i] + chunk > ctx) ctx = pfpos[i] + chunk;
-        if (nn_exp_load(&p.exp, err, sizeof err) || nn_gpu_init(&p.g, err, sizeof err) ||
-            nn_weights_open(&p.w, path, err, sizeof err) ||
-            nn_weights_load(p.w, p.g, 0, err, sizeof err) ||
-            nn_pipes_init(&p.pipes, p.g, &p.w->dm, &p.exp, err, sizeof err) ||
+        if (nn_gpu_init(&p.g, err, sizeof err) || nn_weights_open(&p.w, path, err, sizeof err) ||
+            nn_weights_load(p.w, p.g, 0, err, sizeof err) || nn_pipes_init(&p.pipes, p.g, &p.w->dm, err, sizeof err) ||
             nn_ctx_bufs_init(&p.c, p.g, &p.w->dm, ctx, err, sizeof err)) {
             fprintf(stderr, "profile: %s\n", err[0] ? err : "GPU init failed");
             return 1;
@@ -645,8 +642,7 @@ int main(int argc, char **argv) {
         strftime(date, sizeof date, "%Y-%m-%d %H:%M", localtime(&now));
         printf("%s | %s | macOS %s | %s | %s | GPU tick %.4f ns | floor bandwidth %.0f GB/s\n", date, chip, os, power,
                path, p.tick, bw);
-        printf("experimental knobs: %s\n\n", p.exp.desc[0] ? p.exp.desc : "none");
-
+        printf("\n");
         static step_t plain[MAX_RUNS], split[MAX_RUNS];
         double b[NN_PG_COUNT], f[NN_PG_COUNT], bsum[NN_PG_COUNT], fsum[NN_PG_COUNT];
         table_t t;
@@ -690,7 +686,8 @@ int main(int argc, char **argv) {
         const int64_t ind_ctx = pos[0] + 257;
         if (nrows) {
             head = nn_gpu_alloc(p.g, (size_t)NN_ROWS_MAX * (size_t)p.w->dm.Vu * 4, 0);
-            p.rows_scratch = nn_gpu_alloc(p.g, nn_rows_layout(&p.w->dm, NN_ROWS_MAX, ctx > ind_ctx ? ctx : ind_ctx).total, 0);
+            p.rows_scratch =
+                nn_gpu_alloc(p.g, nn_rows_layout(&p.w->dm, NN_ROWS_MAX, ctx > ind_ctx ? ctx : ind_ctx).total, 0);
             con.snap[0] = malloc(p.c.conv_bytes);
             if (!head || !p.rows_scratch || !con.snap[0]) return 1;
             for (int i = 0; i < NN_ROWS_MAX; i++) con.c[i] = &p.c;
@@ -717,7 +714,8 @@ int main(int argc, char **argv) {
             /* the prefill-path rows trace every position's state (VISITS x ctx x D floats), which does not fit
              * past about 12,000 positions; --rows-consecutive leaves them out */
             if (!rows_consec) {
-                if (nn_ctx_bufs_trace(&p.c, p.g, &p.w->dm, 1) != NN_OK || prefill_rows(&p, ids, R, head, 0, &s)) return 1;
+                if (nn_ctx_bufs_trace(&p.c, p.g, &p.w->dm, 1) != NN_OK || prefill_rows(&p, ids, R, head, 0, &s))
+                    return 1;
                 experts = distinct_experts(&p, at, R);
                 nn_ctx_bufs_trace(&p.c, p.g, &p.w->dm, 0);
                 p.c.trace_h = p.c.trace_route = p.c.trace_ph = p.c.trace_pr = nil;
@@ -733,12 +731,13 @@ int main(int argc, char **argv) {
                 reduce(plain, split, reps, &t);
                 for (int i = 0; i < R; i++) ts[i] = (int32_t)at + i;
                 count(p.w, ts, R, 1, experts, R, bsum, fsum);
-                printf("## Prefill path, %d rows at positions %lld-%lld with every row's logits (median of %d runs, %.2f "
-                       "distinct experts per visit)\n\n",
-                       R, (long long)at, (long long)at + R - 1, reps, experts);
+                printf(
+                    "## Prefill path, %d rows at positions %lld-%lld with every row's logits (median of %d runs, %.2f "
+                    "distinct experts per visit)\n\n",
+                    R, (long long)at, (long long)at + R - 1, reps, experts);
                 print_table(&t, bsum, fsum, bw, 1);
-                printf("%d rows: %.3f ms against %d decode steps %.3f ms (%.2fx), %.1f tok/s.\n\n", R, t.gpu, R, R * dec_ms,
-                       t.gpu / (R * dec_ms), R / (t.gpu / 1e3));
+                printf("%d rows: %.3f ms against %d decode steps %.3f ms (%.2fx), %.1f tok/s.\n\n", R, t.gpu, R,
+                       R * dec_ms, t.gpu / (R * dec_ms), R / (t.gpu / 1e3));
             }
             if (R < 2) continue;
 

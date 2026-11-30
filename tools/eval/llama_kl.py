@@ -15,7 +15,7 @@ llama.cpp's ``llama-perplexity`` writes the file named by ``--kl-divergence-base
 
 The reference directory is the one written by ``nomnom ppl --save-ref DIR``:
 
-- ``meta.json``: model, text, knobs, tokens (N), rows (R), ctx (C), chunk, topk (K).
+- ``meta.json``: model, text, tokens (N), rows (R), ctx (C), chunk, topk (K).
 - ``ids.i32``: N int32; ``lse.f64`` and ``nll.f64``: R float64.
 - ``topk_ids.i32`` and ``topk_logits.f32``: [R][K], each row descending.
 

@@ -8,7 +8,6 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include "model/exp.h"
 #include "nomnom/nomnom.h"
 
 typedef struct nn_exec_model nn_exec_model_t;
@@ -28,14 +27,11 @@ typedef struct {
 /* Opens the checkpoint directory path with ctx positions for each context; max_chunk bounds each
  * weight buffer (0 = the device limit). Fails with NN_E_UNSUPPORTED, before mapping any weights, when
  * the weights plus a context exceed the device's recommended working set (err names the sysctl that
- * raises it), NN_E_ARG for a malformed NOMNOM_EXP_* variable. NN_OK, or NN_E_* with err set. */
+ * raises it). NN_OK, or NN_E_* with err set. */
 int nn_exec_model_open(
     nn_exec_model_t **out, const char *path, int64_t ctx, size_t max_chunk, char *err, size_t errlen);
 void nn_exec_model_close(nn_exec_model_t *m);
 const nn_exec_info_t *nn_exec_model_info(const nn_exec_model_t *m);
-/* the experimental knobs read at open (model/exp.h) */
-const nn_exp_t *nn_exec_model_exp(const nn_exec_model_t *m);
-
 /* A model holds any number of contexts, which share its prefill and multi-row scratch. The first
  * always fits (nn_exec_model_open checked it); each further one must fit the recommended working set
  * with the weights, the other contexts, a full chunk's prefill scratch and the multi-row scratch, or
@@ -62,7 +58,7 @@ const int32_t *nn_exec_ctx_tokens(nn_exec_ctx_t *c, size_t *n, char *err, size_t
 /* Captures the context's whole state and token history into host memory as a version 2 snapshot:
  * the KV rows in use, conv states, logits, position and ids. nn_exec_snap_write writes it to path
  * atomically without touching the GPU or the context. nn_exec_ctx_load reads it back after checking
- * the model file, knobs, context size and state sizes; with want_ids it also checks those are the
+ * the model file, context size and state sizes; with want_ids it also checks those are the
  * context's tokens. A load that fails before overwriting leaves the context exactly as it was; a
  * failure after overwriting starts resets it to position 0. */
 int nn_exec_ctx_snapshot(nn_exec_ctx_t *c, nn_snap_t **out, char *err, size_t errlen);
@@ -116,8 +112,8 @@ typedef struct {
 } nn_exec_row_t;
 int nn_exec_step_rows(
     nn_exec_model_t *m, const nn_exec_row_t *rows, int n, float *logits, int32_t *pick, char *err, size_t errlen);
-/* nn_exec_step_rows, and consecutive runs of two or more rows are captured for nn_exec_ctx_rollback
- * (every run with NOMNOM_EXP_SPEC on, otherwise the first). Plain steps do no rollback capture. */
+/* nn_exec_step_rows, and consecutive runs of two or more rows are captured for nn_exec_ctx_rollback.
+ * Plain steps do no rollback capture. */
 int nn_exec_step_rows_capture(
     nn_exec_model_t *m, const nn_exec_row_t *rows, int n, float *logits, int32_t *pick, char *err, size_t errlen);
 
@@ -125,7 +121,7 @@ int nn_exec_step_rows_capture(
  * valid until the next multi-row step, NULL when there is none or row is outside it */
 const float *nn_exec_rows_logits(nn_exec_model_t *m, int row);
 
-/* nonzero when this file and the active knobs can run a multi-row step */
+/* nonzero when this file can run a multi-row step */
 int nn_exec_model_rows_ok(nn_exec_model_t *m);
 
 /* Restores the context to pos within the captured consecutive run of a multi-row step, [its first

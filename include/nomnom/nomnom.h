@@ -73,10 +73,10 @@ typedef struct {
     int64_t weights_bytes;     /* weight bytes wrapped into GPU buffers */
     int64_t kv_reserved_bytes; /* GPU memory the context holds for its KV caches and conv states */
     int64_t pos;               /* same as nn_ctx_pos */
-    int64_t spec_steps;        /* speculative verify steps run with NOMNOM_EXP_SPEC */
+    int64_t spec_steps;        /* speculative verify steps run */
     int64_t spec_drafted;      /* draft tokens those steps verified */
     int64_t spec_accepted;     /* leading draft tokens the model picked */
-    int64_t spec_plain;        /* plain decode steps taken instead while the knob is on */
+    int64_t spec_plain;        /* plain decode steps taken instead */
 } nn_stats_t;
 
 typedef struct {
@@ -100,9 +100,6 @@ void nn_model_close(nn_model_t *m);
 const char *nn_model_family(const nn_model_t *m);  /* a static string; NULL for a NULL model */
 int64_t nn_model_vocab(const nn_model_t *m);       /* logits per row: the unpadded vocabulary */
 int nn_model_eos(const nn_model_t *m, int32_t id); /* nonzero if id ends generation */
-/* The experimental knobs (NOMNOM_EXP_* environment variables) the model was opened with, as
- * "NAME=value" pairs separated by spaces; "" when none. An unknown or malformed one fails the open. */
-const char *nn_model_knobs(const nn_model_t *m);
 
 /* NULL on error. A model holds as many live contexts as fit in the GPU's
  * working set: the first always fits (nn_model_open checked it); each further
@@ -131,8 +128,8 @@ int nn_ctx_copy(nn_ctx_t *dst, nn_ctx_t *src);
 const int32_t *nn_ctx_tokens(nn_ctx_t *c, size_t *n);
 /* Saves the context's whole state to path atomically: the KV rows in use, conv states,
  * logits, position and the ids of the tokens run. nn_ctx_load reads it back into a context
- * of the same model and context size, validates the model file, experimental knobs and
- * state sizes, and restores the logits; a mismatch is NN_E_FORMAT, except a context
+ * of the same model and context size, validates the model file and state
+ * sizes, and restores the logits; a mismatch is NN_E_FORMAT, except a context
  * size mismatch, which is NN_E_ARG. nn_ctx_load_prefix additionally requires the
  * stored ids to be ids[0..n). A load that fails before overwriting leaves the context
  * exactly as it was (position, logits and state); a failure after overwriting starts

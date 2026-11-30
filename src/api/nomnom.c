@@ -105,7 +105,6 @@ void nn_model_close(nn_model_t *m) {
 }
 
 const char *nn_model_family(const nn_model_t *m) { return m ? "inkling-2-mini" : NULL; }
-const char *nn_model_knobs(const nn_model_t *m) { return m ? nn_exec_model_exp(m->x)->desc : ""; }
 int64_t nn_model_vocab(const nn_model_t *m) { return m ? nn_exec_model_info(m->x)->vocab : 0; }
 int nn_model_eos(const nn_model_t *m, int32_t id) {
     return m && (id == nn_exec_model_info(m->x)->eos || (m->tok && nn_tok_is_eos(m->tok, id)));
@@ -216,9 +215,7 @@ int nn_ctx_load_prefix(nn_ctx_t *c, const char *path, const int32_t *ids, size_t
 static int need_tok(const nn_model_t *m, const char *fn) {
     if (!m) return fail(NN_E_ARG, "model is NULL");
     if (m->tok) return NN_OK;
-    snprintf(g_err, sizeof g_err,
-             "%s: the checkpoint has no tokenizer (tiktoken/tokenizer.model)",
-             fn);
+    snprintf(g_err, sizeof g_err, "%s: the checkpoint has no tokenizer (tiktoken/tokenizer.model)", fn);
     return NN_E_UNSUPPORTED;
 }
 
@@ -359,9 +356,7 @@ int nn_step_submit(nn_ctx_t *c, int32_t tok) {
     if (!c) return fail(NN_E_ARG, "nn_step_submit: NULL context");
     drop_logits(c);
     const int rc = nn_exec_greedy_submit(c->x, tok, g_err, sizeof g_err);
-    if (rc == NN_OK) {
-        c->have_logits = 1;
-    }
+    if (rc == NN_OK) { c->have_logits = 1; }
     return rc;
 }
 
@@ -583,6 +578,8 @@ static int spec_rows_rollback(nn_exec_ctx_t *x, int64_t pos) {
 
 struct nn_spec {
     nn_ngram_t *gram;
+    int width;
+    float min_accepted;
     int32_t *seed;
     size_t n_seed;
     int32_t *held;
@@ -602,14 +599,16 @@ static void spec_seed(nn_spec_t *sp) {
     sp->n_held = sp->a_held = 0;
 }
 
-static int spec_on(nn_model_t *m) { return nn_exec_model_exp(m->x)->spec && nn_exec_model_rows_ok(m->x); }
+static int spec_on(nn_model_t *m) { return nn_exec_model_rows_ok(m->x); }
 
-int nn_spec_new(nn_spec_t **out, nn_model_t *m, const int32_t *prompt, size_t n) {
+int nn_spec_new_cfg(nn_spec_t **out, nn_model_t *m, const int32_t *prompt, size_t n, int width, float min_accepted) {
     *out = NULL;
     if (!m || (!prompt && n)) return fail(NN_E_ARG, "nn_spec_new: NULL model or prompt");
     if (!spec_on(m)) return NN_OK;
     nn_spec_t *sp = calloc(1, sizeof *sp);
     if (!sp) return fail(NN_E_IO, "out of memory");
+    sp->width = width;
+    sp->min_accepted = min_accepted;
     sp->gram = nn_ngram_new(0, 0);
     if (!sp->gram) {
         free(sp);
@@ -627,6 +626,10 @@ int nn_spec_new(nn_spec_t **out, nn_model_t *m, const int32_t *prompt, size_t n)
     }
     *out = sp;
     return NN_OK;
+}
+
+int nn_spec_new(nn_spec_t **out, nn_model_t *m, const int32_t *prompt, size_t n) {
+    return nn_spec_new_cfg(out, m, prompt, n, NN_SPEC_WIDTH, NN_SPEC_MIN_ACCEPTED);
 }
 
 void nn_spec_free(nn_spec_t *sp) {
@@ -660,8 +663,7 @@ void nn_spec_push(nn_spec_t *sp, int32_t id) {
  * accepted given the ones before it were; a NULL spec has no drafts */
 static int spec_drafts(nn_spec_t *sp, nn_ctx_t *c, int32_t *drafts, int *mlen, double *rate) {
     nn_exec_ctx_t *x = c->x;
-    const nn_exp_t *exp = nn_exec_model_exp(c->m->x);
-    int64_t max_rows = exp->spec_w;
+    int64_t max_rows = sp ? sp->width : NN_SPEC_WIDTH;
     const int64_t rb_max = nn_exec_ctx_rollback_max(x), room = nn_exec_ctx_capacity(x) - nn_exec_ctx_pos(x);
     if (max_rows > rb_max) max_rows = rb_max;
     if (max_rows > room) max_rows = room;
@@ -707,8 +709,7 @@ static int spec_exec_batch(nn_spec_t **sps,
             if (cs[j] == cs[i]) return fail(NN_E_ARG, "nn_spec_step_batch: a context appears twice");
         if (cs[i]->m != cs[0]->m) return fail(NN_E_ARG, "nn_spec_step_batch: contexts of different models");
         pos[i] = nn_exec_ctx_pos(cs[i]->x);
-        if (pos[i] >= nn_exec_ctx_capacity(cs[i]->x))
-            return fail(NN_E_CTX, "nn_spec_step_batch: a context is full");
+        if (pos[i] >= nn_exec_ctx_capacity(cs[i]->x)) return fail(NN_E_CTX, "nn_spec_step_batch: a context is full");
     }
     nn_model_t *m = cs[0]->m;
     int32_t drafts[NN_ROWS_MAX][NN_ROWS_MAX - 1];
@@ -720,12 +721,17 @@ static int spec_exec_batch(nn_spec_t **sps,
         rate[i] = 0.0;
         avail[i] = spec_drafts(sps[i], cs[i], drafts[i], &mlen[i], &rate[i]);
     }
-    const float spec_min = nn_exec_model_exp(m->x)->spec_min;
+    float spec_min = NN_SPEC_MIN_ACCEPTED;
+    for (int i = 0; i < n; i++)
+        if (sps[i]) {
+            spec_min = sps[i]->min_accepted;
+            break;
+        }
     nn_spec_pick_batch(avail, rate, n, spec_min, nd);
     /* only a stream the single-stream gate also declines learns from the decline: the shared step can
      * also drop drafts for the row cap */
     for (int i = 0; i < n; i++)
-        if (sps[i] && avail[i] && !nd[i] && !nn_spec_pick_drafts(avail[i], rate[i], spec_min))
+        if (sps[i] && avail[i] && !nd[i] && !nn_spec_pick_drafts(avail[i], rate[i], sps[i]->min_accepted))
             nn_ngram_refuse(sps[i]->gram, mlen[i]);
     for (int i = 0; i < n; i++) {
         outs[i].mlen = mlen[i];
@@ -908,8 +914,8 @@ int nn_spec_gen_step_batch(
             if (grc != NN_OK) rcs[i] = grc;
         } else if (e[i].plan.drafted) {
             spec_sampled_ctx_t x = {gs[i], sps[i], m->x, e[i].row0};
-            const int grc = nn_spec_plan_sampled(&e[i].plan, e[i].drafts, e[i].plan.drafted, spec_sampled_pick, &x,
-                                                 &stop[i]);
+            const int grc =
+                nn_spec_plan_sampled(&e[i].plan, e[i].drafts, e[i].plan.drafted, spec_sampled_pick, &x, &stop[i]);
             emitted[i] = e[i].plan.n;
             if (grc != NN_OK) rcs[i] = grc;
         } else {
@@ -978,7 +984,14 @@ static int greedy_next(nn_ctx_t *c, const nn_gen_params_t *p, int32_t i, int32_t
     return rc;
 }
 
-int nn_generate(nn_ctx_t *c, const int32_t *prompt, size_t n, const nn_gen_params_t *p, nn_token_cb_t cb, void *user) {
+static int generate_impl(nn_ctx_t *c,
+                         const int32_t *prompt,
+                         size_t n,
+                         const nn_gen_params_t *p,
+                         nn_token_cb_t cb,
+                         void *user,
+                         int spec_width,
+                         float spec_min) {
     if (!c || (!prompt && n)) return fail(NN_E_ARG, "nn_generate: NULL context or prompt");
     nn_gen_t *g = NULL;
     int rc = nn_gen_new(&g, c->m, p, cb, user);
@@ -997,7 +1010,7 @@ int nn_generate(nn_ctx_t *c, const int32_t *prompt, size_t n, const nn_gen_param
         /* the drafter indexes everything the context holds, not only this call's prompt */
         size_t held = 0;
         const int32_t *ids = spec_on(c->m) ? nn_ctx_tokens(c, &held) : NULL;
-        rc = spec_on(c->m) && !ids ? NN_E_GPU : nn_spec_new(&sp, c->m, ids, held);
+        rc = spec_on(c->m) && !ids ? NN_E_GPU : nn_spec_new_cfg(&sp, c->m, ids, held, spec_width, spec_min);
         if (rc != NN_OK) {
             nn_gen_free(g);
             return rc;
@@ -1019,7 +1032,7 @@ int nn_generate(nn_ctx_t *c, const int32_t *prompt, size_t n, const nn_gen_param
             inflight--;
             if ((rc = nn_exec_greedy_wait(c->x, &id, g_err, sizeof g_err)) != NN_OK) break;
             c->st.gen_tokens++;
-            if (nn_exec_model_exp(c->m->x)->spec) c->st.spec_plain++;
+            c->st.spec_plain++;
         } else {
             id = nn_gen_pick(g, nn_logits(c));
         }
@@ -1035,12 +1048,27 @@ int nn_generate(nn_ctx_t *c, const int32_t *prompt, size_t n, const nn_gen_param
             rc = greedy_next(c, p, i, id, &inflight);
         } else if (nn_exec_ctx_pos(c->x) >= nn_exec_ctx_capacity(c->x)) {
             rc = fail(NN_E_CTX, "nn_generate: the context is full");
-        } else {
-            rc = step(c, id);
+        } else if ((rc = step(c, id)) == NN_OK) {
+            c->st.spec_plain++;
         }
     }
     if (td >= 0) c->st.decode_ms += now_ms() - td;
     rc = nn_gen_end(g, rc);
     nn_gen_free(g);
     return rc;
+}
+
+int nn_generate(nn_ctx_t *c, const int32_t *prompt, size_t n, const nn_gen_params_t *p, nn_token_cb_t cb, void *user) {
+    return generate_impl(c, prompt, n, p, cb, user, NN_SPEC_WIDTH, NN_SPEC_MIN_ACCEPTED);
+}
+
+int nn_generate_spec_cfg(nn_ctx_t *c,
+                         const int32_t *prompt,
+                         size_t n,
+                         const nn_gen_params_t *p,
+                         nn_token_cb_t cb,
+                         void *user,
+                         int width,
+                         float min_accepted) {
+    return generate_impl(c, prompt, n, p, cb, user, width, min_accepted);
 }

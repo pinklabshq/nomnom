@@ -6,7 +6,7 @@
 #
 # The model defaults to ~/models/inkling-2-mini. decode: short.txt at --ctx 2048 --chunk 1 (one decode
 # step per token); prefill: the same text in 512-token chunks; long: long-origin.txt at --ctx 16384 in
-# 512-token chunks. NOMNOM_EXP_* variables pass through to nomnom. EVAL_DIR (~/models/evals) holds
+# 512-token chunks. EVAL_DIR (~/models/evals) holds
 # corpus/ and the reference directory REF (default $EVAL_DIR/ref-native-809382e). cmp prints one JSON
 # line per path after the text report.
 set -eu

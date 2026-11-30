@@ -86,7 +86,7 @@ The default bind is localhost. `--host 0.0.0.0` exposes the server to your netwo
 
 - **The checkpoint's own precision.** Dense tensors and the unembedding stay bf16, the experts keep their NVFP4 and MXFP8 encodings, and only the tensors the graph reads are made resident. The weights stay on the GPU; size and fit on a 24 GB Mac are pending re-measurement.
 - **Batched prefill.** Prompt chunks of up to 512 tokens run as one command buffer with batched GEMM and attention kernels.
-- **Pipelined greedy decode.** The GPU picks the next token, so the next step is queued while the CPU detokenizes and streams the current one. Prompt-lookup speculative decoding (`NOMNOM_EXP_SPEC=1`) is opt-in and needs a checkpoint whose dense tensors are NVFP4.
+- **Pipelined greedy decode.** The GPU picks the next token, so the next step is queued while the CPU detokenizes and streams the current one. Prompt-lookup speculative decoding is always on when multi-row steps are supported and is about twice as fast on copy-heavy text.
 - **Continuous batching.** Up to 16 requests decode in one pass over the weights; new requests join between steps.
 - **Reference-checked.** A Python reference is bit-exact with HF transformers; the engine is compared at every one of the 48 layer visits, and every Metal kernel against a scalar C reference.
 
@@ -121,7 +121,7 @@ Protocol, per-run spread, memory flags, failed loads and raw records: [bench/res
 - Contexts up to 32,768 tokens.
 - Up to 16 sequences per decode step; the server decodes 16 requests together and queues the rest.
 - Apple Silicon and macOS 15 or later only.
-- No speculative decoding with the model's bundled MTP drafter yet; prompt lookup is the opt-in path on checkpoints with NVFP4 dense tensors.
+- No speculative decoding with the model's bundled MTP drafter yet; prompt lookup is the implemented path.
 - The C API is pre-1.0 and may change.
 
 ## C API

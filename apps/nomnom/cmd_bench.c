@@ -252,14 +252,12 @@ int cmd_bench(int argc, char **argv) {
         fprintf(stderr, "model load failed: %s\n", nn_last_error());
         return 1;
     }
-    cli_print_knobs(m);
     if (nn) {
         char head[512];
         if (json)
             snprintf(head, sizeof head,
-                     "\"model\":\"%s\",\"knobs\":\"%s\",\"chip\":\"%s\",\"mem_gb\":%.0f,\"macos\":\"%s\","
-                     "\"power\":\"%s\"",
-                     nn_model_family(m), nn_model_knobs(m), chip, mem / 1073741824.0, os, power);
+                     "\"model\":\"%s\",\"chip\":\"%s\",\"mem_gb\":%.0f,\"macos\":\"%s\",\"power\":\"%s\"",
+                     nn_model_family(m), chip, mem / 1073741824.0, os, power);
         else
             snprintf(head, sizeof head, "%s | %s | %.0f GB | macOS %s | %s", path, chip, mem / 1073741824.0, os, power);
         const int ret = run_streams(m, ns, nn, texts, nt, pp, tg, reps, json, head);
@@ -313,11 +311,10 @@ int cmd_bench(int argc, char **argv) {
         const double load_ms = st->load_ms;
         const double mpf = median(pf + 1, reps), mde = median(de + 1, reps), mtt = median(ttft + 1, reps);
         if (json) {
-            printf("{\"model\":\"%s\",\"knobs\":\"%s\",\"chip\":\"%s\",\"mem_gb\":%.0f,\"macos\":\"%s\","
-                   "\"power\":\"%s\",\"prompt_tokens\":%d,\"decode_tokens\":%d,\"reps\":%d,\"prefill_tps\":%.2f,"
-                   "\"decode_tps\":%.2f,\"ttft_ms\":%.2f,\"load_ms\":%.1f",
-                   nn_model_family(m), nn_model_knobs(m), chip, mem / 1073741824.0, os, power, pp, tg, reps, mpf, mde,
-                   mtt, load_ms);
+            printf("{\"model\":\"%s\",\"chip\":\"%s\",\"mem_gb\":%.0f,\"macos\":\"%s\",\"power\":\"%s\","
+                   "\"prompt_tokens\":%d,\"decode_tokens\":%d,\"reps\":%d,\"prefill_tps\":%.2f,\"decode_tps\":%.2f,"
+                   "\"ttft_ms\":%.2f,\"load_ms\":%.1f",
+                   nn_model_family(m), chip, mem / 1073741824.0, os, power, pp, tg, reps, mpf, mde, mtt, load_ms);
             const int64_t *v[4] = {spec_steps, spec_drafted, spec_accepted, spec_plain};
             const char *key[4] = {"spec_steps", "spec_drafted", "spec_accepted", "spec_plain_steps"};
             for (int k = 0; k < 4; k++) {

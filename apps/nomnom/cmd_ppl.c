@@ -199,7 +199,6 @@ static void json_str(FILE *f, const char *s) {
 static int save_ref(const char *dir,
                     const char *model,
                     const char *text,
-                    const char *knobs,
                     const int32_t *ids,
                     int64_t n,
                     int ctx,
@@ -223,8 +222,6 @@ static int save_ref(const char *dir,
     json_str(f, model);
     fprintf(f, ",\"text\":");
     json_str(f, text);
-    fprintf(f, ",\"knobs\":");
-    json_str(f, knobs);
     fprintf(f, ",\"tokens\":%lld,\"rows\":%lld,\"ctx\":%d,\"chunk\":%d,\"topk\":%d}\n", (long long)n, (long long)rows,
             ctx, chunk, d->k);
     return fclose(f) != 0 ? fprintf(stderr, "ppl: cannot write %s\n", path), 1 : 0;
@@ -421,7 +418,6 @@ int cmd_ppl(int argc, char **argv) {
         free(buf);
         return 1;
     }
-    cli_print_knobs(m);
     const int64_t V = nn_model_vocab(m);
     nn_ctx_t *c = nn_ctx_new(m);
     int32_t *ids = NULL;
@@ -471,15 +467,13 @@ int cmd_ppl(int argc, char **argv) {
     ref_t r = {0};
     kl_sum_t ks = {0};
     if (!ret && buf) ret = run_ppl(c, V, ids, (int64_t)n, ctx, chunk, save_dir || kl_dir ? &d : NULL, &p);
-    if (!ret && save_dir)
-        ret = save_ref(save_dir, path, text, nn_model_knobs(m), ids, (int64_t)n, ctx, chunk, &d, rows);
+    if (!ret && save_dir) ret = save_ref(save_dir, path, text, ids, (int64_t)n, ctx, chunk, &d, rows);
     if (!ret && kl_dir) ret = kl_summary(&d, &rd, ids, &ks);
     if (!ret && ref) ret = run_ref(c, V, ref, &r);
     if (!ret) {
         const double mean = p.n ? p.nll / (double)p.n : 0, acc = p.n ? (double)p.top1 / (double)p.n : 0;
         if (json) {
-            printf("{\"model\":\"%s\",\"knobs\":\"%s\",\"ctx\":%d,\"chunk\":%d", nn_model_family(m), nn_model_knobs(m),
-                   ctx, chunk);
+            printf("{\"model\":\"%s\",\"ctx\":%d,\"chunk\":%d", nn_model_family(m), ctx, chunk);
             if (buf)
                 printf(",\"text\":\"%s\",\"tokens\":%lld,\"windows\":%lld,\"evaluated\":%lld,\"mean_nll\":%.6f,"
                        "\"ppl\":%.6f,\"top1\":%.6f,\"seconds\":%.2f",

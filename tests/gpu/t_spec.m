@@ -2,8 +2,9 @@
  * make the prompt-lookup drafter draft; exact greedy output is required at widths 2 to 4, while width 8 is
  * a numerics probe. A zero unembedding makes acceptance, rejection and stops inside a verify run
  * deterministic and makes sampled output exactly comparable with plain sampling. The random checkpoint
- * checks long generations across the 1024-row local ring. Exits 77 when the Python reference is
- * unavailable. */
+ * checks long generations across the 1024-row local ring. A window wider than the fused attention's
+ * keys refuses multi-row steps; its greedy nn_generate must equal the token-by-token reference and undo
+ * the step queued behind a callback stop. Exits 77 when the Python reference is unavailable. */
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -13,6 +14,7 @@
 
 #include "api/gen.h"
 #include "api/spec.h"
+#include "api/test_hooks.h"
 #include "gpu/gpu_test.h"
 #include "model/exec.h"
 #include "nomnom/nomnom.h"
@@ -47,45 +49,31 @@ static int sh_out(const char *cmd, char *out, size_t n) {
     return pclose(p);
 }
 
-/* the tiny checkpoints with a 1024-row local window, in t_rollback's fixture directory */
-static int prepare(const char *build, const char *kind, char *out, size_t on) {
+/* the tiny checkpoints with the given local window, in t_rollback's fixture directory */
+static int prepare(const char *build, const char *kind, int window, char *out, size_t on) {
     char hash[128], dir[1100], ckpt[1200], cmd[4096];
     if (sh_out("cat tools/ref/*.py | shasum -a 256", hash, sizeof hash) != 0 || strlen(hash) < 16) return -1;
     hash[16] = 0;
-    snprintf(dir, sizeof dir, "%s/fixtures/rollback_tiny/%s/%s", build, hash,
-             !strcmp(kind, "zero") ? "w1024_zero" : "w1024");
+    snprintf(dir, sizeof dir, "%s/fixtures/rollback_tiny/%s/w%d%s", build, hash, window,
+             !strcmp(kind, "zero") ? "_zero" : "");
     snprintf(ckpt, sizeof ckpt, "%s/ckpt", dir);
     if (access(ckpt, R_OK) != 0) {
         printf("generating the %s speculative checkpoint in %s\n", kind, ckpt);
         snprintf(cmd, sizeof cmd,
                  "rm -rf '%s' && mkdir -p '%s' && " PY
-                 " tools/ref/make_tiny.py --out '%s' --window 1024 --no-check%s >/dev/null",
-                 ckpt, ckpt, ckpt, !strcmp(kind, "zero") ? " --zero-unembed" : "");
+                 " tools/ref/make_tiny.py --out '%s' --window %d --no-check%s >/dev/null",
+                 ckpt, ckpt, ckpt, window, !strcmp(kind, "zero") ? " --zero-unembed" : "");
         if (sh(cmd) != 0) return -1;
     }
     snprintf(out, on, "%s", ckpt);
     return 0;
 }
 
-static nn_model_t *open_knob_opts(const char *path, int spec, const char *w, const char *min) {
-    unsetenv("NOMNOM_EXP_SPEC");
-    unsetenv("NOMNOM_EXP_SPEC_W");
-    unsetenv("NOMNOM_EXP_SPEC_MIN");
-    if (spec) setenv("NOMNOM_EXP_SPEC", "1", 1);
-    if (w) setenv("NOMNOM_EXP_SPEC_W", w, 1);
-    if (min) setenv("NOMNOM_EXP_SPEC_MIN", min, 1);
+static nn_model_t *open_model(const char *path) {
     const nn_open_opts_t o = {.ctx = CTX, .chunk = 1};
     nn_model_t *m = NULL;
     if (nn_model_open(path, &o, &m) != NN_OK) fprintf(stderr, "open %s: %s\n", path, nn_last_error());
-    unsetenv("NOMNOM_EXP_SPEC");
-    unsetenv("NOMNOM_EXP_SPEC_W");
-    unsetenv("NOMNOM_EXP_SPEC_MIN");
     return m;
-}
-
-static nn_model_t *open_knob(const char *path, int spec) { return open_knob_opts(path, spec, NULL, NULL); }
-static nn_model_t *open_knob_min(const char *path, int spec, const char *min) {
-    return open_knob_opts(path, spec, NULL, min);
 }
 
 typedef struct {
@@ -105,18 +93,63 @@ typedef struct {
     int64_t steps, drafted, accepted, plain, gen;
 } delta_t;
 
-static int one_gen_params(nn_ctx_t *c,
-                          const int32_t *prompt,
-                          int n,
-                          const nn_gen_params_t *gp,
-                          int stop_after,
-                          rec_t *r,
-                          delta_t *d) {
+/* Plain reference generation. nn_generate is speculative whenever the model can verify rows, so the
+ * comparisons need this token-by-token loop rather than a second engine mode. */
+static int generate_plain_test(nn_model_t *m,
+                               nn_ctx_t *c,
+                               const int32_t *prompt,
+                               size_t n,
+                               const nn_gen_params_t *p,
+                               nn_token_cb_t cb,
+                               void *user) {
+    nn_gen_t *g = NULL;
+    int rc = nn_gen_new(&g, m, p, cb, user);
+    if (rc != NN_OK) return rc;
+    if (n) rc = nn_prefill(c, prompt, n, 0);
+    else if (!nn_logits(c)) rc = NN_E_ARG;
+    while (rc == NN_OK) {
+        const int32_t id = nn_gen_pick(g, nn_logits(c));
+        int done = 0;
+        rc = nn_gen_push(g, id, &done);
+        if (rc != NN_OK || done) break;
+        rc = nn_decode_step(c, id);
+    }
+    rc = nn_gen_end(g, rc);
+    nn_gen_free(g);
+    return rc;
+}
+
+typedef struct {
+    nn_ctx_t *c;
+    nn_model_t *m;
+    int width; /* 0: the plain reference loop */
+    float min_accepted;
+} gen_cfg_t;
+
+static gen_cfg_t gen_cfgs[24];
+static int n_gen_cfgs;
+
+static void gen_cfg(nn_ctx_t *c, nn_model_t *m, int width, float min_accepted) {
+    if (n_gen_cfgs < (int)(sizeof gen_cfgs / sizeof gen_cfgs[0]))
+        gen_cfgs[n_gen_cfgs++] = (gen_cfg_t){c, m, width, min_accepted};
+}
+
+static const gen_cfg_t *gen_cfg_of(nn_ctx_t *c) {
+    for (int i = 0; i < n_gen_cfgs; i++)
+        if (gen_cfgs[i].c == c) return gen_cfgs + i;
+    return NULL;
+}
+
+static int one_gen_params(
+    nn_ctx_t *c, const int32_t *prompt, int n, const nn_gen_params_t *gp, int stop_after, rec_t *r, delta_t *d) {
     const nn_stats_t before = *nn_stats(c);
     memset(r, 0, sizeof *r);
     r->stop_after = stop_after;
     nn_ctx_reset(c);
-    const int rc = nn_generate(c, prompt, (size_t)n, gp, record, r);
+    const gen_cfg_t *cfg = gen_cfg_of(c);
+    const int rc = cfg && !cfg->width ? generate_plain_test(cfg->m, c, prompt, (size_t)n, gp, record, r)
+                   : cfg ? nn_generate_spec_cfg(c, prompt, (size_t)n, gp, record, r, cfg->width, cfg->min_accepted)
+                         : nn_generate(c, prompt, (size_t)n, gp, record, r);
     const nn_stats_t after = *nn_stats(c);
     *d = (delta_t){after.spec_steps - before.spec_steps, after.spec_drafted - before.spec_drafted,
                    after.spec_accepted - before.spec_accepted, after.spec_plain - before.spec_plain,
@@ -189,12 +222,8 @@ static int same_rec(const rec_t *a, const rec_t *b) {
 /* Sampled generation with and without speculation on the zero checkpoint, whose logits are exactly zero
  * on every path: every seed tried must give token-identical output, and seeds are tried in order until
  * three of them had drafts accepted, so the accept path is exercised. */
-static void compare_sampled_zero(nn_ctx_t *plain,
-                                 nn_ctx_t *spec,
-                                 const int32_t *prompt,
-                                 int n,
-                                 nn_gen_params_t gp,
-                                 const char *name) {
+static void compare_sampled_zero(
+    nn_ctx_t *plain, nn_ctx_t *spec, const int32_t *prompt, int n, nn_gen_params_t gp, const char *name) {
     int same = 1, rcs = 1, hits = 0, tried = 0;
     int64_t steps = 0, drafted = 0, accepted = 0;
     gp.max_tokens = 64;
@@ -237,6 +266,8 @@ static void batch_case(nn_model_t *bm,
                        const int32_t *prompt,
                        int n,
                        int max,
+                       int width,
+                       float min_accepted,
                        int ns,
                        const char *name) {
     rec_t pr, sr;
@@ -255,7 +286,7 @@ static void batch_case(nn_model_t *bm,
         if (rc == NN_OK) rc = nn_prefill(b[i].c, prompt, (size_t)n, 0);
         gp[i] = (nn_gen_params_t){.max_tokens = max, .ignore_eos = 1};
         if (rc == NN_OK) rc = nn_gen_new(&b[i].g, bm, &gp[i], record, &b[i].rec);
-        if (rc == NN_OK) rc = nn_spec_new(&b[i].sp, bm, prompt, (size_t)n);
+        if (rc == NN_OK) rc = nn_spec_new_cfg(&b[i].sp, bm, prompt, (size_t)n, width, min_accepted);
         if (rc == NN_OK && !b[i].sp) rc = NN_E_UNSUPPORTED;
         if (rc != NN_OK) break;
         before[i] = *nn_stats(b[i].c);
@@ -322,7 +353,14 @@ static void batch_case(nn_model_t *bm,
 
 /* two greedy and two sampled streams share one speculative batch, with one greedy stream's spec NULL;
  * on the zero checkpoint every stream must match its own single-stream no-speculation generation exactly */
-static void mixed_batch_case(nn_model_t *bm, nn_ctx_t *plain, const int32_t *prompt, int n, int max, const char *name) {
+static void mixed_batch_case(nn_model_t *bm,
+                             nn_ctx_t *plain,
+                             const int32_t *prompt,
+                             int n,
+                             int max,
+                             int width,
+                             float min_accepted,
+                             const char *name) {
     nn_gen_params_t gp[4] = {
         {.max_tokens = max, .ignore_eos = 1},
         {.max_tokens = max, .ignore_eos = 1},
@@ -354,7 +392,7 @@ static void mixed_batch_case(nn_model_t *bm, nn_ctx_t *plain, const int32_t *pro
         if (!b[i].c) rc = NN_E_IO;
         if (rc == NN_OK) rc = nn_prefill(b[i].c, prompt, (size_t)n, 0);
         if (rc == NN_OK) rc = nn_gen_new(&b[i].g, bm, &gp[i], record, &b[i].rec);
-        if (i != 1 && rc == NN_OK) rc = nn_spec_new(&b[i].sp, bm, prompt, (size_t)n);
+        if (i != 1 && rc == NN_OK) rc = nn_spec_new_cfg(&b[i].sp, bm, prompt, (size_t)n, width, min_accepted);
         if (i != 1 && rc == NN_OK && !b[i].sp) rc = NN_E_UNSUPPORTED;
         if (rc != NN_OK) break;
         before[i] = *nn_stats(b[i].c);
@@ -410,8 +448,8 @@ static void mixed_batch_case(nn_model_t *bm, nn_ctx_t *plain, const int32_t *pro
     expect(name, same && rc == NN_OK, "refs %d ready %d", refs, ready);
     char vname[128];
     snprintf(vname, sizeof vname, "%s: drafts accepted", name);
-    expect(vname, steps > 0 && drafted > 0 && accepted > 0, "verify %lld drafted %lld accepted %lld",
-           (long long)steps, (long long)drafted, (long long)accepted);
+    expect(vname, steps > 0 && drafted > 0 && accepted > 0, "verify %lld drafted %lld accepted %lld", (long long)steps,
+           (long long)drafted, (long long)accepted);
     for (int i = 0; i < 4; i++) {
         nn_spec_free(b[i].sp);
         nn_gen_free(b[i].g);
@@ -420,7 +458,8 @@ static void mixed_batch_case(nn_model_t *bm, nn_ctx_t *plain, const int32_t *pro
 }
 
 /* streams reaching max_tokens inside an accepted run finish independently while the rest of the batch continues */
-static void batch_limits_case(nn_model_t *bm, nn_ctx_t *plain, const int32_t *prompt, int n, const char *name) {
+static void batch_limits_case(
+    nn_model_t *bm, nn_ctx_t *plain, const int32_t *prompt, int n, int width, float min_accepted, const char *name) {
     static const int maxs[3] = {2, 4, 8};
     rec_t want[3];
     delta_t dd;
@@ -441,7 +480,7 @@ static void batch_limits_case(nn_model_t *bm, nn_ctx_t *plain, const int32_t *pr
         if (rc == NN_OK) rc = nn_prefill(b[i].c, prompt, (size_t)n, 0);
         gp[i] = (nn_gen_params_t){.max_tokens = maxs[i], .ignore_eos = 1};
         if (rc == NN_OK) rc = nn_gen_new(&b[i].g, bm, &gp[i], record, &b[i].rec);
-        if (rc == NN_OK) rc = nn_spec_new(&b[i].sp, bm, prompt, (size_t)n);
+        if (rc == NN_OK) rc = nn_spec_new_cfg(&b[i].sp, bm, prompt, (size_t)n, width, min_accepted);
         if (rc == NN_OK && !b[i].sp) rc = NN_E_UNSUPPORTED;
         if (rc != NN_OK) break;
         before[i] = *nn_stats(b[i].c);
@@ -504,7 +543,7 @@ static void batch_limits_case(nn_model_t *bm, nn_ctx_t *plain, const int32_t *pr
 
 /* four identical width-16 streams would take 64 rows uncapped; repeated full-row verifies teach the
  * gate to ask for 15 drafts each, so the shared 16-row step must trim them to 12 drafts in all */
-static void row_cap_case(nn_model_t *bm, const char *name) {
+static void row_cap_case(nn_model_t *bm, int width, float min_accepted, const char *name) {
     int32_t prompt[31];
     int np = 0;
     for (int i = 0; i < 8; i++) prompt[np++] = i + 1;
@@ -519,7 +558,7 @@ static void row_cap_case(nn_model_t *bm, const char *name) {
         c[i] = nn_ctx_new(bm);
         if (!c[i]) rc = NN_E_IO;
         if (rc == NN_OK) rc = nn_prefill(c[i], prompt, (size_t)np, 0);
-        if (rc == NN_OK) rc = nn_spec_new(&sp[i], bm, prompt, (size_t)np);
+        if (rc == NN_OK) rc = nn_spec_new_cfg(&sp[i], bm, prompt, (size_t)np, width, min_accepted);
         if (rc == NN_OK && !sp[i]) rc = NN_E_UNSUPPORTED;
         if (rc != NN_OK) break;
         before[i] = *nn_stats(c[i]);
@@ -580,6 +619,33 @@ static int drafting_prompt(nn_ctx_t *plain, int32_t *ids) {
             for (int i = 0; i < 6; i++) ids[at + 2 + i] = 11 + i;
         }
         const int n = 16 + 8 * nys + 1;
+        ids[n - 1] = 5;
+        rec_t r;
+        delta_t d;
+        const int rc = one_gen(plain, ids, n, 1, 0, &r, &d);
+        if (rc != NN_OK || !r.n) return -1;
+        for (int i = 0; i < nys; i++)
+            if (r.ids[0] == ys[i]) return n;
+        if (nys == 24) return -1;
+        ys[nys++] = r.ids[0];
+    }
+    return -1;
+}
+
+static void fill_pattern(int32_t *ids, int n, int period, int nonzero);
+
+/* drafting_prompt's fixed-point search at a position that crosses the 1024-row local ring. */
+static int drafting_prompt_long(nn_ctx_t *plain, int32_t *ids, int n) {
+    int ys[24], nys = 1;
+    ys[0] = 1;
+    for (int it = 0; it < 24; it++) {
+        fill_pattern(ids, n, 8, 1);
+        for (int j = 0; j < nys; j++) {
+            const int at = 16 + 8 * j;
+            ids[at] = 5;
+            ids[at + 1] = ys[j];
+            for (int i = 0; i < 6; i++) ids[at + 2 + i] = 11 + i;
+        }
         ids[n - 1] = 5;
         rec_t r;
         delta_t d;
@@ -659,8 +725,8 @@ static void numerics(nn_exec_model_t *m, int64_t p, int k, int require_picks) {
     snprintf(name, sizeof name, "multi-row picks p=%lld k=%d", (long long)p, k);
     printf("%-52s info  %d of %d rows differ in logits bits, %d decided, %d pick mismatches\n", name, bitdiff, k,
            decided, pickbad);
-    expect(name, rc == NN_OK && (!require_picks || (decided > 0 && !pickbad)), "%s",
-           rc == NN_OK ? "no row decided or a pick differs" : err);
+    expect(name, rc == NN_OK && (!require_picks || (decided > 0 && !pickbad)), "rc %d, %d decided, %d mismatches%s%s",
+           rc, decided, pickbad, rc == NN_OK ? "" : ": ", rc == NN_OK ? "" : err);
     free(lb);
     free(la);
     free(ids);
@@ -669,41 +735,86 @@ static void numerics(nn_exec_model_t *m, int64_t p, int k, int require_picks) {
     nn_exec_ctx_free(base);
 }
 
+/* A local window wider than the fused attention's keys refuses multi-row steps, so nn_generate falls
+ * back to its pipelined greedy loop: it must equal the token-by-token reference, and a callback stop
+ * must undo the step queued behind the last token. */
+static void pipelined_case(nn_model_t *m, nn_ctx_t *plain, nn_ctx_t *pipe, const int32_t *prompt, int n) {
+    nn_spec_t *sp = (nn_spec_t *)1;
+    const int src = nn_spec_new(&sp, m, prompt, (size_t)n);
+    expect("pipelined: the model refuses multi-row steps, so the spec is NULL", src == NN_OK && !sp, "rc %d", src);
+    if (sp) nn_spec_free(sp);
+
+    const int max = 12, stop_after = max - 2;
+    delta_t d;
+    compare_gen(plain, pipe, prompt, n, max, 0, "pipelined: greedy equals the decode reference", &d);
+    expect("pipelined: no verify step, every plain step counted", d.steps == 0 && d.plain == max - 1,
+           "verify %lld plain %lld gen %lld", (long long)d.steps, (long long)d.plain, (long long)d.gen);
+
+    rec_t a, b;
+    delta_t da, db;
+    const int ra = one_gen(plain, prompt, n, max, stop_after, &a, &da);
+    const int rb = one_gen(pipe, prompt, n, max, stop_after, &b, &db);
+    expect("pipelined: a callback stop cancels the queued step",
+           ra == NN_OK && rb == NN_OK && same_rec(&a, &b) && a.n == stop_after &&
+               nn_ctx_pos(pipe) == nn_ctx_pos(plain) && nn_ctx_pos(pipe) == n + stop_after - 1,
+           "%d/%d tokens, pos %lld/%lld", a.n, b.n, (long long)nn_ctx_pos(plain), (long long)nn_ctx_pos(pipe));
+
+    const nn_gen_params_t gp = {.max_tokens = 4, .ignore_eos = 1};
+    rec_t ca, cb;
+    memset(&ca, 0, sizeof ca);
+    memset(&cb, 0, sizeof cb);
+    const int rca = generate_plain_test(m, plain, NULL, 0, &gp, record, &ca);
+    const int rcb = nn_generate(pipe, NULL, 0, &gp, record, &cb);
+    expect("pipelined: generation continues after the cancelled step",
+           rca == NN_OK && rcb == NN_OK && same_rec(&ca, &cb), "rc %d/%d tokens %d/%d", rca, rcb, ca.n, cb.n);
+}
+
 int main(int argc, char **argv) {
     (void)argc;
     if (access(PY, X_OK) != 0 || access("tools/ref/make_tiny.py", R_OK) != 0) {
         printf("t_spec: no Python reference (%s, tools/ref); skipped\n", PY);
         return 77;
     }
-    char build[1024], random_ckpt[1200], zero_ckpt[1200];
+    char build[1024], random_ckpt[1200], zero_ckpt[1200], wide_ckpt[1200];
     snprintf(build, sizeof build, "%s", argv[0]);
     for (int up = 0; up < 2; up++) {
         char *sl = strrchr(build, '/');
         if (sl) *sl = 0;
         else snprintf(build, sizeof build, ".");
     }
-    if (prepare(build, "random", random_ckpt, sizeof random_ckpt) != 0 ||
-        prepare(build, "zero", zero_ckpt, sizeof zero_ckpt) != 0)
+    if (prepare(build, "random", 1024, random_ckpt, sizeof random_ckpt) != 0 ||
+        prepare(build, "zero", 1024, zero_ckpt, sizeof zero_ckpt) != 0 ||
+        prepare(build, "random", 2048, wide_ckpt, sizeof wide_ckpt) != 0)
         return 1;
 
-    nn_model_t *rp = open_knob(random_ckpt, 0), *rs = open_knob(random_ckpt, 1);
-    nn_model_t *r2 = open_knob_opts(random_ckpt, 1, "2", "0");
-    nn_model_t *r3 = open_knob_opts(random_ckpt, 1, "3", "0");
-    nn_model_t *r4 = open_knob_opts(random_ckpt, 1, "4", "0");
-    nn_model_t *r8 = open_knob_opts(random_ckpt, 1, "8", "0");
-    nn_model_t *zp = open_knob(zero_ckpt, 0), *zs = open_knob_opts(zero_ckpt, 1, "4", NULL);
-    nn_model_t *zm = open_knob_min(zero_ckpt, 1, "16");
-    nn_model_t *zw = open_knob_opts(zero_ckpt, 1, "3", NULL);
-    nn_model_t *zwide = open_knob_opts(zero_ckpt, 1, NULL, "0");
+    nn_model_t *rp = open_model(random_ckpt), *rs = open_model(random_ckpt);
+    nn_model_t *r2 = open_model(random_ckpt), *r3 = open_model(random_ckpt);
+    nn_model_t *r4 = open_model(random_ckpt), *r8 = open_model(random_ckpt);
+    nn_model_t *zp = open_model(zero_ckpt), *zs = open_model(zero_ckpt);
+    nn_model_t *zm = open_model(zero_ckpt), *zw = open_model(zero_ckpt);
+    nn_model_t *zwide = open_model(zero_ckpt);
+    nn_model_t *wp = open_model(wide_ckpt);
     nn_ctx_t *rc0 = rp ? nn_ctx_new(rp) : NULL, *rc1 = rs ? nn_ctx_new(rs) : NULL;
     nn_ctx_t *rw2 = r2 ? nn_ctx_new(r2) : NULL, *rw3 = r3 ? nn_ctx_new(r3) : NULL;
     nn_ctx_t *rw4 = r4 ? nn_ctx_new(r4) : NULL, *rw8 = r8 ? nn_ctx_new(r8) : NULL;
     nn_ctx_t *zc0 = zp ? nn_ctx_new(zp) : NULL, *zc1 = zs ? nn_ctx_new(zs) : NULL;
     nn_ctx_t *zc2 = zm ? nn_ctx_new(zm) : NULL, *zc3 = zw ? nn_ctx_new(zw) : NULL;
-    if (!rc0 || !rc1 || !rw2 || !rw3 || !rw4 || !rw8 || !zc0 || !zc1 || !zc2 || !zc3 || !zwide) {
+    nn_ctx_t *wc0 = wp ? nn_ctx_new(wp) : NULL, *wc1 = wp ? nn_ctx_new(wp) : NULL;
+    if (!rc0 || !rc1 || !rw2 || !rw3 || !rw4 || !rw8 || !zc0 || !zc1 || !zc2 || !zc3 || !zwide || !wc0 || !wc1) {
         expect("spec: open models and contexts", 0, "%s", nn_last_error());
         return 1;
     }
+    gen_cfg(rc0, rp, 0, 0.0f);
+    gen_cfg(rc1, rs, NN_SPEC_WIDTH, NN_SPEC_MIN_ACCEPTED);
+    gen_cfg(rw2, r2, 2, 0.0f);
+    gen_cfg(rw3, r3, 3, 0.0f);
+    gen_cfg(rw4, r4, 4, 0.0f);
+    gen_cfg(rw8, r8, 8, 0.0f);
+    gen_cfg(zc0, zp, 0, 0.0f);
+    gen_cfg(zc1, zs, 4, NN_SPEC_MIN_ACCEPTED);
+    gen_cfg(zc2, zm, NN_SPEC_WIDTH, 16.0f);
+    gen_cfg(zc3, zw, 3, NN_SPEC_MIN_ACCEPTED);
+    gen_cfg(wc0, wp, 0, 0.0f);
 
     int32_t *prompt = malloc(1030 * sizeof *prompt);
     delta_t d;
@@ -723,39 +834,42 @@ int main(int argc, char **argv) {
 
     expect("random: a prompt can seed the first draft", dn > 0, "n %d", dn);
     if (dn > 0) {
-        compare_gen(rc0, rw2, prompt, dn, 64, 0, "random: SPEC_W=2 output is token-identical", &d);
-        expect("random: SPEC_W=2 runs a verify step", d.steps > 0, "verify %lld", (long long)d.steps);
-        batch_case(r2, rc0, rw2, prompt, dn, 48, 3, "random: three batched speculative streams are exact");
-        compare_gen(rc0, rw3, prompt, dn, 64, 0, "random: SPEC_W=3 output is token-identical", &d);
-        expect("random: SPEC_W=3 runs a verify step", d.steps > 0, "verify %lld", (long long)d.steps);
-        compare_gen(rc0, rw4, prompt, dn, 64, 0, "random: SPEC_W=4 output is token-identical", &d);
-        expect("random: SPEC_W=4 runs a verify step", d.steps > 0, "verify %lld", (long long)d.steps);
+        compare_gen(rc0, rw2, prompt, dn, 64, 0, "random: width-2 output is token-identical", &d);
+        expect("random: width-2 runs a verify step", d.steps > 0, "verify %lld", (long long)d.steps);
+        batch_case(r2, rc0, rw2, prompt, dn, 48, 2, 0.0f, 3, "random: three batched speculative streams are exact");
+        compare_gen(rc0, rw3, prompt, dn, 64, 0, "random: width-3 output is token-identical", &d);
+        expect("random: width-3 runs a verify step", d.steps > 0, "verify %lld", (long long)d.steps);
+        compare_gen(rc0, rw4, prompt, dn, 64, 0, "random: width-4 output is token-identical", &d);
+        expect("random: width-4 runs a verify step", d.steps > 0, "verify %lld", (long long)d.steps);
         delta_t d8;
-        const cmp_t wide = measure_gen(rc0, rw8, prompt, dn, 64, 0, "random: SPEC_W=8 numerics probe", &d8);
-        printf("%-52s info  output %s, verify %lld drafted %lld accepted %lld\n", "random: SPEC_W=8 divergence report",
+        const cmp_t wide = measure_gen(rc0, rw8, prompt, dn, 64, 0, "random: width-8 numerics probe", &d8);
+        printf("%-52s info  output %s, verify %lld drafted %lld accepted %lld\n", "random: width-8 divergence report",
                wide.same ? "identical" : "DIVERGED", (long long)d8.steps, (long long)d8.drafted,
                (long long)d8.accepted);
-        expect("random: SPEC_W=8 probe completes", wide.ra == NN_OK && wide.rb == NN_OK, "rc %d/%d", wide.ra, wide.rb);
-        expect("random: SPEC_W=8 runs a verify step", d8.steps > 0, "verify %lld", (long long)d8.steps);
+        expect("random: width-8 probe completes", wide.ra == NN_OK && wide.rb == NN_OK, "rc %d/%d", wide.ra, wide.rb);
+        expect("random: width-8 runs a verify step", d8.steps > 0, "verify %lld", (long long)d8.steps);
     }
 
     const int cn = continuation_prompt(rc0, rw4, prompt, &d);
     expect("random: repeated continuation accepts drafts", cn > 0, "prompt %d", cn);
     if (cn > 0) {
-        compare_gen(rc0, rw2, prompt, cn, 64, 0, "random: accepted continuation is exact at SPEC_W=2", &d);
-        expect("random: SPEC_W=2 accepts a continuation draft", d.accepted > 0, "accepted %lld", (long long)d.accepted);
-        compare_gen(rc0, rw3, prompt, cn, 64, 0, "random: accepted continuation is exact at SPEC_W=3", &d);
-        expect("random: SPEC_W=3 accepts a continuation draft", d.accepted > 0, "accepted %lld", (long long)d.accepted);
-        compare_gen(rc0, rw4, prompt, cn, 64, 0, "random: accepted continuation is exact at SPEC_W=4", &d);
+        compare_gen(rc0, rw2, prompt, cn, 64, 0, "random: accepted continuation is exact at width 2", &d);
+        expect("random: width-2 accepts a continuation draft", d.accepted > 0, "accepted %lld", (long long)d.accepted);
+        compare_gen(rc0, rw3, prompt, cn, 64, 0, "random: accepted continuation is exact at width 3", &d);
+        expect("random: width-3 accepts a continuation draft", d.accepted > 0, "accepted %lld", (long long)d.accepted);
+        compare_gen(rc0, rw4, prompt, cn, 64, 0, "random: accepted continuation is exact at width 4", &d);
         expect("random: generation continues after accepted drafts", d.accepted > 0 && d.gen > d.accepted,
                "accepted %lld gen %lld", (long long)d.accepted, (long long)d.gen);
     }
 
-
-    fill_pattern(prompt, 1030, 8, 1);
-    compare_gen(rc0, rc1, prompt, 1030, 80, 0, "random: exact across the local-ring wrap", &d);
-    expect("random: a rejected first draft runs in a verify step", d.steps > 0 && d.drafted > 0 && d.accepted == 0,
-           "verify %lld drafted %lld accepted %lld", (long long)d.steps, (long long)d.drafted, (long long)d.accepted);
+    const int ln = drafting_prompt_long(rc0, prompt, 1030);
+    expect("random: a ring-wrap prompt can seed the first draft", ln == 1030, "n %d", ln);
+    if (ln == 1030) {
+        compare_gen(rc0, rc1, prompt, ln, 80, 0, "random: exact across the local-ring wrap", &d);
+        expect("random: a rejected first draft runs in a verify step", d.steps > 0 && d.drafted > 0 && d.accepted == 0,
+               "verify %lld drafted %lld accepted %lld", (long long)d.steps, (long long)d.drafted,
+               (long long)d.accepted);
+    }
 
     fill_pattern(prompt, 32, 4, 0);
     /* every draft of the all-zero prompt is token 0; with zero logits the candidate sets below keep it likely */
@@ -774,22 +888,25 @@ int main(int argc, char **argv) {
                                            .presence_penalty = -0.2f,
                                            .penalty_last_n = 64},
                          "zero: sampled penalties are token-identical");
-    mixed_batch_case(zs, zc0, prompt, 32, 48, "zero: mixed greedy and sampled batch is exact");
+    mixed_batch_case(zs, zc0, prompt, 32, 48, 4, NN_SPEC_MIN_ACCEPTED, "zero: mixed greedy and sampled batch is exact");
     compare_gen(zc0, zc1, prompt, 32, 32, 0, "zero: full acceptance is token-identical", &d);
     expect("zero: drafts are fully accepted", d.drafted > 0 && d.accepted == d.drafted, "drafted %lld accepted %lld",
            (long long)d.drafted, (long long)d.accepted);
-    batch_case(zs, zc0, zc1, prompt, 32, 32, 4, "zero: four batched speculative streams are exact");
-    batch_case(zwide, zc0, zc1, prompt, 32, 32, 4, "zero: width-16 batched streams are exact");
-    batch_limits_case(zs, zc0, prompt, 32, "zero: max_tokens frees one batched stream mid-run");
-    row_cap_case(zwide, "zero: width-16 batched streams share the row cap");
+    batch_case(zs, zc0, zc1, prompt, 32, 32, 4, NN_SPEC_MIN_ACCEPTED, 4,
+               "zero: four batched speculative streams are exact");
+    batch_case(zwide, zc0, zc1, prompt, 32, 32, 16, 0.0f, 4, "zero: width-16 batched streams are exact");
+    batch_limits_case(zs, zc0, prompt, 32, 4, NN_SPEC_MIN_ACCEPTED,
+                      "zero: max_tokens frees one batched stream mid-run");
+    row_cap_case(zwide, 16, 0.0f, "zero: width-16 batched streams share the row cap");
 
     fill_pattern(prompt, 32, 2, 1);
     compare_gen(zc0, zc1, prompt, 32, 16, 0, "zero: an unmatched prompt suffix is token-identical", &d);
 
     const int32_t partial[] = {5, 0, 0, 0, 7, 8, 5, 0};
     compare_gen(zc0, zc1, partial, 8, 3, 0, "zero: partial acceptance is token-identical", &d);
-    expect("zero: at the 0.5 prior the gate verifies one of three drafts", d.steps == 1 && d.drafted == 1 && d.accepted == 1,
-           "verify %lld drafted %lld accepted %lld", (long long)d.steps, (long long)d.drafted, (long long)d.accepted);
+    expect("zero: at the 0.5 prior the gate verifies one of three drafts",
+           d.steps == 1 && d.drafted == 1 && d.accepted == 1, "verify %lld drafted %lld accepted %lld",
+           (long long)d.steps, (long long)d.drafted, (long long)d.accepted);
     {
         rec_t r;
         memset(&r, 0, sizeof r);
@@ -797,7 +914,7 @@ int main(int argc, char **argv) {
         nn_ctx_reset(zc1);
         const nn_stats_t before = *nn_stats(zc1);
         int rc = nn_prefill(zc1, partial, 8, 0);
-        if (rc == NN_OK) rc = nn_generate(zc1, NULL, 0, &gp, record, &r);
+        if (rc == NN_OK) rc = nn_generate_spec_cfg(zc1, NULL, 0, &gp, record, &r, 4, NN_SPEC_MIN_ACCEPTED);
         const nn_stats_t after = *nn_stats(zc1);
         expect("zero: a continuation without a prompt drafts from the tokens the context holds",
                rc == NN_OK && r.n == 3 && after.spec_steps - before.spec_steps == 1 &&
@@ -806,21 +923,21 @@ int main(int argc, char **argv) {
                (long long)(after.spec_drafted - before.spec_drafted));
     }
     compare_gen(zc0, zc1, partial, 8, 2, 0, "zero: max_tokens stops inside partial acceptance", &d);
-    expect("zero: the stopped step still verifies its draft",
-           d.steps == 1 && d.drafted == 1 && d.accepted == 1, "verify %lld drafted %lld accepted %lld",
-           (long long)d.steps, (long long)d.drafted, (long long)d.accepted);
-    compare_gen(zc0, zc2, partial, 8, 3, 0, "zero: SPEC_MIN can suppress every draft", &d);
-    expect("zero: SPEC_MIN suppresses drafting", d.steps == 0 && d.drafted == 0, "verify %lld drafted %lld",
-           (long long)d.steps, (long long)d.drafted);
+    expect("zero: the stopped step still verifies its draft", d.steps == 1 && d.drafted == 1 && d.accepted == 1,
+           "verify %lld drafted %lld accepted %lld", (long long)d.steps, (long long)d.drafted, (long long)d.accepted);
+    compare_gen(zc0, zc2, partial, 8, 3, 0, "zero: a high acceptance floor can suppress every draft", &d);
+    expect("zero: a high acceptance floor suppresses drafting", d.steps == 0 && d.drafted == 0,
+           "verify %lld drafted %lld", (long long)d.steps, (long long)d.drafted);
 
     const int32_t full3[] = {5, 0, 0, 0, 0, 7, 8, 5, 0};
-    compare_gen(zc0, zc3, full3, 9, 4, 0, "zero: SPEC_W caps a fully accepted run", &d);
-    expect("zero: SPEC_W=3 verifies at most two drafts a step", d.steps > 0 && d.drafted <= 2 * d.steps,
+    compare_gen(zc0, zc3, full3, 9, 4, 0, "zero: width caps a fully accepted run", &d);
+    expect("zero: width-3 verifies at most two drafts a step", d.steps > 0 && d.drafted <= 2 * d.steps,
            "verify %lld drafted %lld accepted %lld", (long long)d.steps, (long long)d.drafted, (long long)d.accepted);
 
     fill_pattern(prompt, 32, 4, 0);
     compare_gen(zc0, zc1, prompt, 32, 4, 0, "zero: max_tokens lands inside a verify run", &d);
     compare_gen(zc0, zc1, prompt, 32, 16, 4, "zero: callback stops inside a verify run", &d);
+    pipelined_case(wp, wc0, wc1, prompt, 32);
     free(prompt);
 
     char err[512];
@@ -834,6 +951,8 @@ int main(int argc, char **argv) {
         expect("multi-row numerics model", 0, "%s", err);
     }
 
+    nn_ctx_free(wc1);
+    nn_ctx_free(wc0);
     nn_ctx_free(zc3);
     nn_ctx_free(zc2);
     nn_ctx_free(zc1);
@@ -846,6 +965,7 @@ int main(int argc, char **argv) {
     nn_ctx_free(rc0);
     nn_model_close(zw);
     nn_model_close(zwide);
+    nn_model_close(wp);
     nn_model_close(zm);
     nn_model_close(zs);
     nn_model_close(zp);
