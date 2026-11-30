@@ -41,11 +41,13 @@ nomnom runs one model, Inkling-2-Mini (`docs/inkling2.md`), on the GPU of an App
 | `nomnom convert <hf_dir> -o <out.nnq> [--quant q4\|native] [--unembed nvfp4\|mxfp8] [--unembed-proxy] [--threads N]` | `convert.c`, `quant.c`, `src/tok/tok_build.c` | Checkpoint to `.nnq`. Checks every tensor name, dtype and shape against `docs/inkling2.md` §2, requantizes for q4, writes the regions in parallel, writes the header last, fsyncs and renames into place. |
 | `nomnom convert --add-proxy <in.nnq> -o <out.nnq> [--threads N]` | `convert.c`, `quant.c` | Add `unembed.proxy_u2h` to an existing q4 file, writing a new file and leaving the input unchanged. |
 | `nomnom verify <file.nnq>` | `cmd_verify.c` | Opens the file with full validation and checks every SHA-256. |
-| `nomnom run <model.nnq> --prompt <text> [...]` | `cmd_run.c` | One generation. `--chat` renders the prompt as a user turn and prints only the answer. |
-| `nomnom chat <model.nnq> [...]` | `cmd_chat.c` | Interactive chat, one user turn per input line. |
-| `nomnom bench <model.nnq> [...]` | `cmd_bench.c` | Prefill, TTFT and decode throughput (`docs/benchmarking.md`). |
-| `nomnom ppl <model.nnq> [<text-file>] [...]` | `cmd_ppl.c` | Perplexity and top-1 accuracy over a text, and logit agreement with `tools/ref` fixtures (`docs/benchmarking.md` §7). |
-| `nomnom serve <model.nnq> [--host] [--port] [--ctx] [--parallel]` | `cmd_serve.c`, `serve.c`, `http.c` | OpenAI-compatible HTTP server: `POST /v1/chat/completions`, `POST /v1/completions` (streaming or not), `GET /v1/models`, `GET /health`. Requests run together in batched decode steps (section 5). |
+| `nomnom run <model> --prompt <text> [...]` | `cmd_run.c` | One generation. `--chat` renders the prompt as a user turn and prints only the answer. |
+| `nomnom chat <model> [...]` | `cmd_chat.c` | Interactive chat, one user turn per input line. |
+| `nomnom bench <model> [...]` | `cmd_bench.c` | Prefill, TTFT and decode throughput (`docs/benchmarking.md`). |
+| `nomnom ppl <model> [<text-file>] [...]` | `cmd_ppl.c` | Perplexity and top-1 accuracy over a text, and logit agreement with `tools/ref` fixtures (`docs/benchmarking.md` §7). |
+| `nomnom serve <model> [--host] [--port] [--ctx] [--parallel]` | `cmd_serve.c`, `serve.c`, `http.c` | OpenAI-compatible HTTP server: `POST /v1/chat/completions`, `POST /v1/completions` (streaming or not), `GET /v1/models`, `GET /health`. Requests run together in batched decode steps (section 5). |
+
+`model` is an alias (`inkling-2-mini`), an `org/repo` id, or a checkpoint directory; `model.c` resolves it against the Hugging Face hub cache and downloads the checkpoint's needed files when they are missing.
 
 The converter is in `apps/`, not `src/`, because the runtime never reads safetensors or quantizes.
 

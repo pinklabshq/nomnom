@@ -118,10 +118,10 @@ int cmd_chat(int argc, char **argv) {
         bad = 1;
     }
     if (bad) {
-        fprintf(stderr, "usage: nomnom chat (--model <model> | <model.nnq>) [--system <text>] [--effort <level>]\n"
+        fprintf(stderr, "usage: nomnom chat (--model <model> | <checkpoint-dir>) [--system <text>] [--effort <level>]\n"
                         "                   [-n N (0 = until EOS)] [--temp T] [--top-k K] [--top-p P] [--min-p M]\n"
                         "                   [--seed S] [--stop <text>]... [--ctx C] [--stats]\n"
-                        "model: inkling-2-mini, an org/repo id, or a .nnq path.\n"
+                        "model: inkling-2-mini, an org/repo id, or a checkpoint directory.\n"
                         "Reads one user turn per line; /quit or end of input leaves.\n");
         return 2;
     }

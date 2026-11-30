@@ -7,7 +7,7 @@ No results are published yet. Numbers go into `bench/results/` (section 6) when 
 ## 1. What `nomnom bench` measures
 
 ```
-nomnom bench <model.nnq> [--prompt-tokens N (512)] [--decode N (128)] [--reps R (3, at most 50)] [--json]
+nomnom bench <model> [--prompt-tokens N (512)] [--decode N (128)] [--reps R (3, at most 50)] [--json]
 ```
 
 The implementation is `apps/nomnom/cmd_bench.c`. It opens the model with a context of `max(N_prompt, N_decode) + 16` positions and one context, then runs `R + 1` repetitions. Repetition 0 is a warm-up and is reported but excluded. The results are the **median** of repetitions 1..R.
@@ -43,7 +43,7 @@ With `--json`, one line with the fields listed in section 6.
 ### 1.1 Concurrent streams (`--streams`)
 
 ```
-nomnom bench <model.nnq> --streams 1,2,4,8,16 [--prompt-tokens N (32)] [--decode N (128)] [--reps R] [--text FILE]...
+nomnom bench <model> --streams 1,2,4,8,16 [--prompt-tokens N (32)] [--decode N (128)] [--reps R] [--text FILE]...
 ```
 
 For each count N, through the library API (no HTTP): N contexts are reset, their N prompts are prefilled one after another, and then `--decode` steps of `nn_step_batch` run all N together, each stream taking the GPU's greedy pick. One warm-up repetition, then the median of R.
@@ -221,7 +221,7 @@ A result without the command, the revision and the power state is not a result.
 Speed changes that alter numerics (a lower precision, a different accumulation order, a fused kernel) need a quality number next to the speed number. `nomnom ppl` gives one.
 
 ```
-nomnom ppl <model.nnq> [<text-file>] [--ctx N (2048)] [--chunk N (512)] [--ref-fixtures DIR]
+nomnom ppl <model> [<text-file>] [--ctx N (2048)] [--chunk N (512)] [--ref-fixtures DIR]
            [--save-ref DIR [--topk K (64)] | --kl DIR] [--json]
 ```
 
@@ -262,7 +262,7 @@ KL catches distribution changes; a small fixed battery of tasks catches reasonin
 Every request uses `reasoning_effort: none`. The model still opens most replies with a short reasoning section, which counts against `max_tokens`, so the limits are set well above the answers' length; a reply that hits the limit is scored as it stands. `humaneval` executes model-written code, contained only by the subprocess limits.
 
 ```bash
-build/nomnom serve <model.nnq> --port 8091 --ctx 32768 --parallel 1 &
+build/nomnom serve <model> --port 8091 --ctx 32768 --parallel 1 &
 .venv/bin/python tools/eval/run_evals.py --url http://127.0.0.1:8091 --label <label>
 .venv/bin/python tools/eval/run_evals.py --compare A.json B.json   # per suite: both scores, items that flipped
 ```
