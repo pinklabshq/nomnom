@@ -485,13 +485,9 @@ static void case_moe(int fmt, const char *what, int64_t D, int64_t I, int E, int
     const nn_moer_args ma = {(int32_t)D,
                              (int32_t)I,
                              k,
-                             L.args.w13_off,
                              L.args.w13_stride,
-                             L.args.w13_scale_off,
                              L.args.w13_scale_stride,
-                             L.args.w2_off,
                              L.args.w2_stride,
-                             L.args.w2_scale_off,
                              L.args.w2_scale_stride,
                              64,
                              R,
@@ -556,7 +552,7 @@ static void case_moe(int fmt, const char *what, int64_t D, int64_t I, int E, int
         for (int c = 0; c < NN_MOE_CLASSES; c++) {
             const nn_fc_t fc[2] = {{NN_FC_ROWS, 0, 4 << c}, {NN_FC_ROWS_FMT, 0, fmt}};
             [e.enc setComputePipelineState:rows_pipe(s ? "moe_w2_rows" : "moe_w13_rows", s ? M_W2 : M_W13, fc, 2)];
-            [e.enc setBuffer:L.blk offset:0 atIndex:NN_MOER_BUF_W];
+            gq_bind_expert(e.enc, &L, s, NN_MOER_BUF_W, NN_MOER_BUF_S);
             [e.enc setBuffer:s ? L.f2 : L.f13 offset:0 atIndex:NN_MOER_BUF_FACTOR];
             [e.enc setBuffer:list offset:0 atIndex:NN_MOER_BUF_LIST];
             [e.enc setBuffer:tiles offset:(NSUInteger)c * NN_ROUTER_MAX_E * 16 atIndex:NN_MOER_BUF_TILES];

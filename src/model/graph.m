@@ -463,11 +463,12 @@ static void moe(gx_t *x, const nn_layer_wt_t *L, int v) {
     nn_set_bytes(x->e, &ra, sizeof ra, NN_ROUTER_BUF_ARGS);
     nn_dispatch(x->e, x->p->router, nn_cdiv(m->E, NN_ROUTER_ROWS_PER_TG), 1, 1, NN_ROUTER_TG);
 
-    const nn_moe_args ma = {(int32_t)m->D,  (int32_t)m->I, (int32_t)m->k, L->w13_off, L->w13_stride, L->w13_soff,
-                            L->w13_sstride, L->w2_off,     L->w2_stride,  L->w2_soff, L->w2_sstride};
+    const nn_moe_args ma = {(int32_t)m->D,  (int32_t)m->I, (int32_t)m->k, L->w13_stride,
+                            L->w13_sstride, L->w2_stride,  L->w2_sstride};
     const int nv = L->xfmt == NN_QFMT_NVFP4;
     PROF(x, NN_PG_W13);
-    nn_set_buf(x->e, L->xbuf, L->xoff, NN_MOE_BUF_W);
+    nn_set_buf(x->e, L->w13.buf, L->w13.off, NN_MOE_BUF_W);
+    nn_set_buf(x->e, L->w13.sbuf, L->w13.soff, NN_MOE_BUF_S);
     /* MXFP8 reads no factor; any buffer satisfies the binding */
     if (nv) arg_w(x, &L->factors, NN_MOE_BUF_FACTOR);
     else arg_a(x, ar->route, NN_MOE_BUF_FACTOR);
@@ -479,13 +480,14 @@ static void moe(gx_t *x, const nn_layer_wt_t *L, int v) {
     nn_dispatch(x->e, x->p->w13[L->xfmt], nn_cdiv(2 * m->I, pr ? NN_MOE_W13_PRUNE_ROWS_PER_TG : NN_MOE_W13_ROWS_PER_TG),
                 (NSUInteger)m->k, 1, pr ? NN_MOE_PRUNE_TG : NN_MOE_TG);
 #ifdef NN_PROFILE
-    /* w2 reuses w13's bindings, which a new encoder does not have */
+    /* w2 reuses w13's other bindings, which a new encoder does not have */
     PROF(x, NN_PG_W2);
-    nn_set_buf(x->e, L->xbuf, L->xoff, NN_MOE_BUF_W);
     arg_a(x, ar->route, NN_MOE_BUF_FACTOR);
     arg_a(x, ar->route, NN_MOE_BUF_ROUTE);
     nn_set_bytes(x->e, &ma, sizeof ma, NN_MOE_BUF_ARGS);
 #endif
+    nn_set_buf(x->e, L->w2.buf, L->w2.off, NN_MOE_BUF_W);
+    nn_set_buf(x->e, L->w2.sbuf, L->w2.soff, NN_MOE_BUF_S);
     if (nv) nn_set_buf(x->e, L->factors.buf, L->factors.off + (uint64_t)m->E * 4, NN_MOE_BUF_FACTOR);
     arg_a(x, ar->act, NN_MOE_BUF_X);
     arg_a(x, S(x, x->nb), NN_MOE_BUF_OUT);

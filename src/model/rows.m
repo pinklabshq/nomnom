@@ -527,13 +527,9 @@ static void moe(rx_t *x, const nn_layer_wt_t *L, int v) {
     nn_moer_args ma = {(int32_t)m->D,
                        (int32_t)m->I,
                        k,
-                       L->w13_off,
                        L->w13_stride,
-                       L->w13_soff,
                        L->w13_sstride,
-                       L->w2_off,
                        L->w2_stride,
-                       L->w2_soff,
                        L->w2_sstride,
                        (uint32_t)x->c[0]->conv_off[v][NN_CONV_MLP],
                        x->R,
@@ -558,7 +554,9 @@ static void moe(rx_t *x, const nn_layer_wt_t *L, int v) {
     const int nv = L->xfmt == NN_QFMT_NVFP4;
     for (int s = 0; s < 2; s++) {
         mark(x, s ? NN_PG_W2 : NN_PG_W13);
-        nn_set_buf(x->e, L->xbuf, L->xoff, NN_MOER_BUF_W);
+        const nn_wt_t *wt = s ? &L->w2 : &L->w13;
+        nn_set_buf(x->e, wt->buf, wt->off, NN_MOER_BUF_W);
+        nn_set_buf(x->e, wt->sbuf, wt->soff, NN_MOER_BUF_S);
         /* MXFP8 reads no factor; any buffer satisfies the binding */
         if (nv) nn_set_buf(x->e, L->factors.buf, L->factors.off + (s ? (uint64_t)E * 4 : 0), NN_MOER_BUF_FACTOR);
         else sx(x, P->rw, NN_MOER_BUF_FACTOR);

@@ -308,13 +308,22 @@ static int load_experts(nn_weights_t *w, nn_layer_wt_t *L, int l, char *err, siz
     const int c = chunk_of(w, x->offset, (uint64_t)E * x->stride);
     if (c < 0) return fail(NN_E_FORMAT, err, errlen, "layer %d: experts lie outside the wrapped regions", l);
     L->xfmt = x->format == NNQ_NVFP4 ? NN_QFMT_NVFP4 : NN_QFMT_MXFP8;
-    L->xbuf = w->chunk[c];
-    L->xoff = x->offset - w->cstart[c];
+    const uint64_t base = x->offset - w->cstart[c];
+    L->w13 = (nn_wt_t){.buf = w->chunk[c],
+                       .sbuf = w->chunk[c],
+                       .off = base + x->w13_codes.off,
+                       .soff = base + x->w13_scales.off,
+                       .fmt = x->format,
+                       .rows = 2 * w->dm.I,
+                       .cols = w->dm.D};
+    L->w2 = (nn_wt_t){.buf = w->chunk[c],
+                      .sbuf = w->chunk[c],
+                      .off = base + x->w2_codes.off,
+                      .soff = base + x->w2_scales.off,
+                      .fmt = x->format,
+                      .rows = w->dm.D,
+                      .cols = w->dm.I};
     L->w13_stride = L->w13_sstride = L->w2_stride = L->w2_sstride = (uint32_t)x->stride;
-    L->w13_off = (uint32_t)x->w13_codes.off;
-    L->w13_soff = (uint32_t)x->w13_scales.off;
-    L->w2_off = (uint32_t)x->w2_codes.off;
-    L->w2_soff = (uint32_t)x->w2_scales.off;
     if (L->xfmt != NN_QFMT_NVFP4) return 0;
     return resolve(w, &L->factors, F_F32, 2, 2, E, 0, err, errlen, "%s", x->factors->name);
 }

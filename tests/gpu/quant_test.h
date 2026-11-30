@@ -52,39 +52,58 @@ gq_nvfp4_mat(id<MTLBuffer> codes, id<MTLBuffer> scales, int g, int64_t N, int64_
                          f};
 }
 
-/* One MoE layer's experts as four separate part arrays with distinct strides, every part base 16-byte
- * aligned as the uint4 code loads require, and each expert's
+/* One MoE layer's experts as four separate part arrays with distinct strides, every part base
+ * 16-byte aligned as the uint4 code loads require, and each expert's
  * w13 and w2 NVFP4 factors f13, f2 f32 [E]. */
 typedef struct {
     int fmt, E, k;
     int64_t D, I;
     nn_moe_args args;
-    id<MTLBuffer> blk, f13, f2;
+    id<MTLBuffer> w13, w13s, w2, w2s, f13, f2;
+    size_t w13_off, w13_soff, w2_off, w2_soff;
 } gq_layer_t;
 
 static inline uint32_t gq_align16(int64_t n) { return (uint32_t)((n + 15) & ~15); }
 
-static inline gq_layer_t gq_layer_new(int fmt, int64_t D, int64_t I, int E, int k) {
-    gq_layer_t L = {fmt, E, k, D, I, {.D = (int32_t)D, .I = (int32_t)I, .k = k}, nil, nil, nil};
-    const int64_t c13 = gq_code_bytes(fmt, 2 * I, D), s13 = gq_scale_bytes(fmt, 2 * I, D);
-    const int64_t c2 = gq_code_bytes(fmt, D, I), s2 = gq_scale_bytes(fmt, D, I);
-    L.args.w13_stride = (uint32_t)c13;
-    L.args.w13_scale_stride = (uint32_t)s13;
-    L.args.w2_stride = (uint32_t)c2;
-    L.args.w2_scale_stride = (uint32_t)s2;
-    L.args.w13_off = 32;
-    L.args.w13_scale_off = gq_align16(L.args.w13_off + (int64_t)E * L.args.w13_stride + 16);
-    L.args.w2_off = gq_align16(L.args.w13_scale_off + (int64_t)E * L.args.w13_scale_stride + 32);
-    L.args.w2_scale_off = gq_align16(L.args.w2_off + (int64_t)E * L.args.w2_stride + 48);
-    const size_t total = (size_t)L.args.w2_scale_off + (size_t)E * L.args.w2_scale_stride + 64;
-    L.blk = gt_buf(NULL, total);
+static inline id<MTLBuffer> gq_part_new(int fmt, int codes, int64_t nbytes, uint32_t stride, int E, size_t off) {
+    id<MTLBuffer> b = gt_buf(NULL, off + (size_t)E * stride + 16);
+    uint8_t *p = (uint8_t *)b.contents + off;
     for (int e = 0; e < E; e++) {
-        uint8_t *b = (uint8_t *)L.blk.contents;
-        gq_fill_codes(fmt, b + L.args.w13_off + (size_t)e * L.args.w13_stride, c13);
-        gq_fill_scales(fmt, b + L.args.w13_scale_off + (size_t)e * L.args.w13_scale_stride, s13);
-        gq_fill_codes(fmt, b + L.args.w2_off + (size_t)e * L.args.w2_stride, c2);
-        gq_fill_scales(fmt, b + L.args.w2_scale_off + (size_t)e * L.args.w2_scale_stride, s2);
+        if (codes) gq_fill_codes(fmt, p + (size_t)e * stride, nbytes);
+        else gq_fill_scales(fmt, p + (size_t)e * stride, nbytes);
     }
+    return b;
+}
+
+static inline gq_layer_t gq_layer_new(int fmt, int64_t D, int64_t I, int E, int k) {
+    gq_layer_t L = {.fmt = fmt, .E = E, .k = k, .D = D, .I = I, .args = {.D = (int32_t)D, .I = (int32_t)I, .k = k}};
+    const int64_t nbytes[4] = {gq_code_bytes(fmt, 2 * I, D), gq_scale_bytes(fmt, 2 * I, D), gq_code_bytes(fmt, D, I),
+                               gq_scale_bytes(fmt, D, I)};
+    uint32_t stride[4];
+    for (int i = 0; i < 4; i++) stride[i] = gq_align16(nbytes[i] + 16 * (i + 1));
+    for (int i = 1; i < 4; i++) {
+        int clash;
+        do {
+            clash = 0;
+            for (int j = 0; j < i; j++)
+                if (stride[i] == stride[j]) {
+                    stride[i] += 16;
+                    clash = 1;
+                }
+        } while (clash);
+    }
+    L.args.w13_stride = stride[0];
+    L.args.w13_scale_stride = stride[1];
+    L.args.w2_stride = stride[2];
+    L.args.w2_scale_stride = stride[3];
+    L.w13_off = 32;
+    L.w13_soff = 48;
+    L.w2_off = 64;
+    L.w2_soff = 80;
+    L.w13 = gq_part_new(fmt, 1, nbytes[0], stride[0], E, L.w13_off);
+    L.w13s = gq_part_new(fmt, 0, nbytes[1], stride[1], E, L.w13_soff);
+    L.w2 = gq_part_new(fmt, 1, nbytes[2], stride[2], E, L.w2_off);
+    L.w2s = gq_part_new(fmt, 0, nbytes[3], stride[3], E, L.w2_soff);
     /* f_e = amax_e / denominator with the tiny checkpoint's distinct w13 / w2 denominators */
     float f13[NN_ROUTER_MAX_E], f2[NN_ROUTER_MAX_E];
     for (int e = 0; e < E; e++) {
@@ -96,22 +115,27 @@ static inline gq_layer_t gq_layer_new(int fmt, int64_t D, int64_t I, int E, int 
     return L;
 }
 
+static inline void
+gq_bind_expert(id<MTLComputeCommandEncoder> enc, const gq_layer_t *L, int w2, NSUInteger wi, NSUInteger si) {
+    [enc setBuffer:w2 ? L->w2 : L->w13 offset:w2 ? L->w2_off : L->w13_off atIndex:wi];
+    [enc setBuffer:w2 ? L->w2s : L->w13s offset:w2 ? L->w2_soff : L->w13_soff atIndex:si];
+}
+
 /* expert e's w13 [2I, D] or (w2) w2 [D, I] */
 static inline nn_ref_qmat gq_expert(const gq_layer_t *L, int e, int w2) {
-    const uint8_t *b = (const uint8_t *)L->blk.contents;
     const float *f = (w2 ? L->f2 : L->f13).contents;
     if (w2)
         return (nn_ref_qmat){L->fmt,
                              L->D,
                              L->I,
-                             b + L->args.w2_off + (size_t)e * L->args.w2_stride,
-                             b + L->args.w2_scale_off + (size_t)e * L->args.w2_scale_stride,
+                             (const uint8_t *)L->w2.contents + L->w2_off + (size_t)e * L->args.w2_stride,
+                             (const uint8_t *)L->w2s.contents + L->w2_soff + (size_t)e * L->args.w2_scale_stride,
                              f[e]};
     return (nn_ref_qmat){L->fmt,
                          2 * L->I,
                          L->D,
-                         b + L->args.w13_off + (size_t)e * L->args.w13_stride,
-                         b + L->args.w13_scale_off + (size_t)e * L->args.w13_scale_stride,
+                         (const uint8_t *)L->w13.contents + L->w13_off + (size_t)e * L->args.w13_stride,
+                         (const uint8_t *)L->w13s.contents + L->w13_soff + (size_t)e * L->args.w13_scale_stride,
                          f[e]};
 }
 
