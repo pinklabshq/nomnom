@@ -25,18 +25,16 @@ typedef struct {
 /* largest prefill chunk: embed_gather_T's ids go in through setBytes, which takes at most 4 KB */
 #define NN_CHUNK_MAX 512
 
-/* ctx positions for each context of the model; max_chunk bounds each weight buffer (0 = the device
- * limit). Fails with NN_E_UNSUPPORTED when the weights plus a context exceed the device's
- * recommended working set, NN_E_ARG for a malformed NOMNOM_EXP_* variable. NN_OK, or NN_E_* with err
- * set. */
+/* Opens the checkpoint directory path with ctx positions for each context; max_chunk bounds each
+ * weight buffer (0 = the device limit). Fails with NN_E_UNSUPPORTED, before mapping any weights, when
+ * the weights plus a context exceed the device's recommended working set (err names the sysctl that
+ * raises it), NN_E_ARG for a malformed NOMNOM_EXP_* variable. NN_OK, or NN_E_* with err set. */
 int nn_exec_model_open(
     nn_exec_model_t **out, const char *path, int64_t ctx, size_t max_chunk, char *err, size_t errlen);
 void nn_exec_model_close(nn_exec_model_t *m);
 const nn_exec_info_t *nn_exec_model_info(const nn_exec_model_t *m);
 /* the experimental knobs read at open (model/exp.h) */
 const nn_exp_t *nn_exec_model_exp(const nn_exec_model_t *m);
-/* the file's tokenizer region (src/tok/tokenizer.h), mapped as long as the model is open; NULL when it has none */
-const void *nn_exec_model_tok_blob(const nn_exec_model_t *m, size_t *len);
 
 /* A model holds any number of contexts, which share its prefill and multi-row scratch. The first
  * always fits (nn_exec_model_open checked it); each further one must fit the recommended working set

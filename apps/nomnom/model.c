@@ -567,9 +567,6 @@ int nn_model_resolve(const char *spec, char *out, size_t outsz, char *err, size_
     if (!spec || !*spec) return fail(err, errsz, "missing model");
     const nn_model_kind_t kind = nn_model_kind(spec);
     if (kind == NN_MODEL_KIND_PATH) {
-        struct stat st;
-        if (stat(spec, &st) == 0 && S_ISDIR(st.st_mode))
-            return fail(err, errsz, "%s is a directory; pass the .nnq file", spec);
         return copy_path(spec, out, outsz, err, errsz);
     }
     if (kind == NN_MODEL_KIND_UNKNOWN) {

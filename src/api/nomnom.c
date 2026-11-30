@@ -15,6 +15,7 @@
 #include "sample/spec.h"
 #include "sample/sampler.h"
 #include "tok/chat_template.h"
+#include "tok/tok_build.h"
 #include "tok/tokenizer.h"
 
 #define NN_CTX_DEFAULT 4096
@@ -40,7 +41,8 @@ static double now_ms(void) {
 
 struct nn_model {
     nn_exec_model_t *x;
-    nn_tok_t *tok; /* NULL when the file has no tokenizer region */
+    nn_tok_t *tok; /* NULL when the checkpoint has no tiktoken/tokenizer.model */
+    uint8_t *tok_blob;
     int chunk;
     double load_ms;
 };
@@ -78,16 +80,15 @@ int nn_model_open(const char *path, const nn_open_opts_t *opts, nn_model_t **out
         return rc;
     }
     size_t tok_len = 0;
-    const void *blob = nn_exec_model_tok_blob(m->x, &tok_len);
-    if (blob) {
-        char err[512];
-        m->tok = nn_tok_open(blob, tok_len, err, sizeof err);
-        if (!m->tok) {
-            snprintf(g_err, sizeof g_err, "%s: tokenizer region: %s", path, err);
-            nn_exec_model_close(m->x);
-            free(m);
-            return NN_E_FORMAT;
-        }
+    char err[512];
+    const int built = nn_tok_build(path, &m->tok_blob, &tok_len, err, sizeof err);
+    if (built > 0) m->tok = nn_tok_open(m->tok_blob, tok_len, err, sizeof err);
+    if (built < 0 || (built > 0 && !m->tok)) {
+        snprintf(g_err, sizeof g_err, "%s: tokenizer: %s", path, err);
+        nn_exec_model_close(m->x);
+        free(m->tok_blob);
+        free(m);
+        return NN_E_FORMAT;
     }
     m->chunk = chunk;
     m->load_ms = now_ms() - t0;
@@ -98,6 +99,7 @@ int nn_model_open(const char *path, const nn_open_opts_t *opts, nn_model_t **out
 void nn_model_close(nn_model_t *m) {
     if (!m) return;
     nn_tok_close(m->tok);
+    free(m->tok_blob);
     nn_exec_model_close(m->x);
     free(m);
 }
@@ -228,8 +230,7 @@ static int need_tok(const nn_model_t *m, const char *fn) {
     if (!m) return fail(NN_E_ARG, "model is NULL");
     if (m->tok) return NN_OK;
     snprintf(g_err, sizeof g_err,
-             "%s: the model file has no tokenizer; convert it again from a checkpoint with "
-             "tiktoken/tokenizer.model",
+             "%s: the checkpoint has no tokenizer (tiktoken/tokenizer.model)",
              fn);
     return NN_E_UNSUPPORTED;
 }

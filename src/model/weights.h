@@ -1,5 +1,5 @@
-/* weights - an .nnq file wrapped in no-copy Metal buffers, kept resident, with every tensor the
- * graph reads resolved to (buffer, offset) and validated once at load. ObjC (ARC). */
+/* weights - a Hugging Face checkpoint directory wrapped in no-copy Metal buffers, kept resident, with
+ * every tensor the graph reads resolved to (buffer, offset) and validated once at load. ObjC (ARC). */
 #ifndef NN_WEIGHTS_H
 #define NN_WEIGHTS_H
 
@@ -7,6 +7,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "format/hf.h"
 #include "format/nnq.h"
 #include "gpu/device.h"
 
@@ -17,7 +18,6 @@
 #define NN_LOOP_START 6
 #define NN_LOOP_END 18
 #define NN_LOOP_LAYERS (NN_LOOP_END - NN_LOOP_START)
-#define NN_MAX_CHUNKS 64
 
 /* loop-layer index (0..NN_LOOP_LAYERS-1) of visit v in loop passes 2 and 3 (visits 18-41), -1 for
  * every other visit */
@@ -70,24 +70,40 @@ typedef struct {
     uint32_t w2_stride, w2_sstride;
 } nn_layer_wt_t;
 
+typedef struct {
+    int shard;
+    uint64_t lo, hi; /* file byte range */
+} nn_span_t;
+
 typedef struct nn_weights {
-    nnq_file_t *f;
+    hf_model_t *hf;
     nn_dims_t dm;
-    id<MTLBuffer> chunk[NN_MAX_CHUNKS];
-    uint64_t cstart[NN_MAX_CHUNKS], cend[NN_MAX_CHUNKS];
+    id<MTLBuffer> __strong *chunk;
+    int *cshard;
+    uint64_t *cstart, *cend; /* file byte range each chunk wraps, start page aligned */
     int n_chunks;
+    nn_span_t *spans; /* file ranges read in place, sorted after the plan */
+    int n_spans, cap_spans;
+    uint64_t own_bytes, own_at;
+    uint8_t *own_p;
+    id<MTLBuffer> own; /* tensors the checkpoint splits or misaligns, and the expert factors */
+    int binding;
     id<MTLBuffer> msgq; /* f32 [NN_LOOP_LAYERS][4][D]: q, k, v, mlp message queries (§2.1, ambiguity 11) */
     id residency;
-    size_t bytes; /* wrapped file bytes */
+    size_t bytes; /* resident weight bytes */
     nn_wt_t embed, embed_norm, norm, unembed, out_query;
     nn_wt_t unembed_proxy;
     int has_unembed_proxy;
     nn_layer_wt_t layer[NN_LAYERS];
 } nn_weights_t;
 
-/* Maps path and wraps its regions in buffers of at most max_chunk bytes each (0 = the device limit;
- * a region larger than max_chunk gets a buffer of its own). NN_OK, or NN_E_* with err set. */
-int nn_weights_open(nn_weights_t **out, nn_gpu_t *g, const char *path, size_t max_chunk, char *err, size_t errlen);
+/* Opens the checkpoint directory dir and checks every tensor the graph reads; nothing touches the GPU
+ * yet, and bytes is what nn_weights_load will keep resident. NN_OK, or NN_E_* with err set. */
+int nn_weights_open(nn_weights_t **out, const char *dir, char *err, size_t errlen);
+/* Wraps the tensors read in place in buffers of at most max_chunk bytes each (0 = the device limit; a
+ * tensor larger than max_chunk gets a buffer of its own), fills the copied ones and makes all of it
+ * resident. */
+int nn_weights_load(nn_weights_t *w, nn_gpu_t *g, size_t max_chunk, char *err, size_t errlen);
 void nn_weights_free(nn_weights_t *w, nn_gpu_t *g);
 
 #endif /* NN_WEIGHTS_H */

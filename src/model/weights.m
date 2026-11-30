@@ -1,5 +1,6 @@
 #include "model/weights.h"
 
+#include <math.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdatomic.h>
@@ -16,7 +17,6 @@ enum {
     F_F32 = 1 << NNQ_F32,
     F_NVFP4 = 1 << NNQ_NVFP4,
     F_MXFP8 = 1 << NNQ_MXFP8,
-    F_U2H = 1 << NNQ_U2H,
     F_GEMV = F_BF16 | F_NVFP4 | F_MXFP8,
     F_SEG = F_BF16 | F_NVFP4, /* the gemv_seg formats: attention projections */
 };
@@ -33,7 +33,7 @@ static int fail(int rc, char *err, size_t errlen, const char *fmt, ...) {
 static int pow2(int64_t v) { return v > 0 && (v & (v - 1)) == 0; }
 
 /* every limit the kernels put on the dimensions (src/gpu/abi.h) */
-static int check_dims(const nnq_config_t *c, nn_dims_t *dm, char *err, size_t errlen) {
+static int check_dims(const nn_config_t *c, nn_dims_t *dm, char *err, size_t errlen) {
     if (c->num_hidden_layers != NN_LAYERS || c->n_layers_per_attn_res_block != NN_BLOCK ||
         c->loop_core_start != NN_LOOP_START || c->loop_core_end != NN_LOOP_END || c->loop_num_passes != 3 ||
         c->sconv_kernel_size != 4)
@@ -82,12 +82,6 @@ static int check_dims(const nnq_config_t *c, nn_dims_t *dm, char *err, size_t er
     return 0;
 }
 
-static int chunk_of(const nn_weights_t *w, uint64_t off, uint64_t n) {
-    for (int i = 0; i < w->n_chunks; i++)
-        if (off >= w->cstart[i] && off + n <= w->cend[i]) return i;
-    return -1;
-}
-
 static void fmt_shape(char *s, size_t n, int ndim, const int64_t *shape) {
     int k = snprintf(s, n, "[");
     for (int i = 0; i < ndim && k > 0 && (size_t)k < n; i++)
@@ -95,7 +89,7 @@ static void fmt_shape(char *s, size_t n, int ndim, const int64_t *shape) {
     if (k > 0 && (size_t)k < n) snprintf(s + k, n - (size_t)k, "]");
 }
 
-/* NVFP4 and u2h scales are e4m3fn, whose 0x7F and 0xFF codes are NaN. The scale decoders no longer
+/* NVFP4 scales are e4m3fn, whose 0x7F and 0xFF codes are NaN. The scale decoders no longer
  * test for them, so scan them here, 8 bytes at a time. */
 typedef struct {
     const char *name;
@@ -133,60 +127,120 @@ static void *scale_scan_worker(void *arg) {
     return NULL;
 }
 
-static int verify_scales(nn_weights_t *w, char *err, size_t errlen) {
-    const nnq_file_t *f = w->f;
-    const int64_t E = f->cfg.n_routed_experts;
-    const size_t cap = (size_t)f->n_tensors + (size_t)f->cfg.num_hidden_layers * (size_t)E * 2;
-    scale_span_t *spans = calloc(cap ? cap : 1, sizeof *spans);
-    if (!spans) return fail(NN_E_IO, err, errlen, "out of memory");
-    int n = 0;
-    for (int i = 0; i < f->n_tensors; i++) {
-        const nnq_tensor_t *t = &f->tensors[i];
-        if ((t->format != NNQ_NVFP4 && t->format != NNQ_U2H) || !t->scales.nbytes) continue;
-        spans[n++] = (scale_span_t){.name = t->name, .p = nnq_scales(f, t), .n = t->scales.nbytes, .bad = SIZE_MAX};
-    }
-    for (int l = 0; l < f->cfg.num_hidden_layers; l++) {
-        const nnq_experts_t *x = nnq_experts(f, l);
-        if (!x || x->format != NNQ_NVFP4) continue;
-        for (int e = 0; e < E; e++) {
-            const uint8_t *b = nnq_expert_block(f, x, e);
-            scale_span_t *s = &spans[n++];
-            snprintf(s->own_name, sizeof s->own_name, "layers.%d.mlp.experts.%d.w13", l, e);
-            s->name = s->own_name;
-            s->p = b + x->w13_scales.off;
-            s->n = x->w13_scales.nbytes;
-            s->bad = SIZE_MAX;
-            s = &spans[n++];
-            snprintf(s->own_name, sizeof s->own_name, "layers.%d.mlp.experts.%d.w2", l, e);
-            s->name = s->own_name;
-            s->p = b + x->w2_scales.off;
-            s->n = x->w2_scales.nbytes;
-            s->bad = SIZE_MAX;
-        }
-    }
-    if (n) {
-        int threads = (int)sysconf(_SC_NPROCESSORS_ONLN);
-        if (threads > n) threads = n;
-        if (threads > 64) threads = 64;
-        scale_scan_t q = {.spans = spans, .n = n};
-        pthread_t th[64];
-        int started = 0;
-        for (; started < threads - 1; started++)
-            if (pthread_create(&th[started], NULL, scale_scan_worker, &q) != 0) break;
-        scale_scan_worker(&q);
-        for (int i = 0; i < started; i++) pthread_join(th[i], NULL);
-    }
-    int rc = 0;
-    for (int i = 0; i < n && rc == 0; i++)
-        if (spans[i].bad != SIZE_MAX)
-            rc = fail(NN_E_FORMAT, err, errlen, "tensor %s: e4m3 scale byte 0x%02x is a NaN code", spans[i].name,
-                      spans[i].p[spans[i].bad]);
-    free(spans);
-    return rc;
+/* Tensors bound in place must start 16-byte aligned: the kernels load weights as uint4. */
+#define NN_WT_ALIGN 16
+/* Tensors bound in place share a buffer when no more than this many unread bytes separate them, so
+ * the checkpoint's other tensors (vision tower, MTP head) are never made resident. */
+#define NN_WT_GAP (1ull << 20)
+#define NN_OWN_ALIGN 256
+
+static uint64_t align_up(uint64_t x, uint64_t a) { return (x + a - 1) / a * a; }
+
+static const hf_tensor_t *tensor(const nn_weights_t *w, const char *name) {
+    char full[192];
+    snprintf(full, sizeof full, "model.llm.%s", name);
+    return hf_find(w->hf, full);
 }
 
-/* Resolves the tensor named by fmt..., which must have one of the formats in fmts and the shape
- * [d0] / [d0, d1] / [d0, d1, d2] (ndim 1..3). */
+static int add_span(nn_weights_t *w, int shard, uint64_t lo, uint64_t hi, char *err, size_t errlen) {
+    if (w->n_spans == w->cap_spans) {
+        const int cap = w->cap_spans ? 2 * w->cap_spans : 256;
+        nn_span_t *s = realloc(w->spans, (size_t)cap * sizeof *s);
+        if (!s) return fail(NN_E_IO, err, errlen, "out of memory");
+        w->spans = s;
+        w->cap_spans = cap;
+    }
+    w->spans[w->n_spans++] = (nn_span_t){shard, lo, hi};
+    return 0;
+}
+
+static int chunk_of(const nn_weights_t *w, int shard, uint64_t lo, uint64_t hi) {
+    for (int i = 0; i < w->n_chunks; i++)
+        if (w->cshard[i] == shard && lo >= w->cstart[i] && hi <= w->cend[i]) return i;
+    return -1;
+}
+
+/* Reserves n bytes of the owned buffer; while binding, returns where to write them. */
+static uint8_t *own_take(nn_weights_t *w, uint64_t n, uint64_t *off) {
+    *off = w->own_at;
+    w->own_at += align_up(n, NN_OWN_ALIGN);
+    if (!w->binding) {
+        w->own_bytes = w->own_at;
+        return NULL;
+    }
+    return w->own_p + *off;
+}
+
+static int fmt_of(st_dtype_t dt) { return dt == ST_BF16 ? NNQ_BF16 : dt == ST_F32 ? NNQ_F32 : 0; }
+
+/* Finds the tensor named by fmt..., which must have one of the formats in fmts and the shape
+ * [d0] / [d0, d1] / [d0, d1, d2] (ndim 1..3), except that a 2-D tensor may hold more rows than d0,
+ * of which only the first d0 are read. */
+static int lookup(nn_weights_t *w,
+                  const hf_tensor_t **out,
+                  int fmts,
+                  int ndim,
+                  int64_t d0,
+                  int64_t d1,
+                  int64_t d2,
+                  int prefix_rows,
+                  char *err,
+                  size_t errlen,
+                  const char *fmt,
+                  va_list ap) __attribute__((format(printf, 11, 0)));
+static int lookup(nn_weights_t *w,
+                  const hf_tensor_t **out,
+                  int fmts,
+                  int ndim,
+                  int64_t d0,
+                  int64_t d1,
+                  int64_t d2,
+                  int prefix_rows,
+                  char *err,
+                  size_t errlen,
+                  const char *fmt,
+                  va_list ap) {
+    char name[160];
+    vsnprintf(name, sizeof name, fmt, ap);
+    const hf_tensor_t *t = tensor(w, name);
+    if (!t) return fail(NN_E_FORMAT, err, errlen, "tensor %s is missing", name);
+    const int f = fmt_of(t->dtype);
+    if (!f || !(fmts & (1 << f)))
+        return fail(NN_E_UNSUPPORTED, err, errlen, "tensor %s: dtype %s is not supported here", name,
+                    st_dtype_name(t->dtype));
+    const int64_t want[3] = {d0, d1, d2};
+    int ok = t->ndim == ndim;
+    for (int i = 0; ok && i < ndim; i++) ok = i == 0 && prefix_rows ? t->shape[0] >= want[0] : t->shape[i] == want[i];
+    if (!ok) {
+        char got[96], exp[96];
+        fmt_shape(got, sizeof got, t->ndim, t->shape);
+        fmt_shape(exp, sizeof exp, ndim, want);
+        return fail(NN_E_FORMAT, err, errlen, "tensor %s: shape %s, expected %s", name, got, exp);
+    }
+    *out = t;
+    return 0;
+}
+
+/* Binds n bytes of t's data in place, or copies them into the owned buffer when t is misaligned. */
+static int bind(nn_weights_t *w, nn_wt_t *o, const hf_tensor_t *t, uint64_t n, char *err, size_t errlen) {
+    if (t->offset % NN_WT_ALIGN) {
+        uint64_t off;
+        uint8_t *dst = own_take(w, n, &off);
+        if (dst) {
+            memcpy(dst, t->data, n);
+            o->buf = o->sbuf = w->own;
+            o->off = o->soff = off;
+        }
+        return 0;
+    }
+    if (!w->binding) return add_span(w, t->shard_index, t->offset, t->offset + n, err, errlen);
+    const int c = chunk_of(w, t->shard_index, t->offset, t->offset + n);
+    if (c < 0) return fail(NN_E_FORMAT, err, errlen, "tensor %s lies outside the wrapped spans", t->name);
+    o->buf = o->sbuf = w->chunk[c];
+    o->off = o->soff = t->offset - w->cstart[c];
+    return 0;
+}
+
 static int resolve(nn_weights_t *w,
                    nn_wt_t *o,
                    int fmts,
@@ -209,86 +263,99 @@ static int resolve(nn_weights_t *w,
                    size_t errlen,
                    const char *fmt,
                    ...) {
-    char name[160];
     va_list ap;
     va_start(ap, fmt);
-    vsnprintf(name, sizeof name, fmt, ap);
+    const hf_tensor_t *t = NULL;
+    int rc = lookup(w, &t, fmts, ndim, d0, d1, d2, 0, err, errlen, fmt, ap);
     va_end(ap);
-    const nnq_tensor_t *t = nnq_find(w->f, name);
-    if (!t) return fail(NN_E_FORMAT, err, errlen, "tensor %s is missing", name);
-    if (!(fmts & (1 << t->format)))
-        return fail(NN_E_UNSUPPORTED, err, errlen, "tensor %s: format %s is not supported here", name,
-                    nnq_format_name(t->format));
-    const int64_t want[3] = {d0, d1, d2};
-    int ok = t->ndim == ndim;
-    for (int i = 0; ok && i < ndim; i++) ok = t->shape[i] == want[i];
-    if (!ok) {
-        char got[96], exp[96];
-        fmt_shape(got, sizeof got, t->ndim, t->shape);
-        fmt_shape(exp, sizeof exp, ndim, want);
-        return fail(NN_E_FORMAT, err, errlen, "tensor %s: shape %s, expected %s", name, got, exp);
-    }
-    if (t->format == NNQ_MXFP8) {
-        const uint8_t *sc = nnq_scales(w->f, t);
-        uint8_t mx = 0;
-        for (uint64_t i = 0; i < t->scales.nbytes; i++) mx = sc[i] > mx ? sc[i] : mx;
-        if (mx >= NN_UE8M0_LIMIT)
-            return fail(NN_E_FORMAT, err, errlen, "tensor %s: ue8m0 scale %u is out of range (at most %d)", name, mx,
-                        NN_UE8M0_LIMIT - 1);
-    }
-    const int c = chunk_of(w, t->data.off, t->data.nbytes);
-    const int cs = t->scales.nbytes ? chunk_of(w, t->scales.off, t->scales.nbytes) : c;
-    if (c < 0 || cs < 0) return fail(NN_E_FORMAT, err, errlen, "tensor %s lies outside the wrapped regions", name);
-    *o = (nn_wt_t){
-        .buf = w->chunk[c],
-        .sbuf = w->chunk[cs],
-        .off = t->data.off - w->cstart[c],
-        .soff = (t->scales.nbytes ? t->scales.off : t->data.off) - w->cstart[cs],
-        .fmt = t->format,
-        .rows = d0,
-        .cols = ndim > 1 ? d1 : 1,
-        .factor = t->factor,
-    };
-    return 0;
+    if (rc) return rc;
+    const uint64_t esz = t->dtype == ST_BF16 ? 2 : 4;
+    const uint64_t n = (uint64_t)d0 * (uint64_t)(ndim > 1 ? d1 : 1) * (uint64_t)(ndim > 2 ? d2 : 1) * esz;
+    *o = (nn_wt_t){.fmt = fmt_of(t->dtype), .rows = d0, .cols = ndim > 1 ? d1 : 1, .factor = 1.0f};
+    return bind(w, o, t, n, err, errlen);
 }
 
-static int wrap_regions(nn_weights_t *w, nn_gpu_t *g, size_t max_chunk, char *err, size_t errlen) {
-    const size_t page = (size_t)getpagesize();
-    const size_t dev_max = (size_t)g->dev.maxBufferLength / page * page;
-    if (max_chunk == 0 || max_chunk > dev_max) max_chunk = dev_max;
-    const nnq_file_t *f = w->f;
-    for (int i = 0; i < f->n_regions;) {
-        const uint64_t start = f->regions[i].offset;
-        if (start % page) return fail(NN_E_FORMAT, err, errlen, "region at %llu is not page aligned", start);
-        uint64_t end = start + f->regions[i].nbytes;
-        if (end - start > dev_max)
-            return fail(NN_E_UNSUPPORTED, err, errlen, "region at %llu (%llu bytes) exceeds the %zu-byte buffer limit",
-                        start, f->regions[i].nbytes, dev_max);
-        for (i++; i < f->n_regions && f->regions[i].offset + f->regions[i].nbytes - start <= max_chunk; i++)
-            end = f->regions[i].offset + f->regions[i].nbytes;
-        if (w->n_chunks == NN_MAX_CHUNKS)
-            return fail(NN_E_UNSUPPORTED, err, errlen, "more than %d weight buffers", NN_MAX_CHUNKS);
-        id<MTLBuffer> b = nn_gpu_wrap(g, f->map + start, (size_t)(end - start));
-        if (!b) return fail(NN_E_GPU, err, errlen, "cannot wrap file bytes [%llu, %llu) in a Metal buffer", start, end);
-        w->chunk[w->n_chunks] = b;
-        w->cstart[w->n_chunks] = start;
-        w->cend[w->n_chunks++] = end;
-        w->bytes += (size_t)(end - start);
+/* A BF16 [rows, cols] read from the first rows of a 2-D tensor that may hold more. */
+static int resolve_rows(nn_weights_t *w,
+                        nn_wt_t *o,
+                        int64_t rows,
+                        int64_t cols,
+                        char *err,
+                        size_t errlen,
+                        const char *fmt,
+                        ...) __attribute__((format(printf, 7, 8)));
+static int resolve_rows(nn_weights_t *w,
+                        nn_wt_t *o,
+                        int64_t rows,
+                        int64_t cols,
+                        char *err,
+                        size_t errlen,
+                        const char *fmt,
+                        ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    const hf_tensor_t *t = NULL;
+    int rc = lookup(w, &t, F_BF16, 2, rows, cols, 0, 1, err, errlen, fmt, ap);
+    va_end(ap);
+    if (rc) return rc;
+    *o = (nn_wt_t){.fmt = NNQ_BF16, .rows = rows, .cols = cols, .factor = 1.0f};
+    return bind(w, o, t, (uint64_t)rows * (uint64_t)cols * 2, err, errlen);
+}
+
+/* Copies the BF16 tensors parts[0..n) of layer l, each [rows_i, cols], one after another into the owned
+ * buffer as one [sum rows_i, cols] tensor. */
+static int concat_bf16(nn_weights_t *w,
+                       nn_wt_t *o,
+                       int l,
+                       int n,
+                       const char *const *parts,
+                       const int64_t *rows,
+                       int64_t cols,
+                       char *err,
+                       size_t errlen) {
+    const hf_tensor_t *t[8];
+    uint64_t total = 0;
+    int64_t sum = 0;
+    for (int i = 0; i < n; i++) {
+        char name[160];
+        snprintf(name, sizeof name, "layers.%d.%s", l, parts[i]);
+        t[i] = tensor(w, name);
+        if (!t[i]) return fail(NN_E_FORMAT, err, errlen, "tensor %s is missing", name);
+        if (t[i]->dtype != ST_BF16 || t[i]->ndim != 2 || t[i]->shape[0] != rows[i] || t[i]->shape[1] != cols)
+            return fail(NN_E_FORMAT, err, errlen, "tensor %s: expected bf16 [%lld, %lld]", t[i]->name,
+                        (long long)rows[i], (long long)cols);
+        total += t[i]->nbytes;
+        sum += rows[i];
     }
+    uint64_t off;
+    uint8_t *dst = own_take(w, total, &off);
+    *o = (nn_wt_t){.fmt = NNQ_BF16, .rows = sum, .cols = cols, .factor = 1.0f};
+    if (!dst) return 0;
+    for (int i = 0; i < n; i++) {
+        memcpy(dst, t[i]->data, t[i]->nbytes);
+        dst += t[i]->nbytes;
+    }
+    o->buf = o->sbuf = w->own;
+    o->off = o->soff = off;
     return 0;
 }
 
 static int load_msgq(nn_weights_t *w, nn_gpu_t *g, char *err, size_t errlen) {
     const int64_t D = w->dm.D, n = 2 * NN_LOOP_LAYERS;
-    nn_wt_t q, kv;
-    int rc;
-    if ((rc = resolve(w, &q, F_F32, 2, n, D, 0, err, errlen, "middle_cycle_cross_pass_queries")) ||
-        (rc = resolve(w, &kv, F_F32, 2, n, D, 0, err, errlen, "middle_cycle_cross_pass_kv_queries")))
-        return rc;
+    const hf_tensor_t *q = tensor(w, "middle_cycle_cross_pass_queries");
+    const hf_tensor_t *kv = tensor(w, "middle_cycle_cross_pass_kv_queries");
+    for (int i = 0; i < 2; i++) {
+        const hf_tensor_t *t = i ? kv : q;
+        if (!t) return fail(NN_E_FORMAT, err, errlen, "tensor model.llm.middle_cycle_cross_pass_%squeries is missing",
+                            i ? "kv_" : "");
+        if (t->dtype != ST_F32 || t->ndim != 2 || t->shape[0] != n || t->shape[1] != D)
+            return fail(NN_E_FORMAT, err, errlen, "tensor %s: expected f32 [%lld, %lld]", t->name, (long long)n,
+                        (long long)D);
+    }
+    if (!g) return 0;
     w->msgq = nn_gpu_alloc(g, (size_t)(4 * NN_LOOP_LAYERS * D) * 4, 0);
     if (!w->msgq) return fail(NN_E_GPU, err, errlen, "message query buffer allocation failed");
-    const float *pq = (const float *)((const uint8_t *)q.buf.contents + q.off);
-    const float *pkv = (const float *)((const uint8_t *)kv.buf.contents + kv.off);
+    const float *pq = (const float *)q->data, *pkv = (const float *)kv->data;
     float *dst = w->msgq.contents;
     for (int j = 0; j < NN_LOOP_LAYERS; j++) {
         /* §2.1: Qmsg[j] = [cpq[2j], cpkv[2j], cpkv[2j+1], cpq[2j+1]] */
@@ -298,39 +365,112 @@ static int load_msgq(nn_weights_t *w, nn_gpu_t *g, char *err, size_t errlen) {
     return 0;
 }
 
-static int load_experts(nn_weights_t *w, nn_layer_wt_t *L, int l, char *err, size_t errlen) {
-    const nnq_experts_t *x = nnq_experts(w->f, l);
-    const int64_t E = w->dm.E;
-    if (!x || (x->format != NNQ_NVFP4 && x->format != NNQ_MXFP8))
-        return fail(NN_E_FORMAT, err, errlen, "layer %d: no expert block", l);
-    if (x->stride > UINT32_MAX)
-        return fail(NN_E_UNSUPPORTED, err, errlen, "layer %d: expert stride %llu too large", l, x->stride);
-    const int c = chunk_of(w, x->offset, (uint64_t)E * x->stride);
-    if (c < 0) return fail(NN_E_FORMAT, err, errlen, "layer %d: experts lie outside the wrapped regions", l);
-    L->xfmt = x->format == NNQ_NVFP4 ? NN_QFMT_NVFP4 : NN_QFMT_MXFP8;
-    const uint64_t base = x->offset - w->cstart[c];
-    L->w13 = (nn_wt_t){.buf = w->chunk[c],
-                       .sbuf = w->chunk[c],
-                       .off = base + x->w13_codes.off,
-                       .soff = base + x->w13_scales.off,
-                       .fmt = x->format,
-                       .rows = 2 * w->dm.I,
-                       .cols = w->dm.D};
-    L->w2 = (nn_wt_t){.buf = w->chunk[c],
-                      .sbuf = w->chunk[c],
-                      .off = base + x->w2_codes.off,
-                      .soff = base + x->w2_scales.off,
-                      .fmt = x->format,
-                      .rows = w->dm.D,
-                      .cols = w->dm.I};
-    L->w13_stride = L->w13_sstride = L->w2_stride = L->w2_sstride = (uint32_t)x->stride;
-    if (L->xfmt != NN_QFMT_NVFP4) return 0;
-    return resolve(w, &L->factors, F_F32, 2, 2, E, 0, err, errlen, "%s", x->factors->name);
+static float f32_at(const uint8_t *p, int64_t i) {
+    float v;
+    memcpy(&v, p + 4 * i, 4);
+    return v;
 }
 
-/* The message-gate kernels reach controller g's matrices at a fixed byte stride from controller 0's,
- * as the converter lays them out: one stride per matrix role for the data and one for the scales,
- * forget and gain sharing theirs. */
+static float bf16_round(float x) {
+    uint32_t u;
+    memcpy(&u, &x, 4);
+    if ((u & 0x7f800000u) != 0x7f800000u) u += 0x7fffu + ((u >> 16) & 1u);
+    u &= 0xffff0000u;
+    memcpy(&x, &u, 4);
+    return x;
+}
+
+/* The NVFP4 factor f_e = bf16(amax_e) / bf16(denominator) of each expert's w13 and w2 (§5.2,
+ * ambiguity 3), into f32 [2, E] of the owned buffer. */
+static int load_factors(nn_weights_t *w, nn_layer_wt_t *L, int l, char *err, size_t errlen) {
+    const int64_t E = w->dm.E;
+    const hf_tensor_t *amax[2], *den[2];
+    for (int k = 0; k < 2; k++) {
+        char name[160];
+        snprintf(name, sizeof name, "layers.%d.mlp.experts.%s_weight_amax", l, k ? "w2" : "w13");
+        amax[k] = tensor(w, name);
+        snprintf(name, sizeof name, "layers.%d.mlp.experts.%s_weight_outer_scale_denominator", l, k ? "w2" : "w13");
+        den[k] = tensor(w, name);
+        if (!amax[k] || !den[k] || amax[k]->dtype != ST_F32 || den[k]->dtype != ST_F32 || amax[k]->ndim != 1 ||
+            amax[k]->shape[0] != E || den[k]->ndim != 1 || den[k]->shape[0] != 1)
+            return fail(NN_E_FORMAT, err, errlen, "layer %d: NVFP4 experts need f32 %s amax [%lld] and denominator [1]",
+                        l, k ? "w2" : "w13", (long long)E);
+    }
+    uint64_t off;
+    uint8_t *dst = own_take(w, (uint64_t)(2 * E) * 4, &off);
+    L->factors = (nn_wt_t){.fmt = NNQ_F32, .rows = 2, .cols = E, .factor = 1.0f};
+    for (int k = 0; k < 2; k++) {
+        const float d = bf16_round(f32_at(den[k]->data, 0));
+        if (!isfinite(d) || !(d > 0))
+            return fail(NN_E_FORMAT, err, errlen, "tensor %s is %g, not a positive finite number", den[k]->name, d);
+        for (int64_t e = 0; e < E; e++) {
+            const float f = bf16_round(f32_at(amax[k]->data, e)) / d;
+            if (!isfinite(f) || !(f > 0))
+                return fail(NN_E_FORMAT, err, errlen, "tensor %s[%lld] gives factor %g, not a positive finite number",
+                            amax[k]->name, (long long)e, f);
+            if (dst) memcpy(dst + (k * E + e) * 4, &f, 4);
+        }
+    }
+    if (dst) {
+        L->factors.buf = L->factors.sbuf = w->own;
+        L->factors.off = L->factors.soff = off;
+    }
+    return 0;
+}
+
+/* Binds the [E, rows, cols] expert part t in place; stride is one expert's bytes. */
+static int bind_part(nn_weights_t *w, const hf_tensor_t *t, __unsafe_unretained id<MTLBuffer> *buf, uint64_t *off,
+                     char *err, size_t errlen) {
+    if (t->offset % NN_WT_ALIGN || (t->nbytes / (uint64_t)w->dm.E) % NN_WT_ALIGN || t->nbytes / (uint64_t)w->dm.E > UINT32_MAX)
+        return fail(NN_E_UNSUPPORTED, err, errlen, "tensor %s is not %d-byte aligned per expert", t->name, NN_WT_ALIGN);
+    if (!w->binding) return add_span(w, t->shard_index, t->offset, t->offset + t->nbytes, err, errlen);
+    const int c = chunk_of(w, t->shard_index, t->offset, t->offset + t->nbytes);
+    if (c < 0) return fail(NN_E_FORMAT, err, errlen, "tensor %s lies outside the wrapped spans", t->name);
+    *buf = w->chunk[c];
+    *off = t->offset - w->cstart[c];
+    return 0;
+}
+
+/* The experts of layer l as their checkpoint stores them: w13 and w2 codes and scales, each one
+ * [E, rows, cols] tensor read in place. */
+static int load_experts(nn_weights_t *w, nn_layer_wt_t *L, int l, char *err, size_t errlen) {
+    const int64_t E = w->dm.E, D = w->dm.D, I = w->dm.I;
+    static const char *const part[4] = {"w13_weight", "w13_weight_scale", "w2_weight", "w2_weight_scale"};
+    const hf_tensor_t *t[4];
+    for (int k = 0; k < 4; k++) {
+        char name[160];
+        snprintf(name, sizeof name, "layers.%d.mlp.experts.%s", l, part[k]);
+        if (!(t[k] = tensor(w, name))) return fail(NN_E_FORMAT, err, errlen, "tensor model.llm.%s is missing", name);
+    }
+    const int nv = t[0]->dtype == ST_U8;
+    /* NVFP4: U8 codes two per byte, e4m3 scales per 16; MXFP8: e4m3 values, ue8m0 scales per 32 along
+     * K despite the [32, 32] block metadata (ambiguity 5) */
+    const st_dtype_t want_dt[4] = {nv ? ST_U8 : ST_F8_E4M3, nv ? ST_F8_E4M3 : ST_U8, nv ? ST_U8 : ST_F8_E4M3,
+                                   nv ? ST_F8_E4M3 : ST_U8};
+    const int64_t rows[4] = {2 * I, 2 * I, D, D};
+    const int64_t cols[4] = {nv ? D / 2 : D, D / (nv ? 16 : 32), nv ? I / 2 : I, I / (nv ? 16 : 32)};
+    for (int k = 0; k < 4; k++)
+        if (t[k]->dtype != want_dt[k] || t[k]->ndim != 3 || t[k]->shape[0] != E || t[k]->shape[1] != rows[k] ||
+            t[k]->shape[2] != cols[k])
+            return fail(NN_E_FORMAT, err, errlen, "tensor %s: expected %s [%lld, %lld, %lld]", t[k]->name,
+                        st_dtype_name(want_dt[k]), (long long)E, (long long)rows[k], (long long)cols[k]);
+    L->xfmt = nv ? NN_QFMT_NVFP4 : NN_QFMT_MXFP8;
+    L->w13 = L->w2 = (nn_wt_t){0};
+    L->w13_stride = (uint32_t)(t[0]->nbytes / (uint64_t)E);
+    L->w13_sstride = (uint32_t)(t[1]->nbytes / (uint64_t)E);
+    L->w2_stride = (uint32_t)(t[2]->nbytes / (uint64_t)E);
+    L->w2_sstride = (uint32_t)(t[3]->nbytes / (uint64_t)E);
+    int rc;
+    if ((rc = bind_part(w, t[0], &L->w13.buf, &L->w13.off, err, errlen)) ||
+        (rc = bind_part(w, t[1], &L->w13.sbuf, &L->w13.soff, err, errlen)) ||
+        (rc = bind_part(w, t[2], &L->w2.buf, &L->w2.off, err, errlen)) ||
+        (rc = bind_part(w, t[3], &L->w2.sbuf, &L->w2.soff, err, errlen)))
+        return rc;
+    return nv ? load_factors(w, L, l, err, errlen) : 0;
+}
+
+/* The message-gate kernels reach controller g's matrices at a fixed byte stride from controller 0's:
+ * one stride per matrix role for the data and one for the scales, forget and gain sharing theirs. */
 static int ctl_strides(nn_layer_wt_t *L, int l, char *err, size_t errlen) {
     static const char *const role[3] = {"down", "forget", "gain"};
     const nn_wt_t *const t[3] = {L->ctl_down, L->ctl_forget, L->ctl_gain};
@@ -356,6 +496,59 @@ static int ctl_strides(nn_layer_wt_t *L, int l, char *err, size_t errlen) {
     return 0;
 }
 
+/* The message-gate kernels reach controller g's matrices at a fixed byte stride from controller 0's,
+ * so the twelve controller matrices of a loop layer are copied down, forget, gain per controller. */
+static int load_controllers(nn_weights_t *w, nn_layer_wt_t *L, int l, char *err, size_t errlen) {
+    static const char *const ctl[4] = {"attn", "k", "v", "mlp"};
+    const int64_t D = w->dm.D, rank = w->dm.rank;
+    for (int c = 0; c < 4; c++) {
+        char down[96], forget[96], gain[96];
+        snprintf(down, sizeof down, "controllers.%s.down_weight", ctl[c]);
+        snprintf(forget, sizeof forget, "controllers.%s.forget_weight", ctl[c]);
+        snprintf(gain, sizeof gain, "controllers.%s.gain_weight", ctl[c]);
+        const char *const d1[1] = {down}, *const f1[1] = {forget}, *const g1[1] = {gain};
+        int rc;
+        if ((rc = concat_bf16(w, &L->ctl_down[c], l, 1, d1, (const int64_t[]){rank}, 2 * D, err, errlen)) ||
+            (rc = concat_bf16(w, &L->ctl_forget[c], l, 1, f1, (const int64_t[]){D}, rank, err, errlen)) ||
+            (rc = concat_bf16(w, &L->ctl_gain[c], l, 1, g1, (const int64_t[]){D}, rank, err, errlen)))
+            return rc;
+    }
+    return w->binding ? ctl_strides(L, l, err, errlen) : 0;
+}
+
+static int verify_scales(nn_weights_t *w, char *err, size_t errlen) {
+    scale_span_t *spans = calloc((size_t)NN_LAYERS * 2, sizeof *spans);
+    if (!spans) return fail(NN_E_IO, err, errlen, "out of memory");
+    int n = 0;
+    for (int l = 0; l < NN_LAYERS; l++)
+        for (int k = 0; k < 2; k++) {
+            char name[96];
+            snprintf(name, sizeof name, "layers.%d.mlp.experts.%s_weight_scale", l, k ? "w2" : "w13");
+            const hf_tensor_t *t = tensor(w, name);
+            if (!t || t->dtype != ST_F8_E4M3) continue;
+            spans[n++] = (scale_span_t){.name = t->name, .p = t->data, .n = t->nbytes, .bad = SIZE_MAX};
+        }
+    if (n) {
+        int threads = (int)sysconf(_SC_NPROCESSORS_ONLN);
+        if (threads > n) threads = n;
+        if (threads > 64) threads = 64;
+        scale_scan_t q = {.spans = spans, .n = n};
+        pthread_t th[64];
+        int started = 0;
+        for (; started < threads - 1; started++)
+            if (pthread_create(&th[started], NULL, scale_scan_worker, &q) != 0) break;
+        scale_scan_worker(&q);
+        for (int i = 0; i < started; i++) pthread_join(th[i], NULL);
+    }
+    int rc = 0;
+    for (int i = 0; i < n && rc == 0; i++)
+        if (spans[i].bad != SIZE_MAX)
+            rc = fail(NN_E_FORMAT, err, errlen, "tensor %s: e4m3 scale byte 0x%02x is a NaN code", spans[i].name,
+                      spans[i].p[spans[i].bad]);
+    free(spans);
+    return rc;
+}
+
 static int load_layer(nn_weights_t *w, int l, char *err, size_t errlen) {
     const nn_dims_t *m = &w->dm;
     nn_layer_wt_t *L = &w->layer[l];
@@ -365,7 +558,10 @@ static int load_layer(nn_weights_t *w, int l, char *err, size_t errlen) {
     int rc;
 #define R(o, f, nd, a, b, c, ...)                                                                                      \
     if ((rc = resolve(w, o, f, nd, a, b, c, err, errlen, "layers.%d." __VA_ARGS__))) return rc
-    R(&L->uq, F_SEG, 2, 2 * Dq + m->H * m->R + m->H, D, 0, "attn.uq_fused", l);
+    static const char *const uq[4] = {"attn.wq_du.weight", "attn.gate_attn.weight", "attn.wr_du.weight",
+                                      "attn.attn_sink_proj.weight"};
+    if ((rc = concat_bf16(w, &L->uq, l, 4, uq, (const int64_t[]){Dq, Dq, m->H * m->R, m->H}, D, err, errlen)))
+        return rc;
     R(&L->wk, F_SEG, 2, Dkv, D, 0, "attn.wk_dv.weight", l);
     R(&L->wv, F_SEG, 2, Dkv, D, 0, "attn.wv_dv.weight", l);
     R(&L->wo, F_SEG, 2, D, Dq, 0, "attn.wo_ud.weight", l);
@@ -391,19 +587,7 @@ static int load_layer(nn_weights_t *w, int l, char *err, size_t errlen) {
     R(&L->mlp_sconv, F_BF16, 3, D, 1, 4, "mlp_sconv.weight", l);
     R(&L->router_w, F_BF16, 2, m->E, D, 0, "mlp.gate.weight", l);
     R(&L->router_b, F_F32, 1, m->E, 0, 0, "mlp.gate.bias", l);
-    if (L->loop) {
-        static const char *const ctl[4] = {"attn", "k", "v", "mlp"};
-        const int f = m->rank % 16 ? F_BF16 : F_BF16 | F_NVFP4;
-        for (int c = 0; c < 4; c++) {
-            R(&L->ctl_down[c], f, 2, m->rank, 2 * D, 0, "controllers.%s.down_weight", l, ctl[c]);
-            R(&L->ctl_forget[c], f, 2, D, m->rank, 0, "controllers.%s.forget_weight", l, ctl[c]);
-            R(&L->ctl_gain[c], f, 2, D, m->rank, 0, "controllers.%s.gain_weight", l, ctl[c]);
-            if (L->ctl_down[c].fmt != L->ctl_down[0].fmt || L->ctl_forget[c].fmt != L->ctl_down[0].fmt ||
-                L->ctl_gain[c].fmt != L->ctl_down[0].fmt)
-                return fail(NN_E_UNSUPPORTED, err, errlen, "layers.%d.controllers: mixed bf16 / nvfp4 formats", l);
-        }
-        if ((rc = ctl_strides(L, l, err, errlen))) return rc;
-    }
+    if (L->loop && (rc = load_controllers(w, L, l, err, errlen))) return rc;
 #undef R
     /* attn_queries.N belongs to layer N + 1 (ambiguity 10) */
     if (l > 0) {
@@ -416,47 +600,138 @@ static int load_layer(nn_weights_t *w, int l, char *err, size_t errlen) {
     return load_experts(w, L, l, err, errlen);
 }
 
-int nn_weights_open(nn_weights_t **out, nn_gpu_t *g, const char *path, size_t max_chunk, char *err, size_t errlen) {
+/* Every tensor the graph reads, planned (binding 0: records the spans read in place and the owned
+ * bytes) or bound (binding 1: to the wrapped chunks and the filled owned buffer). */
+static int walk(nn_weights_t *w, char *err, size_t errlen) {
+    const int64_t D = w->dm.D;
+    w->own_at = 0;
+    int rc = resolve(w, &w->embed, F_BF16, 2, w->dm.V, D, 0, err, errlen, "embed.weight");
+    if (rc == NN_OK) rc = resolve(w, &w->embed_norm, F_BF16, 1, D, 0, 0, err, errlen, "embed_norm.weight");
+    if (rc == NN_OK) rc = resolve(w, &w->norm, F_BF16, 1, D, 0, 0, err, errlen, "norm.weight");
+    /* only the first unpadded_vocab_size rows reach the logits (ambiguity 22) */
+    if (rc == NN_OK) rc = resolve_rows(w, &w->unembed, w->dm.Vu, D, err, errlen, "unembed.weight");
+    if (rc == NN_OK) rc = resolve(w, &w->out_query, F_F32, 1, D, 0, 0, err, errlen, "attn_res.output_query");
+    for (int l = 0; rc == NN_OK && l < NN_LAYERS; l++) rc = load_layer(w, l, err, errlen);
+    return rc;
+}
+
+static int by_offset(const void *a, const void *b) {
+    const nn_span_t *x = a, *y = b;
+    if (x->shard != y->shard) return x->shard < y->shard ? -1 : 1;
+    return x->lo < y->lo ? -1 : x->lo > y->lo;
+}
+
+/* Sorts the spans and merges the ones that overlap. */
+static void merge_spans(nn_weights_t *w) {
+    if (!w->n_spans) return;
+    qsort(w->spans, (size_t)w->n_spans, sizeof *w->spans, by_offset);
+    int n = 0;
+    for (int i = 1; i < w->n_spans; i++) {
+        nn_span_t *p = &w->spans[n];
+        const nn_span_t *s = &w->spans[i];
+        if (s->shard == p->shard && s->lo < p->hi) {
+            if (s->hi > p->hi) p->hi = s->hi;
+        } else w->spans[++n] = *s;
+    }
+    w->n_spans = n + 1;
+}
+
+int nn_weights_open(nn_weights_t **out, const char *dir, char *err, size_t errlen) {
     *out = NULL;
     nn_weights_t *w = calloc(1, sizeof *w);
     if (!w) return fail(NN_E_IO, err, errlen, "out of memory");
-    int rc = nnq_open(&w->f, path, err, errlen);
-    if (rc == NN_OK) rc = check_dims(&w->f->cfg, &w->dm, err, errlen);
+    int rc = hf_open(&w->hf, dir, err, errlen);
+    if (rc == NN_OK) rc = check_dims(&w->hf->cfg, &w->dm, err, errlen);
     if (rc == NN_OK) rc = verify_scales(w, err, errlen);
-    if (rc == NN_OK) rc = wrap_regions(w, g, max_chunk, err, errlen);
-    const int64_t D = w->dm.D;
-    if (rc == NN_OK) rc = resolve(w, &w->embed, F_BF16 | F_NVFP4, 2, w->dm.V, D, 0, err, errlen, "embed.weight");
-    if (rc == NN_OK) rc = resolve(w, &w->embed_norm, F_BF16, 1, D, 0, 0, err, errlen, "embed_norm.weight");
-    if (rc == NN_OK) rc = resolve(w, &w->norm, F_BF16, 1, D, 0, 0, err, errlen, "norm.weight");
-    if (rc == NN_OK) rc = resolve(w, &w->unembed, F_GEMV, 2, w->dm.Vu, D, 0, err, errlen, "unembed.weight");
-    if (rc == NN_OK && nnq_find(w->f, "unembed.proxy_u2h")) {
-        rc = resolve(w, &w->unembed_proxy, F_U2H, 2, w->dm.Vu, D, 0, err, errlen, "unembed.proxy_u2h");
-        w->has_unembed_proxy = rc == NN_OK;
+    if (rc == NN_OK) rc = load_msgq(w, NULL, err, errlen);
+    if (rc == NN_OK) rc = walk(w, err, errlen);
+    if (rc != NN_OK) {
+        nn_weights_free(w, NULL);
+        return rc;
     }
-    if (rc == NN_OK) rc = resolve(w, &w->out_query, F_F32, 1, D, 0, 0, err, errlen, "attn_res.output_query");
+    merge_spans(w);
+    uint64_t bytes = w->own_bytes + (uint64_t)(4 * NN_LOOP_LAYERS * w->dm.D) * 4;
+    for (int i = 0; i < w->n_spans; i++) bytes += w->spans[i].hi - w->spans[i].lo;
+    w->bytes = (size_t)bytes;
+    *out = w;
+    return NN_OK;
+}
+
+/* Packs the merged spans into chunks: a chunk starts at the page below its first span and takes the
+ * following spans of its shard while they lie within NN_WT_GAP of it and the chunk stays within
+ * max_chunk. */
+static int wrap_spans(nn_weights_t *w, nn_gpu_t *g, size_t max_chunk, char *err, size_t errlen) {
+    const uint64_t page = (uint64_t)getpagesize();
+    const uint64_t dev_max = (uint64_t)g->dev.maxBufferLength / page * page;
+    if (max_chunk == 0 || max_chunk > dev_max) max_chunk = (size_t)dev_max;
+    w->chunk = (__strong id<MTLBuffer> *)calloc((size_t)w->n_spans, sizeof(id<MTLBuffer>));
+    w->cshard = calloc((size_t)w->n_spans, sizeof *w->cshard);
+    w->cstart = calloc((size_t)w->n_spans, sizeof *w->cstart);
+    w->cend = calloc((size_t)w->n_spans, sizeof *w->cend);
+    if (!w->chunk || !w->cshard || !w->cstart || !w->cend) return fail(NN_E_IO, err, errlen, "out of memory");
+    uint64_t bytes = 0;
+    for (int i = 0; i < w->n_spans;) {
+        const int shard = w->spans[i].shard;
+        const uint64_t start = w->spans[i].lo / page * page;
+        uint64_t end = w->spans[i].hi;
+        if (align_up(end, page) - start > dev_max)
+            return fail(NN_E_UNSUPPORTED, err, errlen, "tensor span of %llu bytes exceeds the %llu-byte buffer limit",
+                        (unsigned long long)(end - start), (unsigned long long)dev_max);
+        for (i++; i < w->n_spans && w->spans[i].shard == shard && w->spans[i].lo - end <= NN_WT_GAP &&
+                  align_up(w->spans[i].hi, page) - start <= max_chunk;
+             i++)
+            end = w->spans[i].hi;
+        const hf_shard_t *s = &w->hf->shards[shard];
+        id<MTLBuffer> b = nn_gpu_wrap(g, s->map + start, (size_t)(end - start));
+        if (!b) return fail(NN_E_GPU, err, errlen, "cannot wrap file bytes [%llu, %llu) in a Metal buffer",
+                            (unsigned long long)start, (unsigned long long)end);
+        const int c = w->n_chunks++;
+        w->chunk[c] = b;
+        w->cshard[c] = shard;
+        w->cstart[c] = start;
+        w->cend[c] = end;
+        bytes += b.length;
+    }
+    w->bytes = (size_t)(bytes + w->own_bytes + (uint64_t)(4 * NN_LOOP_LAYERS * w->dm.D) * 4);
+    return 0;
+}
+
+int nn_weights_load(nn_weights_t *w, nn_gpu_t *g, size_t max_chunk, char *err, size_t errlen) {
+    int rc = wrap_spans(w, g, max_chunk, err, errlen);
+    if (rc == NN_OK && w->own_bytes) {
+        w->own = nn_gpu_alloc(g, (size_t)w->own_bytes, 0);
+        if (!w->own) rc = fail(NN_E_GPU, err, errlen, "weight buffer allocation of %llu bytes failed",
+                               (unsigned long long)w->own_bytes);
+        else w->own_p = w->own.contents;
+    }
     if (rc == NN_OK) rc = load_msgq(w, g, err, errlen);
-    for (int l = 0; rc == NN_OK && l < NN_LAYERS; l++) rc = load_layer(w, l, err, errlen);
     if (rc == NN_OK) {
-        NSMutableArray<id<MTLBuffer>> *all = [NSMutableArray arrayWithCapacity:(NSUInteger)w->n_chunks + 1];
+        w->binding = 1;
+        rc = walk(w, err, errlen);
+    }
+    if (rc == NN_OK) {
+        NSMutableArray<id<MTLBuffer>> *all = [NSMutableArray arrayWithCapacity:(NSUInteger)w->n_chunks + 2];
         for (int i = 0; i < w->n_chunks; i++) [all addObject:w->chunk[i]];
         [all addObject:w->msgq];
+        if (w->own) [all addObject:w->own];
         w->residency = nn_gpu_residency_new(g, all, err, errlen);
         if (!w->residency) rc = NN_E_GPU;
     }
-    if (rc != NN_OK) {
-        nn_weights_free(w, g);
-        return rc;
-    }
-    *out = w;
-    return NN_OK;
+    return rc;
 }
 
 void nn_weights_free(nn_weights_t *w, nn_gpu_t *g) {
     if (!w) return;
     if (w->residency) nn_gpu_residency_free(g, w->residency);
     w->residency = nil;
-    for (int i = 0; i < w->n_chunks; i++) w->chunk[i] = nil;
+    for (int i = 0; w->chunk && i < w->n_chunks; i++) w->chunk[i] = nil;
+    free(w->chunk);
+    free(w->cshard);
+    free(w->cstart);
+    free(w->cend);
+    free(w->spans);
     w->msgq = nil;
-    nnq_close(w->f);
+    w->own = nil;
+    hf_close(w->hf);
     free(w);
 }
