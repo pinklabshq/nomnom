@@ -32,7 +32,7 @@ template <int FMT> static inline gm_wmat gm_wmat_at(device const uchar *codes, d
     return m;
 }
 
-constant constexpr int gm_bf16 = 2; /* FMT value of bf16 weights, beside NN_QFMT_* */
+constant constexpr int gm_bf16 = NN_QFMT_BF16;
 
 /* 16 consecutive elements of one row as loaded from memory, before decoding: bf16 in a and b, NVFP4
  * codes in a.xy, MXFP8 values in a; s is the block scale byte. */

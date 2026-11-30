@@ -285,7 +285,8 @@ NN_ABI_SIZE(nn_sconv_args, 12);
  * copy from the checkpoint, are not scanned. NVFP4 and u2h scales are instead always scanned at open
  * (dense tensors and expert blocks), so the scale decoders skip their e4m3 NaN tests unless
  * NN_FC_Q_CHECK_NAN asks for them (unit tests that feed reserved codes do). MXFP8 element codes are
- * still tested in the loop. Function-constant indices 64.. belong here. */
+ * still tested in the loop. NN_QFMT_BF16 is plain row-major bf16 (2K bytes per row), not an expert
+ * format. Function-constant indices 64.. belong here. */
 enum nn_fc_quant {
     NN_FC_QFMT = 64,          /* int, required: NN_QFMT_*, the expert format of moe_w13_act / moe_w2_acc */
     NN_FC_Q_MUTATE = 65,      /* bool, read by every kernel in this block */
@@ -295,7 +296,7 @@ enum nn_fc_quant {
     NN_FC_UPROXY_MUTATE = 69, /* bool: the experimental unembedding proxy kernels plant a bug */
     NN_FC_Q_CHECK_NAN = 70,   /* bool: decode reserved e4m3 scale codes to NaN; off: the loader scanned them */
 };
-enum { NN_QFMT_NVFP4 = 0, NN_QFMT_MXFP8 = 1 };
+enum { NN_QFMT_NVFP4 = 0, NN_QFMT_MXFP8 = 1, NN_QFMT_BF16 = 2 };
 #define NN_UE8M0_LIMIT 247
 
 #define NN_MOE_MAX_K 8
@@ -885,7 +886,8 @@ enum nn_fc_rows {
                                  router_rows, moe_w13_rows, moe_w2_rows, msg_gate_down_rows,
                                  msg_gate_out_rows */
     NN_FC_ROWS_MUTATE = 193,  /* bool, read by every kernel of this block */
-    NN_FC_ROWS_FMT = 194,     /* int, required: NN_QFMT_* of gemv_rows, moe_w13_rows, moe_w2_rows */
+    NN_FC_ROWS_FMT = 194,     /* int, required: NN_QFMT_* of gemv_rows (NVFP4, MXFP8 or BF16),
+                                 moe_w13_rows and moe_w2_rows (NVFP4 or MXFP8) */
     NN_FC_ROWS_SCONV = 195,   /* bool: gemv_rows applies the attention conv (one segment) */
     NN_FC_ROWS_SOFTCAP = 196, /* bool: gemv_rows softcaps (after the bf16 rounding) */
     NN_FC_MSG_ROWS = 197,     /* bool: msg_gate_down_q, msg_gate_out_q take row grid.z (nn_msgr_args) */
@@ -918,13 +920,14 @@ NN_ABI_SIZE(nn_packr_args, 16);
 
 #define NN_PACKR_TG 64
 
-/* ---- gemv_rows: up to NN_SEG_MAX NVFP4 or MXFP8 (NN_FC_ROWS_FMT) GEMVs of one K over R rows --------
+/* ---- gemv_rows: up to NN_SEG_MAX NVFP4, MXFP8 or BF16 (NN_FC_ROWS_FMT) GEMVs of one K over R rows ---
  * Segment s, row r, i < N_s: Y[y_s + r N_s + i] = epilogue(W_s[i, :] . x_r), x_r row r of the bf16 row
  * pairs at X + x_s (4-byte words, rows_pack's layout); epilogue: times
  * f_s (NVFP4), bf16, softcap * tanh(y / softcap) with NN_FC_ROWS_SOFTCAP; the dot runs on simdgroup
- * matrices (mmr.h). W_s and its scales bind as for gemv_seg. With NN_FC_ROWS_SCONV (one segment, N = C)
- * the epilogue is gemv_seg's conv epilogue per row, the conv state of row r at rows[r].conv + conv_off,
- * and out = [BASE[r C + i] +] SConv(y) to Y[y_0 + r C + i] unrounded (r = h + a', L5-L6). K % 32 == 0.
+ * matrices (mmr.h). W_s and its scales bind as for gemv_seg; BF16 rows are 2K bytes and the scales are
+ * unread. With NN_FC_ROWS_SCONV (one segment, N = C) the epilogue is gemv_seg's conv epilogue per row,
+ * the conv state of row r at rows[r].conv + conv_off, and out = [BASE[r C + i] +] SConv(y) to
+ * Y[y_0 + r C + i] unrounded (r = h + a', L5-L6). K % 32 == 0.
  * Segment s owns threadgroups [tiles_{s-1}, tiles_s) of NN_GEMVR_ROWS_PER_TG rows.
  * Grid: tiles_{nseg-1} threadgroups of NN_GEMVR_TG threads. */
 enum {

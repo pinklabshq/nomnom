@@ -7,12 +7,12 @@
  * K runs in blocks of BK = 8 H (128, then 64 and 32 for the rest; K % 32 == 0). Within a block the
  * MMA's K index is permuted so that a lane's weights are contiguous: fragment column 2 q + p at step
  * j < H is element 2 H q + H p + j. Lane (r, c) then holds row r's 2 H elements from 2 H (c / 2), one
- * load (H / 2 NVFP4 code bytes or 2 H MXFP8 bytes) with their block scales, and its x fragment, rows
- * 2 q + p, is H consecutive floats per input.
+ * load for a quantized format (H NVFP4 code bytes or 2 H MXFP8 bytes, with their block scales) or
+ * 4 H BF16 bytes in 16-byte vectors, and its x fragment, rows 2 q + p, is H consecutive floats per input.
  *
- * Numerics as the prefill GEMMs (gemm.h): weights decode exactly (NVFP4 e2m1 * e4m3, MXFP8 e4m3 *
- * 2^e) to bfloat, inputs hold bf16 values, products are exact and sums f32, so a row equals the decode
- * GEMV's dot up to f32 summation order. */
+ * Numerics as the prefill GEMMs (gemm.h): weights decode exactly (BF16 as is, NVFP4 e2m1 * e4m3,
+ * MXFP8 e4m3 * 2^e) to bfloat, inputs hold bf16 values, products are exact and sums f32, so a row
+ * equals the decode GEMV's dot up to f32 summation order. */
 #ifndef NN_KERNELS_MMR_H
 #define NN_KERNELS_MMR_H
 
@@ -38,6 +38,7 @@ static inline void mmr_block(device const uchar *const thread *codes,
     half hs[RB][2];
     float sc[RB];
     uint m8[RB][2 * H / 4];
+    uint4 bw[RB][H / 4];
 #pragma clang loop unroll(full)
     for (int rb = 0; rb < RB; rb++) {
         if (FMT == NN_QFMT_NVFP4) {
@@ -52,12 +53,20 @@ static inline void mmr_block(device const uchar *const thread *codes,
             device const uchar *sp = scales[rb] + (k0 + qa) / 16;
             hs[rb][0] = q_e4m3h(sp[0]);
             hs[rb][1] = H >= 16 ? q_e4m3h(sp[1]) : hs[rb][0];
-        } else {
+        } else if (FMT == NN_QFMT_MXFP8) {
             device const uint *cw = (device const uint *)(codes[rb] + k0 + qa);
 #pragma clang loop unroll(full)
             for (int i = 0; i < 2 * H / 4; i++) m8[rb][i] = cw[i];
             if (mutate) m8[rb][0] = (m8[rb][0] >> 8) | (m8[rb][0] << 24);
             sc[rb] = q_ue8m0_x256(scales[rb][(k0 + qa) / 32]);
+        } else {
+            device const uint4 *cw = (device const uint4 *)(codes[rb] + 2 * (k0 + qa));
+#pragma clang loop unroll(full)
+            for (int i = 0; i < H / 4; i++) {
+                uint4 u = cw[i];
+                if (mutate) u = (u << 16) | (u >> 16);
+                bw[rb][i] = u;
+            }
         }
     }
     float4 xv[TB][PX ? 1 : 2][PX ? 1 : H / 4];
@@ -96,7 +105,7 @@ static inline void mmr_block(device const uchar *const thread *codes,
                 const half2 p0 = wh[rb][4 * (j / 8) + j % 4], p1 = wh[rb][4 * ((H + j) / 8) + j % 4];
                 a.thread_elements()[0] = bfloat((j % 8 < 4 ? p0.x : p0.y) * hs[rb][0]);
                 a.thread_elements()[1] = bfloat(((H + j) % 8 < 4 ? p1.x : p1.y) * hs[rb][1]);
-            } else {
+            } else if (FMT == NN_QFMT_MXFP8) {
                 const uint w0 = (m8[rb][j / 4] >> (8 * (j % 4))) & 0xffu;
                 const uint w1 = (m8[rb][(H + j) / 4] >> (8 * (j % 4))) & 0xffu;
                 float2 wv = q_e4m3x4(w0 | w1 << 8).xy * sc[rb];
@@ -104,6 +113,12 @@ static inline void mmr_block(device const uchar *const thread *codes,
                 if ((w1 & 0x7fu) == 0x7fu) wv.y = as_type<float>(q_nan_bits);
                 a.thread_elements()[0] = bfloat(wv.x);
                 a.thread_elements()[1] = bfloat(wv.y);
+            } else {
+                /* element i is half i % 2 of word (i % 8) / 2 of vector i / 8 */
+                const bfloat2 p0 = as_type<bfloat2>(bw[rb][j / 8][(j % 8) / 2]);
+                const bfloat2 p1 = as_type<bfloat2>(bw[rb][(H + j) / 8][((H + j) % 8) / 2]);
+                a.thread_elements()[0] = j % 2 ? p0.y : p0.x;
+                a.thread_elements()[1] = (H + j) % 2 ? p1.y : p1.x;
             }
 #pragma clang loop unroll(full)
             for (int tb = 0; tb < TB; tb++)
