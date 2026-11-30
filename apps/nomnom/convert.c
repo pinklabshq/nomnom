@@ -18,6 +18,7 @@
 
 #include "cli.h"
 #include "quant.h"
+#include "format/hf.h"
 #include "format/json_walk.h"
 #include "format/nnq.h"
 #include "format/safetensors.h"
@@ -86,82 +87,6 @@ static char *read_small(const char *path, size_t *len) {
     }
     fclose(fp);
     return buf;
-}
-
-typedef struct {
-    nnq_config_t *cfg;
-    uint64_t seen;
-} cfgp_t;
-
-static int set_field(cfgp_t *p, jl_cursor *c, const char *key, int *handled, char *err, size_t errlen) {
-    *handled = 0;
-    for (int i = 0; i < nnq_n_config_fields; i++) {
-        const nnq_config_field_t *fd = &nnq_config_fields[i];
-        if (strcmp(fd->key, key) != 0) continue;
-        *handled = 1;
-        if (p->seen & (1ull << i)) return nn_fmt_fail(err, errlen, "config.json: %s given twice", key);
-        p->seen |= 1ull << i;
-        char *dst = (char *)p->cfg + fd->off;
-        if (fd->is_f64) {
-            double v;
-            if (jw_f64(c, &v) != 0) return nn_fmt_fail(err, errlen, "config.json: %s is not a number", key);
-            memcpy(dst, &v, sizeof v);
-        } else {
-            int64_t v;
-            if (jl_parse_i64(c, &v) != 0) return nn_fmt_fail(err, errlen, "config.json: %s is not an integer", key);
-            memcpy(dst, &v, sizeof v);
-        }
-        return 0;
-    }
-    return 0;
-}
-
-static int skip_unhandled(jl_cursor *c, int handled, const char *key, char *err, size_t errlen) {
-    if (handled || jl_skip_value(c) == 0) return 0;
-    return nn_fmt_fail(err, errlen, "config.json: malformed value for %s", key);
-}
-
-static int loop_member(jl_cursor *c, const char *key, void *ctx, char *err, size_t errlen) {
-    char name[JW_KEY_MAX + 8];
-    int handled;
-    snprintf(name, sizeof name, "loop_%s", key);
-    if (set_field(ctx, c, name, &handled, err, errlen) != 0) return -1;
-    return skip_unhandled(c, handled, key, err, errlen);
-}
-
-static int text_member(jl_cursor *c, const char *key, void *ctx, char *err, size_t errlen) {
-    if (strcmp(key, "loop_config") == 0) return jw_object(c, loop_member, ctx, err, errlen);
-    int handled;
-    if (set_field(ctx, c, key, &handled, err, errlen) != 0) return -1;
-    return skip_unhandled(c, handled, key, err, errlen);
-}
-
-static int config_top_member(jl_cursor *c, const char *key, void *ctx, char *err, size_t errlen) {
-    if (strcmp(key, "text_config") == 0) return jw_object(c, text_member, ctx, err, errlen);
-    int handled = 0;
-    if (strcmp(key, "eos_token_id") == 0 && set_field(ctx, c, key, &handled, err, errlen) != 0) return -1;
-    return skip_unhandled(c, handled, key, err, errlen);
-}
-
-static int load_config(const char *dir, nnq_config_t *cfg) {
-    char path[4096], err[512];
-    size_t len;
-    snprintf(path, sizeof path, "%s/config.json", dir);
-    char *buf = read_small(path, &len);
-    if (!buf) {
-        fprintf(stderr, "convert: cannot read %s\n", path);
-        return -1;
-    }
-    cfgp_t p = {.cfg = cfg};
-    jl_cursor c = {buf, buf + len};
-    int rc = jw_object(&c, config_top_member, &p, err, sizeof err);
-    free(buf);
-    for (int i = 0; rc == 0 && i < nnq_n_config_fields; i++)
-        if (!(p.seen & (1ull << i)))
-            rc = nn_fmt_fail(err, sizeof err, "config.json lacks %s", nnq_config_fields[i].key);
-    if (rc == 0) rc = nnq_config_check(cfg, err, sizeof err);
-    if (rc != 0) fprintf(stderr, "convert: %s: %s\n", path, err);
-    return rc;
 }
 
 typedef struct {
@@ -915,8 +840,8 @@ static void layout(plan_t *pl, uint64_t data_start) {
 static void render_header(const plan_t *pl, sb_t *s) {
     s->n = 0;
     sb_printf(s, "{\"model\":\"%s\",\"quant\":\"%s\",\n\"config\":{", NNQ_MODEL, pl->q4 ? "q4" : "native");
-    for (int i = 0; i < nnq_n_config_fields; i++) {
-        const nnq_config_field_t *fd = &nnq_config_fields[i];
+    for (int i = 0; i < nn_n_config_fields; i++) {
+        const nn_config_field_t *fd = &nn_config_fields[i];
         const char *p = (const char *)&pl->cfg + fd->off;
         if (fd->is_f64) {
             double v;
@@ -1357,7 +1282,11 @@ int cmd_convert(int argc, char **argv) {
     uint8_t *tok = NULL;
     size_t tok_len = 0;
     int rc = -1;
-    if (load_config(dir, &pl.cfg) != 0) return 1;
+    char cfgerr[512];
+    if (hf_config_load(&pl.cfg, dir, cfgerr, sizeof cfgerr) != NN_OK) {
+        fprintf(stderr, "convert: %s\n", cfgerr);
+        return 1;
+    }
     if (open_sources(dir, &src) != 0) return 1;
     build_wants(&w, &pl.cfg, &src);
     if (w.oom || check_tensors(&w, &src) != 0) goto done;
