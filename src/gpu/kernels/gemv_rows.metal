@@ -45,20 +45,21 @@ static inline void gr_rows(device const uchar *w,
                            uint tg,
                            uint sg,
                            uint lane) {
-    const bool nv = fc_rows_fmt == NN_QFMT_NVFP4;
+    const bool nv = fc_rows_fmt == NN_QFMT_NVFP4, mx = fc_rows_fmt == NN_QFMT_MXFP8;
     const int N = a.s[si].N, K = a.K, fr = gm_frag_row(lane), fc = gm_frag_col(lane);
     const int n0 = ((int)tg - tile0) * NN_GEMVR_ROWS_PER_TG + (int)sg * 8 * gr_rb;
     device const uchar *cp[gr_rb], *sp[gr_rb];
     for (int rb = 0; rb < gr_rb; rb++) {
         const ulong row = (ulong)min(n0 + 8 * rb + fr, N - 1);
-        cp[rb] = w + row * (nv ? (ulong)K / 2 : (ulong)K);
-        sp[rb] = s + row * (nv ? (ulong)K / 16 : (ulong)K / 32);
+        cp[rb] = w + row * (nv ? (ulong)K / 2 : mx ? (ulong)K : (ulong)K * 2);
+        sp[rb] = nv || mx ? s + row * (nv ? (ulong)K / 16 : (ulong)K / 32) : s;
     }
     device const uint *xp = (device const uint *)X + a.s[si].x;
     const auto xpair = [&](int p) { return xp + (long)min(p, (rows_n - 1) / 2) * K; };
     simdgroup_float8x8 acc[gr_rb * TB];
     if (nv) mmr_dot<NN_QFMT_NVFP4, gr_rb, TB, true>(cp, sp, xpair, K, rows_mutate, lane, acc);
-    else mmr_dot<NN_QFMT_MXFP8, gr_rb, TB, true>(cp, sp, xpair, K, rows_mutate, lane, acc);
+    else if (mx) mmr_dot<NN_QFMT_MXFP8, gr_rb, TB, true>(cp, sp, xpair, K, rows_mutate, lane, acc);
+    else mmr_dot<NN_QFMT_BF16, gr_rb, TB, true>(cp, sp, xpair, K, rows_mutate, lane, acc);
 
     const float f = a.s[si].factor;
     if (!gr_sconv) {
