@@ -348,9 +348,6 @@ static int disk_path(const server_t *s, const int32_t *ids, size_t n, char *out,
     nn_sha256_init(&h);
     nn_sha256_update(&h, s->model_key, sizeof s->model_key);
     hash_u64(&h, (uint64_t)s->ctx);
-    const char *knobs = nn_model_knobs(s->m);
-    hash_u64(&h, strlen(knobs));
-    nn_sha256_update(&h, knobs, strlen(knobs));
     hash_u64(&h, n);
     nn_sha256_update(&h, ids, n * sizeof *ids);
     uint8_t d[32];
@@ -530,8 +527,7 @@ static void disk_save(server_t *s, job_t *j, size_t n) {
     if (closing || duplicate || over) {
         if (over && !duplicate && !closing)
             fprintf(stderr, "nomnom serve: prefix snapshot %s (%llu bytes) skipped; %llu bytes queued (cap %llu)\n",
-                    path, (unsigned long long)w->bytes, (unsigned long long)queued,
-                    (unsigned long long)DISK_WRITE_CAP);
+                    path, (unsigned long long)w->bytes, (unsigned long long)queued, (unsigned long long)DISK_WRITE_CAP);
         disk_write_free(w);
     }
 }

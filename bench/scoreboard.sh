@@ -5,7 +5,7 @@
 #
 # The model defaults to ~/models/inkling-2-mini. NOMNOM (build/nomnom), PROFILE (build/profile), REF
 # (~/models/evals/ref-native-809382e) and LOCK (~/.cache/nomnom/gpu.lock) override the paths. --quick
-# skips SB4 and the KL comparison. NOMNOM_EXP_* variables pass through and are recorded in the header.
+# skips SB4 and the KL comparison.
 set -u
 
 usage() {
@@ -123,9 +123,6 @@ commit=$(git rev-parse --short HEAD 2>/dev/null || echo unknown)
 now=$(date '+%Y-%m-%d %H:%M:%S %Z')
 batt=$(pmset -g batt 2>/dev/null | head -1)
 powermode=$(pmset -g 2>/dev/null | awk '$1 == "powermode" { print $2; exit }')
-knobs=$(env | sed -n '/^NOMNOM_EXP_[A-Za-z0-9_]*=/p' | sort | tr '\n' ' ')
-knobs=${knobs% }
-
 therm_bad() {
     grep -iE 'warning level|speed_limit|CPU_Speed_Limit' "$1" | grep -viE '^Note: No ' | grep -vE '= *100$' | grep -q . ||
         ! [ -s "$1" ]
@@ -267,7 +264,6 @@ printf '%s\n' "- commit: \`$commit\`"
 printf '%s\n' "- model: \`$model\`"
 printf '%s\n' "- power: ${batt:-unknown}${powermode:+, powermode $powermode}"
 printf '%s\n' "- date: $now"
-printf '%s\n' "- knobs: ${knobs:-none}"
 [ "$dry" = 1 ] && printf '%s\n' '- dry run: conditions, lock and commands were not executed'
 printf '\n'
 printf '%s\n' '| | metric | value |' '|---|---|---|'
@@ -282,7 +278,7 @@ printf '%s\n' "| KL | same top-1 | $(unit "$kl_top1" '%') |"
 printf '%s\n' "| KL | dNLL | $(unit "$kl_dnll" '%') |"
 printf '\n'
 
-printf '{"commit":"%s","model":"%s","sb1":%s,"sb2_ms":%s,"sb2_tps":%s,"sb3":%s,"sb4_ms":%s,"sb5":%s,"kl_mean":%s,"kl_p99":%s,"kl_top1":%s,"kl_dnll":%s,"power":"%s","date":"%s","knobs":"%s"}\n' \
+printf '{"commit":"%s","model":"%s","sb1":%s,"sb2_ms":%s,"sb2_tps":%s,"sb3":%s,"sb4_ms":%s,"sb5":%s,"kl_mean":%s,"kl_p99":%s,"kl_top1":%s,"kl_dnll":%s,"power":"%s","date":"%s"}\n' \
     "$(json_escape "$commit")" \
     "$(json_escape "$model")" \
     "$(jnum "$sb1")" \
@@ -296,8 +292,7 @@ printf '{"commit":"%s","model":"%s","sb1":%s,"sb2_ms":%s,"sb2_tps":%s,"sb3":%s,"
     "$(jnum "$kl_top1")" \
     "$(jnum "$kl_dnll")" \
     "$(json_escape "${batt:-unknown}")" \
-    "$(json_escape "$now")" \
-    "$(json_escape "$knobs")"
+    "$(json_escape "$now")"
 if [ "$dry" = 0 ]; then
     for v in "$sb1" "$sb2_ms" "$sb3" "$sb5"; do [ "$v" = - ] && failed=1; done
     [ "$quick" = 1 ] || for v in "$sb4" "$kl_mean"; do [ "$v" = - ] && failed=1; done

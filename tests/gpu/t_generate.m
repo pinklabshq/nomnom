@@ -371,7 +371,8 @@ static void test_copy(const char *ckpt) {
     int crc = cont ? nn_ctx_copy(cont, a) : NN_E_GPU;
     if (crc == NN_OK) crc = gen(cont, NULL, 0, &gp, &rcopy, 0);
     if (crc == NN_OK) crc = gen(full, ids, 40, &gp, &rsrc, 0);
-    CHECK(crc == NN_OK && rcopy.n_ids == 16 && rsrc.n_ids == 16 && !memcmp(rcopy.ids, rsrc.ids, sizeof rsrc.ids[0] * 16),
+    CHECK(crc == NN_OK && rcopy.n_ids == 16 && rsrc.n_ids == 16 &&
+              !memcmp(rcopy.ids, rsrc.ids, sizeof rsrc.ids[0] * 16),
           "copy: generation continues from the copied logits without a prompt: %s", nn_last_error());
     nn_ctx_free(cont);
     nn_ctx_reset(full);
@@ -478,17 +479,14 @@ static void hash_u64(nn_sha256_t *h, uint64_t x) {
 }
 
 /* the server's snapshot path for ids[0..n), so the test can corrupt exactly that entry */
-static int serve_snapshot_path(nn_model_t *m, const char *ckpt, const char *dir, int64_t ctx, const int32_t *ids,
-                               size_t n, char *out, size_t cap) {
+static int serve_snapshot_path(
+    const char *ckpt, const char *dir, int64_t ctx, const int32_t *ids, size_t n, char *out, size_t cap) {
     uint8_t key[32];
     if (model_key_read(ckpt, key) != 0) return 0;
     nn_sha256_t h;
     nn_sha256_init(&h);
     nn_sha256_update(&h, key, sizeof key);
     hash_u64(&h, (uint64_t)ctx);
-    const char *knobs = nn_model_knobs(m);
-    hash_u64(&h, strlen(knobs));
-    nn_sha256_update(&h, knobs, strlen(knobs));
     hash_u64(&h, n);
     nn_sha256_update(&h, ids, n * sizeof *ids);
     uint8_t d[32];
@@ -507,8 +505,8 @@ static char *roundtrip_prefix(nn_model_t *m, const int32_t *ids, size_t min, siz
         if (nn_detokenize(m, ids, n, &text, &len) != NN_OK) continue;
         int32_t *back = NULL;
         size_t bn = 0;
-        const int same = text && nn_tokenize(m, text, len, &back, &bn) == NN_OK && bn == n &&
-                         !memcmp(back, ids, n * sizeof *ids);
+        const int same =
+            text && nn_tokenize(m, text, len, &back, &bn) == NN_OK && bn == n && !memcmp(back, ids, n * sizeof *ids);
         free(back);
         if (same) {
             *out_n = n;
@@ -519,8 +517,14 @@ static char *roundtrip_prefix(nn_model_t *m, const int32_t *ids, size_t min, siz
     return NULL;
 }
 
-static int serve_start(const char *cli, const char *ckpt, int port, int ctx, int parallel, const char *prefix,
-                       const char *log, pid_t *out) {
+static int serve_start(const char *cli,
+                       const char *ckpt,
+                       int port,
+                       int ctx,
+                       int parallel,
+                       const char *prefix,
+                       const char *log,
+                       pid_t *out) {
     char port_s[16], ctx_s[16], parallel_s[16];
     snprintf(port_s, sizeof port_s, "%d", port);
     snprintf(ctx_s, sizeof ctx_s, "%d", ctx);
@@ -584,8 +588,8 @@ static void *post_hold(void *p) {
         return NULL;
     }
     char head[256];
-    const int hl = snprintf(head, sizeof head, "POST /v1/completions HTTP/1.1\r\nContent-Length: %zu\r\n\r\n",
-                            strlen(j->body));
+    const int hl =
+        snprintf(head, sizeof head, "POST /v1/completions HTTP/1.1\r\nContent-Length: %zu\r\n\r\n", strlen(j->body));
     if (send(fd, head, (size_t)hl, 0) == hl && send(fd, j->body, strlen(j->body), 0) == (ssize_t)strlen(j->body)) {
         char buf[1024];
         int state = 0;
@@ -615,8 +619,8 @@ static int hold_ready(hold_post_t *j) {
 /* nomnom serve with its prompt caches: B, then A (a prefix of B), then B again, which must start
  * from A's cached context and answer as the first time; A's second run uses the disk snapshot */
 static void test_serve_cache(const char *cli, const char *ckpt, const char *dir) {
-    char log[1200], restart_log[1200], prefix[1200], clean[1400], a[1024], b[1100], exact[600], body[2048],
-        r1[16384], r2[16384], r3[16384], t1[8192], t3[8192];
+    char log[1200], restart_log[1200], prefix[1200], clean[1400], a[1024], b[1100], exact[600], body[2048], r1[16384],
+        r2[16384], r3[16384], t1[8192], t3[8192];
     const int port = 20000 + (int)(getpid() % 20000);
     snprintf(log, sizeof log, "%s/t_generate_serve.log", dir);
     snprintf(restart_log, sizeof restart_log, "%s/t_generate_serve_restart.log", dir);
@@ -681,8 +685,8 @@ static void test_serve_cache(const char *cli, const char *ckpt, const char *dir)
 
 /* a corrupt disk snapshot probed in the memory hit's own context must not destroy that hit */
 static void test_serve_probe_fallback(const char *cli, const char *ckpt, const char *dir) {
-    char log[1200], prefix[1200], clean[1400], seed[2400], body[4096], hold_a[4096], hold_b[4096], r0[16384],
-        rh[16384], r1[16384], t0[8192], t1[8192], path512[4096], path1024[4096];
+    char log[1200], prefix[1200], clean[1400], seed[2400], body[4096], hold_a[4096], hold_b[4096], r0[16384], rh[16384],
+        r1[16384], t0[8192], t1[8192], path512[4096], path1024[4096];
     const int port = 20000 + (int)(getpid() % 20000);
     snprintf(log, sizeof log, "%s/t_generate_serve_probe.log", dir);
     snprintf(prefix, sizeof prefix, "%s/t_generate_probe_prefix", dir);
@@ -711,8 +715,8 @@ static void test_serve_probe_fallback(const char *cli, const char *ckpt, const c
     const int have_prompt = target && hit && target_n > 1024 && hit_n < 1024 && in_vocab;
     CHECK(have_prompt, "serve probe: build a token-exact prompt pair (%zu tokens in the seed)", n_ids);
     if (!have_prompt) goto done;
-    if (!serve_snapshot_path(m, ckpt, prefix, 2048, ids, 512, path512, sizeof path512) ||
-        !serve_snapshot_path(m, ckpt, prefix, 2048, ids, 1024, path1024, sizeof path1024)) {
+    if (!serve_snapshot_path(ckpt, prefix, 2048, ids, 512, path512, sizeof path512) ||
+        !serve_snapshot_path(ckpt, prefix, 2048, ids, 1024, path1024, sizeof path1024)) {
         CHECK(0, "serve probe: compute the snapshot paths");
         goto done;
     }
@@ -807,17 +811,14 @@ static void test_serve_spec(const char *cli, const char *ckpt, const char *dir) 
     const int port = 21000 + (int)(getpid() % 20000);
     snprintf(port_s, sizeof port_s, "%d", port);
     snprintf(log, sizeof log, "%s/t_generate_serve_spec.log", dir);
-    char *const argv[] = {(char *)cli, "serve", (char *)ckpt, "--port", port_s, "--ctx", "1024", "--parallel", "2", NULL};
+    char *const argv[] = {(char *)cli, "serve", (char *)ckpt, "--port", port_s,
+                          "--ctx",     "1024",  "--parallel", "2",      NULL};
     posix_spawn_file_actions_t fa;
     posix_spawn_file_actions_init(&fa);
     posix_spawn_file_actions_addopen(&fa, 2, log, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    setenv("NOMNOM_EXP_SPEC", "1", 1);
-    setenv("NOMNOM_EXP_SPEC_MIN", "0", 1);
     pid_t pid;
     extern char **environ;
     const int spawned = posix_spawn(&pid, cli, &fa, NULL, argv, environ) == 0;
-    unsetenv("NOMNOM_EXP_SPEC");
-    unsetenv("NOMNOM_EXP_SPEC_MIN");
     posix_spawn_file_actions_destroy(&fa);
     if (!spawned) {
         CHECK(0, "serve spec: could not start %s", cli);

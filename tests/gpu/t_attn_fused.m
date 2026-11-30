@@ -56,7 +56,8 @@ static void case_af_impl(const char *what,
                 for (int i = 0; i < d; i++) row[i] = live ? nn_ref_f32_to_bf16(gt_frand() * (y ? 1.7f : 4.0f)) : 0x7fc0;
             }
 
-    nn_fc_t fc[3] = {{coop ? NN_FC_AFC_MUTATE : NN_FC_AF_MUTATE, 1, gt_mutate}, {NN_FC_HEAD_D, 0, d}, {NN_FC_REL_R, 0, R}};
+    nn_fc_t fc[3] = {
+        {coop ? NN_FC_AFC_MUTATE : NN_FC_AF_MUTATE, 1, gt_mutate}, {NN_FC_HEAD_D, 0, d}, {NN_FC_REL_R, 0, R}};
     id<MTLComputePipelineState> p = gt_pipeline(coop ? "attn_coop_qk" : "attn_fused", fc, 3);
     id<MTLComputePipelineState> ppv = coop ? gt_pipeline("attn_coop_pv", fc, 3) : nil;
     id<MTLBuffer> lgs = gt_buf(NULL, (size_t)H * NN_AF_MAX_KEYS * 2);
@@ -255,15 +256,9 @@ int main(int argc, char **argv) {
     case_af("real local", 24, 8, 128, 16, 1024, 1024, 8192, 500, 2, 8192);
     case_af("real local wrap", 24, 8, 128, 16, 1024, 1024, 8192, 1022, 3, 8192);
     case_af("real local far", 24, 8, 128, 16, 1024, 1024, 8192, 5000, 2, 8192);
-    for (int coop = 2; coop <= 3; coop++) {
-        char nm[32];
-        snprintf(nm, sizeof nm, "coop%d local 512", coop);
-        case_af_impl(nm, 24, 8, 128, 16, 1024, 1024, 8192, 511, 1, 8192, coop);
-        snprintf(nm, sizeof nm, "coop%d local 1000", coop);
-        case_af_impl(nm, 24, 8, 128, 16, 1024, 1024, 8192, 999, 1, 8192, coop);
-        snprintf(nm, sizeof nm, "coop%d local wrap", coop);
-        case_af_impl(nm, 24, 8, 128, 16, 1024, 1024, 8192, 1023, 2, 8192, coop);
-    }
+    case_af_impl("coop2 local 512", 24, 8, 128, 16, 1024, 1024, 8192, 511, 1, 8192, 2);
+    case_af_impl("coop2 local 1000", 24, 8, 128, 16, 1024, 1024, 8192, 999, 1, 8192, 2);
+    case_af_impl("coop2 local wrap", 24, 8, 128, 16, 1024, 1024, 8192, 1023, 2, 8192, 2);
     case_af("real global", 24, 8, 128, 16, 1024, 0, NN_AF_MAX_KEYS, 0, 3, 8192);
     case_af("real global", 24, 8, 128, 16, 1024, 0, NN_AF_MAX_KEYS, 1021, 3, 8192);
     /* tiny: H 6, G 2, d 32, X = W = 8, n_floor 4 so tau > 1 from t = 4 and the global bias stops at

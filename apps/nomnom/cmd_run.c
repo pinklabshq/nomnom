@@ -30,7 +30,6 @@ int cmd_run(int argc, char **argv) {
         fprintf(stderr, "model load failed: %s\n", nn_last_error());
         return 1;
     }
-    cli_print_knobs(m);
     nn_ctx_t *c = nn_ctx_new(m);
     char *rendered = NULL;
     int32_t *ids = NULL;

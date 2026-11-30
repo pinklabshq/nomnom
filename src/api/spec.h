@@ -14,6 +14,9 @@
 
 typedef struct nn_spec nn_spec_t;
 
+#define NN_SPEC_WIDTH NN_SPEC_MAX_ROWS
+#define NN_SPEC_MIN_ACCEPTED 0.5f
+
 typedef struct {
     nn_spec_plan_t plan;
     int64_t start; /* context position before the step */
@@ -23,9 +26,8 @@ typedef struct {
     int32_t drafts[NN_SPEC_MAX_ROWS - 1];
 } nn_spec_emit_t;
 
-/* *out stays NULL when NOMNOM_EXP_SPEC is off or the model cannot run multi-row steps (the file). The
- * prompt is copied at creation; the lookup index is built from it and the emitted tokens at the first
- * speculative step. */
+/* *out stays NULL when the model cannot run multi-row steps (the file). The prompt is copied at
+ * creation; the lookup index is built from it and the emitted tokens at the first speculative step. */
 int nn_spec_new(nn_spec_t **out, nn_model_t *m, const int32_t *prompt, size_t n);
 void nn_spec_free(nn_spec_t *sp);
 void nn_spec_push(nn_spec_t *sp, int32_t id);

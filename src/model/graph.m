@@ -9,7 +9,7 @@
 #include "model/prof.h"
 #include "nomnom/nomnom.h"
 
-int nn_pipes_init(nn_pipes_t *p, nn_gpu_t *g, const nn_dims_t *dm, const nn_exp_t *x, char *err, size_t errlen) {
+int nn_pipes_init(nn_pipes_t *p, nn_gpu_t *g, const nn_dims_t *dm, char *err, size_t errlen) {
     p->route = (nn_router_args){(int32_t)dm->E, (int32_t)dm->D, (int32_t)dm->k, dm->route_scale};
     static const char *const gemv_fn[3] = {"gemv_bf16", "gemv_nvfp4", "gemv_mxfp8"};
     static const char *const seg_fn[2] = {"gemv_seg_bf16", "gemv_seg_nvfp4"};
@@ -54,11 +54,8 @@ int nn_pipes_init(nn_pipes_t *p, nn_gpu_t *g, const nn_dims_t *dm, const nn_exp_
     PIPE(p->out, "attn_dec_out", fd, 2);
     PIPE(p->attn_fused[0], "attn_fused", fd, 2);
     PIPE(p->attn_fused[1], "attn_fused", fd, 2);
-    p->attn_coop_slices = x ? x->attn_coop : 0;
-    if (p->attn_coop_slices) {
-        PIPE(p->attn_coop[0], "attn_coop_qk", fd, 2);
-        PIPE(p->attn_coop[1], "attn_coop_pv", fd, 2);
-    }
+    PIPE(p->attn_coop[0], "attn_coop_qk", fd, 2);
+    PIPE(p->attn_coop[1], "attn_coop_pv", fd, 2);
     PIPE(p->router, "router", NULL, 0);
     PIPE(p->argmax, "argmax", NULL, 0);
 
@@ -308,21 +305,10 @@ static void attention_fused(gx_t *x, const nn_layer_wt_t *L, int v, const attn_g
 static void attention_coop(gx_t *x, const nn_layer_wt_t *L, int v, const attn_geo_t *g) {
     const nn_dims_t *m = x->m;
     const nn_arena_t *ar = x->ar;
-    const int S = x->p->attn_coop_slices;
-    const nn_afc_args a = {.af = {(int32_t)m->H,
-                                  (int32_t)m->G,
-                                  (int32_t)m->X,
-                                  x->t,
-                                  g->window,
-                                  (int32_t)g->rows,
-                                  (int32_t)nn_kv_row(x->t, g->window),
-                                  L->global,
-                                  m->th_qk,
-                                  m->th_rel,
-                                  m->alpha,
-                                  (float)m->n0,
-                                  m->eps,
-                                  g->scale},
+    const int S = NN_AF_COOP_MAXS;
+    const nn_afc_args a = {.af = {(int32_t)m->H, (int32_t)m->G, (int32_t)m->X, x->t, g->window, (int32_t)g->rows,
+                                  (int32_t)nn_kv_row(x->t, g->window), L->global, m->th_qk, m->th_rel, m->alpha,
+                                  (float)m->n0, m->eps, g->scale},
                            .nslices = S};
     size_t cstats, cpart, cdone;
     nn_attn_coop_layout((int32_t)m->H, (int32_t)m->d, S, &cstats, &cpart, &cdone);
@@ -414,7 +400,7 @@ static void attention(gx_t *x, const nn_layer_wt_t *L, int v, const size_t u[3],
     const attn_geo_t g = attn_geo(x, L, v);
     PROF(x, g.n <= NN_AF_MAX_KEYS ? NN_PG_ATTN : NN_PG_ATTN_SPLIT);
     if (g.n <= NN_AF_MAX_KEYS) {
-        if (!L->global && x->p->attn_coop_slices && g.n >= NN_AF_COOP_MIN_KEYS) attention_coop(x, L, v, &g);
+        if (!L->global && g.n >= NN_AF_COOP_MIN_KEYS) attention_coop(x, L, v, &g);
         else attention_fused(x, L, v, &g);
     } else {
         attention_split(x, L, v, &g);

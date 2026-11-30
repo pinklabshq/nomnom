@@ -541,7 +541,7 @@ NN_ABI_SIZE(nn_af_args, 56);
 /* attn_coop: attn_fused's local path with each kv head's keys in nslices contiguous slices, one
  * threadgroup each. qk writes bf16 logits and slice statistics; pv normalizes with the merged
  * statistics, and the last threadgroup of a head merges the p.V partials. Grid: nslices * G. */
-#define NN_AF_COOP_MAXS 3
+#define NN_AF_COOP_MAXS 2
 #define NN_AF_COOP_MIN_KEYS 512
 typedef struct {
     nn_af_args af;

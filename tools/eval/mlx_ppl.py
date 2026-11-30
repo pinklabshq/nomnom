@@ -2,7 +2,7 @@
 
 The reference directory is the one written by ``nomnom ppl --save-ref DIR``:
 
-- ``meta.json``: model, text, knobs, tokens, rows, ctx, chunk and topk.
+- ``meta.json``: model, text, tokens, rows, ctx, chunk and topk.
 - ``ids.i32``: the text's token ids, little-endian int32.
 - ``lse.f64``, ``nll.f64``: per scored row, the reference log-sum-exp and NLL.
 - ``topk_ids.i32``, ``topk_logits.f32``: [rows][topk], the reference's largest

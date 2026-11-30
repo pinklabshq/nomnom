@@ -10,10 +10,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#include "format/sha256.h"
 #include "gpu/device.h"
 #include "model/ctx.h"
-#include "model/exp.h"
 #include "model/graph.h"
 #include "model/prefill.h"
 #include "model/rows.h"
@@ -27,7 +25,6 @@ struct nn_exec_model {
     nn_weights_t *w;
     nn_pipes_t pipes;
     nn_exec_info_t info;
-    nn_exp_t exp;
     int64_t ctx;
     int live;                              /* contexts not yet freed */
     nn_rows_pipes_t rows[NN_ROWS_MAX + 1]; /* built on a step's first use of R rows */
@@ -59,7 +56,7 @@ struct nn_exec_ctx {
  * first use and the multi-row scratch once there are two contexts */
 static uint64_t resident_bytes(const nn_exec_model_t *m, int n) {
     const nn_dims_t *dm = &m->w->dm;
-    const uint64_t rb = nn_rollback_layout(dm, m->exp.spec ? NN_RB_MAX : 1).total;
+    const uint64_t rb = nn_rollback_layout(dm, nn_rows_unsupported(m->w) ? 1 : NN_RB_MAX).total;
     return (uint64_t)m->w->bytes + (uint64_t)n * nn_ctx_bytes(dm, m->ctx) + rb +
            (n > 1 ? nn_rows_layout(dm, NN_ROWS_MAX, m->ctx).total : 0);
 }
@@ -79,14 +76,14 @@ static int fits(const nn_exec_model_t *m, char *err, size_t errlen) {
         snprintf(err, errlen,
                  "the model (%.2f GB) plus a context of %lld positions need %.2f GB of GPU memory, more than this "
                  "%llu GB Mac can give the GPU; use a shorter context",
-                 (double)m->w->bytes / 1e9, (long long)m->ctx, (double)need / 1e9,
-                 (unsigned long long)(ram_mb / 1024));
+                 (double)m->w->bytes / 1e9, (long long)m->ctx, (double)need / 1e9, (unsigned long long)(ram_mb / 1024));
     else
-        snprintf(err, errlen,
-                 "the model (%.2f GB) plus a context of %lld positions need %.2f GB of GPU memory, but macOS lets the "
-                 "GPU use %.2f GB. Raise the limit until the next reboot with:\n  sudo sysctl iogpu.wired_limit_mb=%llu",
-                 (double)m->w->bytes / 1e9, (long long)m->ctx, (double)need / 1e9, (double)have / 1e9,
-                 (unsigned long long)want_mb);
+        snprintf(
+            err, errlen,
+            "the model (%.2f GB) plus a context of %lld positions need %.2f GB of GPU memory, but macOS lets the "
+            "GPU use %.2f GB. Raise the limit until the next reboot with:\n  sudo sysctl iogpu.wired_limit_mb=%llu",
+            (double)m->w->bytes / 1e9, (long long)m->ctx, (double)need / 1e9, (double)have / 1e9,
+            (unsigned long long)want_mb);
     return NN_E_UNSUPPORTED;
 }
 
@@ -99,15 +96,11 @@ int nn_exec_model_open(
         return NN_E_IO;
     }
     m->ctx = ctx;
-    if (nn_exp_load(&m->exp, err, errlen) != 0) {
-        free(m);
-        return NN_E_ARG;
-    }
     int rc = nn_weights_open(&m->w, path, err, errlen);
     if (rc == NN_OK) rc = nn_gpu_init(&m->gpu, err, errlen) == 0 ? NN_OK : NN_E_GPU;
     if (rc == NN_OK) rc = fits(m, err, errlen);
     if (rc == NN_OK) rc = nn_weights_load(m->w, m->gpu, max_chunk, err, errlen);
-    if (rc == NN_OK) rc = nn_pipes_init(&m->pipes, m->gpu, &m->w->dm, &m->exp, err, errlen);
+    if (rc == NN_OK) rc = nn_pipes_init(&m->pipes, m->gpu, &m->w->dm, err, errlen);
     if (rc == NN_OK) {
         const nn_dims_t *dm = &m->w->dm;
         m->info = (nn_exec_info_t){
@@ -135,8 +128,6 @@ void nn_exec_model_close(nn_exec_model_t *m) {
 }
 
 const nn_exec_info_t *nn_exec_model_info(const nn_exec_model_t *m) { return &m->info; }
-
-const nn_exp_t *nn_exec_model_exp(const nn_exec_model_t *m) { return &m->exp; }
 
 /* a context beyond the first must also leave room for a full prefill chunk's scratch */
 static int ctx_room(const nn_exec_model_t *m, char *err, size_t errlen) {
@@ -279,8 +270,8 @@ struct nn_snap {
 
 /* Segments of the KV buffer a context at pos reads, in visit, half, head order. A row run covers a
  * whole head only when every allocated row is in use; only then are the next head or half contiguous. */
-static size_t kv_active_segments(const nn_dims_t *dm, const nn_ctx_bufs_t *b, int64_t pos, nn_kvseg_t *segs,
-                                 uint64_t *bytes) {
+static size_t
+kv_active_segments(const nn_dims_t *dm, const nn_ctx_bufs_t *b, int64_t pos, nn_kvseg_t *segs, uint64_t *bytes) {
     size_t n = 0;
     uint64_t total = 0, end = 0;
     int have = 0;
@@ -340,10 +331,10 @@ int nn_exec_ctx_copy(nn_exec_ctx_t *dst, nn_exec_ctx_t *src, char *err, size_t e
         const size_t v = (size_t)src->m->info.vocab * 4;
         for (size_t i = 0; i < nseg; i++)
             [bl copyFromBuffer:src->b.kv
-                  sourceOffset:segs[i].off
-                      toBuffer:dst->b.kv
-               destinationOffset:segs[i].off
-                            size:segs[i].len];
+                     sourceOffset:segs[i].off
+                         toBuffer:dst->b.kv
+                destinationOffset:segs[i].off
+                             size:segs[i].len];
         [bl copyFromBuffer:src->b.conv sourceOffset:0 toBuffer:dst->b.conv destinationOffset:0 size:src->b.conv_bytes];
         [bl copyFromBuffer:src->b.arena
                  sourceOffset:src->b.ar.logits
@@ -398,7 +389,7 @@ enum {
     SH_HDR = 12,
     SH_MODEL = 16,
     SH_SIZE = 48,
-    SH_KNOBS = 56,
+    /* 8 bytes at 56 reserved */
     SH_CTX = 64,
     SH_KV = 72,
     SH_CONV = 80,
@@ -470,9 +461,6 @@ static void snap_header(const nn_exec_ctx_t *c, uint64_t kv, uint8_t h[SNAP_HDR]
     put32le(h + SH_HDR, SNAP_HDR);
     memcpy(h + SH_MODEL, f->identity, 32);
     put64le(h + SH_SIZE, f->total_bytes);
-    uint8_t knobs[32];
-    nn_sha256(c->m->exp.desc, strlen(c->m->exp.desc), knobs);
-    memcpy(h + SH_KNOBS, knobs, 8);
     put64le(h + SH_CTX, (uint64_t)c->b.ctx);
     put64le(h + SH_KV, kv);
     put64le(h + SH_CONV, c->b.conv_bytes);
@@ -537,11 +525,12 @@ int nn_exec_ctx_snapshot(nn_exec_ctx_t *c, nn_snap_t **out, char *err, size_t er
     if (!s) rc = snap_fail(NN_E_IO, err, errlen, "out of memory");
     if (rc == NN_OK) {
         s->buf = total > c->m->gpu->dev.maxBufferLength
-                   ? nil
-                   : [c->m->gpu->dev newBufferWithLength:(NSUInteger)total options:MTLResourceStorageModeShared];
+                     ? nil
+                     : [c->m->gpu->dev newBufferWithLength:(NSUInteger)total options:MTLResourceStorageModeShared];
         s->bytes = total;
-        if (!s->buf) rc = snap_fail(NN_E_GPU, err, errlen, "snapshot buffer (%llu bytes) could not be allocated",
-                                    (unsigned long long)total);
+        if (!s->buf)
+            rc = snap_fail(NN_E_GPU, err, errlen, "snapshot buffer (%llu bytes) could not be allocated",
+                           (unsigned long long)total);
     }
     if (rc == NN_OK) {
         uint8_t *p = s->buf.contents;
@@ -557,10 +546,10 @@ int nn_exec_ctx_snapshot(nn_exec_ctx_t *c, nn_snap_t **out, char *err, size_t er
                 uint64_t at = 0;
                 for (size_t i = 0; i < nseg; i++) {
                     [bl copyFromBuffer:c->b.kv
-                          sourceOffset:segs[i].off
-                              toBuffer:s->buf
-                       destinationOffset:kv_at + at
-                                    size:segs[i].len];
+                             sourceOffset:segs[i].off
+                                 toBuffer:s->buf
+                        destinationOffset:kv_at + at
+                                     size:segs[i].len];
                     at += segs[i].len;
                 }
                 [bl endEncoding];
@@ -633,12 +622,6 @@ int nn_exec_ctx_load(
     const hf_model_t *f = c->m->w->hf;
     if (memcmp(h + SH_MODEL, f->identity, 32) != 0 || get64le(h + SH_SIZE) != f->total_bytes) {
         rc = snap_fail(NN_E_FORMAT, err, errlen, "%s: snapshot is for a different model", path);
-        goto done;
-    }
-    uint8_t knobs[32];
-    nn_sha256(c->m->exp.desc, strlen(c->m->exp.desc), knobs);
-    if (memcmp(h + SH_KNOBS, knobs, 8) != 0) {
-        rc = snap_fail(NN_E_FORMAT, err, errlen, "%s: snapshot was written with different experimental knobs", path);
         goto done;
     }
     const uint64_t ctx = get64le(h + SH_CTX), kv = get64le(h + SH_KV), conv = get64le(h + SH_CONV);
@@ -733,8 +716,11 @@ int nn_exec_ctx_load(
                 }
                 const size_t left = (size_t)(segs[seg].len - seg_done);
                 const size_t part = n - at < left ? n - at : left;
-                [bl copyFromBuffer:stage sourceOffset:at toBuffer:c->b.kv destinationOffset:segs[seg].off + seg_done
-                              size:part];
+                [bl copyFromBuffer:stage
+                         sourceOffset:at
+                             toBuffer:c->b.kv
+                    destinationOffset:segs[seg].off + seg_done
+                                 size:part];
                 at += part;
                 seg_done += part;
             }
@@ -1062,7 +1048,7 @@ static int step_rows(nn_exec_model_t *m,
         int64_t pos;
     } rb_run_t;
     rb_run_t rb[NN_RB_MAX];
-    const int rb_cap = m->exp.spec ? NN_RB_MAX : 1;
+    const int rb_cap = NN_RB_MAX;
     int nrb = 0, rb_row0 = -1, rb_n = 0;
     for (int i = 0; i < n; i++) {
         if (i && rows[i - 1].c == rows[i].c) continue;
@@ -1077,7 +1063,7 @@ static int step_rows(nn_exec_model_t *m,
         }
     }
     if (nrb && !m->rb) {
-        const size_t bytes = nn_rollback_layout(&m->w->dm, m->exp.spec ? NN_RB_MAX : 1).total;
+        const size_t bytes = nn_rollback_layout(&m->w->dm, NN_RB_MAX).total;
         if (!(m->rb = nn_gpu_alloc(m->gpu, bytes, 0))) {
             snprintf(err, errlen, "rollback capture (%zu bytes) could not be allocated", bytes);
             return NN_E_GPU;
