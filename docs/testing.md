@@ -54,10 +54,10 @@ Plain C, no GPU.
 | `t_nnq` | The `.nnq` reader opens a hand-built file, exposes its tensors and expert blocks, and refuses each malformed layout (`docs/nnq-format.md` §7). |
 | `t_safetensors` | The safetensors reader accepts a well-formed file and refuses malformed ones without reading outside the map. |
 | `t_quant_nvfp4` | The q4 encoders against slow nearest-value searches: e4m3 and e2m1 over every bf16 input and both sides of every rounding boundary, NVFP4 4-over-6 blocks, MXFP8 blocks, u2h blocks and bit layout, whole matrices. |
-| `t_convert` | `nomnom convert` on the tiny checkpoint: native output is byte-identical to the source where it should be; q4 output is within the encoders' error bounds; failures leave no partial file; sharded and single-file checkpoints give the same bytes. |
+| `t_convert` | `nomnom convert` on the tiny checkpoint: native output is byte-identical to the source where it should be; q4 output is within the encoders' error bounds; failures leave no partial file; sharded and single-file checkpoints give the same bytes; the tokenizer region is the blob `nn_tok_build` makes from the same directory. |
 | `t_sample` | The CPU sampler reproduces `tests/ref/ref_sample.py` id for id, plus determinism, penalties and edge cases. |
-| `t_tok` | Pre-tokenizer splits, BPE order, special tokens, the streaming detokenizer, malformed blobs, and chat rendering against `tests/fixtures/chat`. |
-| `t_tok_model` | The tokenizer built from the real model files: the `docs/inkling2.md` §7 chat example encodes to its 19 ids, and a large corpus encodes, pre-tokenizes and round-trips exactly as HF `tokenizers` does. |
+| `t_tok` | Pre-tokenizer splits, BPE order, special tokens, the streaming detokenizer, malformed blobs, the blob built from `tests/fixtures/tok`, and chat rendering against `tests/fixtures/chat`. |
+| `t_tok_model` | The tokenizer `nn_tok_build` builds from the real model files: the `docs/inkling2.md` §7 chat example encodes to its 19 ids, and a large corpus encodes, pre-tokenizes and round-trips exactly as HF `tokenizers` does. |
 | `t_exp` | The `NOMNOM_EXP_*` knob parser reads typed values in table order and refuses unknown names, malformed and out-of-range values, repeats and a description that does not fit. |
 | `t_kl` | The arithmetic behind `nomnom ppl --kl`: log-sum-exp and the top-K KL bound with its tail term against numpy values, top-K selection with ties against brute force, an exact zero for a row against itself, and the quantile rule. |
 | `t_http` | The server's request framing, size caps, deadlines and JSON parsing (including `stream_options.include_usage` and an empty `tools` list), and the stream's usage event, over a socketpair, without a model. |
@@ -143,6 +143,7 @@ To create its fixtures (the reference runs on the CPU, with the engine's dequant
 | Sampler | `build/fixtures/sample` | Delete the directory; `t_sample` regenerates it with `tests/ref/ref_sample.py`, which needs `python3` with numpy (without it, `t_sample` skips). |
 | Tiny executor | `build/fixtures/exec_tiny/<hash>` | Automatic when `tools/ref/*.py` or `tests/ref/gen_exec_noise.py` change; delete the directory to force it. |
 | Tokenizer corpus | `build/fixtures/tok` | Automatic when `tests/ref/gen_tok_ref.py`, `tokenizer.json` or the `tokenizers` version changes. |
+| Tokenizer directory | `tests/fixtures/tok` (committed) | `python3 tests/ref/gen_tok_fixture.py tests/fixtures/tok`, then commit the output. |
 | Chat template | `tests/fixtures/chat` (committed) | `.venv/bin/python tests/ref/gen_chat_ref.py [model_dir]`, then commit the output. |
 | Real model | `~/models/fixtures/q4_chat19` | `tools/ref/dump_fixtures.py`, section 2.6. |
 

@@ -3,7 +3,7 @@
  * table is needed. The BPE merge order follows from the ids (src/tok/tokenizer.h).
  * The added tokens and their special flags come from tokenizer_config.json, the
  * stop ids from generation_config.json. */
-#include "convert_tok.h"
+#include "tok/tok_build.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -11,6 +11,7 @@
 #include <string.h>
 #include <sys/stat.h>
 
+#include "format/fail.h"
 #include "format/json_walk.h"
 #include "format/map.h"
 #include "tok/tokenizer.h"
@@ -143,26 +144,28 @@ static int gen_member(jl_cursor *c, const char *key, void *ctx, char *err, size_
     return 0;
 }
 
-static int parse_json(const char *dir, const char *file, jw_member_fn fn, cfg_t *g) {
-    char path[4096], err[256] = "";
+static int parse_json(const char *dir, const char *file, jw_member_fn fn, cfg_t *g, char *err, size_t errlen) {
+    char path[4096], why[256] = "";
     snprintf(path, sizeof path, "%s/%s", dir, file);
     const uint8_t *map;
     size_t size;
-    if (nn_map_file(path, &map, &size, err, sizeof err) != 0) {
-        fprintf(stderr, "convert: %s\n", err);
-        return -1;
-    }
+    if (nn_map_file(path, &map, &size, why, sizeof why) != 0) return nn_fmt_fail(err, errlen, "%s", why);
     jl_cursor c = {(const char *)map, (const char *)map + size};
-    int rc = jw_object(&c, fn, g, err, sizeof err);
-    if (rc == 0 && jl_peek(&c) != -1) rc = nn_fmt_fail(err, sizeof err, "trailing bytes");
+    int rc = jw_object(&c, fn, g, why, sizeof why);
+    if (rc == 0 && jl_peek(&c) != -1) rc = nn_fmt_fail(why, sizeof why, "trailing bytes");
     nn_unmap_file(map, size);
-    if (rc) fprintf(stderr, "convert: %s: %s\n", path, err);
-    return rc;
+    return rc ? nn_fmt_fail(err, errlen, "%s: %s", path, why) : 0;
 }
 
 /* "<base64> <rank>" per line; ranks must be exactly 0..n-1 in any order. */
-static int parse_tiktoken(
-    const char *path, const uint8_t *m, size_t size, uint8_t **arena, uint32_t **offsets, uint32_t *n_tokens) {
+static int parse_tiktoken(const char *path,
+                          const uint8_t *m,
+                          size_t size,
+                          uint8_t **arena,
+                          uint32_t **offsets,
+                          uint32_t *n_tokens,
+                          char *err,
+                          size_t errlen) {
     uint32_t lines = 0;
     for (size_t i = 0; i < size; i++) lines += m[i] == '\n';
     if (size && m[size - 1] != '\n') lines++;
@@ -173,7 +176,7 @@ static int parse_tiktoken(
     uint8_t *ar = malloc(size + 1);
     int rc = -1;
     if (!len || !at || !raw || !off || !ar) {
-        fprintf(stderr, "convert: out of memory\n");
+        rc = nn_fmt_fail(err, errlen, "out of memory");
         goto done;
     }
     memset(len, 0xFF, (lines + 1) * sizeof *len);
@@ -186,7 +189,7 @@ static int parse_tiktoken(
         char num[16];
         const size_t nl = e - sp - (sp < e);
         if (sp == e || nl == 0 || nl >= sizeof num) {
-            fprintf(stderr, "convert: %s:%u: expected \"<base64> <rank>\"\n", path, ln);
+            rc = nn_fmt_fail(err, errlen, "%s:%u: expected \"<base64> <rank>\"", path, ln);
             goto done;
         }
         memcpy(num, m + sp + 1, nl);
@@ -195,7 +198,7 @@ static int parse_tiktoken(
         const unsigned long rank = strtoul(num, &end, 10);
         const long k = b64_decode(m + p, sp - p, raw + used);
         if (*end || rank >= lines || k <= 0 || len[rank] != UINT32_MAX) {
-            fprintf(stderr, "convert: %s:%u: bad token, rank or duplicate rank\n", path, ln);
+            rc = nn_fmt_fail(err, errlen, "%s:%u: bad token, rank or duplicate rank", path, ln);
             goto done;
         }
         len[rank] = (uint32_t)k;
@@ -206,7 +209,7 @@ static int parse_tiktoken(
     uint32_t pos = 0;
     for (uint32_t r = 0; r < lines; r++) {
         if (len[r] == UINT32_MAX) {
-            fprintf(stderr, "convert: %s: rank %u is missing\n", path, r);
+            rc = nn_fmt_fail(err, errlen, "%s: rank %u is missing", path, r);
             goto done;
         }
         off[r] = pos;
@@ -234,11 +237,11 @@ static int by_id(const void *a, const void *b) {
     return x < y ? -1 : x > y;
 }
 
-int convert_tok(const char *dir, uint8_t **blob, size_t *blob_len) {
-    char path[4096], err[256] = "";
+int nn_tok_build(const char *dir, uint8_t **blob, size_t *blob_len, char *err, size_t errlen) {
+    char path[4096], why[256] = "";
     snprintf(path, sizeof path, "%s/tiktoken/tokenizer.model", dir);
     struct stat st;
-    if (stat(path, &st) != 0) return 0;
+    if (stat(path, &st) != 0) return errno == ENOENT ? 0 : nn_fmt_fail(err, errlen, "%s: %s", path, strerror(errno));
     cfg_t *g = calloc(1, sizeof *g);
     const uint8_t *map = NULL;
     size_t size = 0;
@@ -246,38 +249,35 @@ int convert_tok(const char *dir, uint8_t **blob, size_t *blob_len) {
     uint32_t *offsets = NULL, n_tokens = 0;
     nn_tok_t *t = NULL;
     int rc = -1;
-    if (!g) {
-        fprintf(stderr, "convert: out of memory\n");
-        return -1;
-    }
-    if (parse_json(dir, "tokenizer_config.json", config_member, g) ||
-        parse_json(dir, "generation_config.json", gen_member, g))
+    if (!g) return nn_fmt_fail(err, errlen, "out of memory");
+    if (parse_json(dir, "tokenizer_config.json", config_member, g, err, errlen) ||
+        parse_json(dir, "generation_config.json", gen_member, g, err, errlen))
         goto done;
     if (g->n_eos == 0) {
-        fprintf(stderr, "convert: %s/generation_config.json has no eos_token_id\n", dir);
+        nn_fmt_fail(err, errlen, "%s/generation_config.json has no eos_token_id", dir);
         goto done;
     }
-    if (nn_map_file(path, &map, &size, err, sizeof err) != 0) {
-        fprintf(stderr, "convert: %s\n", err);
+    if (nn_map_file(path, &map, &size, why, sizeof why) != 0) {
+        nn_fmt_fail(err, errlen, "%s", why);
         goto done;
     }
-    if (parse_tiktoken(path, map, size, &arena, &offsets, &n_tokens)) goto done;
+    if (parse_tiktoken(path, map, size, &arena, &offsets, &n_tokens, err, errlen)) goto done;
     for (int i = 0; i < g->n; i++) {
         const uint32_t id = g->id[i];
         const size_t n = strlen(g->text[i]);
         if (id >= n_tokens || offsets[id + 1] - offsets[id] != n || memcmp(arena + offsets[id], g->text[i], n) != 0) {
-            fprintf(stderr, "convert: added token %u \"%s\" does not match the tiktoken file\n", id, g->text[i]);
+            nn_fmt_fail(err, errlen, "%s: added token %u \"%s\" does not match the tiktoken file", path, id,
+                        g->text[i]);
             goto done;
         }
     }
     qsort(g->id, (size_t)g->n, sizeof g->id[0], by_id);
     if (nn_tok_blob_write(arena, offsets, n_tokens, g->id, (uint32_t)g->n, g->eos, (uint32_t)g->n_eos, blob,
                           blob_len)) {
-        fprintf(stderr, "convert: out of memory\n");
+        nn_fmt_fail(err, errlen, "out of memory");
         goto done;
     }
-    if (!(t = nn_tok_open(*blob, *blob_len, err, sizeof err))) {
-        fprintf(stderr, "convert: %s: %s\n", dir, err);
+    if (!(t = nn_tok_open(*blob, *blob_len, err, errlen))) {
         free(*blob);
         *blob = NULL;
         goto done;

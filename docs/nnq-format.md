@@ -259,7 +259,7 @@ The q4 encoders are in `apps/nomnom/quant.c`:
 
 ## 6. Tokenizer region
 
-`tokenizer.offset` must be 16 KiB aligned, `nbytes` nonzero, and the range must lie inside a hashed region. The converter builds it from the checkpoint's `tiktoken/tokenizer.model`, `tokenizer_config.json` and `generation_config.json` (`apps/nomnom/convert_tok.c`). A checkpoint without `tiktoken/tokenizer.model` gives a file with no tokenizer; the text functions of the public API then return `NN_E_UNSUPPORTED`.
+`tokenizer.offset` must be 16 KiB aligned, `nbytes` nonzero, and the range must lie inside a hashed region. The converter builds it from the checkpoint's `tiktoken/tokenizer.model`, `tokenizer_config.json` and `generation_config.json` (`nn_tok_build`, `src/tok/tok_build.c`). A checkpoint without `tiktoken/tokenizer.model` gives a file with no tokenizer; the text functions of the public API then return `NN_E_UNSUPPORTED`.
 
 The blob format is defined in `src/tok/tokenizer.h`. All integers are u32 little-endian:
 

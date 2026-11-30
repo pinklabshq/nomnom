@@ -1,0 +1,30 @@
+{
+  "added_tokens_decoder": {
+    "259": {
+      "content": "<|end_message|>",
+      "special": true,
+      "lstrip": false,
+      "rstrip": false,
+      "single_word": false,
+      "normalized": false
+    },
+    "260": {
+      "content": "<|content_text|>",
+      "special": true,
+      "lstrip": false,
+      "rstrip": false,
+      "single_word": false,
+      "normalized": false
+    },
+    "261": {
+      "content": "<|message_model|>",
+      "special": true,
+      "lstrip": false,
+      "rstrip": false,
+      "single_word": false,
+      "normalized": false
+    }
+  },
+  "eos_token": "<|end_message|>",
+  "model_max_length": 1048576
+}
