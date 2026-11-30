@@ -418,11 +418,31 @@ static int load_factors(nn_weights_t *w, nn_layer_wt_t *L, int l, char *err, siz
     return 0;
 }
 
-/* Binds the [E, rows, cols] expert part t in place; stride is one expert's bytes. */
-static int bind_part(nn_weights_t *w, const hf_tensor_t *t, __unsafe_unretained id<MTLBuffer> *buf, uint64_t *off,
-                     char *err, size_t errlen) {
-    if (t->offset % NN_WT_ALIGN || (t->nbytes / (uint64_t)w->dm.E) % NN_WT_ALIGN || t->nbytes / (uint64_t)w->dm.E > UINT32_MAX)
-        return fail(NN_E_UNSUPPORTED, err, errlen, "tensor %s is not %d-byte aligned per expert", t->name, NN_WT_ALIGN);
+/* Binds the [E, rows, cols] expert part t in place, or copies it into the owned buffer with 16-byte
+ * aligned expert bases when the checkpoint stores it misaligned. The copy counts toward the resident
+ * bytes the open checks against the working set. */
+static int bind_part(nn_weights_t *w,
+                     const hf_tensor_t *t,
+                     __unsafe_unretained id<MTLBuffer> *buf,
+                     uint64_t *off,
+                     uint32_t *stride,
+                     char *err,
+                     size_t errlen) {
+    const uint64_t E = (uint64_t)w->dm.E, raw = t->nbytes / E;
+    if (!raw || raw > UINT32_MAX) return fail(NN_E_UNSUPPORTED, err, errlen, "tensor %s is too large per expert", t->name);
+    if (t->offset % NN_WT_ALIGN || raw % NN_WT_ALIGN) {
+        const uint64_t padded = align_up(raw, NN_WT_ALIGN);
+        if (padded > UINT32_MAX) return fail(NN_E_UNSUPPORTED, err, errlen, "tensor %s is too large per expert", t->name);
+        uint64_t at;
+        uint8_t *dst = own_take(w, padded * (E - 1) + raw, &at);
+        if (dst)
+            for (uint64_t e = 0; e < E; e++) memcpy(dst + e * padded, t->data + e * raw, (size_t)raw);
+        *buf = w->own;
+        *off = at;
+        *stride = (uint32_t)padded;
+        return 0;
+    }
+    *stride = (uint32_t)raw;
     if (!w->binding) return add_span(w, t->shard_index, t->offset, t->offset + t->nbytes, err, errlen);
     const int c = chunk_of(w, t->shard_index, t->offset, t->offset + t->nbytes);
     if (c < 0) return fail(NN_E_FORMAT, err, errlen, "tensor %s lies outside the wrapped spans", t->name);
@@ -456,15 +476,11 @@ static int load_experts(nn_weights_t *w, nn_layer_wt_t *L, int l, char *err, siz
                         st_dtype_name(want_dt[k]), (long long)E, (long long)rows[k], (long long)cols[k]);
     L->xfmt = nv ? NN_QFMT_NVFP4 : NN_QFMT_MXFP8;
     L->w13 = L->w2 = (nn_wt_t){0};
-    L->w13_stride = (uint32_t)(t[0]->nbytes / (uint64_t)E);
-    L->w13_sstride = (uint32_t)(t[1]->nbytes / (uint64_t)E);
-    L->w2_stride = (uint32_t)(t[2]->nbytes / (uint64_t)E);
-    L->w2_sstride = (uint32_t)(t[3]->nbytes / (uint64_t)E);
     int rc;
-    if ((rc = bind_part(w, t[0], &L->w13.buf, &L->w13.off, err, errlen)) ||
-        (rc = bind_part(w, t[1], &L->w13.sbuf, &L->w13.soff, err, errlen)) ||
-        (rc = bind_part(w, t[2], &L->w2.buf, &L->w2.off, err, errlen)) ||
-        (rc = bind_part(w, t[3], &L->w2.sbuf, &L->w2.soff, err, errlen)))
+    if ((rc = bind_part(w, t[0], &L->w13.buf, &L->w13.off, &L->w13_stride, err, errlen)) ||
+        (rc = bind_part(w, t[1], &L->w13.sbuf, &L->w13.soff, &L->w13_sstride, err, errlen)) ||
+        (rc = bind_part(w, t[2], &L->w2.buf, &L->w2.off, &L->w2_stride, err, errlen)) ||
+        (rc = bind_part(w, t[3], &L->w2.sbuf, &L->w2.soff, &L->w2_sstride, err, errlen)))
         return rc;
     return nv ? load_factors(w, L, l, err, errlen) : 0;
 }

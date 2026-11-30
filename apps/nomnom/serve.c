@@ -30,7 +30,7 @@
 #include "api/gen.h"
 #include "api/spec.h"
 #include "cli.h"
-#include "format/nnq.h"
+#include "format/hf.h"
 #include "format/sha256.h"
 #include "http.h"
 #include "tok/chat_template.h"
@@ -126,7 +126,7 @@ struct server {
     disk_write_t *diskq_head, *diskq_tail, *diskq_cur;
     uint64_t diskq_bytes;
     int diskq_closing;
-    uint8_t model_key[NNQ_HEADER_SHA];
+    uint8_t model_key[32];
     uint64_t n_req, n_admitted;
     pthread_mutex_t mu;
     pthread_cond_t work, idle;
@@ -297,32 +297,42 @@ static int spare(const server_t *s, int avoid) {
     return lru;
 }
 
-static uint64_t le64_at(const uint8_t *p) {
-    uint64_t x = 0;
-    for (int i = 0; i < 8; i++) x |= (uint64_t)p[i] << (8 * i);
-    return x;
-}
+/* The checkpoint identity covers config.json and the tensor tables, not the weights, so the size and
+ * modification time of every shard go into the key too: a fine-tune with the same layout must not
+ * reuse another model's cached contexts. */
+static int name_cmp(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
 
-static int model_key_read(const char *path, uint8_t out[NNQ_HEADER_SHA], char *err, size_t errsz) {
-    FILE *f = fopen(path, "rb");
-    if (!f) {
-        snprintf(err, errsz, "%s: %s", path, strerror(errno));
-        return -1;
+static int model_key_read(const char *path, uint8_t out[32], char *err, size_t errsz) {
+    hf_model_t *hf = NULL;
+    if (hf_open(&hf, path, err, errsz) != NN_OK) return -1;
+    nn_sha256_t h;
+    nn_sha256_init(&h);
+    nn_sha256_update(&h, hf->identity, 32);
+    hf_close(hf);
+    DIR *d = opendir(path);
+    if (!d) return -1;
+    char *names[256];
+    int n = 0;
+    struct dirent *e;
+    while ((e = readdir(d)) && n < 256) {
+        const size_t len = strlen(e->d_name);
+        if (len > 12 && !strcmp(e->d_name + len - 12, ".safetensors") && (names[n] = strdup(e->d_name))) n++;
     }
-    uint8_t pre[NNQ_PREAMBLE];
-    uint64_t hlen = 0;
-    int ok = fread(pre, 1, sizeof pre, f) == sizeof pre && !memcmp(pre, "NNQ3", 4);
-    if (ok) {
-        hlen = le64_at(pre + 8);
-        ok = hlen <= INT64_MAX - NNQ_PREAMBLE && fseeko(f, (off_t)(NNQ_PREAMBLE + hlen), SEEK_SET) == 0 &&
-             fread(out, 1, NNQ_HEADER_SHA, f) == NNQ_HEADER_SHA;
+    closedir(d);
+    qsort(names, (size_t)n, sizeof *names, name_cmp);
+    for (int i = 0; i < n; i++) {
+        char p[2048];
+        struct stat st;
+        snprintf(p, sizeof p, "%s/%s", path, names[i]);
+        nn_sha256_update(&h, names[i], strlen(names[i]) + 1);
+        if (stat(p, &st) == 0) {
+            const uint64_t v[3] = {(uint64_t)st.st_size, (uint64_t)st.st_mtimespec.tv_sec,
+                                   (uint64_t)st.st_mtimespec.tv_nsec};
+            nn_sha256_update(&h, v, sizeof v);
+        }
+        free(names[i]);
     }
-    const int e = errno;
-    fclose(f);
-    if (!ok) {
-        snprintf(err, errsz, "%s: cannot read the model key%s%s", path, e ? ": " : "", e ? strerror(e) : "");
-        return -1;
-    }
+    nn_sha256_final(&h, out);
     return 0;
 }
 

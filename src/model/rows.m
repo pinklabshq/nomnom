@@ -144,10 +144,9 @@ int nn_rows_pipes_init(nn_rows_pipes_t *p, nn_gpu_t *g, const nn_weights_t *w, i
         dst = nn_gpu_pipeline_fc(g, fn, fcs, n);                                                                       \
         if (!dst && !bad) bad = fn;                                                                                    \
     } while (0)
-    const nn_fc_t rows = {NN_FC_ROWS, 0, R}, nv = {NN_FC_ROWS_FMT, 0, NN_QFMT_NVFP4};
-    const nn_fc_t head_fmt = {NN_FC_ROWS_FMT, 0, w->unembed.fmt == NNQ_NVFP4 ? NN_QFMT_NVFP4 : NN_QFMT_MXFP8};
-    const nn_fc_t fproj[2] = {rows, nv}, fwo[3] = {rows, nv, {NN_FC_ROWS_SCONV, 1, 1}};
-    const nn_fc_t fhead[3] = {rows, head_fmt, {NN_FC_ROWS_SOFTCAP, 1, 1}};
+    const nn_fc_t rows = {NN_FC_ROWS, 0, R}, bf16 = {NN_FC_ROWS_FMT, 0, NN_QFMT_BF16};
+    const nn_fc_t fproj[2] = {rows, bf16}, fwo[3] = {rows, bf16, {NN_FC_ROWS_SCONV, 1, 1}};
+    const nn_fc_t fhead[3] = {rows, bf16, {NN_FC_ROWS_SOFTCAP, 1, 1}};
     PIPE(p->pack, "rows_pack", NULL, 0);
     PIPE(p->proj, "gemv_rows", fproj, 2);
     PIPE(p->wo, "gemv_rows", fwo, 3);
@@ -175,10 +174,10 @@ int nn_rows_pipes_init(nn_rows_pipes_t *p, nn_gpu_t *g, const nn_weights_t *w, i
     p->pv[1] = p->pv[0];
     PIPE(p->commit, "kv_commit_rows", fd, 1);
     PIPE(p->ring, "kv_ring_rows", fd, 1);
-    const nn_fc_t fn = {NN_FC_ATTN_RES_NORM, 1, 1}, fm = {NN_FC_MSG_ROWS, 1, 1};
+    const nn_fc_t fn = {NN_FC_ATTN_RES_NORM, 1, 1};
     PIPE(p->attn_res_norm, "attn_res_T", &fn, 1);
-    PIPE(p->msg_down, "msg_gate_down_q", &fm, 1);
-    PIPE(p->msg_out, "msg_gate_out_q", &fm, 1);
+    PIPE(p->msg_down, "msg_gate_down_rows", &rows, 1);
+    PIPE(p->msg_out, "msg_gate_out_rows", &rows, 1);
     PIPE(p->argmax, "argmax_rows", NULL, 0);
 #undef PIPE
     if (bad) {
@@ -190,16 +189,16 @@ int nn_rows_pipes_init(nn_rows_pipes_t *p, nn_gpu_t *g, const nn_weights_t *w, i
 }
 
 const char *nn_rows_unsupported(const nn_weights_t *w) {
-    if (w->unembed.fmt != NNQ_NVFP4 && w->unembed.fmt != NNQ_MXFP8) return "the unembedding is not NVFP4 or MXFP8";
+    if (w->unembed.fmt != NNQ_BF16) return "the unembedding is not BF16";
     if (w->dm.W > NN_AF_MAX_KEYS) return "the local window exceeds the fused attention's keys";
     for (int l = 0; l < NN_LAYERS; l++) {
         const nn_layer_wt_t *L = &w->layer[l];
         const nn_wt_t *t[6] = {&L->uq, &L->wk, &L->wv, &L->wo, &L->k_dyn, &L->v_dyn};
         for (int i = 0; i < (L->global ? 6 : 4); i++)
-            if (t[i]->fmt != NNQ_NVFP4) return "a dense projection is not NVFP4 (multi-row steps need a q4 file)";
+            if (t[i]->fmt != NNQ_BF16) return "a dense projection is not BF16";
         for (int c = 0; L->loop && c < 4; c++)
-            if (L->ctl_down[c].fmt != NNQ_NVFP4 || L->ctl_forget[c].fmt != NNQ_NVFP4 || L->ctl_gain[c].fmt != NNQ_NVFP4)
-                return "a message gate is not NVFP4 (multi-row steps need a q4 file)";
+            if (L->ctl_down[c].fmt != NNQ_BF16 || L->ctl_forget[c].fmt != NNQ_BF16 || L->ctl_gain[c].fmt != NNQ_BF16)
+                return "a message gate is not BF16";
     }
     return NULL;
 }
@@ -335,30 +334,23 @@ static void msg_gate(rx_t *x, size_t xo, size_t x_gs, size_t mo, const nn_layer_
     const NSUInteger down_tg = (NSUInteger)(x->m->rank / NN_MSG_DOWN_ROWS_PER_TG);
     const NSUInteger out_tg = (NSUInteger)(D / NN_MSG_OUT_ROWS_PER_TG);
     const nn_msgr_args ra = {(int32_t)(slot(x) / 4), (int32_t)D, 4 * (int32_t)x->m->rank, 0};
-    nn_msgq_args a = {
-        (int32_t)D, (int32_t)x->m->rank, (int32_t)(x_gs / 4), L->ctl_stride[0], L->ctl_sstride[0], x->m->eps, {0}, {0}};
-    for (int g = 0; g < ng; g++) a.f[g] = dn[g].factor;
-    sx(x, xo, NN_MSGQ_BUF_X);
-    sx(x, mo, NN_MSGQ_BUF_M);
-    sw(x, dn, NN_MSGQ_BUF_W);
-    nn_set_buf(x->e, dn->sbuf, dn->soff, NN_MSGQ_BUF_S);
-    sx(x, x->L.z, NN_MSGQ_BUF_Z);
-    nn_set_bytes(x->e, &a, sizeof a, NN_MSGQ_BUF_ARGS);
-    nn_set_bytes(x->e, &ra, sizeof ra, NN_MSGQ_BUF_ROWS);
-    nn_dispatch(x->e, x->rp->msg_down, down_tg, (NSUInteger)ng, (NSUInteger)x->R, NN_MSG_DOWN_TG);
-    a.w_stride = L->ctl_stride[1];
-    a.s_stride = L->ctl_sstride[1];
-    for (int g = 0; g < ng; g++) {
-        a.f[g] = fg[g].factor;
-        a.f2[g] = gn[g].factor;
-    }
-    sw(x, fg, NN_MSGQ_BUF_W);
-    nn_set_buf(x->e, fg->sbuf, fg->soff, NN_MSGQ_BUF_S);
-    sw(x, gn, NN_MSGQ_BUF_W2);
-    nn_set_buf(x->e, gn->sbuf, gn->soff, NN_MSGQ_BUF_S2);
-    sx(x, out, NN_MSGQ_BUF_OUT);
-    nn_set_bytes(x->e, &a, sizeof a, NN_MSGQ_BUF_ARGS);
-    nn_dispatch(x->e, x->rp->msg_out, out_tg, (NSUInteger)ng, (NSUInteger)x->R, NN_MSG_TG);
+    const nn_msg_args a = {(int32_t)D,
+                           (int32_t)x->m->rank,
+                           (int32_t)(x_gs / 4),
+                           (int32_t)(L->ctl_stride[0] / 2),
+                           (int32_t)(L->ctl_stride[1] / 2),
+                           x->m->eps};
+    sx(x, xo, NN_MSG_BUF_X);
+    sx(x, mo, NN_MSG_BUF_M);
+    sw(x, dn, NN_MSG_BUF_DOWN);
+    sx(x, x->L.z, NN_MSG_BUF_Z);
+    nn_set_bytes(x->e, &a, sizeof a, NN_MSG_BUF_ARGS);
+    nn_set_bytes(x->e, &ra, sizeof ra, NN_MSG_BUF_ROWS);
+    nn_dispatch(x->e, x->rp->msg_down, down_tg, (NSUInteger)ng, 1, NN_MSG_DOWN_TG);
+    sw(x, fg, NN_MSG_BUF_F);
+    sw(x, gn, NN_MSG_BUF_GN);
+    sx(x, out, NN_MSG_BUF_OUT);
+    nn_dispatch(x->e, x->rp->msg_out, out_tg, (NSUInteger)ng, 1, NN_MSG_TG);
 }
 
 /* The decode split path for every row past attn_fused's keys, batched over rows. */
