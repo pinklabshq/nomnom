@@ -1,20 +1,27 @@
 #!/bin/sh
-# kl.sh - save the q4 reference distributions of the evaluation corpus, or compare a model against them.
+# kl.sh - save the evaluation corpus's reference distributions, or compare a model against them.
 #
-#   tools/eval/kl.sh save <model.nnq> [decode] [prefill] [long]
-#   tools/eval/kl.sh cmp  <model.nnq> [decode] [prefill] [long]      (default: decode)
+#   tools/eval/kl.sh save [<checkpoint-dir>] [decode] [prefill] [long]
+#   tools/eval/kl.sh cmp  [<checkpoint-dir>] [decode] [prefill] [long]      (default: decode)
 #
-# decode: short.txt at --ctx 2048 --chunk 1 (one decode step per token); prefill: the same text in
-# 512-token chunks; long: long-origin.txt at --ctx 16384 in 512-token chunks. NOMNOM_EXP_* variables
-# pass through to nomnom. EVAL_DIR (~/models/evals) holds corpus/ and the reference directory
-# REF (default $EVAL_DIR/ref-q4-99b0ca2). cmp prints one JSON line per path after the text report.
+# The model defaults to ~/models/inkling-2-mini. decode: short.txt at --ctx 2048 --chunk 1 (one decode
+# step per token); prefill: the same text in 512-token chunks; long: long-origin.txt at --ctx 16384 in
+# 512-token chunks. NOMNOM_EXP_* variables pass through to nomnom. EVAL_DIR (~/models/evals) holds
+# corpus/ and the reference directory REF (default $EVAL_DIR/ref-native-809382e). cmp prints one JSON
+# line per path after the text report.
 set -eu
-mode=${1:?usage: kl.sh save|cmp <model.nnq> [decode] [prefill] [long]}
-model=${2:?missing model}
-shift 2
+mode=${1:?usage: kl.sh save|cmp [<checkpoint-dir>] [decode] [prefill] [long]}
+shift
+case ${1:-} in
+'' | decode | prefill | long) model=$HOME/models/inkling-2-mini ;;
+*)
+    model=$1
+    shift
+    ;;
+esac
 [ $# -gt 0 ] || set -- decode
 EVAL_DIR=${EVAL_DIR:-$HOME/models/evals}
-REF=${REF:-$EVAL_DIR/ref-q4-99b0ca2}
+REF=${REF:-$EVAL_DIR/ref-native-809382e}
 NOMNOM=${NOMNOM:-build/nomnom}
 for path in "$@"; do
     case $path in

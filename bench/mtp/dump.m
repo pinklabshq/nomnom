@@ -21,7 +21,7 @@
 static const int taps[3] = {4, 22, 40};
 
 static int usage(void) {
-    fprintf(stderr, "usage: mtp_dump <model.nnq> <out_prefix> (--chat TEXT | --ids A,B,...) [--gen N (256)] "
+    fprintf(stderr, "usage: mtp_dump <checkpoint-dir> <out_prefix> (--chat TEXT | --ids A,B,...) [--gen N (256)] "
                     "[--effort LEVEL] [--ctx N (1024)]\n");
     return 2;
 }

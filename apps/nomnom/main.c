@@ -18,8 +18,6 @@ static void usage(FILE *f) {
             "  chat      chat interactively, one user turn per input line\n"
             "  bench     measure prefill, time to first token and decode throughput\n"
             "  ppl       measure perplexity over a text file, or logit agreement with reference fixtures\n"
-            "  convert   convert a Hugging Face checkpoint to a .nnq file\n"
-            "  verify    check a .nnq file's structure and SHA-256 hashes\n"
             "\n"
             "model:  inkling-2-mini, an org/repo id, or a checkpoint directory\n"
             "cache:  $HF_HUB_CACHE, else $HF_HOME/hub, else ~/.cache/huggingface/hub\n"
@@ -51,8 +49,6 @@ int main(int argc, char **argv) {
         usage(stdout);
         return 0;
     }
-    if (!strcmp(cmd, "convert")) return cmd_convert(n, rest);
-    if (!strcmp(cmd, "verify")) return cmd_verify(n, rest);
     if (!strcmp(cmd, "run")) return cmd_run(n, rest);
     if (!strcmp(cmd, "chat")) return cmd_chat(n, rest);
     if (!strcmp(cmd, "bench")) return cmd_bench(n, rest);

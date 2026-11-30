@@ -6,7 +6,7 @@
 //   (3) dispatch ramp: 0.25 .. 64 MB contiguous regions, one dispatch per command buffer and ten
 //       such dispatches back to back in one command buffer, reported per dispatch
 //   (4) start alignment: scattered 2.99 MB chunks starting at 16 KB, +4 KB and +256 B
-//   (5) --nnq FILE: the same reading out of a real .nnq file wrapped with newBufferWithBytesNoCopy
+//   (5) --file FILE: the same reading out of a real checkpoint shard wrapped with newBufferWithBytesNoCopy
 // Each threadgroup reads a contiguous 16 KB span of one chunk with 256 threads x 4 uint4 (coalesced
 // 512 B per simdgroup per load, 4 loads in flight per thread), and writes once per simdgroup so the
 // loads are not eliminated. Time is the command buffer's GPUEndTime - GPUStartTime, best of 5 after
@@ -161,22 +161,22 @@ static int parse_offsets(const char *s, uint64_t *o, int max) {
 int main(int argc, char **argv) {
     @autoreleasepool {
         double gb = 12.0;
-        const char *nnq = NULL;
+        const char *file = NULL;
         uint64_t offs[MAXOFF];
         int noffs = 0;
         uint64_t chunk = 2985984;
         for (int i = 1; i < argc; i++) {
             if (!strcmp(argv[i], "--gb") && i + 1 < argc) {
                 gb = atof(argv[++i]);
-            } else if (!strcmp(argv[i], "--nnq") && i + 1 < argc) {
-                nnq = argv[++i];
+            } else if (!strcmp(argv[i], "--file") && i + 1 < argc) {
+                file = argv[++i];
             } else if (!strcmp(argv[i], "--chunk") && i + 1 < argc) {
                 chunk = strtoull(argv[++i], NULL, 0);
             } else if (!strcmp(argv[i], "--offsets") && i + 1 < argc) {
                 noffs = parse_offsets(argv[++i], offs, MAXOFF);
                 if (noffs < 0) die("--offsets: bad list");
             } else {
-                fprintf(stderr, "usage: %s [--gb N] [--nnq FILE --offsets LIST --chunk BYTES]\n", argv[0]);
+                fprintf(stderr, "usage: %s [--gb N] [--file FILE --offsets LIST --chunk BYTES]\n", argv[0]);
                 return 1;
             }
         }
@@ -202,12 +202,12 @@ int main(int argc, char **argv) {
         printf("device: %s\n", dev.name.UTF8String);
         pstate = pipe_for("gp_read");
 
-        if (nnq) {
-            if (noffs <= 0) die("--nnq needs --offsets");
+        if (file) {
+            if (noffs <= 0) die("--file needs --offsets");
             if (chunk % 16) die("--chunk must be a multiple of 16");
-            int fd = open(nnq, O_RDONLY);
+            int fd = open(file, O_RDONLY);
             if (fd < 0) {
-                perror(nnq);
+                perror(file);
                 return 1;
             }
             struct stat st;
@@ -226,7 +226,7 @@ int main(int argc, char **argv) {
             if (dev.maxBufferLength < piece) piece = (uint64_t)dev.maxBufferLength / page * page;
             nbuf = (uint32_t)((len + piece - 1) / piece);
             if (nbuf > MAXBUF) {
-                fprintf(stderr, "%s: %u pieces of <= %.2f GB do not fit in %u buffers\n", nnq, nbuf, piece / 1e9,
+                fprintf(stderr, "%s: %u pieces of <= %.2f GB do not fit in %u buffers\n", file, nbuf, piece / 1e9,
                         MAXBUF);
                 return 1;
             }
@@ -268,7 +268,7 @@ int main(int argc, char **argv) {
                 total += chunk;
             }
             outbuf = [dev newBufferWithLength:1u << 20 options:MTLResourceStorageModeShared];
-            printf("file: %s, %.2f GB, %u pieces of <= %.2f GB (%zu B pages)\n", nnq, len / 1e9, nbuf, piece / 1e9,
+            printf("file: %s, %.2f GB, %u pieces of <= %.2f GB (%zu B pages)\n", file, len / 1e9, nbuf, piece / 1e9,
                    page);
             printf("\n(5) real file, %d chunks of %.2f MB in one dispatch\n", noffs, chunk / 1e6);
             printf("  %-10s %10s %8s\n", "chunks", "GB/s", "us");

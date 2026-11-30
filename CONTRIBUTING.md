@@ -16,7 +16,7 @@ nomnom builds and runs only on Apple Silicon Macs with macOS 15 or later. You ne
   python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
   ```
 
-- For the real-model tests, the checkpoint in `~/models/inkling-2-mini` and a q4 `.nnq` at `~/models/inkling-2-mini-q4.nnq` (`docs/testing.md` §1.1)
+- For the real-model tests, the checkpoint directory at `~/models/inkling-2-mini` (`docs/testing.md` §1.1)
 
 ## The gate
 
@@ -24,7 +24,7 @@ nomnom builds and runs only on Apple Silicon Macs with macOS 15 or later. You ne
 make check
 ```
 
-runs the test suite, the mutation pass and the suite again under ASan and UBSan. It must pass before you open a PR. Skipped tests are fine when you lack the model files, but if your change touches the converter, the executor or the tokenizer, run the tests that exercise them (`t_convert`, `t_exec_tiny`, `t_exec_real`, `t_generate`, `t_tok_model`) and say so in the PR.
+runs the test suite, the mutation pass and the suite again under ASan and UBSan. It must pass before you open a PR. Skipped tests are fine when you lack the model files, but if your change touches the checkpoint reader, the executor or the tokenizer, run the tests that exercise them (`t_hf`, `t_exec_tiny`, `t_exec_real`, `t_generate`, `t_tok_model`) and say so in the PR.
 
 The code must compile without warnings under `-Wall -Wextra -Werror -Wshadow -Wstrict-prototypes -Wmissing-prototypes`. Run `make fmt` before committing.
 
@@ -62,7 +62,7 @@ Maintainers cut releases from `main`:
 
 ## Reporting bugs
 
-Open a [bug report](https://github.com/pinklabshq/nomnom/issues/new?template=bug_report.md) with your machine model, memory size, macOS version, the command that failed and its output. For a wrong-output bug, include the `.nnq` header's `quant` value and whether `nomnom verify` passes.
+Open a [bug report](https://github.com/pinklabshq/nomnom/issues/new?template=bug_report.md) with your machine model, memory size, macOS version, the command that failed and its output. For a wrong-output bug, include the checkpoint directory you opened and the commit.
 
 ## License
 

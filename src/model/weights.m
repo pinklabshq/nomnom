@@ -13,10 +13,10 @@
 #include "nomnom/nomnom.h"
 
 enum {
-    F_BF16 = 1 << NNQ_BF16,
-    F_F32 = 1 << NNQ_F32,
-    F_NVFP4 = 1 << NNQ_NVFP4,
-    F_MXFP8 = 1 << NNQ_MXFP8,
+    F_BF16 = 1 << NN_FMT_BF16,
+    F_F32 = 1 << NN_FMT_F32,
+    F_NVFP4 = 1 << NN_FMT_NVFP4,
+    F_MXFP8 = 1 << NN_FMT_MXFP8,
     F_GEMV = F_BF16 | F_NVFP4 | F_MXFP8,
     F_SEG = F_BF16 | F_NVFP4, /* the gemv_seg formats: attention projections */
 };
@@ -171,7 +171,7 @@ static uint8_t *own_take(nn_weights_t *w, uint64_t n, uint64_t *off) {
     return w->own_p + *off;
 }
 
-static int fmt_of(st_dtype_t dt) { return dt == ST_BF16 ? NNQ_BF16 : dt == ST_F32 ? NNQ_F32 : 0; }
+static int fmt_of(st_dtype_t dt) { return dt == ST_BF16 ? NN_FMT_BF16 : dt == ST_F32 ? NN_FMT_F32 : 0; }
 
 /* Finds the tensor named by fmt..., which must have one of the formats in fmts and the shape
  * [d0] / [d0, d1] / [d0, d1, d2] (ndim 1..3), except that a 2-D tensor may hold more rows than d0,
@@ -298,7 +298,7 @@ static int resolve_rows(nn_weights_t *w,
     int rc = lookup(w, &t, F_BF16, 2, rows, cols, 0, 1, err, errlen, fmt, ap);
     va_end(ap);
     if (rc) return rc;
-    *o = (nn_wt_t){.fmt = NNQ_BF16, .rows = rows, .cols = cols, .factor = 1.0f};
+    *o = (nn_wt_t){.fmt = NN_FMT_BF16, .rows = rows, .cols = cols, .factor = 1.0f};
     return bind(w, o, t, (uint64_t)rows * (uint64_t)cols * 2, err, errlen);
 }
 
@@ -329,7 +329,7 @@ static int concat_bf16(nn_weights_t *w,
     }
     uint64_t off;
     uint8_t *dst = own_take(w, total, &off);
-    *o = (nn_wt_t){.fmt = NNQ_BF16, .rows = sum, .cols = cols, .factor = 1.0f};
+    *o = (nn_wt_t){.fmt = NN_FMT_BF16, .rows = sum, .cols = cols, .factor = 1.0f};
     if (!dst) return 0;
     for (int i = 0; i < n; i++) {
         memcpy(dst, t[i]->data, t[i]->nbytes);
@@ -398,7 +398,7 @@ static int load_factors(nn_weights_t *w, nn_layer_wt_t *L, int l, char *err, siz
     }
     uint64_t off;
     uint8_t *dst = own_take(w, (uint64_t)(2 * E) * 4, &off);
-    L->factors = (nn_wt_t){.fmt = NNQ_F32, .rows = 2, .cols = E, .factor = 1.0f};
+    L->factors = (nn_wt_t){.fmt = NN_FMT_F32, .rows = 2, .cols = E, .factor = 1.0f};
     for (int k = 0; k < 2; k++) {
         const float d = bf16_round(f32_at(den[k]->data, 0));
         if (!isfinite(d) || !(d > 0))

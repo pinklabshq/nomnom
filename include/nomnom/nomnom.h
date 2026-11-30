@@ -20,7 +20,7 @@ extern "C" {
 enum {
     NN_OK = 0,
     NN_E_IO = -1,          /* file, mmap or out of memory */
-    NN_E_FORMAT = -2,      /* artifact or header problem */
+    NN_E_FORMAT = -2,      /* checkpoint or config problem */
     NN_E_GPU = -3,         /* Metal failure */
     NN_E_CTX = -4,         /* context window exhausted */
     NN_E_ARG = -5,         /* bad argument */
@@ -70,7 +70,7 @@ typedef struct {
     double decode_ms;          /* time inside nn_decode_step and nn_step_batch, plus for each nn_generate the time
                                   from its first decode step to its return, callbacks and detokenization included */
     double ttft_ms;            /* last nn_generate call: start to first token */
-    int64_t weights_bytes;     /* mapped artifact size */
+    int64_t weights_bytes;     /* weight bytes wrapped into GPU buffers */
     int64_t kv_reserved_bytes; /* GPU memory the context holds for its KV caches and conv states */
     int64_t pos;               /* same as nn_ctx_pos */
     int64_t spec_steps;        /* speculative verify steps run with NOMNOM_EXP_SPEC */
@@ -93,7 +93,8 @@ typedef struct {
  * 0); other errors skip it. Return nonzero to stop generation. */
 typedef int (*nn_token_cb_t)(void *user, int32_t id, const char *text, size_t len);
 
-/* opts may be NULL for defaults. The file stays mapped until nn_model_close. */
+/* opts may be NULL for defaults; path is a checkpoint directory. Its shards stay mapped until
+ * nn_model_close. */
 int nn_model_open(const char *path, const nn_open_opts_t *opts, nn_model_t **out);
 void nn_model_close(nn_model_t *m);
 const char *nn_model_family(const nn_model_t *m);  /* a static string; NULL for a NULL model */
@@ -183,8 +184,8 @@ int nn_decode_step(nn_ctx_t *c, int32_t id);
  * picked on the GPU (ties to the smallest index), so greedy rows need not read
  * their logits; next may be NULL. NN_E_ARG for a bad argument, a context of
  * another model or an id the model cannot embed, NN_E_CTX when a context is
- * full, NN_E_UNSUPPORTED for n > 1 on a file the batched kernels cannot read
- * (q4 files only); nothing runs in these cases. NN_E_GPU leaves every context
+ * full, NN_E_UNSUPPORTED for n > 1 on a model the batched kernels cannot run;
+ * nothing runs in these cases. NN_E_GPU leaves every context
  * of the step to be reset. */
 int nn_step_batch(nn_model_t *m, nn_ctx_t *const *ctxs, const int32_t *ids, int n, int32_t *next);
 /* Greedy steps in flight for one context: submit queues tok as the next step's input (-1 uses the

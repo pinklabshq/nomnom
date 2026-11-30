@@ -3,7 +3,7 @@
 Usage:
   dump_fixtures.py CKPT OUT --ids 1,2,3            explicit token ids
   dump_fixtures.py CKPT OUT --tokens 24 --seed 0   ids drawn uniformly from [0, Vu) with torch's seeded generator
-  CKPT may be an HF checkpoint dir or a converted .nnq file.
+  CKPT is a Hugging Face checkpoint directory.
   options: --exact-dequant (engine dequantization), --dtype float32|float64 (default float32: HF bf16 numerics; float64: exact math, f32 amax/denominator
            unless --hf-bf16-scale-rounding is given), --no-visit-h, --attn, --threads N (default 1)
 

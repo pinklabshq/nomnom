@@ -1,15 +1,15 @@
 #!/bin/sh
 # scoreboard.sh - five speed numbers and a quality summary for one model.
 #
-#   bench/scoreboard.sh <model.nnq> [--quick] [--dry-run]
+#   bench/scoreboard.sh [<checkpoint-dir>] [--quick] [--dry-run]
 #
-# NOMNOM (build/nomnom), PROFILE (build/profile), REF (~/models/evals/ref-q4-99b0ca2) and LOCK
-# (~/.cache/nomnom/gpu.lock) override the paths. --quick skips SB4 and the KL comparison.
-# NOMNOM_EXP_* variables pass through and are recorded in the header.
+# The model defaults to ~/models/inkling-2-mini. NOMNOM (build/nomnom), PROFILE (build/profile), REF
+# (~/models/evals/ref-native-809382e) and LOCK (~/.cache/nomnom/gpu.lock) override the paths. --quick
+# skips SB4 and the KL comparison. NOMNOM_EXP_* variables pass through and are recorded in the header.
 set -u
 
 usage() {
-    echo "usage: bench/scoreboard.sh <model.nnq> [--quick] [--dry-run]" >&2
+    echo "usage: bench/scoreboard.sh [<checkpoint-dir>] [--quick] [--dry-run]" >&2
 }
 
 quick=0
@@ -31,14 +31,11 @@ for arg in "$@"; do
         ;;
     esac
 done
-[ -n "$model" ] || {
-    usage
-    exit 2
-}
+model=${model:-$HOME/models/inkling-2-mini}
 
 NOMNOM=${NOMNOM:-build/nomnom}
 PROFILE=${PROFILE:-build/profile}
-REF=${REF:-$HOME/models/evals/ref-q4-99b0ca2}
+REF=${REF:-$HOME/models/evals/ref-native-809382e}
 LOCK=${LOCK:-$HOME/.cache/nomnom/gpu.lock}
 
 json_escape() {

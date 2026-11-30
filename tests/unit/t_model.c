@@ -229,7 +229,7 @@ int main(void) {
     CHECK(nn_model_resolve(dir, out, sizeof out, err, sizeof err) == 0 && !strcmp(out, dir),
           "an existing directory resolves to itself");
 
-    join(file, sizeof file, g_tmp, "model.nnq");
+    join(file, sizeof file, g_tmp, "model.bin");
     CHECK(write_file(file, "not a checkpoint") == 0, "write a temporary file");
     CHECK(nn_model_kind(file) == NN_MODEL_KIND_PATH, "an existing file classifies as a path");
     CHECK(nn_model_resolve(file, out, sizeof out, err, sizeof err) == 0 && !strcmp(out, file),

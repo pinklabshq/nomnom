@@ -109,7 +109,7 @@ int nn_exec_greedy_cancel(nn_exec_ctx_t *c, char *err, size_t errlen);
  * row's are its nn_exec_logits. With pick, pick[i] is row i's argmax, found on the GPU (ties to the
  * lowest id). One row runs the decode graph. Waits for the GPU. NN_E_ARG for a bad row list or id,
  * NN_E_CTX when a context cannot hold its rows (nothing runs in either case), NN_E_UNSUPPORTED for a
- * file the multi-row kernels cannot read (q4 files only), NN_E_GPU as nn_exec_run. */
+ * model the multi-row kernels cannot run, NN_E_GPU as nn_exec_run. */
 typedef struct {
     nn_exec_ctx_t *c;
     int32_t tok;

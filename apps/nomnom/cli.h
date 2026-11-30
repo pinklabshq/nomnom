@@ -82,8 +82,6 @@ void reply_parts_step(reply_parts_t *r, int32_t id);
 void printer_init(printer_t *p, nn_model_t *m, int chat);
 int print_token(void *user, int32_t id, const char *text, size_t len); /* nn_token_cb_t over a printer_t */
 
-int cmd_convert(int argc, char **argv);
-int cmd_verify(int argc, char **argv);
 int cmd_run(int argc, char **argv);
 int cmd_chat(int argc, char **argv);
 int cmd_bench(int argc, char **argv);

@@ -6,7 +6,7 @@ nomnom runs one model, Inkling-2-Mini (`docs/inkling2.md`), on the GPU of an App
 
 ```
  apps/nomnom (CLI)                                         your program
- convert verify run chat bench ppl serve                         |
+ run chat bench ppl serve pull list                              |
       |        \__________________ include/nomnom/nomnom.h ______/
       |                                     |
       |                              build/libnomnom.a
@@ -15,7 +15,7 @@ nomnom runs one model, Inkling-2-Mini (`docs/inkling2.md`), on the GPU of an App
       |        src/sample   CPU sampler
       |        src/model    weights -> ctx -> graph -> exec
       |        src/gpu      Metal device, abi.h, kv_layout.h, kernels/*.metal
-      +------> src/format   .nnq reader, checkpoint directory reader, safetensors, sha256, mmap
+      +------> src/format   checkpoint directory reader, safetensors, sha256, mmap
                src/util     JSON scanner
 
  tests/unit, tests/gpu      test programs, link libnomnom.a + tests/ref (C references)
@@ -27,7 +27,7 @@ nomnom runs one model, Inkling-2-Mini (`docs/inkling2.md`), on the GPU of an App
 | Directory | Contents |
 |---|---|
 | `src/api` | `src/api/nomnom.c`: the public API in `include/nomnom/nomnom.h`. Opens the model, owns contexts, runs `nn_generate` and `nn_step_batch`, keeps `nn_stats_t`. `gen.h` is the token side of a generation (picking, penalties, UTF-8 withholding, stop strings, the callback), which `nn_generate` and the server share. `test_hooks.h` exposes the executor context behind a public one to the tests. |
-| `src/format` | `nnq.c` (the `.nnq` reader, `docs/nnq-format.md`), `hf.c` (the Hugging Face checkpoint directory reader), `nn_config.c` (the model config fields and their limits), `safetensors.c` (one safetensors file), `sha256.c` (multithreaded region hashing), `map.c` (mmap), `json_walk.c`, `fail.c` (the readers' error helper). |
+| `src/format` | `hf.c` (the Hugging Face checkpoint directory reader), `nn_config.c` (the model config fields and their limits), `safetensors.c` (one safetensors file), `sha256.c` (multithreaded region hashing), `map.c` (mmap), `json_walk.c`, `fail.c` (the readers' error helper). |
 | `src/model` | `weights.m` (file to Metal buffers), `ctx.m` (per-sequence GPU state), `graph.m` (encodes one token), `prefill.m` (encodes a chunk of prompt tokens with the batched kernels), `rows.m` (encodes a multi-row decode step, `docs/multirow.md`), `exec.m` (runs tokens, owns command buffers), `enc.h` (encoder helpers shared by the graph, the prefill and the context layout), `prof.h` (kernel-group marks for `make profile`; empty unless compiled with `NN_PROFILE`). |
 | `src/gpu` | `device.m` (device, queue, library, pipeline cache, no-copy wrapping, residency sets), `abi.h` (the host/kernel contract, `docs/kernels.md`), `kv_layout.h`, `kernels/` (Metal sources). |
 | `src/tok` | `tok_build.c` (the tokenizer blob, built from a checkpoint directory), `tokenizer.c` (byte-level BPE over that blob), `pretok.c` (the o200k split regex, hand-written over the tables in `unicode_tables.h`), `chat_template.c`. |
@@ -49,9 +49,9 @@ nomnom runs one model, Inkling-2-Mini (`docs/inkling2.md`), on the GPU of an App
 
 `model` is an alias (`inkling-2-mini`), an `org/repo` id, or a checkpoint directory; `model.c` resolves it against the Hugging Face hub cache and downloads the checkpoint's needed files when they are missing.
 
-The converter is in `apps/`, not `src/`, because the runtime never reads safetensors or quantizes.
+The runtime reads the checkpoint's safetensors itself, so `apps/` only resolves a model name to a directory.
 
-**`tests/`** holds C and Objective-C test programs, scalar C references in `tests/ref/`, and the kernel coverage files. **`tools/ref/`** is a Python implementation of the model used to produce fixtures and to check the converter. `docs/testing.md` covers both.
+**`tests/`** holds C and Objective-C test programs, scalar C references in `tests/ref/`, and the kernel coverage files. **`tools/ref/`** is a Python implementation of the model, used to produce fixtures and check the engine. `docs/testing.md` covers both.
 
 ## 2. Opening a model
 
@@ -59,17 +59,17 @@ The converter is in `apps/`, not `src/`, because the runtime never reads safeten
 
 1. **GPU init** (`src/gpu/device.m`). Creates the device and one command queue, and loads the kernel library: the embedded metallib if the build has one, otherwise the generated MSL source compiled at runtime.
 2. **Weights** (`nn_weights_open`, `src/model/weights.m`):
-   - `nnq_open` maps the file and validates the header (`docs/nnq-format.md` §7).
-   - `check_dims` rejects any configuration the graph does not implement: 24 layers, blocks of 6, loop core 6..17 with 3 passes, conv width 4, 3 query heads per KV head, the MoE activation softcaps 4 and 25 that the expert kernels hardcode, and the dimension limits the kernels assume. A file for another model fails here with `NN_E_UNSUPPORTED`.
-   - `wrap_regions` wraps the mapped file in **no-copy `MTLBuffer`s** (`newBufferWithBytesNoCopy`, shared storage, untracked hazards). A buffer always starts and ends on a region boundary, and consecutive regions share a buffer up to the device's `maxBufferLength`. Splitting only at region boundaries means no tensor or expert layer straddles two buffers.
-   - Every tensor the graph reads is resolved once to `(buffer, offset, format, factor)` and checked for format and shape; a dense MXFP8 tensor also has its ue8m0 scales checked against the range the kernels decode. The graph never looks a tensor up by name.
-   - The message queries are reordered once into a small f32 buffer `[12][4][D]` (`load_msgq`, `docs/inkling2.md` §2.1).
+   - `hf_open` maps `config.json` and the safetensors file, or every shard the index lists, and computes the directory's identity over the config and shard headers (`src/format/hf.h`).
+   - `check_dims` rejects any configuration the graph does not implement: 24 layers, blocks of 6, loop core 6..17 with 3 passes, conv width 4, 3 query heads per KV head, the MoE activation softcaps 4 and 25 that the expert kernels hardcode, and the dimension limits the kernels assume. A checkpoint for another model fails here with `NN_E_UNSUPPORTED`.
+   - `walk` resolves every tensor the graph reads and records the byte spans of those tensors in their shards; every NVFP4 scale tensor is also scanned for NaN codes. Nothing outside those spans is read: the vision tower and the MTP drafter never become resident.
+   - `wrap_spans` merges overlapping spans and wraps each run in **no-copy `MTLBuffer`s** (`newBufferWithBytesNoCopy`, shared storage, untracked hazards). A buffer starts on the page below its first span and takes the following spans of the same shard while they are close (within `NN_WT_GAP`) and the buffer stays within the device's `maxBufferLength`, so no tensor straddles two buffers.
+   - The same walk binds every tensor to `(buffer, offset, format, factor)` in the second pass. A dense tensor whose offset is not 16-byte aligned is copied into one owned buffer instead; the expert parts must be 16-byte aligned per expert and are bound in place. The fused attention input projection and the loop controllers are copied into that buffer because the checkpoint stores them as separate tensors, and the message queries are reordered there (`docs/inkling2.md` §2.1, ambiguity 11). The graph never looks a tensor up by name.
    - All weight buffers go into one **residency set** committed on the queue (`nn_gpu_residency_new`, macOS 15 and later), so the whole model stays resident instead of being paged in by the first command buffer that touches it.
 3. **Pipelines** (`nn_pipes_init`, `src/model/graph.m`). Builds every pipeline the graph uses, specialized by function constants (bf16 rounding, softcap, weight format, fused epilogues). `nn_gpu_pipeline_fc` caches them by name and constant values.
 4. **Working-set check.** Weight bytes plus one context must fit in the device's `recommendedMaxWorkingSetSize`; otherwise open fails with `NN_E_UNSUPPORTED` and says how much was needed.
-5. **Tokenizer.** If the file has a tokenizer region, `nn_tok_open` validates the blob in place and the model keeps a pointer into the map.
+5. **Tokenizer.** `nn_tok_build` reads `tiktoken/tokenizer.model`, `tokenizer_config.json` and `generation_config.json` from the directory into one blob, and `nn_tok_open` validates it. A checkpoint without a tokenizer opens without one; the text functions then return `NN_E_UNSUPPORTED`.
 
-The file stays mapped until `nn_model_close`. Nothing is copied: the GPU reads the page cache.
+The shards stay mapped until `nn_model_close`. Nothing is copied: the GPU reads the page cache.
 
 ## 3. Context state
 
@@ -156,13 +156,13 @@ With `--prefix-cache`, prefill also stops at the last 512-token boundary of the 
 
 A disk probe runs in the context chosen for the new request, which can be the context holding the in-memory hit. A failed `nn_ctx_load_prefix` leaves that context unchanged when it fails before overwriting, but resets it to position 0 once overwriting has started. The probe therefore compares positions, and the fallback uses the in-memory hit whenever it is still there: directly when the probe ran in its context, or through `nn_ctx_copy` when the probe ran in a spare. The request resets its context only when neither the disk nor the memory hit is usable. Corrupt snapshots (`NN_E_FORMAT`, `NN_E_ARG`) are unlinked as before.
 
-Only whole cached prompts are reused, never a shorter part of one. A context cannot go back to an earlier position: the short-conv states keep only the last three inputs, and the local visits' 1024-row rings have overwritten older keys. Snapshotting at the end of the prompt, rather than reusing the context after generation, is what makes multi-turn chat hit: the next turn's prompt repeats the conversation, but the template renders the previous answer without the reasoning the model generated, so the finished context's tokens are not a prefix of it, while the previous prompt is. Responses report the reused tokens as `usage.prompt_tokens_details.cached_tokens`. The token side runs through `src/api/gen.h`, so a request gets what `nn_generate` would give it with the same parameters, up to the multi-row step's f32 summation order. Output goes to the connection thread through a buffer, so a slow client never stalls the batch. A stream that asks for `stream_options.include_usage` gets a final chunk with no choices and the token counts before `[DONE]`, as OpenAI-compatible clients such as the AI SDK expect. On SIGINT or SIGTERM, queued requests get 503 and running ones end at their next token. A file the batched kernels cannot read (native) is served one request per step.
+Only whole cached prompts are reused, never a shorter part of one. A context cannot go back to an earlier position: the short-conv states keep only the last three inputs, and the local visits' 1024-row rings have overwritten older keys. Snapshotting at the end of the prompt, rather than reusing the context after generation, is what makes multi-turn chat hit: the next turn's prompt repeats the conversation, but the template renders the previous answer without the reasoning the model generated, so the finished context's tokens are not a prefix of it, while the previous prompt is. Responses report the reused tokens as `usage.prompt_tokens_details.cached_tokens`. The token side runs through `src/api/gen.h`, so a request gets what `nn_generate` would give it with the same parameters, up to the multi-row step's f32 summation order. Output goes to the connection thread through a buffer, so a slow client never stalls the batch. A stream that asks for `stream_options.include_usage` gets a final chunk with no choices and the token counts before `[DONE]`, as OpenAI-compatible clients such as the AI SDK expect. On SIGINT or SIGTERM, queued requests get 503 and running ones end at their next token. A checkpoint the batched kernels cannot read is served one request per step.
 
 `nn_stats` accumulates prompt and generated token counts, prefill and decode time, TTFT of the last call, load time, mapped weight bytes and reserved KV bytes. With the sampler, decode time sums the `nn_decode_step` calls. In greedy mode it is the wall time from the first submitted step to the end of the loop, including detokenization and the callback.
 
 ## 6. Tokenizer and chat
 
-The tokenizer (`src/tok/tokenizer.c`) splits raw text on special tokens first (leftmost, longest), then pre-tokenizes each plain segment with the o200k regex and applies byte-level BPE. The merge order comes from token ids, so the `.nnq` carries no merge table. There is no BOS token.
+The tokenizer (`src/tok/tokenizer.c`) splits raw text on special tokens first (leftmost, longest), then pre-tokenizes each plain segment with the o200k regex and applies byte-level BPE. The merge order comes from token ids, so the tokenizer files carry no merge table. There is no BOS token.
 
 `nn_chat_render` (`src/tok/chat_template.c`) renders the text-only subset of the model's `chat_template.jinja`: roles system, user, assistant and tool, plus the "Thinking effort level" system line (levels `none` 0, `minimal` 0.1, `low` 0.2, `medium` 0.7, `high` 0.9 (default), `xhigh` and `max` 0.99, or a number in [0, 0.99]). The template has no generation prompt: the model writes `<|message_model|>` itself, usually followed by a `<|content_thinking|>` part and a `<|content_text|>` part, then EOS. The CLI and server tell reasoning from answer by those two special tokens (`apps/nomnom/cli.c`); the server returns the reasoning as `reasoning_content`.
 
@@ -170,11 +170,11 @@ The tokenizer (`src/tok/tokenizer.c`) splits raw text on special tokens first (l
 
 ## 7. Memory
 
-For the real model converted with the default `--quant q4`:
+The checkpoint's dense tensors stay bf16 and its experts keep their NVFP4 or MXFP8 encodings, so the resident weights are the checkpoint's own bytes for the tensors the graph reads. `nn_stats_t.weights_bytes` reports the total the open counted; the size and the number of contexts that fit are pending re-measurement against the official checkpoint.
 
 | Item | Size | Source |
 |---|---|---|
-| Weights file | 14,709,796,611 B (14.71 GB) | dense tensors 0.92 GB, experts 13.79 GB, tokenizer 2.1 MB (`docs/nnq-format.md` §8) |
+| Weights | the checkpoint's own bytes | bf16 dense tensors, the checkpoint's NVFP4/MXFP8 experts, f32 queries (`docs/inkling2.md` §2, §5) |
 | KV, global visits | 32,768 B per context position | 8 visits x 2 (K, V) x 8 heads x 128 x 2 B (`docs/inkling2.md` §4.2) |
 | KV, local visits | 4096 B x 40 x min(ctx, 1024) | 167.8 MB once the context reaches 1024 |
 | Conv states | 3.83 MB | 48 visits x 3 x (1024 + 1024 + 2304 + 2304) x 4 B (f32) |
@@ -182,19 +182,19 @@ For the real model converted with the default `--quant q4`:
 
 `nn_ctx_bytes` in `src/model/ctx.m` computes the context total. At the default 4096 positions a context takes about 0.31 GB; at the 32,768 maximum, about 1.25 GB, of which the global KV is exactly 1 GiB.
 
-At model open the engine requires weights plus one context to fit in Metal's `recommendedMaxWorkingSetSize`. On a 24 GB M4 Pro that limit is 19.07 GB. The q4 model with a full 32k context needs about 16.2 GB, so it fits. Each further `nn_ctx_new` must fit beside the weights and the other contexts together with a full chunk's prefill scratch and the multi-row scratch, which all contexts share; otherwise it fails and `nn_last_error` says how many contexts fit. On a 24 GB M4 Pro with the q4 model (14.71 GB), measured with `nn_ctx_new` until it fails:
+At model open the engine requires weights plus one context to fit in Metal's `recommendedMaxWorkingSetSize`. On a 24 GB M4 Pro that limit is 19.07 GB. Each further `nn_ctx_new` must fit beside the weights and the other contexts together with a full chunk's prefill scratch and the multi-row scratch, which all contexts share; otherwise it fails and `nn_last_error` says how many contexts fit. The context bytes are independent of the weights:
 
-| Positions per context | Bytes per context | Contexts that fit |
-|---:|---:|---:|
-| 512 | 0.109 GB | 38 |
-| 1,024 | 0.209 GB | 19 |
-| 2,048 | 0.243 GB | 17 |
-| 4,096 | 0.310 GB | 13 |
-| 8,192 | 0.444 GB | 9 |
-| 16,384 | 0.713 GB | 5 |
-| 32,768 | 1.251 GB | 3 |
+| Positions per context | Bytes per context |
+|---:|---:|
+| 512 | 0.109 GB |
+| 1,024 | 0.209 GB |
+| 2,048 | 0.243 GB |
+| 4,096 | 0.310 GB |
+| 8,192 | 0.444 GB |
+| 16,384 | 0.713 GB |
+| 32,768 | 1.251 GB |
 
-Up to 1,024 positions the local rings grow with the context; past it only the global visits' 32 KB per position does. A full batch of 16 needs contexts of at most about 2,500 positions. A native (bf16 dense) build is larger; check `nomnom verify`'s file size against your machine's limit.
+Up to 1,024 positions the local rings grow with the context; past it only the global visits' 32 KB per position does. When the weights and a context do not fit, the error names the sysctl that raises the limit (`iogpu.wired_limit_mb`).
 
 ## 8. Not supported
 
@@ -202,12 +202,12 @@ Each of these is a deliberate limit of the current code, not a bug:
 
 | Feature | Where it stops |
 |---|---|
-| Vision and audio | The converter skips `model.visual.*` (`apps/nomnom/convert.c`); the chat template is text only; the server rejects image and audio parts, tool messages and non-empty tool lists (`apps/nomnom/http.c`). |
-| MTP drafter (speculative decoding) | The drafter ships in a separate `mtp.safetensors` that the converter does not read (`docs/inkling2.md` §2.5), and there is no code for it. |
+| Vision and audio | The engine binds only the tensors the graph reads, so `model.visual.*` never becomes resident; the chat template is text only; the server rejects image and audio parts, tool messages and non-empty tool lists (`apps/nomnom/http.c`). |
+| MTP drafter (speculative decoding) | The drafter ships in a separate `mtp.safetensors` that the engine does not open (`docs/inkling2.md` §2.5), and there is no code for it. |
 | Context above 32k | `NN_CTX_MAX` is 32768 in `src/api/nomnom.c`. |
 | More than 16 sequences per step | `NN_BATCH_MAX`; the server queues requests beyond its pool. |
 | Contexts of different capacities | Every context of a model has `nn_open_opts_t.ctx` positions: the multi-row step passes per-visit offsets once for all rows. |
-| Batched steps on native files | `nn_step_batch` with more than one context needs a q4 file (`docs/multirow.md` §8). |
+| Batched steps on some checkpoints | The multi-row kernels read NVFP4 dense weights and message gates; a checkpoint whose dense tensors are bf16 is refused for more than one row (`docs/multirow.md` §8). |
 | Dropping positions | The API has only `nn_ctx_reset` (section 3). |
-| Other models | `nnq_open` requires `"model": "inkling-2-mini"`, and `check_dims` requires Inkling-2's layer layout. |
+| Other models | `hf_open` requires Inkling-2's tensor names and `check_dims` its layer layout. |
 | Weights larger than the working set | All weights stay resident; there is no expert streaming from disk. |

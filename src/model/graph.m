@@ -139,7 +139,7 @@ typedef struct {
 
 static void segs(gx_t *x, const seg_in_t *in, int n, int epi) {
     for (int f = 0; f < 2; f++) {
-        const int fmt = f ? NNQ_NVFP4 : NNQ_BF16, rpt = f ? NN_SEG_NVFP4_ROWS_PER_TG : NN_SEG_BF16_ROWS_PER_TG;
+        const int fmt = f ? NN_FMT_NVFP4 : NN_FMT_BF16, rpt = f ? NN_SEG_NVFP4_ROWS_PER_TG : NN_SEG_BF16_ROWS_PER_TG;
         nn_seg_args a = {0};
         const nn_wt_t *first = NULL;
         int tiles = 0;
@@ -203,7 +203,7 @@ attn_res(gx_t *x, int first, int n, id<MTLBuffer> qb, uint64_t qo, int nq, size_
 
 /* P9 for controllers c0..c0+ng-1 of L: gate g reads x + g * x_stride (elements) and the message at
  * mo + g * D, writes out + g * D. The controllers of a layer sit at the fixed strides weights.m
- * checks and are all bf16 or all NVFP4 (q4). */
+ * checks and are all bf16 or all NVFP4. */
 static void
 msg_gate(gx_t *x, size_t xo, int32_t x_stride, size_t mo, const nn_layer_wt_t *L, int c0, int ng, size_t out) {
     const nn_wt_t *dn = &L->ctl_down[c0], *fg = &L->ctl_forget[c0], *gn = &L->ctl_gain[c0];
@@ -211,7 +211,7 @@ msg_gate(gx_t *x, size_t xo, int32_t x_stride, size_t mo, const nn_layer_wt_t *L
     const uint32_t dd = L->ctl_stride[0], ds = L->ctl_sstride[0], fd = L->ctl_stride[1], fs = L->ctl_sstride[1];
     const NSUInteger down_tg = (NSUInteger)(x->m->rank / NN_MSG_DOWN_ROWS_PER_TG);
     const NSUInteger out_tg = (NSUInteger)(D / NN_MSG_OUT_ROWS_PER_TG);
-    if (dn->fmt == NNQ_BF16) {
+    if (dn->fmt == NN_FMT_BF16) {
         const nn_msg_args a = {(int32_t)D,        (int32_t)x->m->rank, x_stride,
                                (int32_t)(dd / 2), (int32_t)(fd / 2),   x->m->eps};
         arg_a(x, xo, NN_MSG_BUF_X);
@@ -550,7 +550,7 @@ void nn_graph_encode(
     arg_a(&x, ar->emb, NN_EMBED_BUF_OUT);
     nn_set_bytes(x.e, &ea, sizeof ea, NN_EMBED_BUF_ARGS);
     if (id < 0) arg_a(&x, ar->ids + prev * 4, NN_EMBED_BUF_ID);
-    nn_dispatch(x.e, p->embed[w->embed.fmt == NNQ_NVFP4 ? NN_EMBED_NVFP4 : NN_EMBED_BF16][id < 0],
+    nn_dispatch(x.e, p->embed[w->embed.fmt == NN_FMT_NVFP4 ? NN_EMBED_NVFP4 : NN_EMBED_BF16][id < 0],
                 nn_cdiv(w->dm.D, NN_EMBED_TG), 1, 1, NN_EMBED_TG);
     rmsw(&x, ar->emb, &w->embed_norm, S(&x, 0), 1);
 
