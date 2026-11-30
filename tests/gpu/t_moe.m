@@ -51,7 +51,7 @@ static void encode_moe(id<MTLComputeCommandEncoder> enc,
                        id<MTLComputePipelineState> p13,
                        id<MTLComputePipelineState> p2) {
     [enc setComputePipelineState:p13];
-    [enc setBuffer:L->blk offset:0 atIndex:NN_MOE_BUF_W];
+    gq_bind_expert(enc, L, 0, NN_MOE_BUF_W, NN_MOE_BUF_S);
     [enc setBuffer:L->f13 offset:0 atIndex:NN_MOE_BUF_FACTOR];
     [enc setBuffer:route offset:route_off atIndex:NN_MOE_BUF_ROUTE];
     [enc setBuffer:y offset:0 atIndex:NN_MOE_BUF_X];
@@ -62,6 +62,7 @@ static void encode_moe(id<MTLComputeCommandEncoder> enc,
         threadsPerThreadgroup:MTLSizeMake(g_prune_tiles ? NN_MOE_PRUNE_TG : NN_MOE_TG, 1, 1)];
     if (!p2) return;
     [enc setComputePipelineState:p2];
+    gq_bind_expert(enc, L, 1, NN_MOE_BUF_W, NN_MOE_BUF_S);
     [enc setBuffer:L->f2 offset:0 atIndex:NN_MOE_BUF_FACTOR];
     [enc setBuffer:act offset:0 atIndex:NN_MOE_BUF_X];
     [enc setBuffer:out offset:0 atIndex:NN_MOE_BUF_OUT];
@@ -335,7 +336,7 @@ static void case_sconv(int fmt, const char *what, int64_t D, int64_t I, int E, i
         [d.enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(D + NN_SCONV_TG - 1) / NN_SCONV_TG, 1, 1)
               threadsPerThreadgroup:MTLSizeMake(NN_SCONV_TG, 1, 1)];
         [d.enc setComputePipelineState:gt_pipeline("moe_w2_acc", fc, 3)];
-        [d.enc setBuffer:L.blk offset:0 atIndex:NN_MOE_BUF_W];
+        gq_bind_expert(d.enc, &L, 1, NN_MOE_BUF_W, NN_MOE_BUF_S);
         [d.enc setBuffer:L.f2 offset:0 atIndex:NN_MOE_BUF_FACTOR];
         [d.enc setBuffer:rb offset:0 atIndex:NN_MOE_BUF_ROUTE];
         [d.enc setBuffer:act offset:0 atIndex:NN_MOE_BUF_X];
@@ -363,7 +364,7 @@ static void case_sconv(int fmt, const char *what, int64_t D, int64_t I, int E, i
 static void case_decode(void) {
     const int64_t N = 256 * 16, D = 2 * N, I = 32;
     gq_layer_t L = gq_layer_new(NN_QFMT_NVFP4, D, I, 1, 1);
-    uint8_t *w = (uint8_t *)L.blk.contents + L.args.w2_off, *sc = (uint8_t *)L.blk.contents + L.args.w2_scale_off;
+    uint8_t *w = (uint8_t *)L.w2.contents + L.w2_off, *sc = (uint8_t *)L.w2s.contents + L.w2_soff;
     memset(w, 0, (size_t)gq_code_bytes(NN_QFMT_NVFP4, D, I));
     for (int64_t r = 0; r < D; r++) {
         const int hi = r >= N;
@@ -379,7 +380,7 @@ static void case_decode(void) {
     rt.w[0] = 1.0f;
     id<MTLBuffer> out = gt_buf(NULL, (size_t)D * 4);
     gt_dispatch_t d = gt_begin(moe_pipe("moe_w2_acc", NN_QFMT_NVFP4, 0));
-    [d.enc setBuffer:L.blk offset:0 atIndex:NN_MOE_BUF_W];
+    gq_bind_expert(d.enc, &L, 1, NN_MOE_BUF_W, NN_MOE_BUF_S);
     [d.enc setBuffer:L.f2 offset:0 atIndex:NN_MOE_BUF_FACTOR];
     [d.enc setBuffer:gt_buf(&rt, sizeof rt) offset:0 atIndex:NN_MOE_BUF_ROUTE];
     [d.enc setBuffer:gt_buf(a, sizeof a) offset:0 atIndex:NN_MOE_BUF_X];
@@ -443,7 +444,7 @@ static void bench_moe(int fmt) {
                 if (which == 2) {
                     /* w2 alone: keep the encode_moe bindings, skip the w13 dispatch */
                     [d.enc setComputePipelineState:p2];
-                    [d.enc setBuffer:L.blk offset:0 atIndex:NN_MOE_BUF_W];
+                    gq_bind_expert(d.enc, &L, 1, NN_MOE_BUF_W, NN_MOE_BUF_S);
                     [d.enc setBuffer:L.f2 offset:0 atIndex:NN_MOE_BUF_FACTOR];
                     [d.enc setBuffer:rb offset:(NSUInteger)v * sizeof(nn_route) atIndex:NN_MOE_BUF_ROUTE];
                     [d.enc setBuffer:act offset:0 atIndex:NN_MOE_BUF_X];

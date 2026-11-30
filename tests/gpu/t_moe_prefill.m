@@ -81,19 +81,15 @@ encode_moe(id<MTLComputeCommandEncoder> enc, const layer_t *L, run_t *R, int ind
                              la->k,
                              (int32_t)D,
                              (int32_t)D,
-                             la->w13_off,
                              la->w13_stride,
-                             la->w13_scale_off,
                              la->w13_scale_stride,
-                             la->w2_off,
                              la->w2_stride,
-                             la->w2_scale_off,
                              la->w2_scale_stride};
     const NSUInteger maxt = (NSUInteger)nn_moe_max_tiles((int32_t)T, k, E);
     for (int s = 0; s < 2; s++) {
         if (s + 4 < first || s + 4 > last) continue;
         [enc setComputePipelineState:mt_pipe(s ? "moe_w2_T" : "moe_w13_T", L->x.fmt, mut)];
-        [enc setBuffer:L->x.blk offset:0 atIndex:NN_MOET_BUF_W];
+        gq_bind_expert(enc, &L->x, s, NN_MOET_BUF_W, NN_MOET_BUF_S);
         [enc setBuffer:s ? L->x.f2 : L->x.f13 offset:0 atIndex:NN_MOET_BUF_FACTOR];
         [enc setBuffer:R->list offset:0 atIndex:NN_MOET_BUF_LIST];
         [enc setBuffer:R->tiles offset:0 atIndex:NN_MOET_BUF_TILES];
@@ -262,7 +258,7 @@ static void case_moe(int fmt, const char *what, int64_t D, int64_t I, int E, int
         gt_dispatch_t g = gt_begin(gt_pipeline("moe_w13_act", fc, 1));
         for (int64_t t = 0; t < T; t++) {
             [g.enc setComputePipelineState:gt_pipeline("moe_w13_act", fc, 1)];
-            [g.enc setBuffer:L.x.blk offset:0 atIndex:NN_MOE_BUF_W];
+            gq_bind_expert(g.enc, &L.x, 0, NN_MOE_BUF_W, NN_MOE_BUF_S);
             [g.enc setBuffer:L.x.f13 offset:0 atIndex:NN_MOE_BUF_FACTOR];
             [g.enc setBuffer:rb offset:(NSUInteger)t * sizeof(nn_route) atIndex:NN_MOE_BUF_ROUTE];
             [g.enc setBuffer:R.y offset:(NSUInteger)(t * D) * 4 atIndex:NN_MOE_BUF_X];
@@ -273,6 +269,7 @@ static void case_moe(int fmt, const char *what, int64_t D, int64_t I, int E, int
                                                     (NSUInteger)k, 1)
                   threadsPerThreadgroup:MTLSizeMake(NN_MOE_TG, 1, 1)];
             [g.enc setComputePipelineState:gt_pipeline("moe_w2_acc", fc, 1)];
+            gq_bind_expert(g.enc, &L.x, 1, NN_MOE_BUF_W, NN_MOE_BUF_S);
             [g.enc setBuffer:L.x.f2 offset:0 atIndex:NN_MOE_BUF_FACTOR];
             [g.enc setBuffer:ab offset:(NSUInteger)(t * k * I) * 4 atIndex:NN_MOE_BUF_X];
             [g.enc setBuffer:ob offset:(NSUInteger)(t * D) * 4 atIndex:NN_MOE_BUF_OUT];

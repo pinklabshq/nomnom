@@ -346,8 +346,9 @@ NN_ABI_SIZE(nn_router_args, 48);
 #define NN_ROUTER_ROWS_PER_TG (NN_ROUTER_TG / 32)
 
 /* ---- moe_w13_act, moe_w2_acc (M4-M5) ----------------------------------------
- * Part p of expert e is at w + off_p + e * stride_p bytes: w13 [2I, D] (gate/up rows interleaved,
- * ambiguity 6), its scales, w2 [D, I] and its scales. factor f32 [E] holds the launched matrix's
+ * The launched matrix's codes bind at NN_MOE_BUF_W and its scales at NN_MOE_BUF_S, each at the base
+ * of expert 0's part; part p of expert e is at binding_p + e * stride_p bytes. w13 is [2I, D]
+ * (gate/up rows interleaved, ambiguity 6), w2 [D, I]. factor f32 [E] holds the launched matrix's
  * f_e (w13 and w2 have their own amax and denominator; NVFP4 only, bind any buffer for MXFP8).
  * Slot j of the route uses expert ids[j].
  * D % 32 == 0, I % 32 == 0, k <= NN_MOE_MAX_K.
@@ -359,18 +360,19 @@ NN_ABI_SIZE(nn_router_args, 48);
  *   Grid: ceil(D / NN_MOE_W2_ROWS_PER_TG) threadgroups of NN_MOE_W2_TG threads. */
 enum {
     NN_MOE_BUF_W = 0,
-    NN_MOE_BUF_FACTOR = 1,
-    NN_MOE_BUF_ROUTE = 2,
-    NN_MOE_BUF_X = 3,
-    NN_MOE_BUF_OUT = 4,
-    NN_MOE_BUF_ARGS = 5,
+    NN_MOE_BUF_S = 1,
+    NN_MOE_BUF_FACTOR = 2,
+    NN_MOE_BUF_ROUTE = 3,
+    NN_MOE_BUF_X = 4,
+    NN_MOE_BUF_OUT = 5,
+    NN_MOE_BUF_ARGS = 6,
 };
 typedef struct {
     int32_t D, I, k;
-    uint32_t w13_off, w13_stride, w13_scale_off, w13_scale_stride;
-    uint32_t w2_off, w2_stride, w2_scale_off, w2_scale_stride;
+    uint32_t w13_stride, w13_scale_stride;
+    uint32_t w2_stride, w2_scale_stride;
 } nn_moe_args;
-NN_ABI_SIZE(nn_moe_args, 44);
+NN_ABI_SIZE(nn_moe_args, 28);
 
 #define NN_MOE_TG 128
 #define NN_MOE_W13_ROWS_PER_TG 32
@@ -514,7 +516,7 @@ NN_ABI_SIZE(nn_attn_res_norm_args, 4);
 /* ---- moe_w2_acc with NN_FC_MOE_SCONV --------------------------------------------------------------
  * m = moe_w2_acc's out feeds the MLP short conv: out = bf16(base + SConv(m)) (L10-L11, base = r;
  * out may alias base). The conv weight bf16 [D, 4] and state f32 [3, D] bind at these indices. */
-enum { NN_MOE_BUF_CW = 6, NN_MOE_BUF_CSTATE = 7, NN_MOE_BUF_CBASE = 8 };
+enum { NN_MOE_BUF_CW = 7, NN_MOE_BUF_CSTATE = 8, NN_MOE_BUF_CBASE = 9 };
 
 /* ---- attn_fused (L4 for one visit: A1-A8 up to the wo input, keys <= NN_AF_MAX_KEYS) ----------------
  * qr_post, kv_post and attn_dec_* in one launch, one threadgroup per kv head: the threadgroup writes
@@ -700,9 +702,9 @@ static inline int32_t nn_moe_max_tiles(int32_t T, int32_t k, int32_t E) {
 }
 
 /* ---- moe_w13_T, moe_w2_T, moe_sum (M4-M5 over T tokens) -------------------------------------------
- * Experts as for moe_w13_act / moe_w2_acc (per-part offsets and strides, factor f32 [E] of the
- * launched matrix). Tile i = tiles[i] of moe_group; threadgroups past hdr.ntiles return, so the grid
- * may be the indirect one or (nn_moe_max_tiles, ncol, 1).
+ * Experts as for moe_w13_act / moe_w2_acc (the launched matrix's codes and scales bound at
+ * NN_MOET_BUF_W / NN_MOET_BUF_S, factor f32 [E]). Tile i = tiles[i] of moe_group; threadgroups past
+ * hdr.ntiles return, so the grid may be the indirect one or (nn_moe_max_tiles, ncol, 1).
  * moe_w13_T: act[p, i] = bf16(softcap(g, 4) sigmoid(g) softcap(u, 25)) for the tile's entries p, g and
  *   u the bf16 W13 rows 2i, 2i + 1 . y[list[p] / k]. y f32 [T, D] at ld ldx; act bf16 bits [T k, I].
  *   Grid x: tile, y: ceil(2I / NN_MOET_BN).
@@ -713,22 +715,23 @@ static inline int32_t nn_moe_max_tiles(int32_t T, int32_t k, int32_t E) {
  * D % 32 == 0, I % 32 == 0. */
 enum {
     NN_MOET_BUF_W = 0,
-    NN_MOET_BUF_FACTOR = 1,
-    NN_MOET_BUF_LIST = 2,
-    NN_MOET_BUF_TILES = 3,
-    NN_MOET_BUF_HDR = 4,
-    NN_MOET_BUF_X = 5,
-    NN_MOET_BUF_OUT = 6,
-    NN_MOET_BUF_ARGS = 7,
-    NN_MOET_BUF_RW = 8,  /* moe_sum: the route weights */
-    NN_MOET_BUF_IDS = 9, /* moe_sum with NN_FC_ROUTE_PRUNE: the route ids */
+    NN_MOET_BUF_S = 1,
+    NN_MOET_BUF_FACTOR = 2,
+    NN_MOET_BUF_LIST = 3,
+    NN_MOET_BUF_TILES = 4,
+    NN_MOET_BUF_HDR = 5,
+    NN_MOET_BUF_X = 6,
+    NN_MOET_BUF_OUT = 7,
+    NN_MOET_BUF_ARGS = 8,
+    NN_MOET_BUF_RW = 9,   /* moe_sum: the route weights */
+    NN_MOET_BUF_IDS = 10, /* moe_sum with NN_FC_ROUTE_PRUNE: the route ids */
 };
 typedef struct {
     int32_t D, I, k, ldx, ldo;
-    uint32_t w13_off, w13_stride, w13_scale_off, w13_scale_stride;
-    uint32_t w2_off, w2_stride, w2_scale_off, w2_scale_stride;
+    uint32_t w13_stride, w13_scale_stride;
+    uint32_t w2_stride, w2_scale_stride;
 } nn_moet_args;
-NN_ABI_SIZE(nn_moet_args, 52);
+NN_ABI_SIZE(nn_moet_args, 36);
 
 #define NN_MOE_SUM_TG 128
 
@@ -991,27 +994,28 @@ typedef struct {
 NN_ABI_SIZE(nn_moer_hdr, 32 * NN_MOE_CLASSES);
 enum {
     NN_MOER_BUF_W = 0,
-    NN_MOER_BUF_FACTOR = 1,
-    NN_MOER_BUF_LIST = 2,
-    NN_MOER_BUF_TILES = 3,
-    NN_MOER_BUF_X = 4,
-    NN_MOER_BUF_OUT = 5,
-    NN_MOER_BUF_ARGS = 6,
-    NN_MOER_BUF_RW = 7,
-    NN_MOER_BUF_CW = 8,
-    NN_MOER_BUF_ROWS = 9,
-    NN_MOER_BUF_IDS = 10,
-    NN_MOER_BUF_HDR = 11,
-    NN_MOER_BUF_CAP = 12,
-    NN_MOER_BUF_XB = 13,
+    NN_MOER_BUF_S = 1,
+    NN_MOER_BUF_FACTOR = 2,
+    NN_MOER_BUF_LIST = 3,
+    NN_MOER_BUF_TILES = 4,
+    NN_MOER_BUF_X = 5,
+    NN_MOER_BUF_OUT = 6,
+    NN_MOER_BUF_ARGS = 7,
+    NN_MOER_BUF_RW = 8,
+    NN_MOER_BUF_CW = 9,
+    NN_MOER_BUF_ROWS = 10,
+    NN_MOER_BUF_IDS = 11,
+    NN_MOER_BUF_HDR = 12,
+    NN_MOER_BUF_CAP = 13,
+    NN_MOER_BUF_XB = 14,
 };
 typedef struct {
     int32_t D, I, k;
-    uint32_t w13_off, w13_stride, w13_scale_off, w13_scale_stride;
-    uint32_t w2_off, w2_stride, w2_scale_off, w2_scale_stride, conv_off;
+    uint32_t w13_stride, w13_scale_stride;
+    uint32_t w2_stride, w2_scale_stride, conv_off;
     int32_t R, E, ncol13, ncol2, cap;
 } nn_moer_args;
-NN_ABI_SIZE(nn_moer_args, 68);
+NN_ABI_SIZE(nn_moer_args, 52);
 
 #define NN_MOEW2R_ROWS_PER_TG 32
 #define NN_MOESR_TG 256

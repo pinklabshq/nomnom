@@ -344,12 +344,13 @@ static void moe(px_t *x, const nn_layer_wt_t *L, int v, size_t yo) {
     nn_set_bytes(x->e, &ga, sizeof ga, NN_MGRP_BUF_ARGS);
     nn_dispatch(x->e, x->pp->group, 1, 1, 1, NN_MGRP_TG);
 
-    const nn_moet_args ma = {
-        (int32_t)m->D, (int32_t)m->I,  k,         (int32_t)m->D, (int32_t)m->D, L->w13_off,   L->w13_stride,
-        L->w13_soff,   L->w13_sstride, L->w2_off, L->w2_stride,  L->w2_soff,    L->w2_sstride};
+    const nn_moet_args ma = {(int32_t)m->D,  (int32_t)m->I, k,
+                             (int32_t)m->D,  (int32_t)m->D, L->w13_stride,
+                             L->w13_sstride, L->w2_stride,  L->w2_sstride};
     const int nv = L->xfmt == NN_QFMT_NVFP4;
     PROF(x, NN_PG_W13);
-    nn_set_buf(x->e, L->xbuf, L->xoff, NN_MOET_BUF_W);
+    nn_set_buf(x->e, L->w13.buf, L->w13.off, NN_MOET_BUF_W);
+    nn_set_buf(x->e, L->w13.sbuf, L->w13.soff, NN_MOET_BUF_S);
     /* MXFP8 reads no factor; any buffer satisfies the binding */
     if (nv) sw(x, &L->factors, NN_MOET_BUF_FACTOR);
     else sx(x, P->rw, NN_MOET_BUF_FACTOR);
@@ -364,15 +365,16 @@ static void moe(px_t *x, const nn_layer_wt_t *L, int v, size_t yo) {
                             indirectBufferOffset:P->hdr + offsetof(nn_moe_group_hdr, grid13)
                            threadsPerThreadgroup:MTLSizeMake(NN_MOET_TG, 1, 1)];
 #ifdef NN_PROFILE
-    /* w2 reuses w13's bindings, which a new encoder does not have */
+    /* w2 reuses w13's other bindings, which a new encoder does not have */
     PROF(x, NN_PG_W2);
-    nn_set_buf(x->e, L->xbuf, L->xoff, NN_MOET_BUF_W);
     sx(x, P->rw, NN_MOET_BUF_FACTOR);
     sx(x, P->list, NN_MOET_BUF_LIST);
     sx(x, P->tiles, NN_MOET_BUF_TILES);
     sx(x, P->hdr, NN_MOET_BUF_HDR);
     nn_set_bytes(x->e, &ma, sizeof ma, NN_MOET_BUF_ARGS);
 #endif
+    nn_set_buf(x->e, L->w2.buf, L->w2.off, NN_MOET_BUF_W);
+    nn_set_buf(x->e, L->w2.sbuf, L->w2.soff, NN_MOET_BUF_S);
     if (nv) nn_set_buf(x->e, L->factors.buf, L->factors.off + (uint64_t)E * 4, NN_MOET_BUF_FACTOR);
     sx(x, P->act, NN_MOET_BUF_X);
     sx(x, P->dout, NN_MOET_BUF_OUT);
