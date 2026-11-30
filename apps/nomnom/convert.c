@@ -17,13 +17,13 @@
 #include <unistd.h>
 
 #include "cli.h"
-#include "convert_tok.h"
 #include "quant.h"
 #include "format/json_walk.h"
 #include "format/nnq.h"
 #include "format/safetensors.h"
 #include "format/sha256.h"
 #include "gpu/abi.h"
+#include "tok/tok_build.h"
 
 #define PREFIX "model.llm."
 #define MAX_SHARDS 64
@@ -1353,7 +1353,7 @@ int cmd_convert(int argc, char **argv) {
     src_t src;
     wants_t w = {0};
     sb_t hdr = {0};
-    char tmp[4096];
+    char tmp[4096], tok_err[512];
     uint8_t *tok = NULL;
     size_t tok_len = 0;
     int rc = -1;
@@ -1362,7 +1362,10 @@ int cmd_convert(int argc, char **argv) {
     build_wants(&w, &pl.cfg, &src);
     if (w.oom || check_tensors(&w, &src) != 0) goto done;
     if (build_plan(&pl, &w, &src) != 0) goto done;
-    if (convert_tok(dir, &tok, &tok_len) < 0) goto done;
+    if (nn_tok_build(dir, &tok, &tok_len, tok_err, sizeof tok_err) < 0) {
+        fprintf(stderr, "convert: %s\n", tok_err);
+        goto done;
+    }
     pl.tok = tok;
     pl.tok_len = tok_len;
     const double tq = now_s();

@@ -1,5 +1,5 @@
-/* t_tok_model - the tokenizer built from the real Inkling-2-Mini files by the
- * converter: the docs/inkling2.md §7 chat example encodes to its 19 ids, and
+/* t_tok_model - the tokenizer nn_tok_build builds from the real Inkling-2-Mini
+ * directory: the docs/inkling2.md §7 chat example encodes to its 19 ids, and
  * every string of the tests/ref/gen_tok_ref.py corpus pre-tokenizes, encodes
  * and round-trips exactly like HF tokenizers. Skips without the model directory
  * ($NOMNOM_INKLING_DIR, default ~/models/inkling-2-mini) or the .venv.
@@ -10,8 +10,10 @@
 #include <sys/stat.h>
 #include <time.h>
 
-#include "../../apps/nomnom/convert_tok.c"
+#include "format/map.h"
 #include "tok/chat_template.h"
+#include "tok/tok_build.h"
+#include "tok/tokenizer.h"
 
 #include "check.h"
 
@@ -201,14 +203,15 @@ int main(int argc, char **argv) {
     uint8_t *blob = NULL;
     size_t len = 0;
     const double t0 = now_s();
-    if (convert_tok(dir, &blob, &len) != 1) {
-        printf("FAIL - convert_tok on %s\n", dir);
+    const int built = nn_tok_build(dir, &blob, &len, err, sizeof err);
+    if (built != 1) {
+        printf("FAIL - nn_tok_build on %s: %s\n", dir, built == 0 ? "no tiktoken/tokenizer.model" : err);
         return 1;
     }
     const double t1 = now_s();
     nn_tok_t *t = nn_tok_open(blob, len, err, sizeof err);
     printf("blob %zu bytes, built in %.0f ms, opened in %.0f ms\n", len, (t1 - t0) * 1e3, (now_s() - t1) * 1e3);
-    CHECK(t != NULL, "the converter's blob opens");
+    CHECK(t != NULL, "the built blob opens");
     if (!t) return 1;
     int rc;
     if (argc > 1 && strcmp(argv[1], "--bench") == 0) {

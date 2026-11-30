@@ -25,6 +25,7 @@
 #include "format/safetensors.h"
 #include "nomnom/nomnom.h"
 #include "ref/ref_quant.h"
+#include "tok/tok_build.h"
 
 #include "check.h"
 
@@ -447,6 +448,10 @@ static int write_shard(const char *path, const st_file_t *s, int parity, const c
 static int make_two_shards(const char *dir, const char *sub, const st_file_t *s, const char *extra) {
     char path[1200];
     if (run("mkdir -p '%s/%s' && ln -sf ../hf/config.json '%s/%s/config.json'", dir, sub, dir, sub) != 0) return -1;
+    if (run("cp -R tests/fixtures/tok/tiktoken '%s/%s/tiktoken' && cp tests/fixtures/tok/tokenizer_config.json "
+            "tests/fixtures/tok/generation_config.json '%s/%s/'",
+            dir, sub, dir, sub) != 0)
+        return -1;
     for (int k = 0; k < 2; k++) {
         snprintf(path, sizeof path, "%s/%s/model-%05d-of-00002.safetensors", dir, sub, k + 1);
         if (write_shard(path, s, k, extra) != 0) return -1;
@@ -502,6 +507,12 @@ int main(int argc, char **argv) {
         printf("FAIL - make_tiny.py failed\n");
         return 1;
     }
+    if (run("cp -R tests/fixtures/tok/tiktoken '%s/hf/tiktoken' && "
+            "cp tests/fixtures/tok/tokenizer_config.json tests/fixtures/tok/generation_config.json '%s/hf/'",
+            dir, dir) != 0) {
+        printf("FAIL - the tokenizer fixture could not be copied\n");
+        return 1;
+    }
     char path[1200], err[1024];
     st_file_t *s = NULL;
     snprintf(path, sizeof path, "%s/hf/model.safetensors", dir);
@@ -523,6 +534,19 @@ int main(int argc, char **argv) {
         }
         nnq_close(f);
     }
+    char hf[1200], tok_err[512];
+    snprintf(hf, sizeof hf, "%s/hf", dir);
+    uint8_t *tok_blob = NULL;
+    size_t tok_len = 0;
+    const int tok_built = nn_tok_build(hf, &tok_blob, &tok_len, tok_err, sizeof tok_err);
+    snprintf(path, sizeof path, "%s/q4.nnq", dir);
+    nnq_file_t *tf = NULL;
+    if (nnq_open(&tf, path, err, sizeof err) != NN_OK) printf("  %s\n", err);
+    CHECK(tok_built == 1 && tf && tok_len > 0 && tf->tok_nbytes == tok_len &&
+              memcmp(tf->map + tf->tok_offset, tok_blob, tok_len) == 0,
+          "the tokenizer region is the blob nn_tok_build makes from the same directory");
+    nnq_close(tf);
+    free(tok_blob);
     CHECK(run("'%s' convert '%s/hf' -o '%s/proxydirect.nnq' --threads 4 --unembed-proxy >/dev/null", bin, dir, dir) ==
               0,
           "convert with --unembed-proxy succeeds");
@@ -585,6 +609,9 @@ int main(int argc, char **argv) {
     run("mkdir -p '%s/shard' && ln -s ../hf/config.json '%s/shard/config.json' && "
         "ln -s ../hf/model.safetensors '%s/shard/model-00001-of-00001.safetensors'",
         dir, dir, dir);
+    run("cp -R tests/fixtures/tok/tiktoken '%s/shard/tiktoken' && cp tests/fixtures/tok/tokenizer_config.json "
+        "tests/fixtures/tok/generation_config.json '%s/shard/'",
+        dir, dir);
     snprintf(path, sizeof path, "%s/shard/model.safetensors.index.json", dir);
     FILE *fp = fopen(path, "w");
     if (fp) {

@@ -12,6 +12,7 @@
 #include "format/json_walk.h"
 #include "format/map.h"
 #include "tok/chat_template.h"
+#include "tok/tok_build.h"
 #include "tok/tokenizer.h"
 
 #include "check.h"
@@ -413,10 +414,35 @@ static void test_chat_errors(void) {
           "named effort levels trim whitespace and reject unknown names");
 }
 
+static void test_build(void) {
+    uint8_t *blob = NULL;
+    size_t len = 0;
+    char err[256] = "";
+    CHECK(nn_tok_build("tests/fixtures/tok", &blob, &len, err, sizeof err) == 1,
+          "a checkpoint directory builds a tokenizer blob");
+    nn_tok_t *t = blob ? nn_tok_open(blob, len, err, sizeof err) : NULL;
+    CHECK(t && nn_tok_n_vocab(t) == 262 && nn_tok_is_special(t, 259) && nn_tok_is_eos(t, 259) &&
+              !nn_tok_is_special(t, 258),
+          "the built blob has the tiktoken token count, the configured specials and the eos id");
+    CHECK(t && encodes_to(t, "hello world", (const int32_t[]){256, 257}, 2) &&
+              encodes_to(t, "hello world<|content_text|>", (const int32_t[]){256, 257, 260}, 3),
+          "the built blob encodes");
+    nn_tok_close(t);
+    free(blob);
+    blob = NULL;
+    CHECK(nn_tok_build("tests/fixtures/chat", &blob, &len, err, sizeof err) == 0 && !blob,
+          "a directory without tiktoken/tokenizer.model is reported absent, not an error");
+    err[0] = 0;
+    CHECK(nn_tok_build("tests/fixtures/tok/tokenizer_config.json", &blob, &len, err, sizeof err) == -1 && !blob &&
+              strstr(err, "Not a directory"),
+          "a tokenizer path that cannot be checked is an error, not an absent tokenizer");
+}
+
 int main(void) {
     test_pretok();
     test_synthetic();
     test_malformed();
+    test_build();
     test_chat_fixtures();
     test_chat_errors();
     printf(g_fail ? "FAILED %d\n" : "all passed\n", g_fail);

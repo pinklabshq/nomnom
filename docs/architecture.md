@@ -30,7 +30,7 @@ nomnom runs one model, Inkling-2-Mini (`docs/inkling2.md`), on the GPU of an App
 | `src/format` | `nnq.c` (the `.nnq` reader, `docs/nnq-format.md`), `safetensors.c` (used by the converter), `sha256.c` (multithreaded region hashing), `map.c` (mmap), `json_walk.c`, `fail.c` (the readers' error helper). |
 | `src/model` | `weights.m` (file to Metal buffers), `ctx.m` (per-sequence GPU state), `graph.m` (encodes one token), `prefill.m` (encodes a chunk of prompt tokens with the batched kernels), `rows.m` (encodes a multi-row decode step, `docs/multirow.md`), `exec.m` (runs tokens, owns command buffers), `enc.h` (encoder helpers shared by the graph, the prefill and the context layout), `prof.h` (kernel-group marks for `make profile`; empty unless compiled with `NN_PROFILE`). |
 | `src/gpu` | `device.m` (device, queue, library, pipeline cache, no-copy wrapping, residency sets), `abi.h` (the host/kernel contract, `docs/kernels.md`), `kv_layout.h`, `kernels/` (Metal sources). |
-| `src/tok` | `tokenizer.c` (byte-level BPE over the blob in the `.nnq`), `pretok.c` (the o200k split regex, hand-written over the tables in `unicode_tables.h`), `chat_template.c`. |
+| `src/tok` | `tok_build.c` (the tokenizer blob, built from a checkpoint directory), `tokenizer.c` (byte-level BPE over that blob), `pretok.c` (the o200k split regex, hand-written over the tables in `unicode_tables.h`), `chat_template.c`. |
 | `src/sample` | `sampler.c`: penalties, temperature, top-k, top-p, min-p, categorical draw; `nn_argmax` for greedy. |
 | `src/util` | `json.c`: streaming JSON primitives shared by the readers and the HTTP server. |
 
@@ -38,7 +38,7 @@ nomnom runs one model, Inkling-2-Mini (`docs/inkling2.md`), on the GPU of an App
 
 | Command | File | What it does |
 |---|---|---|
-| `nomnom convert <hf_dir> -o <out.nnq> [--quant q4\|native] [--unembed nvfp4\|mxfp8] [--unembed-proxy] [--threads N]` | `convert.c`, `quant.c`, `convert_tok.c` | Checkpoint to `.nnq`. Checks every tensor name, dtype and shape against `docs/inkling2.md` §2, requantizes for q4, writes the regions in parallel, writes the header last, fsyncs and renames into place. |
+| `nomnom convert <hf_dir> -o <out.nnq> [--quant q4\|native] [--unembed nvfp4\|mxfp8] [--unembed-proxy] [--threads N]` | `convert.c`, `quant.c`, `src/tok/tok_build.c` | Checkpoint to `.nnq`. Checks every tensor name, dtype and shape against `docs/inkling2.md` §2, requantizes for q4, writes the regions in parallel, writes the header last, fsyncs and renames into place. |
 | `nomnom convert --add-proxy <in.nnq> -o <out.nnq> [--threads N]` | `convert.c`, `quant.c` | Add `unembed.proxy_u2h` to an existing q4 file, writing a new file and leaving the input unchanged. |
 | `nomnom verify <file.nnq>` | `cmd_verify.c` | Opens the file with full validation and checks every SHA-256. |
 | `nomnom run <model.nnq> --prompt <text> [...]` | `cmd_run.c` | One generation. `--chat` renders the prompt as a user turn and prints only the answer. |
