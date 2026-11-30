@@ -971,7 +971,8 @@ NN_ABI_SIZE(nn_routerr_args, 8);
  *   in the class of its entry count n: n <= 4, n <= 8 or n <= 16, tiles at tiles + c NN_ROUTER_MAX_E.
  *   The header gets each class's indirect grids, (ncol13, tiles, 1) and (ncol2, tiles, 1), weight rows
  *   first as in the decode grids. Grid: one threadgroup of NN_ROUTER_MAX_E threads.
- * moe_w13_rows, moe_w2_rows run one class: NN_FC_ROWS is its bound 2^(c+2). Experts as for moe_w13_act.
+ * moe_w13_rows, moe_w2_rows run one class: NN_FC_ROWS is its bound 2^(c+2). Experts as for moe_w13_act,
+ * the launched matrix's codes and scales at NN_MOER_BUF_W / NN_MOER_BUF_S.
  *   Up to 4 entries a tile runs the decode kernels' lanes and order per entry (q_rows_dot), beyond it
  *   the simdgroup-matrix core (mmr.h).
  * moe_w13_rows: the activation as moe_w13_act of entry p = r k + j, the tile's entry t (at list

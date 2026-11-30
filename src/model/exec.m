@@ -64,6 +64,32 @@ static uint64_t resident_bytes(const nn_exec_model_t *m, int n) {
            (n > 1 ? nn_rows_layout(dm, NN_ROWS_MAX, m->ctx).total : 0);
 }
 
+/* Weights, one context and a full prefill chunk's scratch must fit the GPU working set before anything
+ * is mapped. The fix names a wired limit that leaves the system NN_OS_RESERVE_MB. */
+#define NN_OS_RESERVE_MB 3072
+#define NN_WS_HEADROOM_MB 512
+static int fits(const nn_exec_model_t *m, char *err, size_t errlen) {
+    const uint64_t need = resident_bytes(m, 1) + nn_pf_layout(&m->w->dm, NN_CHUNK_MAX).total;
+    const uint64_t have = m->gpu->dev.recommendedMaxWorkingSetSize;
+    if (need <= have) return NN_OK;
+    const uint64_t mib = 1ull << 20;
+    const uint64_t ram_mb = (uint64_t)NSProcessInfo.processInfo.physicalMemory / mib;
+    const uint64_t want_mb = (need / mib + NN_WS_HEADROOM_MB + 511) / 512 * 512;
+    if (want_mb + NN_OS_RESERVE_MB > ram_mb)
+        snprintf(err, errlen,
+                 "the model (%.2f GB) plus a context of %lld positions need %.2f GB of GPU memory, more than this "
+                 "%llu GB Mac can give the GPU; use a shorter context",
+                 (double)m->w->bytes / 1e9, (long long)m->ctx, (double)need / 1e9,
+                 (unsigned long long)(ram_mb / 1024));
+    else
+        snprintf(err, errlen,
+                 "the model (%.2f GB) plus a context of %lld positions need %.2f GB of GPU memory, but macOS lets the "
+                 "GPU use %.2f GB. Raise the limit until the next reboot with:\n  sudo sysctl iogpu.wired_limit_mb=%llu",
+                 (double)m->w->bytes / 1e9, (long long)m->ctx, (double)need / 1e9, (double)have / 1e9,
+                 (unsigned long long)want_mb);
+    return NN_E_UNSUPPORTED;
+}
+
 int nn_exec_model_open(
     nn_exec_model_t **out, const char *path, int64_t ctx, size_t max_chunk, char *err, size_t errlen) {
     *out = NULL;
@@ -77,30 +103,18 @@ int nn_exec_model_open(
         free(m);
         return NN_E_ARG;
     }
-    int rc = nn_gpu_init(&m->gpu, err, errlen) == 0 ? NN_OK : NN_E_GPU;
-    if (rc == NN_OK) rc = nn_weights_open(&m->w, m->gpu, path, max_chunk, err, errlen);
+    int rc = nn_weights_open(&m->w, path, err, errlen);
     if (rc == NN_OK && m->exp.unembed_proxy) {
-        if (!m->w->has_unembed_proxy) {
-            snprintf(err, errlen, "NOMNOM_EXP_UNEMBED_PROXY needs tensor unembed.proxy_u2h in the model file");
-            rc = NN_E_FORMAT;
-        } else if (m->w->unembed.fmt != NNQ_NVFP4) {
-            snprintf(err, errlen, "NOMNOM_EXP_UNEMBED_PROXY needs an NVFP4 unembedding");
-            rc = NN_E_UNSUPPORTED;
-        }
+        snprintf(err, errlen, "NOMNOM_EXP_UNEMBED_PROXY needs an unembedding proxy, which checkpoints do not carry");
+        rc = NN_E_UNSUPPORTED;
     }
     if (rc == NN_OK && m->exp.kv_fp8) m->w->dm.kv_esize = 1;
+    if (rc == NN_OK) rc = nn_gpu_init(&m->gpu, err, errlen) == 0 ? NN_OK : NN_E_GPU;
+    if (rc == NN_OK) rc = fits(m, err, errlen);
+    if (rc == NN_OK) rc = nn_weights_load(m->w, m->gpu, max_chunk, err, errlen);
     if (rc == NN_OK) rc = nn_pipes_init(&m->pipes, m->gpu, &m->w->dm, &m->exp, err, errlen);
     if (rc == NN_OK) {
         const nn_dims_t *dm = &m->w->dm;
-        const uint64_t need = resident_bytes(m, 1);
-        const uint64_t have = m->gpu->dev.recommendedMaxWorkingSetSize;
-        if (need > have) {
-            snprintf(
-                err, errlen,
-                "model (%.2f GB) plus a context of %lld positions need %.2f GB, over the GPU's %.2f GB working set",
-                (double)m->w->bytes / 1e9, (long long)ctx, (double)need / 1e9, (double)have / 1e9);
-            rc = NN_E_UNSUPPORTED;
-        }
         m->info = (nn_exec_info_t){
             .vocab = dm->Vu, .n_embed = dm->V, .eos = dm->eos, .hidden = dm->D, .weights_bytes = (int64_t)m->w->bytes};
     }
@@ -128,12 +142,6 @@ void nn_exec_model_close(nn_exec_model_t *m) {
 const nn_exec_info_t *nn_exec_model_info(const nn_exec_model_t *m) { return &m->info; }
 
 const nn_exp_t *nn_exec_model_exp(const nn_exec_model_t *m) { return &m->exp; }
-
-const void *nn_exec_model_tok_blob(const nn_exec_model_t *m, size_t *len) {
-    const nnq_file_t *f = m->w->f;
-    *len = (size_t)f->tok_nbytes;
-    return f->tok_nbytes ? f->map + f->tok_offset : NULL;
-}
 
 /* a context beyond the first must also leave room for a full prefill chunk's scratch */
 static int ctx_room(const nn_exec_model_t *m, char *err, size_t errlen) {
@@ -461,13 +469,13 @@ static int read_all(int fd, void *buf, size_t n) {
 }
 
 static void snap_header(const nn_exec_ctx_t *c, uint64_t kv, uint8_t h[SNAP_HDR]) {
-    const nnq_file_t *f = c->m->w->f;
+    const hf_model_t *f = c->m->w->hf;
     memset(h, 0, SNAP_HDR);
     memcpy(h, SNAP_MAGIC, 8);
     put32le(h + SH_VERSION, SNAP_VERSION);
     put32le(h + SH_HDR, SNAP_HDR);
-    memcpy(h + SH_MODEL, f->map + NNQ_PREAMBLE + f->header_len, 32);
-    put64le(h + SH_SIZE, f->size);
+    memcpy(h + SH_MODEL, f->identity, 32);
+    put64le(h + SH_SIZE, f->total_bytes);
     uint8_t knobs[32];
     nn_sha256(c->m->exp.desc, strlen(c->m->exp.desc), knobs);
     memcpy(h + SH_KNOBS, knobs, 8);
@@ -628,9 +636,9 @@ int nn_exec_ctx_load(
         rc = snap_fail(NN_E_FORMAT, err, errlen, "%s: not a version %d context snapshot", path, SNAP_VERSION);
         goto done;
     }
-    const nnq_file_t *f = c->m->w->f;
-    if (memcmp(h + SH_MODEL, f->map + NNQ_PREAMBLE + f->header_len, 32) != 0 || get64le(h + SH_SIZE) != f->size) {
-        rc = snap_fail(NN_E_FORMAT, err, errlen, "%s: snapshot is for a different model file", path);
+    const hf_model_t *f = c->m->w->hf;
+    if (memcmp(h + SH_MODEL, f->identity, 32) != 0 || get64le(h + SH_SIZE) != f->total_bytes) {
+        rc = snap_fail(NN_E_FORMAT, err, errlen, "%s: snapshot is for a different model", path);
         goto done;
     }
     uint8_t knobs[32];
