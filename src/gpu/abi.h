@@ -85,6 +85,7 @@ enum {
     NN_MSG_BUF_Z = 4,
     NN_MSG_BUF_OUT = 5,
     NN_MSG_BUF_ARGS = 6,
+    NN_MSG_BUF_ROWS = 7,
 };
 typedef struct {
     int32_t D, R, x_stride, down_stride, fg_stride;
@@ -96,6 +97,13 @@ NN_ABI_SIZE(nn_msg_args, 24);
 #define NN_MSG_DOWN_TG 256
 #define NN_MSG_DOWN_ROWS_PER_TG 2
 #define NN_MSG_OUT_ROWS_PER_TG 32
+
+/* ---- msg_gate_down_rows, msg_gate_out_rows (docs/inkling2.md P9): BF16 gates over rows_n = NN_FC_ROWS rows ----------
+ * The values, rounding points, tiling and strides of msg_gate_down / msg_gate_out, with the row layout
+ * of nn_msgr_args: gate g of row r reads x + g x_stride + r rs and m + g gs + r rs, writes
+ * z + r zrs + g R and out + g gs + r rs (elements), 1 <= rows_n <= NN_ROWS_MAX. A threadgroup loads
+ * each of its weights once and applies it to every row. Grids: the one-row grids at z = 1; nn_msgr_args
+ * binds at NN_MSG_BUF_ROWS. Limits as msg_gate_down / msg_gate_out. */
 
 /* ---- argmax --------------------------------------------------------------
  * ring[ring_slot] = the first index of the largest of logits f32 [V]; ring int32.
@@ -872,7 +880,8 @@ NN_ABI_SIZE(nn_msgt_args, 36);
  * Function-constant indices 192.. belong here. */
 enum nn_fc_rows {
     NN_FC_ROWS = 192,         /* int: R (a tile class bound for the experts), required by gemv_rows,
-                                 router_rows, moe_w13_rows, moe_w2_rows */
+                                 router_rows, moe_w13_rows, moe_w2_rows, msg_gate_down_rows,
+                                 msg_gate_out_rows */
     NN_FC_ROWS_MUTATE = 193,  /* bool, read by every kernel of this block */
     NN_FC_ROWS_FMT = 194,     /* int, required: NN_QFMT_* of gemv_rows, moe_w13_rows, moe_w2_rows */
     NN_FC_ROWS_SCONV = 195,   /* bool: gemv_rows applies the attention conv (one segment) */

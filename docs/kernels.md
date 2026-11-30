@@ -205,6 +205,7 @@ One step over R <= 16 rows, each a token of a context at its next position. The 
 |---|---|---|
 | `rows_pack` | `gemv_rows.metal` | `[R, K]` f32 operands as bf16 row pairs, `gemv_rows`' input |
 | `gemv_rows` | `gemv_rows.metal` | up to 5 NVFP4 or MXFP8 GEMVs of one K over R rows on simdgroup matrices; the attention conv epilogue per run, or the softcap |
+| `msg_gate_down_rows`, `msg_gate_out_rows` | `msg_gate_rows.metal` | the BF16 message gates over R rows, each weight loaded once for all rows; not selected by `nn_rows_encode` |
 | `router_rows` | `moe_rows.metal` | the router's logits for every row from one pass over W, in the router's order |
 | `moe_group_rows` | `moe_rows.metal` | each selected expert's (row, slot) entries in row order, one tile per expert in the size class of its entry count, the classes' indirect grids |
 | `moe_w13_rows`, `moe_w2_rows` | `moe_rows.metal` | the expert matmuls of one size class: the decode kernels' lanes per entry up to 4 entries, simdgroup matrices beyond |

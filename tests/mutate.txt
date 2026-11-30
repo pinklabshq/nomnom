@@ -10,6 +10,7 @@ t_moe
 t_gemv_q
 t_embed
 t_msg_gate_q
+t_msg_gate_rows
 t_gemv_seg
 t_attn_fused
 t_gemm
