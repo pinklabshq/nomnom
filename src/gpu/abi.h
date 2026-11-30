@@ -2,7 +2,7 @@
  * function-constant indices. Included by both C (host, tests) and MSL.
  * Activations live in device memory as f32; where docs/inkling2.md §6 rounds to bf16, kernels
  * store bf16_round(v) (round-to-nearest-even) in that f32. Weights are row-major [N, K] in bf16 or
- * in the NVFP4 / MXFP8 layouts below, as the .nnq file stores them. Reductions accumulate in f32. Buffer offsets bound
+ * in the NVFP4 / MXFP8 layouts below, as the checkpoint stores them. Reductions accumulate in f32. Buffer offsets bound
  * by the host must be 16-byte aligned (kernels load 16-byte vectors). Function-constant indices are global:
  * tools/gen_kernels_src.py concatenates every kernel into one source, which is compiled as one
  * unit. MUTATE constants plant a known bug for tests. */
@@ -279,9 +279,8 @@ NN_ABI_SIZE(nn_sconv_args, 12);
  * K % 32 == 0. Code/value rows are read in 16-byte vectors, so the code base must be 16-byte
  * aligned; NVFP4 scales are read in pairs (2-byte aligned base). Reserved encodings: e4m3 0x7F/0xFF
  * (values or scales) and ue8m0 255 produce NaN. ue8m0 >= NN_UE8M0_LIMIT (scales >= 2^120) is out of
- * range: the kernels decode it to inf, so zero codes give 0 * inf = NaN. The converter never writes
- * such a scale and the loader rejects one in a dense MXFP8 tensor; expert blocks, which native files
- * copy from the checkpoint, are not scanned. NVFP4 scales are instead always scanned at open
+ * range: the kernels decode it to inf, so zero codes give 0 * inf = NaN. MXFP8 scales are not scanned.
+ * NVFP4 scales are instead always scanned at open
  * (dense tensors and expert blocks), so the scale decoders skip their e4m3 NaN tests unless
  * NN_FC_Q_CHECK_NAN asks for them (unit tests that feed reserved codes do). MXFP8 element codes are
  * still tested in the loop. NN_QFMT_BF16 is plain row-major bf16 (2K bytes per row), not an expert
@@ -401,7 +400,7 @@ NN_ABI_SIZE(nn_embed_args, 12);
 
 #define NN_EMBED_TG 256
 
-/* ---- msg_gate_down_q, msg_gate_out_q (P9 with NVFP4 controllers, the q4 build) ------------------
+/* ---- msg_gate_down_q, msg_gate_out_q (P9 with NVFP4 controllers) ----------------------------------
  * As msg_gate_down / msg_gate_out (same z and out conventions, grids and tile constants) with Down
  * [R, 2D] and F, Gn [D, R] NVFP4, laid out as the NVFP4 [N, K] above. Gate g's codes and scales sit
  * at + g * w_stride and + g * s_stride bytes (F and Gn share the strides); its factors are f[g]

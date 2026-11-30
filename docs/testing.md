@@ -27,7 +27,7 @@ A test that exits with status 77 is skipped, the automake convention. Tests skip
 
 | Test | Needs |
 |---|---|
-| `t_convert`, `t_exec_tiny`, `t_ctx_save` | `.venv/bin/python` with `requirements.txt` installed, and `tools/ref` |
+| `t_exec_tiny`, `t_ctx_save` | `.venv/bin/python` with `requirements.txt` installed, and `tools/ref` |
 | `t_generate` | the `.venv`, and the real tokenizer files in `$NOMNOM_INKLING_DIR` (default `~/models/inkling-2-mini`) |
 | `t_tok_model` | the same |
 | `t_sample` | `python3` with numpy, to generate `build/fixtures/sample` when it does not exist |
@@ -51,11 +51,8 @@ Plain C, no GPU.
 
 | Test | Proves |
 |---|---|
-| `t_nnq` | The `.nnq` reader opens a hand-built file, exposes its tensors and expert blocks, and refuses each malformed layout (`docs/nnq-format.md` §7). |
 | `t_safetensors` | The safetensors reader accepts a well-formed file and refuses malformed ones without reading outside the map. |
 | `t_hf` | The checkpoint-directory reader opens a single file and an indexed shard set, exposes tensors and shard maps, computes the identity over config.json and every shard header, and refuses malformed configs and layouts (bad index, missing shard or tensor, overlap, traversal, duplicates). |
-| `t_quant_nvfp4` | The q4 encoders against slow nearest-value searches: e4m3 and e2m1 over every bf16 input and both sides of every rounding boundary, NVFP4 4-over-6 blocks, MXFP8 blocks, u2h blocks and bit layout, whole matrices. |
-| `t_convert` | `nomnom convert` on the tiny checkpoint: native output is byte-identical to the source where it should be; q4 output is within the encoders' error bounds; failures leave no partial file; sharded and single-file checkpoints give the same bytes; the tokenizer region is the blob `nn_tok_build` makes from the same directory. |
 | `t_sample` | The CPU sampler reproduces `tests/ref/ref_sample.py` id for id, plus determinism, penalties and edge cases. |
 | `t_tok` | Pre-tokenizer splits, BPE order, special tokens, the streaming detokenizer, malformed blobs, the blob built from `tests/fixtures/tok`, and chat rendering against `tests/fixtures/chat`. |
 | `t_tok_model` | The tokenizer `nn_tok_build` builds from the real model files: the `docs/inkling2.md` §7 chat example encodes to its 19 ids, and a large corpus encodes, pre-tokenizes and round-trips exactly as HF `tokenizers` does. |
@@ -154,19 +151,16 @@ Fixtures live under `build/fixtures` for every build directory, so `make asan` r
 
 | File | Purpose |
 |---|---|
-| `inkling_ref.py` | Token-by-token implementation of `docs/inkling2.md`, reading either an HF checkpoint (lazily, only the experts each visit selects) or a `.nnq`. Modes: float32 with HF's bf16 rounding points (default), float64 exact math, and `--exact-dequant` (the engine's weight numerics, `docs/inkling2.md` §5.2). |
+| `inkling_ref.py` | Token-by-token implementation of `docs/inkling2.md`, reading an HF checkpoint (lazily, only the experts each visit selects). Modes: float32 with HF's bf16 rounding points (default), float64 exact math, and `--exact-dequant` (the engine's weight numerics, `docs/inkling2.md` §5.2). |
 | `selfcheck.py` | Checks `inkling_ref.py` against HF transformers' `Inkling2Loop` on a checkpoint: logits, `h` after every visit and router selections. In bf16 mode it is bit-exact against HF bf16 decode on CPU, with a `1e-2` limit only to absorb a BLAS change; in fp32 mode the limit is `1e-4`. This is what anchors every other tier to transformers 5.24.0. |
 | `make_tiny.py` | Writes the deterministic tiny checkpoint in the original layout. |
 | `dump_fixtures.py` | Writes golden fixtures (ids, logits, router ids and weights, `h` per visit) as raw little-endian arrays with a `meta.txt` that records the settings (dtype, rounding modes, `exact_dequant`). |
-| `nnq.py` | Independent `.nnq` reader; `NnqCheckpoint` feeds a `.nnq` to the reference. |
-| `nnq_check.py` | Converts a checkpoint with `build/nomnom` in both modes and checks that the reference reads back identical tensors and identical logits from the native file. |
 
 Run the self-check on the tiny model:
 
 ```bash
 .venv/bin/python tools/ref/make_tiny.py --out build/tiny
 .venv/bin/python tools/ref/selfcheck.py build/tiny
-.venv/bin/python tools/ref/nnq_check.py build/tiny
 ```
 
 ## 5. Hardware probes

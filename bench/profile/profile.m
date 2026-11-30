@@ -184,10 +184,10 @@ static int prefill_chunk(prof_t *p, nn_ctx_bufs_t *c, const int32_t *ids, int T,
 static double wt_bytes(const nn_wt_t *t) {
     const double n = (double)t->rows * (double)t->cols;
     switch (t->fmt) {
-    case NNQ_BF16: return 2 * n;
-    case NNQ_F32: return 4 * n;
-    case NNQ_NVFP4: return n * 9 / 16;
-    case NNQ_MXFP8: return n * 33 / 32;
+    case NN_FMT_BF16: return 2 * n;
+    case NN_FMT_F32: return 4 * n;
+    case NN_FMT_NVFP4: return n * 9 / 16;
+    case NN_FMT_MXFP8: return n * 33 / 32;
     default: return 0;
     }
 }

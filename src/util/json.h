@@ -1,6 +1,6 @@
 /* json - streaming JSON scanning primitives: callers walk the input and pick
  * the keys they need, so required-key checks and error accumulation stay
- * explicit (see nnq.c). */
+ * explicit (see tok_build.c). */
 #ifndef NN_JSON_H
 #define NN_JSON_H
 

@@ -189,15 +189,15 @@ int nn_rows_pipes_init(nn_rows_pipes_t *p, nn_gpu_t *g, const nn_weights_t *w, i
 }
 
 const char *nn_rows_unsupported(const nn_weights_t *w) {
-    if (w->unembed.fmt != NNQ_BF16) return "the unembedding is not BF16";
+    if (w->unembed.fmt != NN_FMT_BF16) return "the unembedding is not BF16";
     if (w->dm.W > NN_AF_MAX_KEYS) return "the local window exceeds the fused attention's keys";
     for (int l = 0; l < NN_LAYERS; l++) {
         const nn_layer_wt_t *L = &w->layer[l];
         const nn_wt_t *t[6] = {&L->uq, &L->wk, &L->wv, &L->wo, &L->k_dyn, &L->v_dyn};
         for (int i = 0; i < (L->global ? 6 : 4); i++)
-            if (t[i]->fmt != NNQ_BF16) return "a dense projection is not BF16";
+            if (t[i]->fmt != NN_FMT_BF16) return "a dense projection is not BF16";
         for (int c = 0; L->loop && c < 4; c++)
-            if (L->ctl_down[c].fmt != NNQ_BF16 || L->ctl_forget[c].fmt != NNQ_BF16 || L->ctl_gain[c].fmt != NNQ_BF16)
+            if (L->ctl_down[c].fmt != NN_FMT_BF16 || L->ctl_forget[c].fmt != NN_FMT_BF16 || L->ctl_gain[c].fmt != NN_FMT_BF16)
                 return "a message gate is not BF16";
     }
     return NULL;
@@ -657,7 +657,7 @@ void nn_rows_encode(id<MTLCommandBuffer> cb,
     sx(&x, P->xa, NN_EMBEDT_BUF_OUT);
     nn_set_bytes(x.e, ids, (NSUInteger)R * 4, NN_EMBEDT_BUF_IDS);
     nn_set_bytes(x.e, &ea, sizeof ea, NN_EMBEDT_BUF_ARGS);
-    nn_dispatch(x.e, p->pf.embed[w->embed.fmt == NNQ_NVFP4 ? NN_EMBED_NVFP4 : NN_EMBED_BF16],
+    nn_dispatch(x.e, p->pf.embed[w->embed.fmt == NN_FMT_NVFP4 ? NN_EMBED_NVFP4 : NN_EMBED_BF16],
                 nn_cdiv(w->dm.D, NN_EMBED_TG), (NSUInteger)R, 1, NN_EMBED_TG);
     rmsw(&x, P->xa, &w->embed_norm, S(&x, 0), R);
 

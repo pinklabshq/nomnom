@@ -21,7 +21,7 @@
 
 static int usage(void) {
     fprintf(stderr,
-            "usage: routes_dump <model.nnq> <out_prefix> --text FILE [--tokens N (3000)] [--window N (2048)] [--y]\n");
+            "usage: routes_dump <checkpoint-dir> <out_prefix> --text FILE [--tokens N (3000)] [--window N (2048)] [--y]\n");
     return 2;
 }
 

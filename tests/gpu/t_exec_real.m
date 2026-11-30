@@ -13,7 +13,8 @@
  * rows of three contexts, held as the batched prompt; then 8 consecutive rows from position LONG_POS, where the
  * global visits cross the 1024 keys after which they take the split path, against 8 decode steps from the same
  * state. Paths: NOMNOM_INKLING_DIR (default ~/models/inkling-2-mini)
- * and NOMNOM_INKLING_FIXTURES (default ~/models/fixtures/chat19). Exits 77 when either is missing. */
+ * and NOMNOM_INKLING_FIXTURES (default ~/models/fixtures/chat19). Exits 77 when either is missing or the
+ * model does not fit the GPU working set. */
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -195,7 +196,12 @@ int main(void) {
 
     nn_model_t *m = NULL;
     const nn_open_opts_t oo = {.ctx = MAX_T};
-    if (nn_model_open(model, &oo, &m) != NN_OK) {
+    const int orc = nn_model_open(model, &oo, &m);
+    if (orc == NN_E_UNSUPPORTED) {
+        printf("skip: %s\n", nn_last_error());
+        return 77;
+    }
+    if (orc != NN_OK) {
         printf("FAIL: open %s: %s\n", model, nn_last_error());
         return 1;
     }

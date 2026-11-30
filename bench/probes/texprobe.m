@@ -124,7 +124,7 @@ static id<MTLTexture> fill_texture(id<MTLBuffer> stage, uint64_t bytes, uint32_t
 
 int main(int argc, char **argv) {
     @autoreleasepool {
-        NSString *file = @"~/models/inkling-2-mini-q4.nnq";
+        NSString *file = @"~/models/inkling-2-mini/model.safetensors";
         uint64_t offset = 4ull << 30;
         uint32_t mb = 1024;
         int reps = 10;

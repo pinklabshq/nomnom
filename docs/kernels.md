@@ -22,7 +22,7 @@ The parity target is the HF reference in bf16 (`docs/inkling2.md` §6). The engi
 
 - **Argument structs** hold only 32-bit integers and floats, with explicit padding. Each is followed by `NN_ABI_SIZE(T, n)`, a static assert of its size that runs in both the C and the MSL compiler, so host and kernel cannot disagree about a layout silently.
 - **Buffer indices** are named enums (`NN_GEMV_BUF_W`, ...). Host code never uses a bare index.
-- **Binding offsets are 16-byte aligned.** Kernels load 16-byte vectors. `.nnq` tensor parts are 256-byte aligned (`docs/nnq-format.md` §3) and arena offsets are 256-byte aligned (`src/model/ctx.m`).
+- **Binding offsets are 16-byte aligned.** Kernels load 16-byte vectors. Checkpoint tensors are bound in place only when their offset is 16-byte aligned and copied otherwise (`src/model/weights.m`); arena offsets are 256-byte aligned (`src/model/ctx.m`).
 - **Function constants** specialize one kernel into variants: bf16 rounding on or off, softcap, weight format, fused epilogues, model dimensions the loops depend on, and the test-only mutation switch. `nn_gpu_pipeline_fc` (`src/gpu/device.m`) builds and caches one pipeline per (kernel, constant values) and refuses a kernel whose required constant was not given.
 - **Function-constant indices are global.** Each block of `abi.h` owns a range:
 
@@ -105,7 +105,7 @@ Design:
 - **Routing stays on the GPU.** The router writes ids, weights and logits into an `nn_route` struct; the expert kernels read the ids from it. One launch per visit: every threadgroup computes some expert logits, and the threadgroup that finishes last (found with a device-scope counter) sees all of them and selects.
 - **Ascending expert order.** The router emits the 8 selected ids in ascending order, ties going to the lower id. `moe_w2_acc` and `moe_sum` sum the weighted expert outputs in that slot order. The f32 sum is order-dependent at the bf16 level, and HF's `eager` path sums in ascending expert id (`docs/inkling2.md` §3.4); the default `grouped_mm` path does not, and differs by up to 0.07 in decode logits.
 - **The bias only selects.** Top-k uses `s + bias`; the weights use the unbiased `s` (ambiguity 21).
-- Expert weights are read as four part arrays. A kernel launch binds the codes and scales of the matrix it reads as separate `(buffer, byte offset)` pairs, and part `p` of expert `e` is at `binding_p + e * stride_p`; the `.nnq` loader passes the block stride for all four and each part's in-block offset (`docs/nnq-format.md` §4.3). `w13` keeps the checkpoint's gate/up row interleave, so one lane holds a gate row and its matching up row.
+- Expert weights are read as four part arrays. A kernel launch binds the codes and scales of the matrix it reads as separate `(buffer, byte offset)` pairs, and part `p` of expert `e` is at `binding_p + e * stride_p`; the loader passes each part's own stride between experts (`src/gpu/abi.h`, `nn_moe_args`). `w13` keeps the checkpoint's gate/up row interleave, so one lane holds a gate row and its matching up row.
 - **Tiles.** Each lane holds 2 rows: NVFP4 decode costs about as much ALU time as its bytes take to arrive from memory, and few live registers per lane leave room for the simdgroups that overlap the two. `moe_w13_act` gives a row 8 lanes and covers 32 rows per threadgroup. `moe_w2_acc` runs 8 simdgroups, one per route slot, over 8 output rows, so its narrow output (`D` rows) still spreads over 288 threadgroups at real dims. Its rows load with 8 lanes but sum as with 4 (`q_rows_dot` with `P = 2`: lane `s + 4` decodes every other chunk of lane `s` and hands it over), so its output is bit-identical to the 4-lane kernel the decode fixtures were checked against.
 - The NVFP4 factor of each expert comes from the layer's `[2, E]` factor tensor: row 0 for `w13`, row 1 for `w2`.
 
@@ -164,11 +164,11 @@ The decode graph does not dispatch `sconv_res`: the attention-side conv runs as 
 |---|---|---|---|
 | `msg_gate_down` | `msg_gate.metal` | yes (bf16 controllers) | `z = f32(bf16(Down . bf16([rms(x); rms(m)])))`, Down bf16 `[64, 4608]` |
 | `msg_gate_out` | `msg_gate.metal` | yes (bf16 controllers) | `out = (1 - tanh(F z)) x + tanh(Gn z) m`, f32 |
-| `msg_gate_down_q`, `msg_gate_out_q` | `msg_gate_q.metal` | yes (q4 controllers) | the same with NVFP4 `Down`, `F`, `Gn`, each with its own factor |
+| `msg_gate_down_q`, `msg_gate_out_q` | `msg_gate_q.metal` | yes (NVFP4 controllers) | the same with NVFP4 `Down`, `F`, `Gn`, each with its own factor |
 | `msg_norm` | `prefill_misc.metal` | no (prefill) | the norm-and-round input over T tokens; the down projection runs as a batched GEMM |
 | `msg_gate_out_T`, `msg_gate_out_q_T` | `prefill_misc.metal` | no (prefill) | `msg_gate_out` over T tokens: the F and Gn projections as one GEMM with their rows interleaved, the mix as its epilogue |
 
-One launch handles up to 4 gates (q, k, v, or mlp) of a layer: gate `g` is threadgroup row `g`, and its matrices sit at a fixed byte stride from gate 0's. `src/model/weights.m` checks at load that the converter laid the controllers out that way. Every threadgroup of `msg_gate_down` recomputes both RMS norms (cached reads of `2 D` values) so the 64 rows of `Down` can spread over several threadgroups. A threadgroup takes `NN_MSG_DOWN_ROWS_PER_TG` rows and splits K over its simdgroups, whose partial sums meet in threadgroup memory: `Down` is read once per visit, so what sets the launch's time is the length of each lane's chain of dependent loads, and one simdgroup per row over all of K made that chain long.
+One launch handles up to 4 gates (q, k, v, or mlp) of a layer: gate `g` is threadgroup row `g`, and its matrices sit at a fixed byte stride from gate 0's. `src/model/weights.m` checks at load that the checkpoint lays the controllers out that way. Every threadgroup of `msg_gate_down` recomputes both RMS norms (cached reads of `2 D` values) so the 64 rows of `Down` can spread over several threadgroups. A threadgroup takes `NN_MSG_DOWN_ROWS_PER_TG` rows and splits K over its simdgroups, whose partial sums meet in threadgroup memory: `Down` is read once per visit, so what sets the launch's time is the length of each lane's chain of dependent loads, and one simdgroup per row over all of K made that chain long.
 
 ### 2.7 Norms, embedding, argmax
 

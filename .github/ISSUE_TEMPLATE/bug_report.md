@@ -17,9 +17,9 @@ Mac model, memory size, macOS version (for example: M4 Pro, 24 GB, macOS 15.6)
 # the command that failed and its full output
 ```
 
-**Model file**
-- `quant` value of the `.nnq` header (`q4` or `native`; `nomnom verify` prints it):
-- Does `nomnom verify <file.nnq>` pass?
+**Model**
+- Checkpoint directory (for example `~/models/inkling-2-mini`):
+- Does `nomnom run --model <dir> --prompt "hi"` open it?
 
 **Notes**
 Prompt length, `--ctx`, commit (`git rev-parse HEAD`), anything else relevant.

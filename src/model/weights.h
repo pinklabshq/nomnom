@@ -8,7 +8,6 @@
 #include <stdint.h>
 
 #include "format/hf.h"
-#include "format/nnq.h"
 #include "gpu/device.h"
 
 /* the Inkling-2 layout the graph implements (docs/inkling2.md §1.2); the open rejects others */
@@ -41,11 +40,14 @@ typedef struct {
     float eps, th_qk, th_rel, alpha, route_scale, softcap;
 } nn_dims_t;
 
+/* how a tensor's bytes are encoded in the checkpoint; abi.h has the kernels' view of the same formats */
+enum { NN_FMT_BF16 = 1, NN_FMT_F32, NN_FMT_NVFP4, NN_FMT_MXFP8 };
+
 /* One tensor: data (and scales) at byte offsets into chunk buffers. 1-D tensors have cols 1. */
 typedef struct {
     __unsafe_unretained id<MTLBuffer> buf, sbuf;
     uint64_t off, soff;
-    int fmt; /* NNQ_* */
+    int fmt; /* NN_FMT_* */
     int64_t rows, cols;
     float factor;
 } nn_wt_t;

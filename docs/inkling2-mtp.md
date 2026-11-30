@@ -370,14 +370,14 @@ The first attempt used `tools/ref/inkling_ref.py` with a capture subclass (`tool
 `make mtp-dump` builds `build/mtp_dump` (`bench/mtp/dump.m`), which is not part of the library or the CLI:
 
 ```bash
-build/mtp_dump ~/models/inkling-2-mini-q4.nnq out/code --gen 512 --chat "Write a Python function that ..."
+build/mtp_dump ~/models/inkling-2-mini out/code --gen 512 --chat "Write a Python function that ..."
 ```
 
 It renders the prompt as a user turn, then runs every token, prompt included, through the decode graph with the per-visit trace on (`nn_exec_ctx_trace`) and greedy-generates up to `--gen` tokens or EOS. Per position it records `h` after visits 4, 22 and 40 (`nn_exec_trace_h`, the inputs of visits 5, 23 and 41) and the final normed state `y` of T7 (`nn_exec_trace_y`, the arena row the unembedding reads), plus each visit's expert ids. It writes `out_feats.npy` (f16 `[N, 4, 2304]`), `out_rids.npy` (int32 `[N, 48, 8]`) and `out_meta.json` (`prompt_len`, `seq`), the format `tools/ref/mtp_drafter.py` reads. With the trace on, decode runs at 17.3 ms/token. Without it the graph is unchanged.
 
 The capture was checked two ways (R4):
 
-- **Tap indices, tiny model.** `build/mtp_dump` on the native tiny `.nnq` against `mtp_capture.py`'s reference with `exact_dequant` on the same file, 16 positions (10 teacher-forced, 6 greedy). At every position, each engine tap is closest to reference visit output 4, 22 and 40 respectively: relative L2 error at most 0.10 (the tiny model's usual chaos, `docs/testing.md` §2.5), against at least 0.33 for the neighbouring visits. The reference's argmax of `unembed(y_engine)` equals the engine's greedy token at all 7 generated positions.
+- **Tap indices, tiny model.** `build/mtp_dump` on the tiny checkpoint against `mtp_capture.py`'s reference with `exact_dequant` on the same checkpoint, 16 positions (10 teacher-forced, 6 greedy). At every position, each engine tap is closest to reference visit output 4, 22 and 40 respectively: relative L2 error at most 0.10 (the tiny model's usual chaos, `docs/testing.md` §2.5), against at least 0.33 for the neighbouring visits. The reference's argmax of `unembed(y_engine)` equals the engine's greedy token at all 7 generated positions.
 - **Real model.** Engine q4 against the BF16 reference (`mtp_capture.py` on the HF checkpoint), 20 teacher-forced positions of two chat prompts. Cosine similarity is 0.995–0.9999 for F5, F23 and F41 (relative error 0.02–0.20), and 0.97–0.99 for F48 (relative error 0.11–0.24). Across taps the cosine is at most 0.42. The error grows with depth, as quantization error does, and F48 is the most affected.
 
 ### 9.2 Trajectories

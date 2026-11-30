@@ -75,7 +75,7 @@ With `SPEC=1`, greedy and sampled tg generation are chains of synchronous steps 
 `bench/scoreboard.sh` runs the numbers this document describes in one pass and prints one table plus one JSON line: SB1 `tg128` and SB3 `pp512` from `nomnom bench`, SB2 the decoded step time and tok/s at position 12000 and SB5 the fraction of the byte floor at position 64 from `build/profile --bw 260`, SB4 TTFT on a 10000-token prompt, and the `tools/eval/kl.sh cmp` summary (mean KL, p99, same top-1, ΔNLL). It refuses to run off AC power or outside `powermode 2`, refuses a thermal or performance warning in `pmset -g therm` before the run and marks the run invalid on one after it (§2), and holds the GPU lock `~/.cache/nomnom/gpu.lock` (a directory with an `owner` file, as the other tools take it) so two runs cannot overlap. It exits non-zero when any measurement failed. `--quick` drops SB4 and the KL comparison; `--dry-run` prints the commands without running them. `NOMNOM_EXP_*` variables pass through and label the header.
 
 ```bash
-bench/scoreboard.sh <model.nnq> [--quick] [--dry-run]
+bench/scoreboard.sh [<checkpoint-dir>] [--quick] [--dry-run]
 ```
 
 ## 2. Conditions
@@ -96,8 +96,7 @@ Run all three engines on the same machine, in the same session, with the same pr
 
 ```bash
 make
-build/nomnom convert ~/models/inkling-2-mini -o ~/models/inkling-2-mini-q4.nnq   # q4 is the default
-build/nomnom bench ~/models/inkling-2-mini-q4.nnq --prompt-tokens 512 --decode 128 --reps 3 --json
+build/nomnom bench ~/models/inkling-2-mini --prompt-tokens 512 --decode 128 --reps 3 --json
 ```
 
 Record `git rev-parse HEAD` with the result.
@@ -128,19 +127,19 @@ Record the PR's head commit (`pip show mlx-lm` and `pip freeze` for mlx and mlx-
 
 ### 3.4 The models are not the same bytes
 
-Each engine runs its own 4-bit format, so "4-bit" means different things:
+Each engine runs its own weight format, so "4-bit" means different things and nomnom does not run at 4 bits:
 
 | Engine | File | Size |
 |---|---|---|
-| nomnom | `.nnq`, `--quant q4` | 14,925,852,419 B (14.93 GB) |
+| nomnom | official checkpoint, bf16 dense | pending re-measurement |
 | llama.cpp | GGUF IQ4_NL | 17,627,940,768 B (16.42 GiB) |
 | MLX | mlx-community 4bit | 17.33 GB |
 
-Averaged over 26.4B parameters, that is about 4.5, 5.3 and 5.3 bits per parameter. These averages include everything in each file, and the files do not hold the same tensors: nomnom drops the vision tower and the padded unembedding rows.
+The averages include everything in each file, and the files do not hold the same tensors: nomnom reads only the tensors its graph uses, so the vision tower and the MTP drafter never become resident.
 
 What differs:
 
-- **nomnom q4** stores the experts and every large dense matrix as NVFP4: e2m1 values with an e4m3 scale per 16 weights and one f32 factor per matrix, 4.5 bits per weight. The NVFP4 experts of layers 0-19 are the checkpoint's own bytes; the MXFP8 experts of layers 20-23 are requantized to NVFP4. The unembedding is MXFP8 (8.25 bits), and the router, norms and small tensors stay bf16 or f32 (`docs/nnq-format.md` §5).
+- **nomnom** runs the official checkpoint unchanged: dense tensors and the unembedding in bf16, the experts in the checkpoint's own NVFP4 or MXFP8 encodings, the AttnRes queries in f32 (`docs/inkling2.md` §2, §5). It is therefore not a 4-bit build; compare bytes per token, not the label.
 - **IQ4_NL** is a non-linear 4-bit format with a scale per block of 32 weights. llama.cpp's quantizer keeps some tensors at higher precision; the GGUF's tensor list shows which.
 - **MLX 4bit** is affine 4-bit with a scale and bias per group of weights. The model's `config.json` lists the group size and any tensors left unquantized.
 
@@ -148,32 +147,21 @@ Decode at batch 1 reads the weights once per token, so the bytes per token large
 
 ## 4. The bandwidth ceiling
 
-Decode at batch 1 is bound by memory bandwidth: every token reads the weights it uses once. `docs/inkling2.md` §8 counts those bytes for bf16 dense weights. For the q4 file, with NVFP4 at 9/16 bytes per weight and MXFP8 at 33/32:
-
-| Component | q4 format | Bytes per token |
-|---|---|---|
-| Attention matrices (uq_fused, wk, wv, wo), 26,892,288 params x 48 visits | NVFP4 | 726.1 MB |
-| Router, 128 x 2304 x 48 visits | bf16 | 28.3 MB |
-| Loop controllers, 2,359,296 params x 24 visits | NVFP4 | 31.9 MB |
-| Dynamic-conv `weight_proj`, 147,456 params x 8 visits | NVFP4 | 0.7 MB |
-| Experts, 8 x 4,478,976 B x 48 visits | NVFP4 | 1,719.9 MB |
-| Norms, conv taps, AttnRes queries, relative-bias bank | bf16 / f32 | 8.3 MB |
-| Unembedding, 200,058 x 2304 | MXFP8 | 475.3 MB |
-| **Weights total** | | **2,990.5 MB, about 2.99 GB** |
+Decode at batch 1 is bound by memory bandwidth: every token reads the weights it uses once. The per-token budget at the checkpoint's own precision is the table in `docs/inkling2.md` §8: 5.50 GB of weights, of which the dense bf16 attention matrices are 2.58 GB, the experts 1.84 GB and the unembedding 0.92 GB.
 
 KV reads add `8 x 4096 x n` bytes for the global visits and `40 x 4096 x min(n, 1024)` for the local ones at context length `n`: 0.20 GB at n = 1024, 0.30 GB at n = 4096, 1.24 GB at n = 32,768.
 
 The ceiling is
 
 ```
-decode tok/s <= BW / (2.99 GB + KV bytes at n)
+decode tok/s <= BW / (5.50 GB + KV bytes at n)
 ```
 
 where BW is the GPU's sustained read bandwidth. Measure it with `make probes` (`bench/probes/gpuprobe.m`) rather than taking the spec sheet number. For example, a sustained 200 GB/s gives at most 67 tok/s at short context and 47 tok/s at 32k.
 
 The ceiling ignores everything except bytes: launch latency, command-buffer round trips, the CPU work between steps, and imperfect bandwidth use on small matrices. Report decode results as a fraction of this ceiling on the same machine; that number says how much is left.
 
-The loop is why the dense weights matter: layers 6-17 run three times per token, so their attention weights and the experts they select are read three times. The experts are the largest share of the q4 budget, then the attention matrices, then the unembedding.
+The loop is why the dense weights matter: layers 6-17 run three times per token, so their attention weights and the experts they select are read three times. The experts are the largest share of the budget, then the attention matrices, then the unembedding.
 
 ### Prefill
 
@@ -230,19 +218,19 @@ The implementation is `apps/nomnom/cmd_ppl.c`.
 - **Perplexity.** The text is tokenized (no BOS) and cut into non-overlapping windows of `--ctx` tokens. Each window starts from an empty context and runs through `nn_prefill` with every row's logits, `--chunk` tokens per call. Row `i` predicts token `i + 1` of its window, so a window of `n` tokens scores `n - 1` predictions. The command reports the mean negative log-likelihood in nats (log-softmax over the softcapped logits, in double), `ppl = exp(mean NLL)`, top-1 next-token accuracy and the wall time.
 - **Reference agreement.** `--ref-fixtures DIR` reads a fixture written by `tools/ref/dump_fixtures.py` (`ids.i32`, `logits.f32 [T, Vu]`, `meta.txt`), runs its ids as one prefill and reports how many positions have the fixture's top-1 token, and the mean and max `|dlogit|` over every logit. Batched prefill sums in a different order from the reference, so near-tied positions can disagree (`docs/testing.md` §2.6).
 
-- **Reference distributions.** `--save-ref DIR` writes the text's token ids (`ids.i32`, so another engine can score exactly the same tokens), and for each scored row its log-sum-exp and NLL (`lse.f64`, `nll.f64`) and its top-K ids and logits in descending order (`topk_ids.i32`, `topk_logits.f32`, `[rows][K]`), plus `meta.json` (model, text, knobs, tokens, rows, ctx, chunk, topk). `--kl DIR` runs the same text in the same windows (the token ids and `--ctx` must match; `--chunk` may differ, so the prefill and decode paths can be compared with each other) and reports KL(ref ‖ new) per row: mean, median, p90, p99, p99.9 and max; how often the top-1 tokens agree; the reference's and this run's mean NLL, perplexity and top-1 accuracy; and the ten rows with the largest KL. With `p_i` the reference's probabilities over its stored top-K, `q_i` this run's over the same ids, and `p_tail`, `q_tail` the mass left over (`q_tail` clamped at 1e-12), the KL is `sum p_i log(p_i / q_i) + p_tail log(p_tail / q_tail)`: a lower bound on the full KL by the log-sum inequality, tight when the top-K holds nearly all the mass. The mean `p_tail` is printed so the bound can be judged: on `tour-du-monde-fr.txt` the q4 rows leave 3.8% of their mass outside the top 64, 1.2% outside the top 256 and 0.24% outside the top 1024, and the MXFP8-unembedding file's mean KL against q4 reads 0.0031, 0.0037 and 0.0040 at those K. Use `--topk 1024` for references that judge small changes. A run compared against its own reference gives exactly 0. A change to the decode kernels is measured with `--chunk 1`.
+- **Reference distributions.** `--save-ref DIR` writes the text's token ids (`ids.i32`, so another engine can score exactly the same tokens), and for each scored row its log-sum-exp and NLL (`lse.f64`, `nll.f64`) and its top-K ids and logits in descending order (`topk_ids.i32`, `topk_logits.f32`, `[rows][K]`), plus `meta.json` (model, text, knobs, tokens, rows, ctx, chunk, topk). `--kl DIR` runs the same text in the same windows (the token ids and `--ctx` must match; `--chunk` may differ, so the prefill and decode paths can be compared with each other) and reports KL(ref ‖ new) per row: mean, median, p90, p99, p99.9 and max; how often the top-1 tokens agree; the reference's and this run's mean NLL, perplexity and top-1 accuracy; and the ten rows with the largest KL. With `p_i` the reference's probabilities over its stored top-K, `q_i` this run's over the same ids, and `p_tail`, `q_tail` the mass left over (`q_tail` clamped at 1e-12), the KL is `sum p_i log(p_i / q_i) + p_tail log(p_tail / q_tail)`: a lower bound on the full KL by the log-sum inequality, tight when the top-K holds nearly all the mass. The mean `p_tail` is printed so the bound can be judged. Use `--topk 1024` for references that judge small changes. A run compared against its own reference gives exactly 0. A change to the decode kernels is measured with `--chunk 1`.
 
 The evaluation text is in `bench/data/` (`bench/data/README.md` lists sources and licenses). The baseline uses `origin-of-species.txt` with the defaults; `tour-du-monde-fr.txt` (French) and `sampler-c.txt` (C) cover other domains. Compare runs only with the same file, `--ctx` and `--chunk`; the numbers are not comparable across tokenizers or models.
 
 ### 7.1 The evaluation corpus and `tools/eval/kl.sh`
 
-Lossy changes are judged by KL against references saved from the q4 build, on a fixed corpus: [bench/data/short.txt](../bench/data/short.txt) is the first 18 KB of `origin-of-species.txt`, `tour-du-monde-fr.txt`, `sampler-c.txt`, the first 8 KB of `src/model/graph.m` and of `apps/nomnom/serve.c` (all from commit `99b0ca2`), and 20 chat conversations whose assistant turns were sampled once from q4 at temperature 1 with fixed seeds (`tools/eval/make_chat_corpus.py`), joined with blank lines. `bench/data/README.md` lists the sources, and `long` runs the whole of `bench/data/origin-of-species.txt`. A change to the corpus gets a new file name.
+Lossy changes are judged by KL against references saved from the checkpoint at its own precision, on a fixed corpus: [bench/data/short.txt](../bench/data/short.txt) is the first 18 KB of `origin-of-species.txt`, `tour-du-monde-fr.txt`, `sampler-c.txt`, the first 8 KB of `src/model/graph.m` and of `apps/nomnom/serve.c` (all from commit `99b0ca2`), and 20 chat conversations whose assistant turns were sampled once from q4 at temperature 1 with fixed seeds (`tools/eval/make_chat_corpus.py`), joined with blank lines. `bench/data/README.md` lists the sources, and `long` runs the whole of `bench/data/origin-of-species.txt`. A change to the corpus gets a new file name.
 
 `tools/eval/make_corpus.sh` copies the tracked `short.txt` and the long-context text into `~/models/evals/corpus/`, the directory `kl.sh` reads (`EVAL_DIR` overrides it).
 
 ```bash
-tools/eval/kl.sh save ~/models/inkling-2-mini-q4.nnq decode prefill long   # once, writes ~/models/evals/ref-q4-99b0ca2/
-tools/eval/kl.sh cmp <model.nnq> [decode] [prefill] [long]                 # default: decode
+tools/eval/kl.sh save ~/models/inkling-2-mini decode prefill long   # once, writes ~/models/evals/ref-native-809382e/
+tools/eval/kl.sh cmp [<checkpoint-dir>] [decode] [prefill] [long]   # default: decode
 ```
 
 `decode` runs `short.txt` at `--ctx 2048 --chunk 1`, one decode step per token; `prefill` the same text in 512-token chunks; `long` `long-origin.txt` at `--ctx 16384` in 512-token chunks. References store the top 1024 logits per row. `NOMNOM_EXP_*` variables pass through, so a knob is measured with `NOMNOM_EXP_X=v tools/eval/kl.sh cmp <model>`. `cmp` prints the `ppl --json` line with a `"path"` field and a one-line summary.
@@ -269,31 +257,7 @@ build/nomnom serve <model> --port 8091 --ctx 32768 --parallel 1 &
 
 `needle` needs a context of 32,768 positions. A full run takes about an hour; run it on finalists, not on every point of a sweep.
 
-### 7.3 Quality tiers
-
-Every lossy setting ships with a tier. The tier is decided by `tools/eval/kl.sh cmp <model> decode` against the q4 references (decode path, `short.txt`, top 1024 per row) and, for a setting proposed as a tier's default, a `run_evals.py` run against the q4 baseline. Where the measured anchors sit, all against the q4 reference:
-
-| Anchor | path | mean KL | p99 KL | same top-1 | ΔNLL |
-|---|---|---:|---:|---:|---:|
-| q4 against itself | decode | 0 | 0 | 100% | 0 |
-| q4, prefill path against the decode reference (f32 summation order only) | prefill | 0.0112 | 0.122 | 97.41% | +0.005% |
-| llama.cpp IQ4_NL (5.3 bits per parameter), second half of each window, chat excluded | prefill | 0.0241 | 0.240 | 95.08% | -0.69% |
-| MLX 4-bit (mlx-community, 5.3 bits per parameter) | prefill | 0.0521 | 0.602 | 93.24% | +0.15% |
-
-| Tier | mean KL | p99 KL | same top-1 | ΔNLL | evals |
-|---|---:|---:|---:|---:|---|
-| exact | 0, or at most 0.015 for a change that only reorders f32 sums | ≤ 0.15 | ≥ 97% | within ±0.05% | unchanged |
-| balanced | ≤ 0.03 | ≤ 0.35 | ≥ 95% | ≤ +0.15% (MLX 4-bit's own gap) | every suite within its run-to-run noise or 1 point |
-| turbo | ≤ 0.08 | ≤ 1.0 | ≥ 92% | ≤ +1.0% | at most 2 points down per suite |
-
-- The exact tier's bound is the noise between two correct implementations: a change that only reorders sums cannot be held below what the prefill and decode paths already show between themselves.
-- Balanced keeps the distribution closer to q4 than either competitor is, and the NLL within MLX 4-bit's: a balanced build is as accurate as MLX's 4-bit build by NLL.
-- Turbo allows about MLX's distance from q4 in KL with more headroom in the tail. A turbo build is reported with its numbers, never as equal in quality to the 4-bit builds.
-- The q4 baseline of the evals is recorded in `bench/perf-ledger.md` (2026-11-25, task evals).
-
-A precision or numerics change is judged against the recorded baseline in `bench/perf-ledger.md`: report the change in mean NLL and top-1 accuracy with the speedup.
-
-### 7.4 Replaying the draft gate offline: `make spec-replay`
+### 7.3 Replaying the draft gate offline: `make spec-replay`
 
 `build/spec_replay` (`bench/spec_replay/replay.c`) replays recorded generations through the prompt-lookup drafter and the gate without the GPU: it seeds the drafter with a prompt's ids, and at each step drafts, lets the gate pick how many drafts to verify, accepts those equal to the recorded continuation and emits the next recorded token, as a greedy speculative step would. It prints verify steps, drafted and accepted tokens, and the speedup over plain decoding under the gate's row-cost table. `tools/eval/spec_replay_ids.py` writes the ids from a `tools/eval/spec_workloads.py` result directory. On the 2026-11-27 copy workload the replay reproduced the server's verify steps and accepted drafts exactly, so drafter and gate changes can be compared in seconds before a GPU A/B; the cost table, not a timing, sets its speedup, so a GPU run still decides.
 
@@ -308,7 +272,7 @@ build/spec_replay <ids-dir>/<label>_copy <ids-dir>/<label>_chat ...
 `make profile` builds `build/profile` (`bench/profile/profile.m`). It is not part of the CLI or the library: it links `src/model/graph.m` and `src/model/prefill.m` compiled with `NN_PROFILE`, which turns the group marks of `src/model/prof.h` into encoder boundaries. Without `NN_PROFILE` the marks expand to nothing; the library's objects are byte-identical with or without them.
 
 ```
-build/profile <model.nnq> [--pos P[,P...] (64,2000)] [--tokens N (32)] [--warmup N (8)] [--chunk T (512)] [--reps R (8)] [--bw GB/s (242)] [--rows R[,R...]] [--text F[,F...]] [--pf-pos P[,P...] (0)]
+build/profile <checkpoint-dir> [--pos P[,P...] (64,2000)] [--tokens N (32)] [--warmup N (8)] [--chunk T (512)] [--reps R (8)] [--bw GB/s (242)] [--rows R[,R...]] [--text F[,F...]] [--pf-pos P[,P...] (0)]
 ```
 
 For each position `P` it prefills `P` synthetic tokens, then runs greedy decode steps. After `--warmup` steps it alternates two encodings of a step:

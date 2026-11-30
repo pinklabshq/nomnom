@@ -3,9 +3,9 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![ci](https://github.com/pinklabshq/nomnom/actions/workflows/ci.yml/badge.svg)](https://github.com/pinklabshq/nomnom/actions/workflows/ci.yml)
 
-nomnom is an inference engine for Apple Silicon, written in C11, Objective-C and Metal. It runs transformer models directly on the GPU instead of through a general graph framework: one model format, one process, no Python at runtime.
+nomnom is an inference engine for Apple Silicon, written in C11, Objective-C and Metal. It runs transformer models directly on the GPU instead of through a general graph framework: one process, no Python at runtime.
 
-Today the engine supports one model family, [Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini): a 26.4B-parameter mixture-of-experts model with a looped core, packed to 4 bits so it stays resident on a 24 GB Mac. The model layer, converter and kernels are built around its forward pass; support for more families is the next step.
+Today the engine supports one model family, [Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini): a 26.4B-parameter mixture-of-experts model with a looped core. It runs the official checkpoint at its own precision: bf16 dense tensors and the unembedding, and the checkpoint's NVFP4 and MXFP8 experts. The model layer and kernels are built around its forward pass; support for more families is the next step.
 
 One command gives you an OpenAI-compatible endpoint for local agents:
 
@@ -81,20 +81,18 @@ The default bind is localhost. `--host 0.0.0.0` exposes the server to your netwo
 | `nomnom list` | Cached models, sizes and snapshot paths |
 | `nomnom bench --model <model>` | Prefill, time to first token and decode throughput |
 | `nomnom ppl --model <model> <text>` | Perplexity over a text file |
-| `nomnom convert <hf_dir> -o <out.nnq>` | Convert a local Hugging Face checkpoint |
-| `nomnom verify <file.nnq>` | Check the file's structure and SHA-256 hashes |
 
 ## Why it is fast
 
-- **Fits a 24 GB Mac.** The q4 build stores the experts and large dense matrices as NVFP4: 14.71 GB on disk and about 16.2 GB with a full 32k-token context, inside Metal's 19.07 GB working set. The weights stay resident on the GPU.
+- **The checkpoint's own precision.** Dense tensors and the unembedding stay bf16, the experts keep their NVFP4 and MXFP8 encodings, and only the tensors the graph reads are made resident. The weights stay on the GPU; size and fit on a 24 GB Mac are pending re-measurement.
 - **Batched prefill.** Prompt chunks of up to 512 tokens run as one command buffer with batched GEMM and attention kernels.
-- **Pipelined greedy decode.** The GPU picks the next token, so the next step is queued while the CPU detokenizes and streams the current one. Prompt-lookup speculative decoding (`NOMNOM_EXP_SPEC=1`) is opt-in and about twice as fast on copy-heavy text.
+- **Pipelined greedy decode.** The GPU picks the next token, so the next step is queued while the CPU detokenizes and streams the current one. Prompt-lookup speculative decoding (`NOMNOM_EXP_SPEC=1`) is opt-in and needs a checkpoint whose dense tensors are NVFP4.
 - **Continuous batching.** Up to 16 requests decode in one pass over the weights; new requests join between steps.
 - **Reference-checked.** A Python reference is bit-exact with HF transformers; the engine is compared at every one of the 48 layer visits, and every Metal kernel against a scalar C reference.
 
 ## Benchmarks
 
-Inkling-2-Mini, 4-bit, Apple M4 Pro 24 GB, macOS 27.2, 2K context, 256 greedy output tokens, real prose prompts, each engine's speculative path enabled. Higher is better.
+**Pending re-measurement.** The table below was measured on the former 4-bit container build, which no longer exists; it does not describe the engine that opens the checkpoint. It stays here until the same runs are repeated at the checkpoint's own precision. Inkling-2-Mini, Apple M4 Pro 24 GB, macOS 27.2, 2K context, 256 greedy output tokens, real prose prompts, each engine's speculative path enabled. Higher is better.
 
 | Engine | 4-bit build | Single stream (tok/s) | Four streams (tok/s) |
 |---|---|---:|---:|
@@ -110,7 +108,7 @@ Protocol, per-run spread, memory flags, failed loads and raw records: [bench/res
 
 ## How it works
 
-1. `nn_model_open` maps the `.nnq` file and wraps it in no-copy Metal buffers; a residency set keeps every weight on the GPU.
+1. `nn_model_open` maps the checkpoint's shards and wraps the tensors the graph reads in no-copy Metal buffers; a residency set keeps them on the GPU.
 2. A token makes 48 layer visits. Local-attention visits keep a 1024-row ring; global visits keep every position.
 3. A prompt runs in chunks of up to 512 tokens, one command buffer per chunk. A decode step is one command buffer with one serial compute encoder, and routing stays on the GPU.
 4. Greedy decoding keeps up to two steps in flight; a step queued past the end of generation is rolled back.
@@ -119,16 +117,16 @@ Protocol, per-run spread, memory flags, failed loads and raw records: [bench/res
 
 ## Limits
 
-- Text only. The converter skips the vision tower, and the server rejects image and audio inputs.
+- Text only. The engine never makes the vision tower resident, and the server rejects image and audio inputs.
 - Contexts up to 32,768 tokens.
 - Up to 16 sequences per decode step; the server decodes 16 requests together and queues the rest.
 - Apple Silicon and macOS 15 or later only.
-- No speculative decoding with the model's bundled MTP drafter yet; prompt lookup is the opt-in path.
+- No speculative decoding with the model's bundled MTP drafter yet; prompt lookup is the opt-in path on checkpoints with NVFP4 dense tensors.
 - The C API is pre-1.0 and may change.
 
 ## C API
 
-The CLI is built on `build/libnomnom.a`, whose API is declared in [`include/nomnom/nomnom.h`](include/nomnom/nomnom.h). `nn_model_open` opens a `.nnq`, `nn_ctx_new` creates a sequence, and `nn_generate` streams tokens through a callback. Link with `-framework Metal -framework Foundation`.
+The CLI is built on `build/libnomnom.a`, whose API is declared in [`include/nomnom/nomnom.h`](include/nomnom/nomnom.h). `nn_model_open` opens a checkpoint directory, `nn_ctx_new` creates a sequence, and `nn_generate` streams tokens through a callback. Link with `-framework Metal -framework Foundation`.
 
 ## Development
 
@@ -158,7 +156,6 @@ Tests skip when the tooling or the real model is missing. See [CONTRIBUTING.md](
 |---|---|
 | [docs/architecture.md](docs/architecture.md) | Opening a model, context state, prefill and decode, memory, limits |
 | [docs/inkling2.md](docs/inkling2.md) | The Inkling-2-Mini text forward pass, checked against HF transformers |
-| [docs/nnq-format.md](docs/nnq-format.md) | The `.nnq` file format |
 | [docs/kernels.md](docs/kernels.md) | The Metal kernels, their numerics and ABI conventions |
 | [docs/multirow.md](docs/multirow.md) | Multi-row decode: several sequences or consecutive tokens in one pass |
 | [docs/testing.md](docs/testing.md) | Test tiers, tolerances, mutation testing, fixtures |

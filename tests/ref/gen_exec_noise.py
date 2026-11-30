@@ -29,7 +29,6 @@ import torch.nn.functional as F
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "tools", "ref"))
 from inkling_ref import P, InklingRef  # noqa: E402
-from nnq import nvfp4_dequant  # noqa: E402
 
 MUTANTS = ("alpha0", "msg_p1p2", "window_plus1", "query_offset0")
 
@@ -56,7 +55,6 @@ class InklingRefSplitAcc(InklingRef):
     def __init__(self, *a, factor_after_sum=False, **k):
         super().__init__(*a, **k)
         self.fas = factor_after_sum and self.exact
-        self.unscaled = {}
 
     def lin(self, W, x):
         if isinstance(W, Scaled):
@@ -72,49 +70,9 @@ class InklingRefSplitAcc(InklingRef):
             return F.linear(x[None], W.w)[0] * W.f
         return super().lin32(W, x)
 
-    def raw(self, name):
-        """A dense NVFP4 matrix of a .nnq as Scaled; everything else as the reference reads it."""
-        if not self.fas or not hasattr(self.ck, "f"):
-            return super().raw(name)
-        w = self.unscaled.get(name)
-        if w is None:
-            n, r0, r1 = self.ck._where(name)
-            t = self.ck.f.tensors[n]
-            if t["format"] != "nvfp4":
-                return super().raw(name)
-            K = t["shape"][1]
-            r0, r1 = r0 or 0, t["shape"][0] if r1 is None else r1
-            codes = self.ck.f._bytes(t["parts"]["data"], r0 * K // 2, (r1 - r0) * K // 2).reshape(r1 - r0, K // 2)
-            scales = self.ck.f._bytes(t["parts"]["scales"], r0 * K // 16, (r1 - r0) * K // 16).reshape(r1 - r0, -1)
-            w = Scaled(nvfp4_dequant(codes, scales, torch.tensor(1.0), torch.float32),
-                       torch.tensor(t["factor"], dtype=torch.float32))
-            self.unscaled[name] = w
-        return w
-
-    def unembed(self, y, chunk=32768):
-        if not self.fas or not hasattr(self.ck, "f") or self.ck.f.tensors["unembed.weight"]["format"] != "nvfp4":
-            return super().unembed(y, chunk)
-        z = self.R(self.lin(self.raw(P + "unembed.weight"), y))
-        return torch.tanh(z / self.cfg.cf) * self.cfg.cf
-
     def experts(self, l, which, ids):
         if not self.fas:
             return super().experts(l, which, ids)
-        if hasattr(self.ck, "experts"):
-            f = self.ck.f
-            x = f.experts[l]
-            if x["format"] != "nvfp4":
-                return super().experts(l, which, ids)
-            fac = f.tensor(x["factors"])[0 if which == "w13" else 1]
-            rows = 2 * self.cfg.I if which == "w13" else self.cfg.D
-            cs, ss = x[f"{which}_codes"], x[f"{which}_scales"]
-            vals = []
-            for e in ids:
-                base = x["offset"] + e * x["stride"]
-                codes = f._bytes((base + cs[0], cs[1])).reshape(rows, -1)
-                scales = f._bytes((base + ss[0], ss[1])).reshape(rows, -1)
-                vals.append(nvfp4_dequant(codes, scales, torch.tensor(1.0), torch.float32))
-            return Scaled(torch.stack(vals), fac[ids])
         base = f"{P}layers.{l}.mlp.experts.{which}_weight"
         if base + "_amax" not in self.ck:
             return super().experts(l, which, ids)

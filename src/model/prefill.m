@@ -76,7 +76,7 @@ static size_t S(const px_t *x, int i) { return x->L.S + (size_t)i * slot(x); }
 static void sx(px_t *x, size_t off, NSUInteger i) { nn_set_buf(x->e, x->X, off, i); }
 static void sw(px_t *x, const nn_wt_t *t, NSUInteger i) { nn_set_buf(x->e, t->buf, t->off, i); }
 
-static int fmt_index(int fmt) { return fmt == NNQ_BF16 ? 0 : fmt == NNQ_NVFP4 ? 1 : 2; }
+static int fmt_index(int fmt) { return fmt == NN_FMT_BF16 ? 0 : fmt == NN_FMT_NVFP4 ? 1 : 2; }
 
 /* Y[t] = epilogue(t's X row . W rows) for n tokens; batch problems at the given strides */
 typedef struct {
@@ -201,7 +201,7 @@ static void msg_gate(px_t *x, size_t xo, size_t x_gs, size_t mo, const nn_layer_
     sx(x, mo, NN_MSGOT_BUF_M);
     sx(x, out, NN_MSGOT_BUF_OUT);
     nn_set_bytes(x->e, &oa, sizeof oa, NN_MSGOT_BUF_ARGS);
-    nn_dispatch(x->e, x->pp->msg_out[F->fmt == NNQ_NVFP4], nn_cdiv(T, NN_GEMM_BM), nn_cdiv(2 * D, NN_GEMM_BN),
+    nn_dispatch(x->e, x->pp->msg_out[F->fmt == NN_FMT_NVFP4], nn_cdiv(T, NN_GEMM_BM), nn_cdiv(2 * D, NN_GEMM_BN),
                 (NSUInteger)ng, NN_GEMM_TG);
 }
 
@@ -489,7 +489,7 @@ void nn_pf_encode(id<MTLCommandBuffer> cb,
     sx(&x, P->xa, NN_EMBEDT_BUF_OUT);
     nn_set_bytes(x.e, ids, (NSUInteger)T * 4, NN_EMBEDT_BUF_IDS);
     nn_set_bytes(x.e, &ea, sizeof ea, NN_EMBEDT_BUF_ARGS);
-    nn_dispatch(x.e, x.pp->embed[w->embed.fmt == NNQ_NVFP4 ? NN_EMBED_NVFP4 : NN_EMBED_BF16],
+    nn_dispatch(x.e, x.pp->embed[w->embed.fmt == NN_FMT_NVFP4 ? NN_EMBED_NVFP4 : NN_EMBED_BF16],
                 nn_cdiv(w->dm.D, NN_EMBED_TG), (NSUInteger)T, 1, NN_EMBED_TG);
     rmsw(&x, scratch, P->xa, &w->embed_norm, scratch, S(&x, 0), T);
 
