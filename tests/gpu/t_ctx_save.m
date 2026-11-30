@@ -47,18 +47,12 @@ static int sh_out(const char *cmd, char *out, size_t n) {
     return pclose(p);
 }
 
-static int prepare(const char *build, char *nnq, size_t nn) {
-    char hash[128], dir[1100], ckpt[1200], cli[1100], cmd[4096];
+static int prepare(const char *build, char *ckpt_out, size_t cn) {
+    char hash[128], dir[1100], ckpt[1200], cmd[4096];
     if (sh_out("cat tools/ref/*.py | shasum -a 256", hash, sizeof hash) != 0 || strlen(hash) < 16) return -1;
     hash[16] = 0;
     snprintf(dir, sizeof dir, "%s/fixtures/ctx_save_tiny/%s-w8", build, hash);
     snprintf(ckpt, sizeof ckpt, "%s/ckpt", dir);
-    snprintf(nnq, nn, "%s/model.nnq", dir);
-    snprintf(cli, sizeof cli, "%s/nomnom", build);
-    if (access(cli, X_OK) != 0) {
-        fprintf(stderr, "t_ctx_save: CLI %s not built\n", cli);
-        return -1;
-    }
     if (access(ckpt, R_OK) != 0) {
         snprintf(cmd, sizeof cmd,
                  "rm -rf '%s' && mkdir -p '%s' && " PY
@@ -66,10 +60,7 @@ static int prepare(const char *build, char *nnq, size_t nn) {
                  ckpt, ckpt, ckpt);
         if (sh(cmd) != 0) return -1;
     }
-    if (access(nnq, R_OK) != 0) {
-        snprintf(cmd, sizeof cmd, "'%s' convert '%s' -o '%s' --quant native >/dev/null", cli, ckpt, nnq);
-        if (sh(cmd) != 0) return -1;
-    }
+    snprintf(ckpt_out, cn, "%s", ckpt);
     return 0;
 }
 
@@ -323,14 +314,14 @@ int main(int argc, char **argv) {
         printf("t_ctx_save: needs %s and tools/ref; skipped\n", PY);
         return 77;
     }
-    char build[1024], nnq[1200];
+    char build[1024], ckpt[1200];
     snprintf(build, sizeof build, "%s", argv[0]);
     for (int up = 0; up < 2; up++) {
         char *slash = strrchr(build, '/');
         if (slash) *slash = 0;
         else snprintf(build, sizeof build, ".");
     }
-    if (prepare(build, nnq, sizeof nnq) != 0) return 1;
+    if (prepare(build, ckpt, sizeof ckpt) != 0) return 1;
 
     int32_t prompt[N_PROMPT];
     for (int i = 0; i < N_PROMPT; i++) prompt[i] = (i * 37 + 11) % 499 + 1;
@@ -343,8 +334,8 @@ int main(int argc, char **argv) {
     const nn_open_opts_t opts = {.ctx = CTX, .chunk = 128};
     nn_model_t *m = NULL;
     nn_ctx_t *a = NULL, *b = NULL, *d = NULL;
-    if (nn_model_open(nnq, &opts, &m) != NN_OK) {
-        CHECK(0, "open %s: %s", nnq, nn_last_error());
+    if (nn_model_open(ckpt, &opts, &m) != NN_OK) {
+        CHECK(0, "open %s: %s", ckpt, nn_last_error());
         return 1;
     }
     check_case(m, prompt, 5, "short", build);
@@ -394,7 +385,7 @@ int main(int argc, char **argv) {
     const nn_open_opts_t wide = {.ctx = CTX + 512, .chunk = 128};
     nn_model_t *wm = NULL;
     nn_ctx_t *wc = NULL;
-    const int open_wide = nn_model_open(nnq, &wide, &wm);
+    const int open_wide = nn_model_open(ckpt, &wide, &wm);
     if (open_wide == NN_OK) wc = nn_ctx_new(wm);
     CHECK(open_wide == NN_OK && wc && nn_ctx_load(wc, path) == NN_E_ARG && strstr(nn_last_error(), "positions"),
           "a snapshot from another context size is rejected: %s", nn_last_error());

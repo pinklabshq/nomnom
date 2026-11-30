@@ -2,13 +2,12 @@
  *
  * Builds (and caches under build/fixtures/exec_tiny/<hash of the reference scripts>) the tiny
  * checkpoint, reference fixtures for T seeded token ids, a noise-floor run of the same reference and
- * four mutant runs (tests/ref/gen_exec_noise.py), converts the checkpoint with this build's CLI in
- * native and q4 mode (and q4 with an MXFP8 unembed), runs the engine teacher-forced through the public API and
+ * four mutant runs (tests/ref/gen_exec_noise.py), opens the checkpoint directory through the public API and
  * compares, per position: the experts each of the 48 visits selects, the hidden state after each visit and the logits.
  * Batched prefill in chunks of 512 and 7 tokens is held to the same bounds, as the whole prompt and as half the prompt
  * continued by decode steps; chunk 1 is the token-by-token path, which must reproduce the decode steps bit for bit.
- * Multi-row steps (q4 files) are held to the bounds against the decode steps' logits: independent contexts at mixed
- * positions, consecutive tokens of one context, and runs of several contexts in one step. Streams generating greedily
+ * Multi-row steps are held to the bounds against the decode steps' logits: independent contexts at mixed positions,
+ * consecutive tokens of one context, and runs of several contexts in one step. Streams generating greedily
  * through nn_step_batch, admitted and retired at different steps, must follow what each generates alone.
  * --bench also times prefill and decode steps. Exits 77 when the Python reference is unavailable.
  *
@@ -22,7 +21,7 @@
  * of the logits, so a fixed bound in steps would only measure that chaos. The bounds are relative
  * instead. The noise run is the same reference with every projection's f32 reduction split into
  * four interleaved slices summed separately, as a GPU kernel splits it, and identical rounding
- * points; for q4 it also multiplies each NVFP4 factor into the finished dot product, as the
+ * points; it also multiplies each NVFP4 expert factor into the finished dot product, as the
  * engine's kernels do (§5.2). Its distance from the fixture is how far a correct implementation
  * lands, and the engine must stay within NOISE_X times it (mean and worst over positions, for h,
  * logits and routing), and agree on the top-1 token wherever the fixture's lead over the runner-up
@@ -46,7 +45,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#include "format/nnq.h"
+#include "format/hf.h"
 #include "gpu/gpu_test.h"
 #include "api/test_hooks.h"
 #include "model/exec.h"
@@ -140,21 +139,19 @@ static int prepare_ckpt(char *base, size_t n, char *ckpt, size_t cn) {
     return sh(cmd);
 }
 
-/* fixtures, the noise run and the mutants over src (checkpoint dir or .nnq) in fxdir, made when
- * missing; fas applies NVFP4 factors after the dot product in the noise and mutant runs */
-static int prepare_fixture(const char *src, const char *fxdir, int fas) {
+/* fixtures, the noise run and the mutants over the checkpoint directory src in fxdir, made when missing */
+static int prepare_fixture(const char *src, const char *fxdir) {
     char meta[1100], cmd[8192];
     snprintf(meta, sizeof meta, "%s/meta.txt", fxdir);
     if (access(meta, R_OK) == 0) return 0;
     printf("generating fixtures in %s\n", fxdir);
-    const char *fa = fas ? " --factor-after-sum" : "";
     snprintf(
         cmd, sizeof cmd,
         "rm -rf '%s.tmp' && " PY
         " tools/ref/dump_fixtures.py '%s' '%s.tmp' --tokens %d --seed %d --exact-dequant >/dev/null && " PY
-        " tests/ref/gen_exec_noise.py '%s' '%s.tmp' '%s.tmp/noise' --exact-dequant%s --mutants '%s.tmp/mutants' && "
+        " tests/ref/gen_exec_noise.py '%s' '%s.tmp' '%s.tmp/noise' --exact-dequant --factor-after-sum --mutants '%s.tmp/mutants' && "
         "rm -rf '%s' && mv '%s.tmp' '%s'",
-        fxdir, src, fxdir, T_TOKENS, SEED, src, fxdir, fxdir, fa, fxdir, fxdir, fxdir, fxdir);
+        fxdir, src, fxdir, T_TOKENS, SEED, src, fxdir, fxdir, fxdir, fxdir, fxdir, fxdir);
     return sh(cmd);
 }
 
@@ -361,7 +358,7 @@ static void run_mutants(const fixture_t *fx, const total_t *nz) {
 
 /* teacher-forced decode over the fixture ids; every visit and position against the fixture and
  * against the noise run's distance from it. Returns the visits routed unlike the fixture. */
-static int run_parity(nn_model_t *m, const fixture_t *fx, const nnq_file_t *nf, float *got_logits) {
+static int run_parity(nn_model_t *m, const fixture_t *fx, const hf_model_t *hf, float *got_logits) {
     nn_ctx_t *c = nn_ctx_new(m);
     if (!c) {
         expect("nn_ctx_new", 0, "%s", nn_last_error());
@@ -369,7 +366,7 @@ static int run_parity(nn_model_t *m, const fixture_t *fx, const nnq_file_t *nf, 
     }
     nn_exec_ctx_t *x = nn_ctx_exec(c);
     expect("trace on", nn_exec_ctx_trace(x, 1) == NN_OK, " ");
-    const int T = fx->T, k = fx->k, Vu = fx->Vu, E = (int)nf->cfg.n_routed_experts;
+    const int T = fx->T, k = fx->k, Vu = fx->Vu, E = (int)hf->cfg.n_routed_experts;
     static total_t eng, nz;
     memset(&eng, 0, sizeof eng);
     memset(&nz, 0, sizeof nz);
@@ -389,9 +386,14 @@ static int run_parity(nn_model_t *m, const fixture_t *fx, const nnq_file_t *nf, 
             memcpy(ids + v * k, tr[v].ids, (size_t)k * 4);
             if (!memcmp(tr[v].ids, fx->ref.router + ((size_t)t * 48 + (size_t)v) * (size_t)k, (size_t)k * 4)) continue;
             char name[64];
-            snprintf(name, sizeof name, "layers.%d.mlp.gate.bias", nn_visit_layer(v));
+            snprintf(name, sizeof name, "model.llm.layers.%d.mlp.gate.bias", nn_visit_layer(v));
+            const hf_tensor_t *bias = hf_find(hf, name);
+            if (!bias) {
+                expect("router bias tensor", 0, "%s is missing", name);
+                continue;
+            }
             /* the gap between the k-th and (k+1)-th biased scores the engine saw at this visit */
-            const double gap = nn_ref_route_gap(tr[v].z, nnq_data(nf, nnq_find(nf, name)), E, k);
+            const double gap = nn_ref_route_gap(tr[v].z, (const float *)bias->data, E, k);
             ties += gap < TIE_EPS;
             gap_min = fmin(gap_min, gap);
         }
@@ -568,7 +570,7 @@ static void run_api(nn_model_t *m, const fixture_t *fx, const float *ref) {
     expect("rejected calls leave pos", nn_ctx_pos(c) == T, "%lld", (long long)nn_ctx_pos(c));
     free(many);
 
-    /* a native file runs single-context batches through the decode graph and refuses larger ones */
+    /* one-context batches take the decode graph */
     nn_ctx_reset(c);
     rc = nn_prefill(c, fx->ids, (size_t)T - 1, 0);
     if (rc == NN_OK && c2) rc = nn_prefill(c2, fx->ids, (size_t)T - 1, 0);
@@ -576,9 +578,6 @@ static void run_api(nn_model_t *m, const fixture_t *fx, const float *ref) {
     const int32_t last[2] = {fx->ids[T - 1], fx->ids[T - 1]};
     int32_t next[2] = {-1, -1};
     if (rc == NN_OK && c2) {
-        rc = nn_step_batch(m, both, last, 2, next);
-        expect("batch: native file refused for two contexts", rc == NN_E_UNSUPPORTED && nn_ctx_pos(c) == T - 1, "%s",
-               nn_last_error());
         rc = nn_step_batch(m, both, last, 1, next);
         same = rc == NN_OK && !memcmp(nn_logits(c), ref + (size_t)(T - 1) * (size_t)Vu, row) &&
                next[0] == nn_argmax(nn_logits(c), Vu);
@@ -614,11 +613,11 @@ static void run_api(nn_model_t *m, const fixture_t *fx, const float *ref) {
 }
 
 /* one weight buffer per file region must give identical results */
-static void run_chunked(const char *nnq, const fixture_t *fx, const float *ref) {
+static void run_chunked(const char *ckpt, const fixture_t *fx, const float *ref) {
     char err[512];
     nn_exec_model_t *m;
     nn_exec_ctx_t *c;
-    int rc = nn_exec_model_open(&m, nnq, 64, 1, err, sizeof err);
+    int rc = nn_exec_model_open(&m, ckpt, 64, 1, err, sizeof err);
     if (rc != NN_OK) {
         expect("chunked open", 0, "%s", err);
         return;
@@ -635,10 +634,10 @@ static void run_chunked(const char *nnq, const fixture_t *fx, const float *ref) 
 }
 
 /* rows of the first n fixture ids prefilled in a context of ctx positions; 0 on success */
-static int prefill_rows(const char *nnq, int64_t ctx, int chunk, const fixture_t *fx, int n, float *out) {
+static int prefill_rows(const char *ckpt, int64_t ctx, int chunk, const fixture_t *fx, int n, float *out) {
     nn_open_opts_t o = {.ctx = ctx, .chunk = chunk};
     nn_model_t *m = NULL;
-    if (nn_model_open(nnq, &o, &m) != NN_OK) return -1;
+    if (nn_model_open(ckpt, &o, &m) != NN_OK) return -1;
     nn_ctx_t *c = nn_ctx_new(m);
     int rc = c ? nn_prefill(c, fx->ids, (size_t)n, 1) : NN_E_GPU;
     for (int t = 0; rc == NN_OK && t < n; t++)
@@ -651,15 +650,15 @@ static int prefill_rows(const char *nnq, int64_t ctx, int chunk, const fixture_t
 /* a context shorter than the local window: local visits keep rings of ctx rows. Token by token it
  * gives the decode logits; in chunks of 3 (the second chunk reads the first from the short rings)
  * those of a 64-position context in chunks of 3. */
-static void run_short_ctx(const char *nnq, const fixture_t *fx, const float *ref) {
+static void run_short_ctx(const char *ckpt, const fixture_t *fx, const float *ref) {
     const int n = 4;
     const size_t bytes = (size_t)n * (size_t)fx->Vu * 4;
     float *a = malloc(bytes), *b = malloc(bytes);
-    int rc = prefill_rows(nnq, n, 1, fx, n, a);
+    int rc = prefill_rows(ckpt, n, 1, fx, n, a);
     expect("4-position context: same logits", rc == NN_OK && !memcmp(a, ref, bytes), "rc %d %s", rc,
            rc == NN_OK ? "" : nn_last_error());
-    rc = prefill_rows(nnq, n, 3, fx, n, a);
-    if (rc == NN_OK) rc = prefill_rows(nnq, 64, 3, fx, n, b);
+    rc = prefill_rows(ckpt, n, 3, fx, n, a);
+    if (rc == NN_OK) rc = prefill_rows(ckpt, 64, 3, fx, n, b);
     expect("4-position context, chunk 3: same logits as 64 positions", rc == NN_OK && !memcmp(a, b, bytes), "rc %d %s",
            rc, rc == NN_OK ? "" : nn_last_error());
     free(a);
@@ -713,7 +712,7 @@ static void rows_report(const char *what, const rows_score_t *s) {
            s->rows, s->exact, s->worst, s->bound, s->decided, s->missed);
 }
 
-/* Multi-row steps (nn_exec_step_rows) on a q4 file against the token-by-token decode logits ref: R
+/* Multi-row steps (nn_exec_step_rows) against the token-by-token decode logits ref: R
  * independent contexts at mixed positions for three steps, R consecutive tokens of one context and
  * then a decode step from the state they leave, and contexts with runs of different lengths. Rows
  * sum in another order than decode, so they are held to the noise run's distance (NOISE_X times its
@@ -727,12 +726,12 @@ static rows_score_t rows_bounds(const fixture_t *fx) {
     return (rows_score_t){.bound = NOISE_X * nz.l_max, .need = NOISE_X * nz.l_abs};
 }
 
-static void run_rows(const char *nnq, const fixture_t *fx, const float *ref) {
+static void run_rows(const char *ckpt, const fixture_t *fx, const float *ref) {
     char err[512];
     const int T = fx->T, Vu = fx->Vu;
     nn_exec_model_t *m = NULL;
     nn_exec_ctx_t *c[NN_ROWS_MAX] = {0};
-    int rc = nn_exec_model_open(&m, nnq, 64, 0, err, sizeof err);
+    int rc = nn_exec_model_open(&m, ckpt, 64, 0, err, sizeof err);
     for (int i = 0; rc == NN_OK && i < NN_ROWS_MAX; i++) rc = nn_exec_ctx_new(&c[i], m, err, sizeof err);
     if (rc != NN_OK) {
         expect("rows: open", 0, "%s", err);
@@ -828,13 +827,13 @@ static void run_rows(const char *nnq, const fixture_t *fx, const float *ref) {
  * the same prefill (bit-identical logits); each step's logits must stay within the noise bounds of
  * the multi-row steps, the GPU picks must equal the argmax of the logits, and the tokens the alone
  * run's top-1 decides must be the same. Every fourth step passes next NULL and picks on the CPU. */
-static void run_batch(const char *nnq, const fixture_t *fx) {
+static void run_batch(const char *ckpt, const fixture_t *fx) {
     const int Vu = fx->Vu;
     const size_t row = (size_t)Vu * 4;
     nn_open_opts_t o = {.ctx = 64};
     nn_model_t *m = NULL, *other = NULL;
     nn_ctx_t *pool[NN_BATCH_MAX] = {0}, *alone = NULL;
-    int rc = nn_model_open(nnq, &o, &m) == NN_OK && nn_model_open(nnq, &o, &other) == NN_OK ? NN_OK : NN_E_GPU;
+    int rc = nn_model_open(ckpt, &o, &m) == NN_OK && nn_model_open(ckpt, &o, &other) == NN_OK ? NN_OK : NN_E_GPU;
     for (int i = 0; rc == NN_OK && i < NN_BATCH_MAX; i++)
         if (!(pool[i] = nn_ctx_new(m))) rc = NN_E_GPU;
     if (rc == NN_OK && !(alone = nn_ctx_new(m))) rc = NN_E_GPU;
@@ -981,24 +980,6 @@ static void run_batch(const char *nnq, const fixture_t *fx) {
     nn_model_close(m);
 }
 
-/* a native file keeps bf16 dense weights, which the multi-row kernels do not read */
-static void run_rows_native(const char *nnq) {
-    char err[512];
-    nn_exec_model_t *m = NULL;
-    nn_exec_ctx_t *a = NULL, *b = NULL;
-    int rc = nn_exec_model_open(&m, nnq, 64, 0, err, sizeof err);
-    if (rc == NN_OK) rc = nn_exec_ctx_new(&a, m, err, sizeof err);
-    if (rc == NN_OK) rc = nn_exec_ctx_new(&b, m, err, sizeof err);
-    if (rc == NN_OK) {
-        const nn_exec_row_t rows[2] = {{a, 1}, {b, 2}};
-        rc = nn_exec_step_rows(m, rows, 2, NULL, NULL, err, sizeof err);
-    }
-    expect("rows: native file refused", rc == NN_E_UNSUPPORTED && nn_exec_ctx_pos(a) == 0, "%s", err);
-    nn_exec_ctx_free(a);
-    nn_exec_ctx_free(b);
-    nn_exec_model_close(m);
-}
-
 static void free_fixture(fixture_t *fx) {
     free(fx->ids);
     free_trace(&fx->ref);
@@ -1006,44 +987,37 @@ static void free_fixture(fixture_t *fx) {
     for (int i = 0; i < N_MUTANTS; i++) free_trace(&fx->mut[i]);
 }
 
-/* parity of one converted file against fixtures from src: decode steps, then batched prefill in
- * chunks of 512 and 7 (chunk 1, token by token, is the decode path); the native file also runs
- * the API, weight-buffer and short-context checks, and bench the timing */
-static void run_file(const char *label, const char *nnq, const char *fxdir, int full, int bench) {
-    printf("== %s: %s against %s\n", label, nnq, fxdir);
+/* parity of the checkpoint directory against its fixtures: decode steps, multi-row steps, batching,
+ * then batched prefill in chunks of 512 and 7 (chunk 1, token by token, is the decode path) */
+static void run_file(const char *ckpt, const char *fxdir, int bench) {
+    printf("== %s against %s\n", ckpt, fxdir);
     fixture_t fx = {0};
-    nnq_file_t *nf = NULL;
+    hf_model_t *hf = NULL;
     nn_model_t *m = NULL;
     char err[512];
     nn_open_opts_t o = {.ctx = 64, .chunk = 1};
     if (load_fixture(&fx, fxdir) != 0) {
         expect("fixtures", 0, "cannot read %s", fxdir);
-    } else if (nnq_open(&nf, nnq, err, sizeof err) != NN_OK) {
-        expect("nnq_open", 0, "%s", err);
-    } else if (nn_model_open(nnq, &o, &m) != NN_OK) {
+    } else if (hf_open(&hf, ckpt, err, sizeof err) != NN_OK) {
+        expect("hf_open", 0, "%s", err);
+    } else if (nn_model_open(ckpt, &o, &m) != NN_OK) {
         expect("nn_model_open", 0, "%s", nn_last_error());
     } else {
         expect("family", !strcmp(nn_model_family(m), "inkling-2-mini"), "%s", nn_model_family(m));
         expect("vocab", nn_model_vocab(m) == fx.Vu, "%lld", (long long)nn_model_vocab(m));
         expect("eos", nn_model_eos(m, 200006) && !nn_model_eos(m, 0), " ");
         float *logits = calloc((size_t)fx.T * (size_t)fx.Vu, 4);
-        const int dec_routes = run_parity(m, &fx, nf, logits);
-        if (full) {
-            run_rows_native(nnq);
-        } else {
-            run_rows(nnq, &fx, logits);
-            run_batch(nnq, &fx);
-        }
-        if (full) {
-            run_api(m, &fx, logits);
-            run_chunked(nnq, &fx, logits);
-            run_short_ctx(nnq, &fx, logits);
-        }
+        const int dec_routes = run_parity(m, &fx, hf, logits);
+        run_rows(ckpt, &fx, logits);
+        run_batch(ckpt, &fx);
+        run_api(m, &fx, logits);
+        run_chunked(ckpt, &fx, logits);
+        run_short_ctx(ckpt, &fx, logits);
         static const int chunks[2] = {512, 7};
         for (int i = 0; i < 2; i++) {
             nn_open_opts_t ob = {.ctx = 64, .chunk = chunks[i]};
             nn_model_t *mb = NULL;
-            if (nn_model_open(nnq, &ob, &mb) != NN_OK) {
+            if (nn_model_open(ckpt, &ob, &mb) != NN_OK) {
                 expect("nn_model_open", 0, "chunk %d: %s", chunks[i], nn_last_error());
                 continue;
             }
@@ -1054,80 +1028,41 @@ static void run_file(const char *label, const char *nnq, const char *fxdir, int 
         free(logits);
     }
     nn_model_close(m);
-    nnq_close(nf);
+    hf_close(hf);
     free_fixture(&fx);
 }
 
 /* NVFP4 scales are e4m3fn; 0x7F and 0xFF are NaN codes that the scale decoders no longer test for,
- * so the loader must refuse a file that has one. */
-static void run_nan_scale_reject(const char *nnq, int expert, uint8_t code) {
-    char err[512], patched[1200], cmd[2400], name[128] = "", nm[160];
-    nnq_file_t *f = NULL;
-    if (nnq_open(&f, nnq, err, sizeof err) != NN_OK) {
-        expect("NaN-scale file: nnq_open", 0, "%s", err);
+ * so the loader must refuse a checkpoint that has one. */
+static void run_nan_scale_reject(const char *ckpt, uint8_t code) {
+    static const char *const tname = "model.llm.layers.0.mlp.experts.w13_weight_scale";
+    char err[512], patched[1200], shard[1300], cmd[2600], nm[160];
+    hf_model_t *hf = NULL;
+    if (hf_open(&hf, ckpt, err, sizeof err) != NN_OK) {
+        expect("NaN-scale checkpoint: hf_open", 0, "%s", err);
         return;
     }
-    long off = -1;
-    if (expert) {
-        const nnq_experts_t *x = nnq_experts(f, 0);
-        if (x && x->format == NNQ_NVFP4) {
-            off = (long)(x->offset + x->w13_scales.off);
-            snprintf(name, sizeof name, "layers.0.mlp.experts.0.w13");
-        }
-    } else {
-        const nnq_tensor_t *t = nnq_find(f, "unembed.weight");
-        if (t && t->format == NNQ_NVFP4 && t->scales.nbytes) {
-            off = (long)t->scales.off;
-            snprintf(name, sizeof name, "unembed.weight");
-        }
-    }
-    nnq_close(f);
-
-    snprintf(patched, sizeof patched, "%s.nan-scale.nnq", nnq);
-    snprintf(cmd, sizeof cmd, "cp '%s' '%s'", nnq, patched);
-    FILE *fp = sh(cmd) ? NULL : fopen(patched, "r+b");
+    const hf_tensor_t *t = hf_find(hf, tname);
+    const long off = t && t->dtype == ST_F8_E4M3 && hf->n_shards == 1 ? (long)t->offset : -1;
+    hf_close(hf);
+    snprintf(patched, sizeof patched, "%s.nan-scale", ckpt);
+    snprintf(shard, sizeof shard, "%s/model.safetensors", patched);
+    snprintf(cmd, sizeof cmd, "rm -rf '%s' && cp -R '%s' '%s'", patched, ckpt, patched);
+    FILE *fp = off < 0 || sh(cmd) ? NULL : fopen(shard, "r+b");
     const int wrote = fp && fseek(fp, off, SEEK_SET) == 0 && fputc(code, fp) != EOF;
     if (fp) fclose(fp);
-    if (!*name || !wrote) {
-        expect("NaN-scale file: patch a scale byte", 0, "no NVFP4 scales or write failed");
-        unlink(patched);
-        return;
+    if (!wrote) {
+        expect("NaN-scale checkpoint: patch a scale byte", 0, "no single-shard NVFP4 scales or write failed");
+    } else {
+        nn_model_t *m = NULL;
+        const int rc = nn_model_open(patched, NULL, &m);
+        snprintf(nm, sizeof nm, "nn_model_open refuses a 0x%02x expert scale", code);
+        expect(nm, rc == NN_E_FORMAT && !m && strstr(nn_last_error(), "NaN code") && strstr(nn_last_error(), tname),
+               "rc %d: %s", rc, nn_last_error());
+        nn_model_close(m);
     }
-    nn_model_t *m = NULL;
-    const int rc = nn_model_open(patched, NULL, &m);
-    snprintf(nm, sizeof nm, "nn_model_open refuses a 0x%02x scale: %s", code, name);
-    expect(nm, rc == NN_E_FORMAT && !m && strstr(nn_last_error(), "NaN code") && strstr(nn_last_error(), name),
-           "rc %d: %s", rc, nn_last_error());
-    nn_model_close(m);
-    unlink(patched);
-}
-
-/* a q4 conversion with extra convert arguments; the q4 reference reads the converted file itself, so
- * its fixtures are keyed by its bytes. Nonzero when the fixtures cannot be made. */
-static int run_q4(const char *label,
-                  const char *cli,
-                  const char *ckpt,
-                  const char *args,
-                  const char *nnq,
-                  const char *base,
-                  int bench) {
-    char cmd[4096], hash[128], fxdir[1200];
-    snprintf(cmd, sizeof cmd, "'%s' convert '%s' -o '%s' --quant q4%s >/dev/null 2>&1 && shasum -a 256 '%s'", cli, ckpt,
-             nnq, args, nnq);
-    if (sh_out(cmd, hash, sizeof hash) != 0 || strlen(hash) < 16) {
-        expect("q4 conversion", 0, "%s", cmd);
-        return 0;
-    }
-    hash[16] = 0;
-    snprintf(fxdir, sizeof fxdir, "%s/q4-%s-t%d-s%d-exact", base, hash, T_TOKENS, SEED);
-    if (prepare_fixture(nnq, fxdir, 1) != 0) return 1;
-    run_file(label, nnq, fxdir, 0, bench);
-    if (!*args) {
-        run_nan_scale_reject(nnq, 0, 0x7f);
-        run_nan_scale_reject(nnq, 0, 0xff);
-        run_nan_scale_reject(nnq, 1, 0x7f);
-    }
-    return 0;
+    snprintf(cmd, sizeof cmd, "rm -rf '%s'", patched);
+    sh(cmd);
 }
 
 int main(int argc, char **argv) {
@@ -1136,31 +1071,19 @@ int main(int argc, char **argv) {
         printf("t_exec_tiny: no Python reference (%s, tools/ref); skipped\n", PY);
         return 77;
     }
-    char build[1024], cli[1100], nnq[1100], nnq4[1100], nnq4mx[1100], base[512], ckpt[600], fxdir[1200], cmd[4096];
+    char build[1024], base[512], ckpt[600], fxdir[1200];
     snprintf(build, sizeof build, "%s", argv[0]);
     for (int up = 0; up < 2; up++) {
         char *sl = strrchr(build, '/');
         if (sl) *sl = 0;
         else snprintf(build, sizeof build, ".");
     }
-    snprintf(cli, sizeof cli, "%s/nomnom", build);
-    snprintf(nnq, sizeof nnq, "%s/tests/exec_tiny.nnq", build);
-    snprintf(nnq4, sizeof nnq4, "%s/tests/exec_tiny_q4.nnq", build);
-    snprintf(nnq4mx, sizeof nnq4mx, "%s/tests/exec_tiny_q4mx.nnq", build);
-    if (access(cli, X_OK) != 0) {
-        fprintf(stderr, "t_exec_tiny: CLI %s not built\n", cli);
-        return 1;
-    }
     if (prepare_ckpt(base, sizeof base, ckpt, sizeof ckpt) != 0) return 1;
-
-    snprintf(cmd, sizeof cmd, "'%s' convert '%s' -o '%s' --quant native >/dev/null", cli, ckpt, nnq);
-    if (sh(cmd)) return 1;
-    snprintf(fxdir, sizeof fxdir, "%s/native-t%d-s%d-exact", base, T_TOKENS, SEED);
-    if (prepare_fixture(ckpt, fxdir, 0) != 0) return 1;
-    run_file("native", nnq, fxdir, 1, bench);
-
-    if (run_q4("q4", cli, ckpt, "", nnq4, base, bench) != 0) return 1;
-    if (run_q4("q4, mxfp8 unembed", cli, ckpt, " --unembed mxfp8", nnq4mx, base, bench) != 0) return 1;
+    snprintf(fxdir, sizeof fxdir, "%s/checkpoint-fas-t%d-s%d-exact", base, T_TOKENS, SEED);
+    if (prepare_fixture(ckpt, fxdir) != 0) return 1;
+    run_file(ckpt, fxdir, bench);
+    run_nan_scale_reject(ckpt, 0x7f);
+    run_nan_scale_reject(ckpt, 0xff);
     printf("t_exec_tiny: %s\n", fails ? "FAILED" : "all passed");
     return fails ? 1 : 0;
 }

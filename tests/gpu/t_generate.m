@@ -1,5 +1,5 @@
 /* t_generate - the public text and generation API on the tiny random checkpoint (tools/ref/make_tiny.py)
- * converted together with the real Inkling-2-Mini tokenizer files.
+ * with the real Inkling-2-Mini tokenizer files.
  *
  * The tiny model's 500-token vocabulary covers only the first ids of the real tokenizer, so prompts are
  * id lists and the output is mostly byte tokens, which exercises UTF-8 withholding. Checks: the tokenizer
@@ -16,6 +16,7 @@
  * snapshot left behind by a cleanly stopped server, and keep an in-memory hit when a corrupt longer disk snapshot
  * is probed in the hit's own context. Exits 77 without the Python reference or the tokenizer files. */
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <fcntl.h>
 #include <math.h>
 #include <netinet/in.h>
@@ -25,12 +26,13 @@
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/stat.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
-#include "format/nnq.h"
+#include "format/hf.h"
 #include "format/sha256.h"
 #include "nomnom/nomnom.h"
 
@@ -303,10 +305,10 @@ static void test_ctx_tokens(nn_ctx_t *c) {
           "ctx tokens: a NULL context is an error: %s", nn_last_error());
 }
 
-static void test_ctx_end(const char *nnq) {
+static void test_ctx_end(const char *ckpt) {
     const nn_open_opts_t o = {.ctx = 16};
     nn_model_t *m = NULL;
-    if (nn_model_open(nnq, &o, &m) != NN_OK) {
+    if (nn_model_open(ckpt, &o, &m) != NN_OK) {
         CHECK(0, "open with ctx 16: %s", nn_last_error());
         return;
     }
@@ -340,10 +342,10 @@ static void test_ctx_end(const char *nnq) {
 
 /* a prompt prefilled in one context and continued in a copy equals the whole prompt in a third, bit for bit
  * (chunk 1 runs prompts token by token), and the source context is untouched by the copy's generation */
-static void test_copy(const char *nnq) {
+static void test_copy(const char *ckpt) {
     const nn_open_opts_t o = {.ctx = 128, .chunk = 1};
     nn_model_t *m = NULL, *other = NULL;
-    if (nn_model_open(nnq, &o, &m) != NN_OK || nn_model_open(nnq, &o, &other) != NN_OK) {
+    if (nn_model_open(ckpt, &o, &m) != NN_OK || nn_model_open(ckpt, &o, &other) != NN_OK) {
         CHECK(0, "open for nn_ctx_copy: %s", nn_last_error());
         nn_model_close(m);
         return;
@@ -430,24 +432,43 @@ static void json_text(const char *s, char *out, size_t cap) {
 }
 
 
-static uint64_t le64_at(const uint8_t *p) {
-    uint64_t x = 0;
-    for (int i = 0; i < 8; i++) x |= (uint64_t)p[i] << (8 * i);
-    return x;
-}
+/* serve's prefix-cache model key, which names the disk snapshot files */
+static int name_cmp(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
 
-static int model_key_read(const char *path, uint8_t out[NNQ_HEADER_SHA]) {
-    FILE *f = fopen(path, "rb");
-    if (!f) return -1;
-    uint8_t pre[NNQ_PREAMBLE];
-    int ok = fread(pre, 1, sizeof pre, f) == sizeof pre && !memcmp(pre, "NNQ3", 4);
-    if (ok) {
-        const uint64_t hlen = le64_at(pre + 8);
-        ok = hlen <= INT64_MAX - NNQ_PREAMBLE && fseeko(f, (off_t)(NNQ_PREAMBLE + hlen), SEEK_SET) == 0 &&
-             fread(out, 1, NNQ_HEADER_SHA, f) == NNQ_HEADER_SHA;
+static int model_key_read(const char *path, uint8_t out[32]) {
+    hf_model_t *hf = NULL;
+    char err[512];
+    const size_t errsz = sizeof err;
+    if (hf_open(&hf, path, err, errsz) != NN_OK) return -1;
+    nn_sha256_t h;
+    nn_sha256_init(&h);
+    nn_sha256_update(&h, hf->identity, 32);
+    hf_close(hf);
+    DIR *d = opendir(path);
+    if (!d) return -1;
+    char *names[256];
+    int n = 0;
+    struct dirent *e;
+    while ((e = readdir(d)) && n < 256) {
+        const size_t len = strlen(e->d_name);
+        if (len > 12 && !strcmp(e->d_name + len - 12, ".safetensors") && (names[n] = strdup(e->d_name))) n++;
     }
-    fclose(f);
-    return ok ? 0 : -1;
+    closedir(d);
+    qsort(names, (size_t)n, sizeof *names, name_cmp);
+    for (int i = 0; i < n; i++) {
+        char p[2048];
+        struct stat st;
+        snprintf(p, sizeof p, "%s/%s", path, names[i]);
+        nn_sha256_update(&h, names[i], strlen(names[i]) + 1);
+        if (stat(p, &st) == 0) {
+            const uint64_t v[3] = {(uint64_t)st.st_size, (uint64_t)st.st_mtimespec.tv_sec,
+                                   (uint64_t)st.st_mtimespec.tv_nsec};
+            nn_sha256_update(&h, v, sizeof v);
+        }
+        free(names[i]);
+    }
+    nn_sha256_final(&h, out);
+    return 0;
 }
 
 static void hash_u64(nn_sha256_t *h, uint64_t x) {
@@ -457,10 +478,10 @@ static void hash_u64(nn_sha256_t *h, uint64_t x) {
 }
 
 /* the server's snapshot path for ids[0..n), so the test can corrupt exactly that entry */
-static int serve_snapshot_path(nn_model_t *m, const char *nnq, const char *dir, int64_t ctx, const int32_t *ids,
+static int serve_snapshot_path(nn_model_t *m, const char *ckpt, const char *dir, int64_t ctx, const int32_t *ids,
                                size_t n, char *out, size_t cap) {
-    uint8_t key[NNQ_HEADER_SHA];
-    if (model_key_read(nnq, key) != 0) return 0;
+    uint8_t key[32];
+    if (model_key_read(ckpt, key) != 0) return 0;
     nn_sha256_t h;
     nn_sha256_init(&h);
     nn_sha256_update(&h, key, sizeof key);
@@ -498,7 +519,7 @@ static char *roundtrip_prefix(nn_model_t *m, const int32_t *ids, size_t min, siz
     return NULL;
 }
 
-static int serve_start(const char *cli, const char *nnq, int port, int ctx, int parallel, const char *prefix,
+static int serve_start(const char *cli, const char *ckpt, int port, int ctx, int parallel, const char *prefix,
                        const char *log, pid_t *out) {
     char port_s[16], ctx_s[16], parallel_s[16];
     snprintf(port_s, sizeof port_s, "%d", port);
@@ -508,7 +529,7 @@ static int serve_start(const char *cli, const char *nnq, int port, int ctx, int 
     int n = 0;
     argv[n++] = (char *)cli;
     argv[n++] = "serve";
-    argv[n++] = (char *)nnq;
+    argv[n++] = (char *)ckpt;
     argv[n++] = "--port";
     argv[n++] = port_s;
     argv[n++] = "--ctx";
@@ -593,7 +614,7 @@ static int hold_ready(hold_post_t *j) {
 
 /* nomnom serve with its prompt caches: B, then A (a prefix of B), then B again, which must start
  * from A's cached context and answer as the first time; A's second run uses the disk snapshot */
-static void test_serve_cache(const char *cli, const char *nnq, const char *dir) {
+static void test_serve_cache(const char *cli, const char *ckpt, const char *dir) {
     char log[1200], restart_log[1200], prefix[1200], clean[1400], a[1024], b[1100], exact[600], body[2048],
         r1[16384], r2[16384], r3[16384], t1[8192], t3[8192];
     const int port = 20000 + (int)(getpid() % 20000);
@@ -603,7 +624,7 @@ static void test_serve_cache(const char *cli, const char *nnq, const char *dir) 
     snprintf(clean, sizeof clean, "rm -rf '%s'", prefix);
     if (sh(clean) != 0) return;
     pid_t pid;
-    if (serve_start(cli, nnq, port, 1024, 3, prefix, log, &pid) != 0) {
+    if (serve_start(cli, ckpt, port, 1024, 3, prefix, log, &pid) != 0) {
         CHECK(0, "serve: could not start %s", cli);
         return;
     }
@@ -645,7 +666,7 @@ static void test_serve_cache(const char *cli, const char *nnq, const char *dir) 
           "serve: a stream with include_usage ends with the usage chunk before [DONE]");
     CHECK(serve_stop(pid), "serve: exits cleanly on SIGINT");
 
-    if (serve_start(cli, nnq, port, 1024, 3, prefix, restart_log, &pid) != 0) {
+    if (serve_start(cli, ckpt, port, 1024, 3, prefix, restart_log, &pid) != 0) {
         CHECK(0, "serve: could not restart %s", cli);
         return;
     }
@@ -659,7 +680,7 @@ static void test_serve_cache(const char *cli, const char *nnq, const char *dir) 
 }
 
 /* a corrupt disk snapshot probed in the memory hit's own context must not destroy that hit */
-static void test_serve_probe_fallback(const char *cli, const char *nnq, const char *dir) {
+static void test_serve_probe_fallback(const char *cli, const char *ckpt, const char *dir) {
     char log[1200], prefix[1200], clean[1400], seed[2400], body[4096], hold_a[4096], hold_b[4096], r0[16384],
         rh[16384], r1[16384], t0[8192], t1[8192], path512[4096], path1024[4096];
     const int port = 20000 + (int)(getpid() % 20000);
@@ -669,8 +690,8 @@ static void test_serve_probe_fallback(const char *cli, const char *nnq, const ch
     if (sh(clean) != 0) return;
 
     nn_model_t *m = NULL;
-    if (nn_model_open(nnq, NULL, &m) != NN_OK) {
-        CHECK(0, "serve probe: open %s: %s", nnq, nn_last_error());
+    if (nn_model_open(ckpt, NULL, &m) != NN_OK) {
+        CHECK(0, "serve probe: open %s: %s", ckpt, nn_last_error());
         return;
     }
     size_t seed_len = 0;
@@ -690,14 +711,14 @@ static void test_serve_probe_fallback(const char *cli, const char *nnq, const ch
     const int have_prompt = target && hit && target_n > 1024 && hit_n < 1024 && in_vocab;
     CHECK(have_prompt, "serve probe: build a token-exact prompt pair (%zu tokens in the seed)", n_ids);
     if (!have_prompt) goto done;
-    if (!serve_snapshot_path(m, nnq, prefix, 2048, ids, 512, path512, sizeof path512) ||
-        !serve_snapshot_path(m, nnq, prefix, 2048, ids, 1024, path1024, sizeof path1024)) {
+    if (!serve_snapshot_path(m, ckpt, prefix, 2048, ids, 512, path512, sizeof path512) ||
+        !serve_snapshot_path(m, ckpt, prefix, 2048, ids, 1024, path1024, sizeof path1024)) {
         CHECK(0, "serve probe: compute the snapshot paths");
         goto done;
     }
 
     pid_t pid;
-    if (serve_start(cli, nnq, port, 2048, 3, prefix, log, &pid) != 0) {
+    if (serve_start(cli, ckpt, port, 2048, 3, prefix, log, &pid) != 0) {
         CHECK(0, "serve probe: could not start %s", cli);
         goto done;
     }
@@ -780,13 +801,13 @@ static void *post_one(void *p) {
 }
 
 /* two requests admitted together with SPEC on answer as the same requests run one after another */
-static void test_serve_spec(const char *cli, const char *nnq, const char *dir) {
+static void test_serve_spec(const char *cli, const char *ckpt, const char *dir) {
     char port_s[16], log[1200], pa[1024], pb[1024], ba[1400], bb[1400], ra[16384], rb[16384], sa[16384], sb[16384],
         ta[8192], tb[8192], ua[8192], ub[8192], health[256];
     const int port = 21000 + (int)(getpid() % 20000);
     snprintf(port_s, sizeof port_s, "%d", port);
     snprintf(log, sizeof log, "%s/t_generate_serve_spec.log", dir);
-    char *const argv[] = {(char *)cli, "serve", (char *)nnq, "--port", port_s, "--ctx", "1024", "--parallel", "2", NULL};
+    char *const argv[] = {(char *)cli, "serve", (char *)ckpt, "--port", port_s, "--ctx", "1024", "--parallel", "2", NULL};
     posix_spawn_file_actions_t fa;
     posix_spawn_file_actions_init(&fa);
     posix_spawn_file_actions_addopen(&fa, 2, log, O_WRONLY | O_CREAT | O_TRUNC, 0644);
@@ -847,7 +868,7 @@ static void test_serve_spec(const char *cli, const char *nnq, const char *dir) {
 }
 
 /* `nomnom ppl` on digits, which the tiny vocabulary covers byte by byte, against the same windows scored here */
-static void test_ppl(const char *cli, const char *nnq, const char *dir) {
+static void test_ppl(const char *cli, const char *ckpt, const char *dir) {
     enum { CTX = 16, CHUNK = 8, LINES = 40 };
     char path[1100], cmd[4096], out[1024] = {0}, text[LINES * 2 + 1];
     for (int i = 0; i < LINES; i++) {
@@ -861,7 +882,7 @@ static void test_ppl(const char *cli, const char *nnq, const char *dir) {
         CHECK(0, "write %s", path);
         return;
     }
-    snprintf(cmd, sizeof cmd, "'%s' ppl '%s' '%s' --ctx %d --chunk %d --json", cli, nnq, path, CTX, CHUNK);
+    snprintf(cmd, sizeof cmd, "'%s' ppl '%s' '%s' --ctx %d --chunk %d --json", cli, ckpt, path, CTX, CHUNK);
     FILE *p = popen(cmd, "r");
     const size_t got = p ? fread(out, 1, sizeof out - 1, p) : 0;
     const int rc = p ? pclose(p) : -1;
@@ -883,7 +904,7 @@ static void test_ppl(const char *cli, const char *nnq, const char *dir) {
     nn_ctx_t *cx = NULL;
     int32_t *ids = NULL;
     size_t n = 0;
-    if (nn_model_open(nnq, &o, &m) != NN_OK || !(cx = nn_ctx_new(m)) ||
+    if (nn_model_open(ckpt, &o, &m) != NN_OK || !(cx = nn_ctx_new(m)) ||
         nn_tokenize(m, text, strlen(text), &ids, &n) != NN_OK) {
         CHECK(0, "ppl reference setup: %s", nn_last_error());
         nn_ctx_free(cx);
@@ -918,8 +939,7 @@ static void test_ppl(const char *cli, const char *nnq, const char *dir) {
 int main(int argc, char **argv) {
     (void)argc;
     const char *dir = getenv("NOMNOM_INKLING_DIR");
-    char def[1024], tok[1200], build[1024], cli[1100], ckpt[1100], zckpt[1100], nnq[1100], bare[1100], zeroq[1100],
-        cmd[8192];
+    char def[1024], tok[1200], build[1024], cli[1100], ckpt[1100], zckpt[1100], bare[1100], cmd[8192];
     if (!dir) {
         snprintf(def, sizeof def, "%s/models/inkling-2-mini", getenv("HOME") ? getenv("HOME") : "");
         dir = def;
@@ -938,27 +958,21 @@ int main(int argc, char **argv) {
     snprintf(cli, sizeof cli, "%s/nomnom", build);
     snprintf(ckpt, sizeof ckpt, "%s/tests/generate_tiny", build);
     snprintf(zckpt, sizeof zckpt, "%s/tests/generate_tiny_zero", build);
-    snprintf(nnq, sizeof nnq, "%s/tests/generate_tiny.nnq", build);
-    snprintf(bare, sizeof bare, "%s/tests/generate_tiny_notok.nnq", build);
-    snprintf(zeroq, sizeof zeroq, "%s/tests/generate_tiny_zero.nnq", build);
+    snprintf(bare, sizeof bare, "%s/tests/generate_tiny_notok", build);
     if (access(cli, X_OK) != 0) {
         fprintf(stderr, "t_generate: CLI %s not built\n", cli);
         return 1;
     }
     snprintf(
         cmd, sizeof cmd,
-        "set -e; d='%s'; if [ ! -f \"$d/model.safetensors\" ]; then rm -rf \"$d\" \"$d.tmp\"; mkdir -p \"$d.tmp\"; " PY
+        "set -e; d='%s'; if [ ! -f \"$d\"/model.safetensors ]; then rm -rf \"$d\" \"$d.tmp\"; mkdir -p \"$d.tmp\"; " PY
         " tools/ref/make_tiny.py --out \"$d.tmp\" --no-check >/dev/null; mv \"$d.tmp\" \"$d\"; fi; "
-        "'%s' convert \"$d\" -o '%s' --quant native >/dev/null; "
+        "b='%s'; rm -rf \"$b\"; mkdir -p \"$b\"; cp \"$d\"/config.json \"$d\"/model.safetensors \"$b\"/; "
         "for f in tiktoken tokenizer_config.json generation_config.json; do ln -sfn '%s'/$f \"$d\"/$f; done; "
-        "'%s' convert \"$d\" -o '%s' --quant native >/dev/null; "
-        "rm -f \"$d\"/tiktoken \"$d\"/tokenizer_config.json \"$d\"/generation_config.json; "
-        "z='%s'; if [ ! -f \"$z/model.safetensors\" ]; then rm -rf \"$z\" \"$z.tmp\"; mkdir -p \"$z.tmp\"; " PY
+        "z='%s'; if [ ! -f \"$z\"/model.safetensors ]; then rm -rf \"$z\" \"$z.tmp\"; mkdir -p \"$z.tmp\"; " PY
         " tools/ref/make_tiny.py --out \"$z.tmp\" --zero-unembed --no-check >/dev/null; mv \"$z.tmp\" \"$z\"; fi; "
-        "for f in tiktoken tokenizer_config.json generation_config.json; do ln -sfn '%s'/$f \"$z\"/$f; done; "
-        "'%s' convert \"$z\" -o '%s' >/dev/null; "
-        "rm -f \"$z\"/tiktoken \"$z\"/tokenizer_config.json \"$z\"/generation_config.json",
-        ckpt, cli, bare, dir, cli, nnq, zckpt, dir, cli, zeroq);
+        "for f in tiktoken tokenizer_config.json generation_config.json; do ln -sfn '%s'/$f \"$z\"/$f; done",
+        ckpt, bare, dir, zckpt, dir);
     if (sh(cmd)) return 1;
 
     nn_model_t *m = NULL;
@@ -980,8 +994,8 @@ int main(int argc, char **argv) {
         nn_model_close(m);
     }
 
-    if (nn_model_open(nnq, NULL, &m) != NN_OK) {
-        CHECK(0, "open %s: %s", nnq, nn_last_error());
+    if (nn_model_open(ckpt, NULL, &m) != NN_OK) {
+        CHECK(0, "open %s: %s", ckpt, nn_last_error());
     } else {
         nn_ctx_t *c = nn_ctx_new(m);
         test_text(m);
@@ -990,13 +1004,13 @@ int main(int argc, char **argv) {
         nn_ctx_free(c);
         nn_model_close(m);
     }
-    test_ctx_end(nnq);
-    test_copy(nnq);
+    test_ctx_end(ckpt);
+    test_copy(ckpt);
     snprintf(def, sizeof def, "%s/tests", build);
-    test_ppl(cli, nnq, def);
-    test_serve_cache(cli, nnq, def);
-    test_serve_probe_fallback(cli, nnq, def);
-    test_serve_spec(cli, zeroq, def);
+    test_ppl(cli, ckpt, def);
+    test_serve_cache(cli, ckpt, def);
+    test_serve_probe_fallback(cli, ckpt, def);
+    test_serve_spec(cli, zckpt, def);
     printf("t_generate: %s\n", fails ? "FAILED" : "all passed");
     return fails ? 1 : 0;
 }

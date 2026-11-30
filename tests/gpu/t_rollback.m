@@ -1,4 +1,4 @@
-/* t_rollback - nn_exec_ctx_rollback after captured consecutive multi-row steps on tiny q4 checkpoints.
+/* t_rollback - nn_exec_ctx_rollback after captured consecutive multi-row steps on tiny checkpoints.
  * State is checked bitwise: conv histories against the captured inputs and pre-step snapshot, and KV
  * against the post-step cache with rejected rows' ring entries restored from the pre-step cache.
  * Exits 77 when the Python reference is unavailable. */
@@ -65,27 +65,25 @@ static nn_dims_t tiny_dims(int window) {
     return dm;
 }
 
-/* the tiny checkpoint with the requested local window, converted q4 beside it */
-static int prepare(const char *build, int window, char *nnq, size_t nn) {
-    char hash[128], dir[1100], ckpt[1200], cli[1100], cmd[4096];
+/* the tiny checkpoint with the requested local window */
+static int prepare(const char *build, int window, char *out, size_t on) {
+    char hash[128], dir[1100], ckpt[1200], cmd[4096];
     if (sh_out("cat tools/ref/*.py | shasum -a 256", hash, sizeof hash) != 0 || strlen(hash) < 16) return -1;
     hash[16] = 0;
     snprintf(dir, sizeof dir, "%s/fixtures/rollback_tiny/%s/w%d", build, hash, window);
     snprintf(ckpt, sizeof ckpt, "%s/ckpt", dir);
-    snprintf(nnq, nn, "%s/model.nnq", dir);
-    snprintf(cli, sizeof cli, "%s/nomnom", build);
-    if (access(cli, X_OK) != 0) {
-        fprintf(stderr, "t_rollback: CLI %s not built\n", cli);
-        return -1;
+    if (access(ckpt, R_OK) == 0) {
+        snprintf(out, on, "%s", ckpt);
+        return 0;
     }
-    if (access(nnq, R_OK) == 0) return 0;
     printf("generating the rollback checkpoint in %s\n", ckpt);
     snprintf(cmd, sizeof cmd,
              "rm -rf '%s' && mkdir -p '%s' && " PY
-             " tools/ref/make_tiny.py --out '%s' --window %d --no-check >/dev/null && "
-             "'%s' convert '%s' -o '%s' --quant q4 >/dev/null",
-             ckpt, ckpt, ckpt, window, cli, ckpt, nnq);
-    return sh(cmd);
+             " tools/ref/make_tiny.py --out '%s' --window %d --no-check >/dev/null",
+             ckpt, ckpt, ckpt, window);
+    if (sh(cmd) != 0) return -1;
+    snprintf(out, on, "%s", ckpt);
+    return 0;
 }
 
 /* a private GPU buffer's bytes in a shared copy */
@@ -350,11 +348,11 @@ static void case_bad_positions(nn_exec_model_t *m, nn_exec_ctx_t *base) {
     nn_exec_ctx_free(c);
 }
 
-static void case_long_ring(const char *nnq8) {
+static void case_long_ring(const char *ckpt8) {
     char err[512];
     nn_exec_model_t *m = NULL;
     nn_exec_ctx_t *c = NULL;
-    int rc = nn_exec_model_open(&m, nnq8, 32, 0, err, sizeof err);
+    int rc = nn_exec_model_open(&m, ckpt8, 32, 0, err, sizeof err);
     if (rc == NN_OK) rc = nn_exec_ctx_new(&c, m, err, sizeof err);
     if (rc == NN_OK) {
         nn_exec_row_t rows[NN_ROWS_MAX];
@@ -373,19 +371,19 @@ int main(int argc, char **argv) {
         printf("t_rollback: no Python reference (%s, tools/ref); skipped\n", PY);
         return 77;
     }
-    char build[1024], nnq[1200], nnq8[1200];
+    char build[1024], ckpt[1200], ckpt8[1200];
     snprintf(build, sizeof build, "%s", argv[0]);
     for (int up = 0; up < 2; up++) {
         char *sl = strrchr(build, '/');
         if (sl) *sl = 0;
         else snprintf(build, sizeof build, ".");
     }
-    if (prepare(build, 1024, nnq, sizeof nnq) != 0 || prepare(build, 8, nnq8, sizeof nnq8) != 0) return 1;
+    if (prepare(build, 1024, ckpt, sizeof ckpt) != 0 || prepare(build, 8, ckpt8, sizeof ckpt8) != 0) return 1;
 
     char err[512];
     nn_exec_model_t *m = NULL;
     nn_exec_ctx_t *base = NULL, *base_small = NULL;
-    int rc = nn_exec_model_open(&m, nnq, CTX, 0, err, sizeof err);
+    int rc = nn_exec_model_open(&m, ckpt, CTX, 0, err, sizeof err);
     if (rc == NN_OK) rc = nn_exec_ctx_new(&base, m, err, sizeof err);
     if (rc == NN_OK) rc = nn_exec_ctx_new(&base_small, m, err, sizeof err);
     int32_t *ids = malloc((size_t)BASE_POS * 4);
@@ -421,7 +419,7 @@ int main(int argc, char **argv) {
 
     for (int i = 0; i <= NEG_PLAIN; i++) case_negative(m, base_small, i);
     case_bad_positions(m, base_small);
-    case_long_ring(nnq8);
+    case_long_ring(ckpt8);
 
     nn_exec_ctx_free(base);
     nn_exec_ctx_free(base_small);

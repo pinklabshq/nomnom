@@ -52,8 +52,8 @@ typedef struct {
 /* NN_OK, or NN_E_GPU naming the kernel that failed to build */
 int nn_rows_pipes_init(nn_rows_pipes_t *p, nn_gpu_t *g, const nn_weights_t *w, int R, char *err, size_t errlen);
 
-/* NULL when the step can run w, else why not: it reads q4 files (NVFP4 dense weights and message
- * gates, NVFP4 or MXFP8 experts and unembedding) */
+/* NULL when the step can run w, else why not: BF16 dense weights, message gates and unembedding;
+ * NVFP4 or MXFP8 experts */
 const char *nn_rows_unsupported(const nn_weights_t *w);
 
 /* Encodes ids[r] at the next position of c[r]'s run for r < R (2 <= R <= NN_ROWS_MAX; a context's

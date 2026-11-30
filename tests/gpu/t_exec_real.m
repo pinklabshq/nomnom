@@ -1,4 +1,4 @@
-/* t_exec_real - the real q4 Inkling-2-Mini against reference logits for a 19-token chat prompt.
+/* t_exec_real - the real Inkling-2-Mini checkpoint against reference logits for a 19-token chat prompt.
  *
  * Teacher-forces the fixture ids twice, once as a batched prefill with every row's logits and once
  * as one token then 18 decode steps, and requires a logit error of at most MAX_ABS. The fixtures
@@ -12,8 +12,8 @@
  * divergence point is reported. Multi-row steps (nn_exec_step_rows) run the prompt as consecutive rows and as
  * rows of three contexts, held as the batched prompt; then 8 consecutive rows from position LONG_POS, where the
  * global visits cross the 1024 keys after which they take the split path, against 8 decode steps from the same
- * state. Paths: NOMNOM_INKLING_Q4 (default ~/models/inkling-2-mini-q4.nnq)
- * and NOMNOM_Q4_FIXTURES (default ~/models/fixtures/q4_chat19). Exits 77 when either is missing. */
+ * state. Paths: NOMNOM_INKLING_DIR (default ~/models/inkling-2-mini)
+ * and NOMNOM_INKLING_FIXTURES (default ~/models/fixtures/chat19). Exits 77 when either is missing. */
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -168,8 +168,8 @@ static int run_rows(const char *model, const int32_t *ids, int T, const float *w
 
 int main(void) {
     char model[1024], fx[1024], meta[1100];
-    path_or(model, sizeof model, "NOMNOM_INKLING_Q4", "models/inkling-2-mini-q4.nnq");
-    path_or(fx, sizeof fx, "NOMNOM_Q4_FIXTURES", "models/fixtures/q4_chat19");
+    path_or(model, sizeof model, "NOMNOM_INKLING_DIR", "models/inkling-2-mini");
+    path_or(fx, sizeof fx, "NOMNOM_INKLING_FIXTURES", "models/fixtures/chat19");
     snprintf(meta, sizeof meta, "%s/meta.txt", fx);
     if (access(model, R_OK) != 0 || access(meta, R_OK) != 0) {
         printf("skip: %s or %s is missing\n", model, meta);

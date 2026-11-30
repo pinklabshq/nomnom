@@ -9,7 +9,7 @@ A step may mix the two: each context contributes a run of consecutive rows. The 
 
 ## 1. Why: the prefill path at small R
 
-`build/profile <q4> --pos 64 --rows 1,2,4,8,16` runs R tokens of one sequence through the batched prefill path (`nn_pf_encode` plus `nn_pf_encode_rows`, every row's logits) against one decode step at the same position. GPU time as shipped, M4 Pro, AC power, 2026-11-24, synthetic token ids:
+`build/profile <checkpoint> --pos 64 --rows 1,2,4,8,16` runs R tokens of one sequence through the batched prefill path (`nn_pf_encode` plus `nn_pf_encode_rows`, every row's logits) against one decode step at the same position. GPU time in the former NVFP4 build that motivated the small-R kernels, M4 Pro, AC power, 2026-11-24, synthetic token ids. These are not current official-precision timings:
 
 | R | prefill path ms | R decode steps ms | ratio | tok/s | distinct experts / visit |
 |---:|---:|---:|---:|---:|---:|
@@ -35,7 +35,7 @@ Distinct experts per visit decide the expert bytes. On the 3,419 generated token
 |---|---|---|
 | embedding, norms | `embed_gather_T`, `rmsnorm_w` | unchanged, R rows |
 | AttnRes (+ norm) | `attn_res_T` | gains `NN_FC_ATTN_RES_NORM`, the fused norm `attn_res` has |
-| message gates | `msg_gate_down_q`, `msg_gate_out_q` | `NN_FC_MSG_ROWS`: one row per grid z |
+| message gates | `msg_gate_down_rows`, `msg_gate_out_rows` | one row per grid z |
 | q/k/v, `wo`, unembedding | `rows_pack`, `gemv_rows` | the input as bf16 row pairs, then simdgroup matrices; `wo` with the attention conv epilogue per run |
 | K, V rows | `kv_rows` | per run, rows in order: conv, clip, RMS |
 | attention | `attn_rows` | per (kv head, row): `attn_fused`'s phases (shared code, `attn_fused.h`) |
@@ -46,7 +46,7 @@ Distinct experts per visit decide the expert bytes. On the 3,419 generated token
 | weighted sum | `moe_sum_rows` | slot order, MLP conv per run, residual |
 | global visits past 1024 keys | `qr_rows`, `attn_dec_*_rows` | the decode split path, batched over rows |
 
-**Dense matmuls (`gemv_rows`, `mmr.h`).** The decode GEMVs give each row 8 lanes that sum 32-element chunks. With R inputs that form costs about 0.6 of a decode step's weight-streaming time per input: every lane reloads each input's x chunk for every pair of weight rows and runs one FMA per weight per input, so its time grows linearly in R (measured: 1.9 ms per input at R = 2, 1.4 at R = 8, for the 536 MB of q/k/v projections that decode reads in 2.4 ms). `gemv_rows` runs the dot on 8 x 8 simdgroup matrices instead. A simdgroup owns 8 weight rows; each lane decodes exactly the two weights it holds in the weight fragment, so the weights are read and decoded once for all inputs, with no threadgroup memory and no barriers. Within a 128-element K block the MMA's K index is permuted so that a lane's 32 weights are one 16-byte load with their two NVFP4 block scales, 32 MXFP8 bytes with one scale, or 64 BF16 bytes in four 16-byte loads. Blocks of 64 and 32 finish a K that is not a multiple of 128. A lane's x fragment is the same 16 elements of two inputs, so `rows_pack` first writes the input as bf16 row pairs (rows 2p and 2p + 1 of element k in one 4-byte word): the fragment is then four 16-byte loads that need no conversion, where the f32 rows took eight loads and two conversions per MMA. That and the half-precision weight scaling (section 3) take the q/k/v projections from 7.0 to 5.3 ms at R = 16 and the unembedding from 3.2 to 2.1 ms (`bench/perf-ledger.md`, 2026-11-24, NVFP4 decode).
+**Dense matmuls (`gemv_rows`, `mmr.h`).** The decode GEMVs give each row 8 lanes that sum 32-element chunks. With R inputs that form costs about 0.6 of a decode step's weight-streaming time per input: every lane reloads each input's x chunk for every pair of weight rows and runs one FMA per weight per input, so its time grows linearly in R (measured: 1.9 ms per input at R = 2, 1.4 at R = 8, for the 536 MB of q/k/v projections that decode reads in 2.4 ms). `gemv_rows` runs the dot on 8 x 8 simdgroup matrices instead. A simdgroup owns 8 weight rows; each lane decodes exactly the two weights it holds in the weight fragment, so the weights are read and decoded once for all inputs, with no threadgroup memory and no barriers. Within a 128-element K block the MMA's K index is permuted so that a lane's 32 weights are one 16-byte load with their two NVFP4 block scales, 32 MXFP8 bytes with one scale, or 64 BF16 bytes in four 16-byte loads. Blocks of 64 and 32 finish a K that is not a multiple of 128. A lane's x fragment is the same 16 elements of two inputs, so `rows_pack` first writes the input as bf16 row pairs (rows 2p and 2p + 1 of element k in one 4-byte word): the fragment is then four 16-byte loads that need no conversion, where the f32 rows took eight loads and two conversions per MMA. That and the half-precision weight scaling (section 3) took the q/k/v projections from 7.0 to 5.3 ms at R = 16 and the unembedding from 3.2 to 2.1 ms in the former NVFP4 build (`bench/perf-ledger.md`, 2026-11-24). BF16 weights need no decode; the same matrix form reads them once for all rows.
 
 **Experts.** `route_T` writes each row's ids; `moe_group_rows` lists every selected expert's (row, slot) entries in row order and puts the expert in a size class by its entry count n: n <= 4, <= 8, <= 16. Each class gets its own indirect grid and its own pipeline; the grids put weight rows on x and tiles on y, as the decode expert grids do. Up to 4 entries the decode expert kernels' lanes run per entry (`q_rows_dot_n` in `quant.h`, decoding half a chunk at a time for registers, as `q_rows_dot` does): its cost grows with n but starts at decode's efficiency. Beyond 4 entries the tile runs on the simdgroup-matrix core, whose cost is that of 8 or 16 entries whatever n is. Each w13 threadgroup reads 32 rows of one expert once for all entries of its tile. A small tile's w2 threadgroup is one simdgroup over 8 rows, decode's row split per expert; large tiles keep 32 rows over four simdgroups. `act` is indexed by list position, so a tile's activations are contiguous: a large tile's `moe_w13_rows` writes them as bf16 row pairs, the layout its `moe_w2_rows` reads as its x fragments.
 
@@ -58,8 +58,8 @@ Attention, AttnRes, the message gates, the router logits and selection, and expe
 
 Measured (`tests/gpu/t_exec_tiny.m`, `tests/gpu/t_exec_real.m`):
 
-- Tiny q4 model, against the token-by-token decode logits: R = 2..16 independent contexts over three steps (138 rows), consecutive tokens (R = 2, 4, 7, 16) and mixed runs: worst 24 bf16 steps of the logits against the noise bound of 28 (twice the noise run's worst); no top-1 miss where the fixture's lead is decided. Most rows (152 of 176) come out bit-identical to decode. Batched prefill on the same fixture: 23 steps.
-- Real q4 model, 19-token chat fixture: the prompt as steps of 8, 8 and 3 consecutive rows misses no top-1 token (batched prefill misses 2, at leads of 0.15 and 0.61), max |dlogit| 4.1 against decode's 3.6; three contexts at different positions over three steps: no miss, max 2.2; 8 consecutive rows from position 1020, across the 1024 keys after which global visits take the split path, against 8 decode steps from the same state: same top-1 at every row, max |dlogit| 0.27.
+- Tiny official-precision checkpoint, against the token-by-token decode logits: R = 2..16 independent contexts over three steps (138 rows): 63 bit-identical, worst 13.97 bf16 steps against a noise bound of 41.43, no top-1 miss where decided; consecutive tokens (R = 2, 4, 7, 16): 7 of 29 bit-identical, worst 12.72; mixed runs: 3 of 9 bit-identical, worst 13.97. Batched streams: 45 of 193 bit-identical, worst 21.73, no decided top-1 miss.
+- The real-checkpoint test (`tests/gpu/t_exec_real.m`) runs the same consecutive-row, mixed-context and long-context comparisons against token-by-token decode; it is not part of the default suite because it needs the full checkpoint.
 
 Bit-identity with decode is possible: the first version of this step kept every decode summation order and matched decode bit for bit at every R on the tiny model. It ran at 96-101 tok/s at R = 8-16 (84 and 158 ms per step), because the decode GEMV form's per-input cost (above) made the dense and expert matmuls 3-5 times slower than the simdgroup-matrix form.
 
@@ -117,21 +117,21 @@ At the end: `attn_res_T` with the final norm, `gemv_rows` for the unembedding wi
 
 ## 7. Cost
 
-Bytes per step, q4 model (NVFP4 unembedding): 1,071 MB of dense weights (everything but the experts, as the decode profile counts them) plus 215 MB per distinct expert per visit (48 visits x 4.48 MB). Floor at 260 GB/s, with the distinct-expert counts of section 1:
+Bytes per step on the official checkpoint: about 3,656 MB of dense BF16 weights (everything but the experts, including the unembedding) plus at most 230 MB per expert distinct in every visit (44 NVFP4 visits x 4.48 MB and 4 MXFP8 visits x 8.21 MB). Floor at 260 GB/s, with the distinct-expert counts of section 1:
 
 | R | consecutive MB | floor ms | floor tok/s | independent MB | floor ms | floor tok/s |
 |---:|---:|---:|---:|---:|---:|---:|
-| 1 | 2,791 | 10.7 | 93 | 2,791 | 10.7 | 93 |
-| 2 | 3,750 | 14.4 | 139 | 4,255 | 16.4 | 122 |
-| 4 | 5,145 | 19.8 | 202 | 6,738 | 25.9 | 154 |
-| 8 | 7,044 | 27.1 | 295 | 10,393 | 40.0 | 200 |
-| 16 | 9,394 | 36.1 | 443 | 14,268 | 54.9 | 291 |
+| 1 | 5,496 | 21.1 | 47 | 5,496 | 21.1 | 47 |
+| 2 | 6,522 | 25.1 | 80 | 7,062 | 27.2 | 74 |
+| 4 | 8,014 | 30.8 | 130 | 9,719 | 37.4 | 107 |
+| 8 | 10,045 | 38.6 | 207 | 13,629 | 52.4 | 153 |
+| 16 | 12,559 | 48.3 | 331 | 17,773 | 68.4 | 234 |
 
-Arithmetic sets a second floor. Decoding an NVFP4 weight takes about 5 ALU operations, and each row adds at least one FMA per weight it uses (8 per block of 8 rows on simdgroup matrices); the M4 Pro runs about 2.7 T of either per second. At R = 16 that is about 30 ms of FMAs plus 25-30 ms of decoding, close to the bytes. Measured results are in `bench/perf-ledger.md` (2026-11-24, multi-row decode).
+BF16 dense weights need no decode; NVFP4 and MXFP8 experts still do. Each row adds at least one FMA per weight it uses, so arithmetic grows with R while the dense bytes are read once. Memory dominates at small R; the expert distinct count decides how much of the extra traffic at larger R is shared.
 
 ## 8. Limits
 
-- q4 files only (NVFP4 dense weights and message gates; NVFP4 or MXFP8 experts and unembedding): BF16 is only a `gemv_rows` weight format here. `nn_exec_step_rows` is unchanged and refuses native files with `NN_E_UNSUPPORTED`.
+- Official-precision dense weights only: attention projections, message gates and the unembedding must be BF16; experts remain NVFP4 or MXFP8. `nn_exec_step_rows` refuses any other dense format with `NN_E_UNSUPPORTED`.
 - Every context of a step belongs to the model and has room for its rows; a context's rows are consecutive in the row list. All contexts of a model share one capacity.
 - On the GPU, only the greedy pick per row (`argmax_rows`); sampling reads the logits on the CPU. Rollback covers the consecutive runs of the latest step made with `nn_exec_step_rows_capture` (section 9); plain `nn_exec_step_rows` steps capture nothing.
 

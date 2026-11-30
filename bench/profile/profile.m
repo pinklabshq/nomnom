@@ -28,6 +28,7 @@
 #include "model/rows.h"
 #include "model/weights.h"
 #include "nomnom/nomnom.h"
+#include "tok/tok_build.h"
 #include "tok/tokenizer.h"
 
 #define MAX_ENC 2048
@@ -502,7 +503,7 @@ static void power_source(char *out, size_t n) {
 static void usage(void) {
     fprintf(
         stderr,
-        "usage: profile <model.nnq> [--pos P[,P...] (64,2000)] [--tokens N (32)] [--warmup N (8)]\n"
+        "usage: profile <model-dir> [--pos P[,P...] (64,2000)] [--tokens N (32)] [--warmup N (8)]\n"
         "               [--chunk T (512)] [--reps R (8)] [--bw GB/s (242)] [--rows R[,R...]] [--text F[,F...]]\n"
         "               [--pf-pos P[,P...] (0)] [--rows-consecutive]\n"
         "Per kernel group GPU time of decode steps from each position P (medians over N tokens) and of one\n"
@@ -574,7 +575,8 @@ int main(int argc, char **argv) {
         for (int i = 0; i < npf; i++)
             if (pfpos[i] + chunk > ctx) ctx = pfpos[i] + chunk;
         if (nn_exp_load(&p.exp, err, sizeof err) || nn_gpu_init(&p.g, err, sizeof err) ||
-            nn_weights_open(&p.w, p.g, path, 0, err, sizeof err) ||
+            nn_weights_open(&p.w, path, err, sizeof err) ||
+            nn_weights_load(p.w, p.g, 0, err, sizeof err) ||
             nn_pipes_init(&p.pipes, p.g, &p.w->dm, &p.exp, err, sizeof err) ||
             nn_ctx_bufs_init(&p.c, p.g, &p.w->dm, ctx, err, sizeof err)) {
             fprintf(stderr, "profile: %s\n", err[0] ? err : "GPU init failed");
@@ -601,6 +603,18 @@ int main(int argc, char **argv) {
             return 1;
         }
         p.tick = ns_per_tick(dev);
+        uint8_t *tok_blob = NULL;
+        size_t tok_len = 0;
+        nn_tok_t *tk = NULL;
+        if (text.n) {
+            const int built = nn_tok_build(path, &tok_blob, &tok_len, err, sizeof err);
+            if (built == 1) tk = nn_tok_open(tok_blob, tok_len, err, sizeof err);
+            if (!tk) {
+                fprintf(stderr, "profile: %s: %s\n", path, built == 0 ? "no tiktoken/tokenizer.model" : err);
+                free(tok_blob);
+                return 1;
+            }
+        }
         for (int i = 0; i < text.n; i++) {
             const char *path_i = (const char *)text.ids[i];
             FILE *tf = fopen(path_i, "rb");
@@ -608,12 +622,9 @@ int main(int argc, char **argv) {
             long tl = 0;
             if (tf && !fseek(tf, 0, SEEK_END) && (tl = ftell(tf)) > 0 && !fseek(tf, 0, SEEK_SET) &&
                 (buf = malloc((size_t)tl)) && fread(buf, 1, (size_t)tl, tf) == (size_t)tl) {
-                nn_tok_t *tk =
-                    nn_tok_open(p.w->f->map + p.w->f->tok_offset, (size_t)p.w->f->tok_nbytes, err, sizeof err);
                 size_t n = 0;
-                if (!tk || nn_tok_encode(tk, buf, (size_t)tl, &text.ids[i], &n, err, sizeof err) != NN_OK) tl = 0;
+                if (nn_tok_encode(tk, buf, (size_t)tl, &text.ids[i], &n, err, sizeof err) != NN_OK) tl = 0;
                 text.len[i] = n;
-                nn_tok_close(tk);
             }
             if (tf) fclose(tf);
             free(buf);
@@ -624,6 +635,8 @@ int main(int argc, char **argv) {
             free((void *)path_i);
         }
 
+        nn_tok_close(tk);
+        free(tok_blob);
         char chip[128], os[64], power[64], date[32];
         sysctl_str("machdep.cpu.brand_string", chip, sizeof chip);
         sysctl_str("kern.osproductversion", os, sizeof os);
