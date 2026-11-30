@@ -310,7 +310,7 @@ static int load_experts(nn_weights_t *w, nn_layer_wt_t *L, int l, char *err, siz
     L->xfmt = x->format == NNQ_NVFP4 ? NN_QFMT_NVFP4 : NN_QFMT_MXFP8;
     L->xbuf = w->chunk[c];
     L->xoff = x->offset - w->cstart[c];
-    L->stride = (uint32_t)x->stride;
+    L->w13_stride = L->w13_sstride = L->w2_stride = L->w2_sstride = (uint32_t)x->stride;
     L->w13_off = (uint32_t)x->w13_codes.off;
     L->w13_soff = (uint32_t)x->w13_scales.off;
     L->w2_off = (uint32_t)x->w2_codes.off;

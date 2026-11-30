@@ -106,14 +106,15 @@ static inline void mr_w13(device const uchar *w,
                           uint sg,
                           uint lane) {
     const int e = tl.x, p0 = tl.y, n = min(tl.z, NT);
-    device const uchar *base = w + (ulong)e * a.expert_stride;
+    device const uchar *codes = w + a.w13_off + (ulong)e * a.w13_stride;
+    device const uchar *scales = w + a.w13_scale_off + (ulong)e * a.w13_scale_stride;
     const uint sub = lane % 8;
     const int first = (int)tg.x * NN_MOE_W13_ROWS_PER_TG + (int)(sg * 32 + lane - sub) / 8 * 2;
     uint xo[NT];
 #pragma clang loop unroll(full)
     for (int t = 0; t < NT; t++) xo[t] = (uint)(list[p0 + min(t, n - 1)] / a.k) * (uint)a.D / 4;
     float acc[2 * NT];
-    mr_dot<8, 2, 1, NT>(base + a.w13_off, base + a.w13_scale_off, a.D, first, mr_bf16_x{yb}, xo, n, sub, acc);
+    mr_dot<8, 2, 1, NT>(codes, scales, a.D, first, mr_bf16_x{yb}, xo, n, sub, acc);
 
     /* lane sub 0 finishes the pair: rows 2i (gate) and 2i + 1 (up), ambiguity 6 */
     if (sub) return;
@@ -160,11 +161,12 @@ static inline void mr_w13_mma(device const uchar *w,
                               uint sg,
                               uint lane) {
     const int e = tl.x, p0 = tl.y, n = tl.z;
-    device const uchar *base = w + (ulong)e * a.expert_stride;
+    device const uchar *codes = w + a.w13_off + (ulong)e * a.w13_stride;
+    device const uchar *scales = w + a.w13_scale_off + (ulong)e * a.w13_scale_stride;
     const int n0 = (int)tg.x * NN_MOE_W13_ROWS_PER_TG + (int)sg * 8;
     const auto xrow = [&](int t) { return y + (long)(list[p0 + min(t, n - 1)] / a.k) * a.D; };
     simdgroup_float8x8 acc[TB];
-    mr_mma<TB, false>(base + a.w13_off, base + a.w13_scale_off, a.D, n0, xrow, lane, acc);
+    mr_mma<TB, false>(codes, scales, a.D, n0, xrow, lane, acc);
     const float f = fc_rows_fmt == NN_QFMT_NVFP4 ? factor[e] : 1.0f;
     const int fr = gm_frag_row(lane), fc = gm_frag_col(lane);
     for (int tb = 0; tb < TB; tb++)
@@ -195,12 +197,13 @@ static inline void mr_w2_mma(device const uchar *w,
                              uint sg,
                              uint lane) {
     const int e = tl.x, p0 = tl.y, n = tl.z;
-    device const uchar *base = w + (ulong)e * a.expert_stride;
+    device const uchar *codes = w + a.w2_off + (ulong)e * a.w2_stride;
+    device const uchar *scales = w + a.w2_scale_off + (ulong)e * a.w2_scale_stride;
     const int n0 = (int)tg.x * NN_MOEW2R_ROWS_PER_TG + (int)sg * 8;
     device const uint *ap = (device const uint *)act + (long)p0 * a.I;
     const auto xpair = [&](int p) { return ap + (long)min(p, (n - 1) / 2) * a.I; };
     simdgroup_float8x8 acc[TB];
-    mr_mma<TB, true>(base + a.w2_off, base + a.w2_scale_off, a.I, n0, xpair, lane, acc);
+    mr_mma<TB, true>(codes, scales, a.I, n0, xpair, lane, acc);
     const float f = fc_rows_fmt == NN_QFMT_NVFP4 ? factor[e] : 1.0f;
     const int fr = gm_frag_row(lane), fc = gm_frag_col(lane);
     for (int tb = 0; tb < TB; tb++)

@@ -52,12 +52,13 @@ kernel void moe_w13_act(device const uchar *w [[buffer(NN_MOE_BUF_W)]],
                         uint lane [[thread_index_in_simdgroup]]) {
     const int j = (int)tg.y, e = route.ids[j];
     if (route_prune && e < 0) return;
-    device const uchar *base = w + (ulong)e * a.expert_stride;
+    device const uchar *codes = w + a.w13_off + (ulong)e * a.w13_stride;
+    device const uchar *scales = w + a.w13_scale_off + (ulong)e * a.w13_scale_stride;
     const uint sub = lane % moe_w13_lpr;
     const int rpt = route_prune ? NN_MOE_W13_PRUNE_ROWS_PER_TG : NN_MOE_W13_ROWS_PER_TG;
     const int first = (int)tg.x * rpt + (int)(sg * 32 + lane - sub) / moe_w13_lpr * moe_w13_rl;
     float acc[moe_w13_rl];
-    moe_dot<moe_w13_lpr, moe_w13_rl, 1>(base + a.w13_off, base + a.w13_scale_off, a.D, first, y, sub, acc);
+    moe_dot<moe_w13_lpr, moe_w13_rl, 1>(codes, scales, a.D, first, y, sub, acc);
 
     /* lane sub < moe_w13_rl / 2 finishes pair sub: rows 2i (gate) and 2i + 1 (up), ambiguity 6 */
     const int i = first / 2 + (int)sub;
@@ -94,10 +95,11 @@ kernel void moe_w2_acc(device const uchar *w [[buffer(NN_MOE_BUF_W)]],
     const int j = (int)sg;
     if (j < a.k && !(route_prune && route.ids[j] < 0)) {
         const int e = route.ids[j];
-        device const uchar *base = w + (ulong)e * a.expert_stride;
+        device const uchar *codes = w + a.w2_off + (ulong)e * a.w2_stride;
+        device const uchar *scales = w + a.w2_scale_off + (ulong)e * a.w2_scale_stride;
         float acc[moe_w2_rl];
-        moe_dot<moe_w2_lpr, moe_w2_rl, moe_w2_pair>(base + a.w2_off, base + a.w2_scale_off, a.I, first,
-                                                    act + (ulong)j * (uint)a.I / 4, sub, acc);
+        moe_dot<moe_w2_lpr, moe_w2_rl, moe_w2_pair>(codes, scales, a.I, first, act + (ulong)j * (uint)a.I / 4, sub,
+                                                    acc);
         if (sub < (uint)moe_w2_rl) {
             float v = acc[0];
             for (int r = 1; r < moe_w2_rl; r++) v = sub == (uint)r ? acc[r] : v;

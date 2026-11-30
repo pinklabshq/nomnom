@@ -151,9 +151,8 @@ static inline ushort mt_bits(float v) { return (ushort)(as_type<uint>(v) >> 16);
 static_assert(NN_MOET_TG == NN_MOET_BN && NN_MOET_BM == 32, "simdgroups side by side; MI 1 to 4");
 
 template <int FMT, int MI, typename XT, typename XROW>
-static inline void mt_tile(device const uchar *base,
-                           uint wo,
-                           uint so,
+static inline void mt_tile(device const uchar *codes,
+                           device const uchar *scales,
                            int K,
                            int nrows,
                            XROW xrow_of,
@@ -163,7 +162,7 @@ static inline void mt_tile(device const uchar *base,
                            uint tid,
                            uint sg,
                            thread simdgroup_float8x8 *acc) {
-    const gm_wmat W = gm_wmat_at<FMT>(base + wo, base + so, K);
+    const gm_wmat W = gm_wmat_at<FMT>(codes, scales, K);
     constexpr int BM = 8 * MI, XU = (BM * gm_upr + NN_MOET_TG - 1) / NN_MOET_TG, WU = NN_MOET_BN * gm_upr / NN_MOET_TG;
     int wrow[WU];
     device const XT *xrow[XU];
@@ -188,10 +187,11 @@ static inline void mt_w13(device const uchar *w,
                           uint lane) {
     const int4 tl = tiles[tg.x];
     const int e = tl.x, p0 = tl.y, n = tl.z, I = a.I;
-    device const uchar *base = w + (ulong)e * a.expert_stride;
+    device const uchar *codes = w + a.w13_off + (ulong)e * a.w13_stride;
+    device const uchar *scales = w + a.w13_scale_off + (ulong)e * a.w13_scale_stride;
     simdgroup_float8x8 acc[4 * MI];
     const auto xrow_of = [&](int r) { return y + (long)(list[p0 + min(r, n - 1)] / a.k) * a.ldx; };
-    mt_tile<FMT, MI, float>(base, a.w13_off, a.w13_scale_off, a.D, 2 * I, xrow_of, xs, ws, tg.y, tid, sg, acc);
+    mt_tile<FMT, MI, float>(codes, scales, a.D, 2 * I, xrow_of, xs, ws, tg.y, tid, sg, acc);
 
     /* lane holds columns c, c + 1 with c even: rows 2i (gate) and 2i + 1 (up) of one entry (ambiguity 6) */
     const int fr = gm_frag_row(lane), fc = gm_frag_col(lane);
@@ -226,10 +226,11 @@ static inline void mt_w2(device const uchar *w,
                          uint lane) {
     const int4 tl = tiles[tg.x];
     const int e = tl.x, p0 = tl.y, n = tl.z, D = a.D;
-    device const uchar *base = w + (ulong)e * a.expert_stride;
+    device const uchar *codes = w + a.w2_off + (ulong)e * a.w2_stride;
+    device const uchar *scales = w + a.w2_scale_off + (ulong)e * a.w2_scale_stride;
     simdgroup_float8x8 acc[4 * MI];
     const auto xrow_of = [&](int r) { return act + (long)(p0 + min(r, n - 1)) * a.I; };
-    mt_tile<FMT, MI, ushort>(base, a.w2_off, a.w2_scale_off, a.I, D, xrow_of, xs, ws, tg.y, tid, sg, acc);
+    mt_tile<FMT, MI, ushort>(codes, scales, a.I, D, xrow_of, xs, ws, tg.y, tid, sg, acc);
 
     const int fr = gm_frag_row(lane), fc = gm_frag_col(lane);
     const float f = FMT == NN_QFMT_NVFP4 ? factor[e] : 1.0f;

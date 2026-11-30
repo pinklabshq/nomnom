@@ -463,8 +463,8 @@ static void moe(gx_t *x, const nn_layer_wt_t *L, int v) {
     nn_set_bytes(x->e, &ra, sizeof ra, NN_ROUTER_BUF_ARGS);
     nn_dispatch(x->e, x->p->router, nn_cdiv(m->E, NN_ROUTER_ROWS_PER_TG), 1, 1, NN_ROUTER_TG);
 
-    const nn_moe_args ma = {(int32_t)m->D, (int32_t)m->I, (int32_t)m->k, L->stride,
-                            L->w13_off,    L->w13_soff,   L->w2_off,     L->w2_soff};
+    const nn_moe_args ma = {(int32_t)m->D,  (int32_t)m->I, (int32_t)m->k, L->w13_off, L->w13_stride, L->w13_soff,
+                            L->w13_sstride, L->w2_off,     L->w2_stride,  L->w2_soff, L->w2_sstride};
     const int nv = L->xfmt == NN_QFMT_NVFP4;
     PROF(x, NN_PG_W13);
     nn_set_buf(x->e, L->xbuf, L->xoff, NN_MOE_BUF_W);
