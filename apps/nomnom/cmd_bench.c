@@ -49,10 +49,10 @@ static void power_source(char *out, size_t n) {
 
 static void usage(void) {
     fprintf(stderr,
-            "usage: nomnom bench (--model <model> | <model.nnq>) [--prompt-tokens N (512)] [--decode N (128)]\n"
+            "usage: nomnom bench (--model <model> | <checkpoint-dir>) [--prompt-tokens N (512)] [--decode N (128)]\n"
             "                    [--reps R (3, at most %d)] [--json]\n"
             "                    [--streams N,N,... [--text FILE]...]\n"
-            "model: inkling-2-mini, an org/repo id, or a .nnq path.\n"
+            "model: inkling-2-mini, an org/repo id, or a checkpoint directory.\n"
             "Prefill and TTFT run an N-token prompt in an empty context; decode generates from a one-token "
             "prompt. One warm-up rep, then the median of R reps; token ids are synthetic.\n"
             "--streams runs each N (1..%d) concurrent greedy streams instead: N prompts of --prompt-tokens "

@@ -10,9 +10,9 @@
 
 static void usage(void) {
     fprintf(stderr,
-            "usage: nomnom ppl (--model <model> | <model.nnq>) [<text-file>] [--ctx N (2048)] [--chunk N (512)] "
+            "usage: nomnom ppl (--model <model> | <checkpoint-dir>) [<text-file>] [--ctx N (2048)] [--chunk N (512)] "
             "[--ref-fixtures DIR] [--save-ref DIR [--topk K (64)] | --kl DIR] [--json]\n"
-            "model: inkling-2-mini, an org/repo id, or a .nnq path.\n"
+            "model: inkling-2-mini, an org/repo id, or a checkpoint directory.\n"
             "Perplexity of the text over non-overlapping windows of N tokens, each from an empty context: every row "
             "of a window predicts the next token of that window. --chunk sets the tokens per nn_prefill call. "
             "--ref-fixtures compares the logits of a tools/ref fixture (ids.i32, logits.f32, meta.txt) with the "

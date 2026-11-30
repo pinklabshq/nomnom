@@ -34,16 +34,17 @@ int cmd_serve(int argc, char **argv) {
     }
     if (!bad && !model) fprintf(stderr, "missing model\n");
     if (bad || !model) {
-        fprintf(stderr,
-                "usage: nomnom serve (--model <model> | <model.nnq>) [--host 127.0.0.1] [--port 8080] [--ctx 16384] "
-                "[--parallel %d] [--ignore-tools] [--prefix-cache DIR] [--prefix-cache-gb 8]\n"
-                "model: inkling-2-mini, an org/repo id, or a .nnq path.\n"
-                "--parallel: contexts of --ctx positions, fewer when they do not fit in the GPU's working set; "
-                "one per request decoded at once, the others cache recent prompts\n"
-                "--ignore-tools: answer requests that define tools as plain chat, without calling them\n"
-                "--prefix-cache: cache 512-token prompt prefixes in DIR across server processes, evicting LRU\n"
-                "snapshots over --prefix-cache-gb GiB\n",
-                NN_BATCH_MAX);
+        fprintf(
+            stderr,
+            "usage: nomnom serve (--model <model> | <checkpoint-dir>) [--host 127.0.0.1] [--port 8080] [--ctx 16384] "
+            "[--parallel %d] [--ignore-tools] [--prefix-cache DIR] [--prefix-cache-gb 8]\n"
+            "model: inkling-2-mini, an org/repo id, or a checkpoint directory.\n"
+            "--parallel: contexts of --ctx positions, fewer when they do not fit in the GPU's working set; "
+            "one per request decoded at once, the others cache recent prompts\n"
+            "--ignore-tools: answer requests that define tools as plain chat, without calling them\n"
+            "--prefix-cache: cache 512-token prompt prefixes in DIR across server processes, evicting LRU\n"
+            "snapshots over --prefix-cache-gb GiB\n",
+            NN_BATCH_MAX);
         return 2;
     }
     char model_path[NN_MODEL_PATH_MAX];

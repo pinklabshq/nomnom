@@ -8,10 +8,10 @@ static void usage(FILE *f) {
     fprintf(f,
             "nomnom %s: Inkling-2-Mini inference on Apple Silicon\n"
             "\n"
-            "usage: nomnom [--models-dir DIR] <command> [options]\n"
+            "usage: nomnom <command> [options]\n"
             "\n"
             "commands:\n"
-            "  pull      download and convert a model, or print its cached path\n"
+            "  pull      download a model into the Hugging Face cache, or print its snapshot path\n"
             "  list      list cached models\n"
             "  serve     serve an OpenAI-compatible HTTP API\n"
             "  run       generate text for one prompt\n"
@@ -21,8 +21,8 @@ static void usage(FILE *f) {
             "  convert   convert a Hugging Face checkpoint to a .nnq file\n"
             "  verify    check a .nnq file's structure and SHA-256 hashes\n"
             "\n"
-            "model:  inkling-2-mini, an org/repo id, or an existing .nnq path\n"
-            "cache:  ~/.cache/nomnom/models (NOMNOM_HOME overrides; --models-dir before the command)\n"
+            "model:  inkling-2-mini, an org/repo id, or a checkpoint directory\n"
+            "cache:  $HF_HUB_CACHE, else $HF_HOME/hub, else ~/.cache/huggingface/hub\n"
             "Run a command without arguments to see its options. nomnom --version prints the version.\n",
             NOMNOM_VERSION);
 }
@@ -30,14 +30,7 @@ static void usage(FILE *f) {
 int main(int argc, char **argv) {
     int i = 1;
     while (i < argc) {
-        if (!strcmp(argv[i], "--models-dir")) {
-            if (i + 1 >= argc) {
-                fprintf(stderr, "--models-dir needs a directory\n");
-                return 2;
-            }
-            nn_model_set_dir(argv[i + 1]);
-            i += 2;
-        } else if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) {
+        if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) {
             usage(stdout);
             return 0;
         } else if (!strcmp(argv[i], "--version")) {

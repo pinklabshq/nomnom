@@ -139,7 +139,7 @@ int parse_common(cli_t *o, int argc, char **argv, int32_t max_tokens) {
     }
     o->gen.stop = o->stops;
     if (!o->model) {
-        fprintf(stderr, "missing model: pass --model <name|org/repo|path> or a .nnq path\n");
+        fprintf(stderr, "missing model: pass --model <alias|org/repo|directory>\n");
         return -1;
     }
     return 0;

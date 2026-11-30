@@ -36,17 +36,17 @@ Requirements: Apple Silicon, macOS 15 or later, and at least 24 GB of memory.
 nomnom serve --model inkling-2-mini
 ```
 
-On a fresh machine the first run checks `~/.cache/nomnom/models`, prefers a prebuilt `.nnq` if one is published, and otherwise downloads the 19.5 GB checkpoint and converts it once to a 14.7 GB 4-bit `.nnq`. The checkpoint is removed after a successful conversion; the first run needs about 35 GB free while both files exist.
+On a fresh machine the first run downloads the 19.5 GB checkpoint into the Hugging Face hub cache. The first run needs about 20 GB free.
 
-`nomnom pull inkling-2-mini` does the download and conversion without starting the server. `nomnom list` shows what is cached.
+`nomnom pull inkling-2-mini` does the download without starting the server. `nomnom list` shows what is cached.
 
 `--model` accepts:
 
 - `inkling-2-mini`
 - an `org/repo` Hugging Face id
-- an existing `.nnq` path
+- a local checkpoint directory
 
-The cache lives in `~/.cache/nomnom/models`; `NOMNOM_HOME` moves it and `--models-dir DIR` overrides it for one invocation (`nomnom --models-dir DIR serve ...`). `HF_TOKEN` is used for gated repos. Set `NOMNOM_KEEP_CHECKPOINT=1` to keep the downloaded checkpoint after conversion.
+The cache is the Hugging Face hub cache: `$HF_HUB_CACHE`, else `$HF_HOME/hub`, else `~/.cache/huggingface/hub`. `HF_TOKEN` is used for gated repos.
 
 Command options are listed when a command runs without arguments.
 
@@ -77,14 +77,12 @@ The default bind is localhost. `--host 0.0.0.0` exposes the server to your netwo
 | `nomnom serve --model <model>` | OpenAI-compatible server on `127.0.0.1:8080` |
 | `nomnom run --model <model> --prompt <text>` | Generate for one prompt |
 | `nomnom chat --model <model>` | Interactive chat, one turn per line |
-| `nomnom pull <model>` | Download and convert now; prints the cached path |
-| `nomnom list` | Cached models, sizes and paths |
+| `nomnom pull <model>` | Download now; prints the snapshot path |
+| `nomnom list` | Cached models, sizes and snapshot paths |
 | `nomnom bench --model <model>` | Prefill, time to first token and decode throughput |
 | `nomnom ppl --model <model> <text>` | Perplexity over a text file |
 | `nomnom convert <hf_dir> -o <out.nnq>` | Convert a local Hugging Face checkpoint |
 | `nomnom verify <file.nnq>` | Check the file's structure and SHA-256 hashes |
-
-Existing scripts that pass a `.nnq` path positionally keep working.
 
 ## Why it is fast
 
