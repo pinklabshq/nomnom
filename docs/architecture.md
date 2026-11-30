@@ -15,7 +15,7 @@ nomnom runs one model, Inkling-2-Mini (`docs/inkling2.md`), on the GPU of an App
       |        src/sample   CPU sampler
       |        src/model    weights -> ctx -> graph -> exec
       |        src/gpu      Metal device, abi.h, kv_layout.h, kernels/*.metal
-      +------> src/format   .nnq reader, safetensors reader, sha256, mmap
+      +------> src/format   .nnq reader, checkpoint directory reader, safetensors, sha256, mmap
                src/util     JSON scanner
 
  tests/unit, tests/gpu      test programs, link libnomnom.a + tests/ref (C references)
@@ -27,7 +27,7 @@ nomnom runs one model, Inkling-2-Mini (`docs/inkling2.md`), on the GPU of an App
 | Directory | Contents |
 |---|---|
 | `src/api` | `src/api/nomnom.c`: the public API in `include/nomnom/nomnom.h`. Opens the model, owns contexts, runs `nn_generate` and `nn_step_batch`, keeps `nn_stats_t`. `gen.h` is the token side of a generation (picking, penalties, UTF-8 withholding, stop strings, the callback), which `nn_generate` and the server share. `test_hooks.h` exposes the executor context behind a public one to the tests. |
-| `src/format` | `nnq.c` (the `.nnq` reader, `docs/nnq-format.md`), `safetensors.c` (used by the converter), `sha256.c` (multithreaded region hashing), `map.c` (mmap), `json_walk.c`, `fail.c` (the readers' error helper). |
+| `src/format` | `nnq.c` (the `.nnq` reader, `docs/nnq-format.md`), `hf.c` (the Hugging Face checkpoint directory reader), `nn_config.c` (the model config fields and their limits), `safetensors.c` (one safetensors file), `sha256.c` (multithreaded region hashing), `map.c` (mmap), `json_walk.c`, `fail.c` (the readers' error helper). |
 | `src/model` | `weights.m` (file to Metal buffers), `ctx.m` (per-sequence GPU state), `graph.m` (encodes one token), `prefill.m` (encodes a chunk of prompt tokens with the batched kernels), `rows.m` (encodes a multi-row decode step, `docs/multirow.md`), `exec.m` (runs tokens, owns command buffers), `enc.h` (encoder helpers shared by the graph, the prefill and the context layout), `prof.h` (kernel-group marks for `make profile`; empty unless compiled with `NN_PROFILE`). |
 | `src/gpu` | `device.m` (device, queue, library, pipeline cache, no-copy wrapping, residency sets), `abi.h` (the host/kernel contract, `docs/kernels.md`), `kv_layout.h`, `kernels/` (Metal sources). |
 | `src/tok` | `tok_build.c` (the tokenizer blob, built from a checkpoint directory), `tokenizer.c` (byte-level BPE over that blob), `pretok.c` (the o200k split regex, hand-written over the tables in `unicode_tables.h`), `chat_template.c`. |

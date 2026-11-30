@@ -59,7 +59,7 @@ Unknown keys are skipped at the top level and inside `config`, tensor entries, e
 
 ### 2.1 `config`
 
-29 fields, all required. They come from the checkpoint's `config.json` (`text_config`, `text_config.loop_config` with a `loop_` prefix, and the top-level `eos_token_id`). The list and order are `nnq_config_fields` in `src/format/nnq.c`.
+29 fields, all required. They come from the checkpoint's `config.json` (`text_config`, `text_config.loop_config` with a `loop_` prefix, and the top-level `eos_token_id`). The list and order are `nn_config_fields` in `src/format/nn_config.c`.
 
 Integers: `hidden_size`, `num_hidden_layers`, `num_attention_heads`, `num_key_value_heads`, `head_dim`, `d_rel`, `rel_extent`, `sliding_window_size`, `log_scaling_n_floor`, `sconv_kernel_size`, `n_layers_per_attn_res_block`, `n_routed_experts`, `num_experts_per_tok`, `intermediate_size`, `vocab_size`, `unpadded_vocab_size`, `eos_token_id`, `loop_core_start`, `loop_core_end`, `loop_num_passes`, `loop_gate_rank`.
 

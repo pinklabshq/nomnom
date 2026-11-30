@@ -31,7 +31,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "format/nn_config.h"
 #include "format/safetensors.h"
+
+typedef nn_config_t nnq_config_t;
 
 #define NNQ_VERSION 3
 #define NNQ_PREAMBLE 16
@@ -39,27 +42,6 @@
 #define NNQ_REGION_ALIGN 16384ull
 #define NNQ_TENSOR_ALIGN 256ull
 #define NNQ_MODEL "inkling-2-mini"
-
-typedef struct {
-    int64_t hidden_size, num_hidden_layers, num_attention_heads, num_key_value_heads, head_dim, d_rel, rel_extent,
-        sliding_window_size, log_scaling_n_floor, sconv_kernel_size, n_layers_per_attn_res_block, n_routed_experts,
-        num_experts_per_tok, intermediate_size, vocab_size, unpadded_vocab_size, eos_token_id, loop_core_start,
-        loop_core_end, loop_num_passes, loop_gate_rank;
-    double log_scaling_alpha, rms_norm_eps, qk_l2_clip_threshold, rel_l2_clip_threshold, mlp_gate_softcap,
-        mlp_up_softcap, route_scale, final_logit_softcapping;
-} nnq_config_t;
-
-typedef struct {
-    const char *key;
-    size_t off;
-    int is_f64;
-} nnq_config_field_t;
-
-extern const nnq_config_field_t nnq_config_fields[];
-extern const int nnq_n_config_fields;
-
-/* Range checks shared by the reader and the converter. 0, or -1 with err set. */
-int nnq_config_check(const nnq_config_t *c, char *err, size_t errlen);
 
 enum { NNQ_BF16 = 1, NNQ_F32, NNQ_NVFP4, NNQ_MXFP8, NNQ_U2H };
 enum { NNQ_QUANT_NATIVE = 1, NNQ_QUANT_Q4 };
@@ -92,7 +74,7 @@ typedef struct {
 } nnq_region_t;
 
 typedef struct {
-    nnq_config_t cfg;
+    nn_config_t cfg;
     int quant;
     nnq_tensor_t *tensors; /* sorted by name */
     int n_tensors;

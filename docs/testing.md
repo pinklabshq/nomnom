@@ -53,6 +53,7 @@ Plain C, no GPU.
 |---|---|
 | `t_nnq` | The `.nnq` reader opens a hand-built file, exposes its tensors and expert blocks, and refuses each malformed layout (`docs/nnq-format.md` §7). |
 | `t_safetensors` | The safetensors reader accepts a well-formed file and refuses malformed ones without reading outside the map. |
+| `t_hf` | The checkpoint-directory reader opens a single file and an indexed shard set, exposes tensors and shard maps, computes the identity over config.json and every shard header, and refuses malformed configs and layouts (bad index, missing shard or tensor, overlap, traversal, duplicates). |
 | `t_quant_nvfp4` | The q4 encoders against slow nearest-value searches: e4m3 and e2m1 over every bf16 input and both sides of every rounding boundary, NVFP4 4-over-6 blocks, MXFP8 blocks, u2h blocks and bit layout, whole matrices. |
 | `t_convert` | `nomnom convert` on the tiny checkpoint: native output is byte-identical to the source where it should be; q4 output is within the encoders' error bounds; failures leave no partial file; sharded and single-file checkpoints give the same bytes; the tokenizer region is the blob `nn_tok_build` makes from the same directory. |
 | `t_sample` | The CPU sampler reproduces `tests/ref/ref_sample.py` id for id, plus determinism, penalties and edge cases. |
