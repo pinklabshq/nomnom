@@ -303,59 +303,6 @@ static void test_ctx_tokens(nn_ctx_t *c) {
           "ctx tokens: a NULL context is an error: %s", nn_last_error());
 }
 
-/* The experimental proxy must reproduce greedy decoding exactly at K = 64 on the tiny fixture, while a
- * file without the proxy refuses the knob instead of silently taking the slow path. */
-static void test_unembed_proxy(const char *proxy_nnq, const char *plain_nnq, const char *augmented_nnq) {
-    nn_model_t *m = NULL;
-    setenv("NOMNOM_EXP_UNEMBED_PROXY", "64", 1);
-    const int missing = nn_model_open(plain_nnq, NULL, &m);
-    CHECK(missing != NN_OK && !m && strstr(nn_last_error(), "unembed.proxy_u2h"),
-          "a q4 file without the proxy refuses NOMNOM_EXP_UNEMBED_PROXY: %s", nn_last_error());
-    unsetenv("NOMNOM_EXP_UNEMBED_PROXY");
-
-    nn_model_t *a = NULL, *b = NULL;
-    if (nn_model_open(proxy_nnq, NULL, &a) != NN_OK) {
-        CHECK(0, "open proxy fixture with the knob off: %s", nn_last_error());
-        return;
-    }
-    setenv("NOMNOM_EXP_UNEMBED_PROXY", "64", 1);
-    const int orc = nn_model_open(proxy_nnq, NULL, &b);
-    unsetenv("NOMNOM_EXP_UNEMBED_PROXY");
-    if (orc != NN_OK) {
-        CHECK(0, "open proxy fixture with NOMNOM_EXP_UNEMBED_PROXY=64: %s", nn_last_error());
-        nn_model_close(a);
-        return;
-    }
-    nn_ctx_t *ca = nn_ctx_new(a), *cb = nn_ctx_new(b);
-    rec_t ra, rb;
-    const nn_gen_params_t gp = {.max_tokens = 96};
-    const int rc1 = ca ? gen(ca, prompt, N_PROMPT, &gp, &ra, 0) : -1;
-    const int rc2 = cb ? gen(cb, prompt, N_PROMPT, &gp, &rb, 0) : -1;
-    CHECK(rc1 == NN_OK && rc2 == NN_OK && ra.n_ids == 96 && rb.n_ids == 96 &&
-              !memcmp(ra.ids, rb.ids, sizeof(int32_t) * 96),
-          "greedy generation with NOMNOM_EXP_UNEMBED_PROXY=64 equals the full unembedding for 96 tokens");
-    const float *la = ca ? nn_logits(ca) : NULL, *lb = cb ? nn_logits(cb) : NULL;
-    CHECK(la && lb && !memcmp(la, lb, (size_t)nn_model_vocab(a) * sizeof(float)),
-          "nn_logits after proxy generation is the exact full unembedding");
-
-    nn_model_t *am = NULL;
-    setenv("NOMNOM_EXP_UNEMBED_PROXY", "64", 1);
-    const int arc = nn_model_open(augmented_nnq, NULL, &am);
-    unsetenv("NOMNOM_EXP_UNEMBED_PROXY");
-    nn_ctx_t *ac = am ? nn_ctx_new(am) : NULL;
-    rec_t arr;
-    const nn_gen_params_t agp = {.max_tokens = 24};
-    const int grc = ac ? gen(ac, prompt, N_PROMPT, &agp, &arr, 0) : -1;
-    CHECK(arc == NN_OK && grc == NN_OK && arr.n_ids == 24 && !memcmp(arr.ids, ra.ids, sizeof(int32_t) * 24),
-          "--add-proxy output runs the same greedy tokens");
-    nn_ctx_free(ac);
-    nn_model_close(am);
-    nn_ctx_free(ca);
-    nn_ctx_free(cb);
-    nn_model_close(a);
-    nn_model_close(b);
-}
-
 static void test_ctx_end(const char *nnq) {
     const nn_open_opts_t o = {.ctx = 16};
     nn_model_t *m = NULL;
@@ -971,8 +918,8 @@ static void test_ppl(const char *cli, const char *nnq, const char *dir) {
 int main(int argc, char **argv) {
     (void)argc;
     const char *dir = getenv("NOMNOM_INKLING_DIR");
-    char def[1024], tok[1200], build[1024], cli[1100], ckpt[1100], zckpt[1100], nnq[1100], bare[1100], proxyq[1100],
-        plainq[1100], augq[1100], zeroq[1100], cmd[8192];
+    char def[1024], tok[1200], build[1024], cli[1100], ckpt[1100], zckpt[1100], nnq[1100], bare[1100], zeroq[1100],
+        cmd[8192];
     if (!dir) {
         snprintf(def, sizeof def, "%s/models/inkling-2-mini", getenv("HOME") ? getenv("HOME") : "");
         dir = def;
@@ -993,9 +940,6 @@ int main(int argc, char **argv) {
     snprintf(zckpt, sizeof zckpt, "%s/tests/generate_tiny_zero", build);
     snprintf(nnq, sizeof nnq, "%s/tests/generate_tiny.nnq", build);
     snprintf(bare, sizeof bare, "%s/tests/generate_tiny_notok.nnq", build);
-    snprintf(proxyq, sizeof proxyq, "%s/tests/generate_tiny_proxy.nnq", build);
-    snprintf(plainq, sizeof plainq, "%s/tests/generate_tiny_q4.nnq", build);
-    snprintf(augq, sizeof augq, "%s/tests/generate_tiny_augmented.nnq", build);
     snprintf(zeroq, sizeof zeroq, "%s/tests/generate_tiny_zero.nnq", build);
     if (access(cli, X_OK) != 0) {
         fprintf(stderr, "t_generate: CLI %s not built\n", cli);
@@ -1008,16 +952,13 @@ int main(int argc, char **argv) {
         "'%s' convert \"$d\" -o '%s' --quant native >/dev/null; "
         "for f in tiktoken tokenizer_config.json generation_config.json; do ln -sfn '%s'/$f \"$d\"/$f; done; "
         "'%s' convert \"$d\" -o '%s' --quant native >/dev/null; "
-        "'%s' convert \"$d\" -o '%s' --unembed-proxy >/dev/null; "
-        "'%s' convert \"$d\" -o '%s' >/dev/null; "
-        "'%s' convert --add-proxy '%s' -o '%s' >/dev/null; "
         "rm -f \"$d\"/tiktoken \"$d\"/tokenizer_config.json \"$d\"/generation_config.json; "
         "z='%s'; if [ ! -f \"$z/model.safetensors\" ]; then rm -rf \"$z\" \"$z.tmp\"; mkdir -p \"$z.tmp\"; " PY
         " tools/ref/make_tiny.py --out \"$z.tmp\" --zero-unembed --no-check >/dev/null; mv \"$z.tmp\" \"$z\"; fi; "
         "for f in tiktoken tokenizer_config.json generation_config.json; do ln -sfn '%s'/$f \"$z\"/$f; done; "
         "'%s' convert \"$z\" -o '%s' >/dev/null; "
         "rm -f \"$z\"/tiktoken \"$z\"/tokenizer_config.json \"$z\"/generation_config.json",
-        ckpt, cli, bare, dir, cli, nnq, cli, proxyq, cli, plainq, cli, plainq, augq, zckpt, dir, cli, zeroq);
+        ckpt, cli, bare, dir, cli, nnq, zckpt, dir, cli, zeroq);
     if (sh(cmd)) return 1;
 
     nn_model_t *m = NULL;
@@ -1049,7 +990,6 @@ int main(int argc, char **argv) {
         nn_ctx_free(c);
         nn_model_close(m);
     }
-    test_unembed_proxy(proxyq, plainq, augq);
     test_ctx_end(nnq);
     test_copy(nnq);
     snprintf(def, sizeof def, "%s/tests", build);

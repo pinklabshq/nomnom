@@ -77,7 +77,7 @@ kernel void kv_rows(device const float *xk [[buffer(NN_KVR_BUF_XK)]],
             for (uint i = 0; i < d / 32; i++) ss += part[r & 1][i];
         }
         const bfloat o =
-            bfloat(attn_kv_round(is_v ? y * precise::rsqrt(ss / (float)d + a.eps) : attn_clip(y, ss, a.theta_qk)));
+            bfloat(bf16_round(is_v ? y * precise::rsqrt(ss / (float)d + a.eps) : attn_clip(y, ss, a.theta_qk)));
         if (a.staged) ar_staged(st, a, r, is_v, g)[ti] = o;
         else
             attn_kv_store(ar_cache(rows, a, r, is_v),
@@ -451,15 +451,9 @@ kernel void kv_commit_rows(device bfloat *st [[buffer(NN_KVR_BUF_ST)]],
     const uint g = e / d8, part = e % d8;
     const uint row = (uint)attn_cache_row(rows[r].t + (rows_mutate ? 1 : 0), a.window);
     device const bfloat *src = ar_staged(st, a, r, is_v, g) + (ulong)part * 8;
-    if (attn_kv_fp8) {
-        for (uint j = 0; j < 8; j++)
-            attn_kv_store(ar_cache(rows, a, r, is_v),
-                          (ulong)(((ulong)g * (uint)a.crows + row) * (uint)attn_head_d + part * 8 + j), float(src[j]));
-    } else {
-        device uint4 *dst =
-            (device uint4 *)(ar_cache(rows, a, r, is_v) + ((ulong)g * (uint)a.crows + row) * (uint)attn_head_d * 2);
-        dst[part] = ((device const uint4 *)src)[0];
-    }
+    device uint4 *dst =
+        (device uint4 *)(ar_cache(rows, a, r, is_v) + ((ulong)g * (uint)a.crows + row) * (uint)attn_head_d * 2);
+    dst[part] = ((device const uint4 *)src)[0];
 }
 
 /* rows first .. first + n - 1 between their cache ring rows and the snapshot rows indexed by step row */

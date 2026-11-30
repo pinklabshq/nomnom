@@ -10,12 +10,7 @@
 #include "nomnom/nomnom.h"
 
 int nn_pipes_init(nn_pipes_t *p, nn_gpu_t *g, const nn_dims_t *dm, const nn_exp_t *x, char *err, size_t errlen) {
-    const int prune = nn_exp_prunes(x);
-    p->route_prune = prune;
-    p->route = (nn_router_args){(int32_t)dm->E, (int32_t)dm->D, (int32_t)dm->k, dm->route_scale, 0, 0, 0, 0, 0, {0}};
-    if (prune)
-        p->route = (nn_router_args){(int32_t)dm->E, (int32_t)dm->D,  (int32_t)dm->k, dm->route_scale, x->topk,
-                                    x->topk_min_w,  x->topk_min_abs, x->topk_mass,   x->topk_renorm,  {0}};
+    p->route = (nn_router_args){(int32_t)dm->E, (int32_t)dm->D, (int32_t)dm->k, dm->route_scale};
     static const char *const gemv_fn[3] = {"gemv_bf16", "gemv_nvfp4", "gemv_mxfp8"};
     static const char *const seg_fn[2] = {"gemv_seg_bf16", "gemv_seg_nvfp4"};
     const char *bad = NULL;
@@ -39,11 +34,9 @@ int nn_pipes_init(nn_pipes_t *p, nn_gpu_t *g, const nn_dims_t *dm, const nn_exp_
             nn_fc_t fe[2] = {{NN_FC_EMBED_FMT, 0, f}, {NN_FC_EMBED_ID, 1, byid}};
             PIPE(p->embed[f][byid], "embed_gather", fe, 2);
         }
-        nn_fc_t fq[3] = {{NN_FC_QFMT, 0, f}, {NN_FC_ROUTE_PRUNE, 1, 1}, {NN_FC_MOE_SCONV, 1, 1}};
-        nn_fc_t fq2[2] = {{NN_FC_QFMT, 0, f}, {NN_FC_MOE_SCONV, 1, 1}};
-        PIPE(p->w13[f], "moe_w13_act", fq, prune ? 2 : 1);
-        if (prune) PIPE(p->w2[f], "moe_w2_acc", fq, 3);
-        else PIPE(p->w2[f], "moe_w2_acc", fq2, 2);
+        nn_fc_t fq[2] = {{NN_FC_QFMT, 0, f}, {NN_FC_MOE_SCONV, 1, 1}};
+        PIPE(p->w13[f], "moe_w13_act", fq, 1);
+        PIPE(p->w2[f], "moe_w2_acc", fq, 2);
     }
     nn_fc_t fn[1] = {{NN_FC_ATTN_RES_NORM, 1, 1}};
     PIPE(p->rmsw, "rmsnorm_w", NULL, 0);
@@ -55,32 +48,19 @@ int nn_pipes_init(nn_pipes_t *p, nn_gpu_t *g, const nn_dims_t *dm, const nn_exp_
     PIPE(p->msg_out_q, "msg_gate_out_q", NULL, 0);
     nn_fc_t fd[2] = {{NN_FC_HEAD_D, 0, (int32_t)dm->d}, {NN_FC_REL_R, 0, (int32_t)dm->R}};
     PIPE(p->qr, "qr_post", fd, 2);
-    nn_fc_t fk[3] = {{NN_FC_HEAD_D, 0, (int32_t)dm->d}, {NN_FC_KV_FP8, 1, 1}, {NN_FC_REL_R, 0, (int32_t)dm->R}};
-    const int kv8 = x && x->kv_fp8;
-    if (kv8) PIPE(p->kv, "kv_post", fk, 2);
-    else PIPE(p->kv, "kv_post", fd, 1);
-    PIPE(p->qk, "attn_dec_qk", fk, kv8 ? 2 : 1);
-    PIPE(p->pv, "attn_dec_pv", fk, kv8 ? 2 : 1);
-    PIPE(p->out, "attn_dec_out", fd, 1);
-    nn_fc_t fa[3] = {{NN_FC_HEAD_D, 0, (int32_t)dm->d}, {NN_FC_REL_R, 0, (int32_t)dm->R}, {NN_FC_KV_FP8, 1, 1}};
-    PIPE(p->attn_fused[0], "attn_fused", fa, 2);
-    PIPE(p->attn_fused[1], "attn_fused", fa, kv8 ? 3 : 2);
+    PIPE(p->kv, "kv_post", fd, 2);
+    PIPE(p->qk, "attn_dec_qk", fd, 2);
+    PIPE(p->pv, "attn_dec_pv", fd, 2);
+    PIPE(p->out, "attn_dec_out", fd, 2);
+    PIPE(p->attn_fused[0], "attn_fused", fd, 2);
+    PIPE(p->attn_fused[1], "attn_fused", fd, 2);
     p->attn_coop_slices = x ? x->attn_coop : 0;
     if (p->attn_coop_slices) {
-        PIPE(p->attn_coop[0], "attn_coop_qk", fa, 2);
-        PIPE(p->attn_coop[1], "attn_coop_pv", fa, 2);
+        PIPE(p->attn_coop[0], "attn_coop_qk", fd, 2);
+        PIPE(p->attn_coop[1], "attn_coop_pv", fd, 2);
     }
-    nn_fc_t fr[1] = {{NN_FC_ROUTE_PRUNE, 1, 1}};
-    PIPE(p->router, "router", fr, prune);
+    PIPE(p->router, "router", NULL, 0);
     PIPE(p->argmax, "argmax", NULL, 0);
-    p->unembed_proxy = x ? x->unembed_proxy : 0;
-    if (p->unembed_proxy) {
-        PIPE(p->upx, "unembed_proxy_x", NULL, 0);
-        PIPE(p->uproxy, "unembed_proxy", NULL, 0);
-        PIPE(p->utopk, "unembed_topk", NULL, 0);
-        PIPE(p->utopk_merge, "unembed_topk_merge", NULL, 0);
-        PIPE(p->urerank, "unembed_rerank", NULL, 0);
-    }
 
     static const char *const gemm_fn[3] = {"gemm_bf16", "gemm_nvfp4", "gemm_mxfp8"};
     nn_pf_pipes_t *pf = &p->pf;
@@ -97,20 +77,19 @@ int nn_pipes_init(nn_pipes_t *p, nn_gpu_t *g, const nn_dims_t *dm, const nn_exp_
         nn_fc_t fe[1] = {{NN_FC_PF_EMBED_FMT, 0, f}};
         PIPE(pf->embed[f], "embed_gather_T", fe, 1);
     }
-    PIPE(pf->route, "route_T", fr, prune);
-    PIPE(pf->group, "moe_group", fr, prune);
-    PIPE(pf->sum, "moe_sum", fr, prune);
+    PIPE(pf->route, "route_T", NULL, 0);
+    PIPE(pf->group, "moe_group", NULL, 0);
+    PIPE(pf->sum, "moe_sum", NULL, 0);
     PIPE(pf->qr, "qr_post_T", NULL, 0);
     PIPE(pf->lrel, "lrel_T", NULL, 0);
-    nn_fc_t fk8[1] = {{NN_FC_KV_FP8, 1, 1}};
     PIPE(pf->kv[0], "kv_post_T", NULL, 0);
-    PIPE(pf->kv[1], "kv_post_T", fk8, kv8);
+    PIPE(pf->kv[1], "kv_post_T", NULL, 0);
     for (int st = 0; st < 2; st++) {
-        nn_fc_t fs[2] = {{NN_FC_APF_STORE, 1, st}, {NN_FC_KV_FP8, 1, 1}};
-        PIPE(pf->attn[st], "attn_prefill", fs, kv8 && !st ? 2 : 1);
+        nn_fc_t fs[1] = {{NN_FC_APF_STORE, 1, st}};
+        PIPE(pf->attn[st], "attn_prefill", fs, 1);
     }
     PIPE(pf->commit[0], "kv_commit", NULL, 0);
-    PIPE(pf->commit[1], "kv_commit", fk8, kv8);
+    PIPE(pf->commit[1], "kv_commit", NULL, 0);
     PIPE(pf->sconv, "sconv_res_T", NULL, 0);
     PIPE(pf->attn_res, "attn_res_T", NULL, 0);
     PIPE(pf->msg_norm, "msg_norm", NULL, 0);
@@ -283,7 +262,7 @@ static attn_geo_t attn_geo(const gx_t *x, const nn_layer_wt_t *L, int v) {
     const nn_dims_t *m = x->m;
     attn_geo_t a = {.window = L->global ? 0 : (int32_t)m->W, .rows = nn_visit_kv_rows(m, v, x->c->ctx)};
     a.kv = x->c->kv_off[v];
-    a.half = nn_kv_half_bytes_e((int32_t)m->G, (int32_t)m->d, a.rows, nn_visit_kv_esize(m, v));
+    a.half = nn_kv_half_bytes((int32_t)m->G, (int32_t)m->d, a.rows);
     a.n = x->t - nn_attn_first_key(x->t, a.window) + 1;
     a.scale = (float)(1.0 / sqrt((double)m->d));
     return a;
@@ -476,9 +455,7 @@ static void moe(gx_t *x, const nn_layer_wt_t *L, int v) {
     arg_a(x, ar->y, NN_MOE_BUF_X);
     arg_a(x, ar->act, NN_MOE_BUF_OUT);
     nn_set_bytes(x->e, &ma, sizeof ma, NN_MOE_BUF_ARGS);
-    const int pr = x->p->route_prune;
-    nn_dispatch(x->e, x->p->w13[L->xfmt], nn_cdiv(2 * m->I, pr ? NN_MOE_W13_PRUNE_ROWS_PER_TG : NN_MOE_W13_ROWS_PER_TG),
-                (NSUInteger)m->k, 1, pr ? NN_MOE_PRUNE_TG : NN_MOE_TG);
+    nn_dispatch(x->e, x->p->w13[L->xfmt], nn_cdiv(2 * m->I, NN_MOE_W13_ROWS_PER_TG), (NSUInteger)m->k, 1, NN_MOE_TG);
 #ifdef NN_PROFILE
     /* w2 reuses w13's other bindings, which a new encoder does not have */
     PROF(x, NN_PG_W2);
@@ -558,53 +535,6 @@ static void trace(gx_t *x, int v) {
     x->e = [x->cb computeCommandEncoder];
 }
 
-static void proxy_pick(gx_t *x, size_t slot) {
-    const nn_arena_t *ar = x->ar;
-    const nn_dims_t *m = x->m;
-    const nn_wt_t *pw = &x->w->unembed_proxy;
-    const int32_t K = x->p->unembed_proxy;
-
-    nn_upx_args xa = {(int32_t)m->D, {0}};
-    arg_a(x, ar->yf, NN_UPX_BUF_X);
-    arg_a(x, ar->xh, NN_UPX_BUF_Y);
-    nn_set_bytes(x->e, &xa, sizeof xa, NN_UPX_BUF_ARGS);
-    nn_dispatch(x->e, x->p->upx, nn_cdiv(m->D, NN_UPX_TG), 1, 1, NN_UPX_TG);
-
-    nn_uproxy_args pa = {(int32_t)m->Vu, (int32_t)m->D, {0}};
-    nn_set_buf(x->e, pw->buf, pw->off, NN_UPROXY_BUF_CODES);
-    nn_set_buf(x->e, pw->sbuf, pw->soff, NN_UPROXY_BUF_SCALES);
-    arg_a(x, ar->xh, NN_UPROXY_BUF_X);
-    arg_a(x, ar->proxy_logits, NN_UPROXY_BUF_Y);
-    nn_set_bytes(x->e, &pa, sizeof pa, NN_UPROXY_BUF_ARGS);
-    nn_dispatch(x->e, x->p->uproxy, nn_cdiv(m->Vu, NN_UPROXY_ROWS_PER_TG), 1, 1, NN_UPROXY_TG);
-
-    const int32_t nslices = (int32_t)nn_cdiv(m->Vu, NN_UTOPK_TG * NN_UTOPK_LOCAL);
-    nn_utopk_args ta = {(int32_t)m->Vu, K, nslices, 0};
-    arg_a(x, ar->proxy_logits, NN_UTOPK_BUF_LOGITS);
-    arg_a(x, ar->topk_vals, NN_UTOPK_BUF_VALS);
-    arg_a(x, ar->topk_ids, NN_UTOPK_BUF_IDS);
-    nn_set_bytes(x->e, &ta, sizeof ta, NN_UTOPK_BUF_ARGS);
-    nn_dispatch(x->e, x->p->utopk, (NSUInteger)nslices, 1, 1, NN_UTOPK_TG);
-
-    arg_a(x, ar->topk_vals, NN_UTOPK_BUF_VALS);
-    arg_a(x, ar->topk_ids, NN_UTOPK_BUF_IDS);
-    arg_a(x, ar->cand_vals, NN_UTOPK_BUF_OUTV);
-    arg_a(x, ar->cand_ids, NN_UTOPK_BUF_OUTI);
-    nn_set_bytes(x->e, &ta, sizeof ta, NN_UTOPK_BUF_ARGS);
-    nn_dispatch(x->e, x->p->utopk_merge, 1, 1, 1, NN_UTOPK_TG);
-
-    nn_urerank_args ra = {K, (int32_t)m->D, (int32_t)slot, 0, x->w->unembed.factor, m->softcap};
-    arg_w(x, &x->w->unembed, NN_URERANK_BUF_W);
-    nn_set_buf(x->e, x->w->unembed.sbuf, x->w->unembed.soff, NN_URERANK_BUF_S);
-    arg_a(x, ar->yf, NN_URERANK_BUF_X);
-    arg_a(x, ar->cand_ids, NN_URERANK_BUF_CIDS);
-    arg_a(x, ar->cand_exact, NN_URERANK_BUF_EXACT);
-    arg_a(x, ar->ids, NN_URERANK_BUF_RING);
-    arg_a(x, ar->yfsnap + slot * (size_t)m->D * 4, NN_URERANK_BUF_SNAP);
-    nn_set_bytes(x->e, &ra, sizeof ra, NN_URERANK_BUF_ARGS);
-    nn_dispatch(x->e, x->p->urerank, 1, 1, 1, NN_GEMVQ_TG);
-}
-
 void nn_graph_encode(
     id<MTLCommandBuffer> cb, const nn_pipes_t *p, const nn_weights_t *w, nn_ctx_bufs_t *c, int32_t id, int flags) {
     gx_t x = {.cb = cb, .p = p, .w = w, .c = c, .m = &w->dm, .ar = &c->ar, .A = c->arena, .t = (int32_t)c->pos};
@@ -644,33 +574,17 @@ void nn_graph_encode(
         PROF(&x, NN_PG_ATTN_RES);
         attn_res(&x, 0, x.nb + 1, w->out_query.buf, w->out_query.off, 1, ar->yf, &w->norm);
         PROF(&x, NN_PG_UNEMBED);
-        const int use_proxy = (flags & NN_GRAPH_PICK) && !(flags & NN_GRAPH_LOGITS) && p->unembed_proxy &&
-                              w->has_unembed_proxy && w->unembed.fmt == NNQ_NVFP4;
-        if (use_proxy) {
-            proxy_pick(&x, slot);
-        } else {
-            nn_gemv(x.e, p, &w->unembed, c->arena, ar->yf, logits, w->dm.softcap, 1);
-            if (flags & NN_GRAPH_PICK) {
-                const nn_argmax_args aa = {(int32_t)w->dm.Vu, (int32_t)slot};
-                PROF(&x, NN_PG_ARGMAX);
-                arg_a(&x, logits, NN_ARGMAX_BUF_LOGITS);
-                arg_a(&x, ar->ids, NN_ARGMAX_BUF_RING);
-                arg_a(&x, ar->amax, NN_ARGMAX_BUF_PART);
-                nn_set_bytes(x.e, &aa, sizeof aa, NN_ARGMAX_BUF_ARGS);
-                nn_dispatch(x.e, p->argmax, NN_ARGMAX_TGS, 1, 1, NN_ARGMAX_TG);
-            }
+        nn_gemv(x.e, p, &w->unembed, c->arena, ar->yf, logits, w->dm.softcap, 1);
+        if (flags & NN_GRAPH_PICK) {
+            const nn_argmax_args aa = {(int32_t)w->dm.Vu, (int32_t)slot};
+            PROF(&x, NN_PG_ARGMAX);
+            arg_a(&x, logits, NN_ARGMAX_BUF_LOGITS);
+            arg_a(&x, ar->ids, NN_ARGMAX_BUF_RING);
+            arg_a(&x, ar->amax, NN_ARGMAX_BUF_PART);
+            nn_set_bytes(x.e, &aa, sizeof aa, NN_ARGMAX_BUF_ARGS);
+            nn_dispatch(x.e, p->argmax, NN_ARGMAX_TGS, 1, 1, NN_ARGMAX_TG);
         }
     }
     [x.e endEncoding];
     c->pos++;
-}
-
-void nn_graph_encode_unembed(
-    id<MTLCommandBuffer> cb, const nn_pipes_t *p, const nn_weights_t *w, nn_ctx_bufs_t *c, int slot) {
-    const size_t row = (size_t)w->dm.D * 4;
-    const size_t src = c->ar.yfsnap + (size_t)slot * row;
-    const size_t dst = c->ar.logits + (size_t)slot * (size_t)w->dm.Vu * 4;
-    id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
-    nn_gemv(e, p, &w->unembed, c->arena, src, dst, w->dm.softcap, 1);
-    [e endEncoding];
 }

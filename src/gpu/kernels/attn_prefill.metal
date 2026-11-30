@@ -131,7 +131,7 @@ kernel void kv_post_T(device const float *xk [[buffer(NN_KV_BUF_XK)]],
         threadgroup_barrier(mem_flags::mem_threadgroup);
         float ss = 0;
         for (uint i = 0; i < d / 32; i++) ss += part[t & 1][i];
-        const float o = attn_kv_round(is_v ? y * precise::rsqrt(ss / (float)d + a.eps) : attn_clip(y, ss, a.theta));
+        const float o = bf16_round(is_v ? y * precise::rsqrt(ss / (float)d + a.eps) : attn_clip(y, ss, a.theta));
         cache[(ulong)t * d] = (ushort)(as_type<uint>(o) >> 16);
     }
 }
@@ -151,18 +151,7 @@ kernel void kv_commit(device const uint4 *kc [[buffer(NN_KVC_BUF_KC)]],
     device const uint4 *src = tg.z ? vc : kc;
     device uint4 *dst = tg.z ? v : k;
     const uint4 x = src[((long)g * a.crows + (s - a.t0)) * pr + part];
-    const long at = ((long)g * a.rows + row) * pr + part;
-    if (!attn_kv_fp8) {
-        dst[at] = x;
-        return;
-    }
-    uint2 w = 0;
-    for (uint i = 0; i < 4; i++) {
-        const uint b = attn_e4m3_code(as_type<float>(x[i] << 16)) | attn_e4m3_code(as_type<float>(x[i] & 0xffff0000u))
-                                                                        << 8;
-        w[i / 2] |= b << 16 * (i % 2);
-    }
-    ((device uint2 *)dst)[at] = w;
+    dst[((long)g * a.rows + row) * pr + part] = x;
 }
 
 /* ---- attn_prefill -----------------------------------------------------------------------------

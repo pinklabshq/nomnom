@@ -419,26 +419,6 @@ int main(int argc, char **argv) {
     case_rb(m, base, 1020, 16, 9, 0, RB_ONCE);
     case_rb(m, base, 1026, 16, 15, 0, RB_ONCE);
 
-    nn_exec_model_t *mf = NULL;
-    nn_exec_ctx_t *bf = NULL;
-    setenv("NOMNOM_EXP_KV_FP8", "1", 1);
-    rc = nn_exec_model_open(&mf, nnq, CTX, 0, err, sizeof err);
-    unsetenv("NOMNOM_EXP_KV_FP8");
-    if (rc == NN_OK) rc = nn_exec_ctx_new(&bf, mf, err, sizeof err);
-    int32_t *fids = malloc((size_t)BASE_POS * 4);
-    for (int i = 0; i < BASE_POS; i++) fids[i] = tok_at(i, 0);
-    if (rc == NN_OK) rc = nn_exec_prefill(bf, fids, BASE_POS, 256, NULL, err, sizeof err);
-    free(fids);
-    if (rc != NN_OK) {
-        expect("fp8 rollback: model and base context", 0, "%s", err);
-    } else {
-        case_rb(mf, bf, 1020, 8, 4, 0, RB_ONCE);
-        case_rb(mf, bf, 1021, 8, 0, 0, RB_ONCE);
-        case_rb(mf, bf, 1026, 16, 15, 0, RB_ONCE);
-    }
-    nn_exec_ctx_free(bf);
-    nn_exec_model_close(mf);
-
     for (int i = 0; i <= NEG_PLAIN; i++) case_negative(m, base_small, i);
     case_bad_positions(m, base_small);
     case_long_ring(nnq8);

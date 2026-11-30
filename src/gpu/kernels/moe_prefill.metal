@@ -19,30 +19,11 @@ kernel void route_T(device const float *z [[buffer(NN_ROUTET_BUF_Z)]],
     const float st = live ? precise::divide(1.0f, 1.0f + precise::exp(-z[(long)t * a.ldz + tid])) : 0.0f;
     const float vt = live ? st + bias[tid] : -FLT_MAX;
     const int slot = route_select(st, vt, a.k, pf_mutate == NN_PFM_ROUTE, pm, pi, pc, ssel, tid, sg, lane);
-    if (!route_prune) {
-        if (slot >= 0) ids[t * (uint)a.k + (uint)slot] = (int)tid;
-        if (tid == 0) {
-            const float den = route_denom(ssel, a.k);
-            for (int j = 0; j < a.k; j++) wout[t * (uint)a.k + (uint)j] = precise::divide(ssel[j], den) * a.route_scale;
-        }
-        return;
-    }
-    threadgroup float wsel[NN_MOE_MAX_K];
-    threadgroup uint keep;
+    if (slot >= 0) ids[t * (uint)a.k + (uint)slot] = (int)tid;
     if (tid == 0) {
         const float den = route_denom(ssel, a.k);
-        for (int j = 0; j < a.k; j++) wsel[j] = precise::divide(ssel[j], den) * a.route_scale;
-        keep = route_keep(wsel, a.k, a.keep_k, a.min_rel, a.min_abs, a.mass);
-        float tot = 0, kt = 0;
-        for (int j = 0; j < a.k; j++) {
-            tot += wsel[j];
-            kt += keep >> j & 1u ? wsel[j] : 0.0f;
-        }
-        const float sc = a.renorm ? precise::divide(tot, kt) : 1.0f;
-        for (int j = 0; j < a.k; j++) wout[t * (uint)a.k + (uint)j] = keep >> j & 1u ? wsel[j] * sc : 0.0f;
+        for (int j = 0; j < a.k; j++) wout[t * (uint)a.k + (uint)j] = precise::divide(ssel[j], den) * a.route_scale;
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (slot >= 0) ids[t * (uint)a.k + (uint)slot] = keep >> slot & 1u ? (int)tid : -1;
 }
 
 /* Simdgroup g owns part g of the entries (a contiguous range) and takes it 32 at a time, one entry per
@@ -68,8 +49,7 @@ kernel void moe_group(device const int *ids [[buffer(NN_MGRP_BUF_IDS)]],
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (int c0 = p0; c0 < p1; c0 += 32) {
         const int p = c0 + (int)lane;
-        if (p < p1 && !(route_prune && ids[p] < 0))
-            atomic_fetch_add_explicit(&cnt[sg][ids[p]], 1, memory_order_relaxed);
+        if (p < p1) atomic_fetch_add_explicit(&cnt[sg][ids[p]], 1, memory_order_relaxed);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -343,7 +323,6 @@ kernel void moe_w2_T(device const uchar *w [[buffer(NN_MOET_BUF_W)]],
 
 kernel void moe_sum(device const ushort4 *dout [[buffer(NN_MOET_BUF_X)]],
                     device const float *rw [[buffer(NN_MOET_BUF_RW)]],
-                    device const int *rid [[buffer(NN_MOET_BUF_IDS), function_constant(route_prune)]],
                     device float *out [[buffer(NN_MOET_BUF_OUT)]],
                     constant nn_moet_args &a [[buffer(NN_MOET_BUF_ARGS)]],
                     uint2 tg [[threadgroup_position_in_grid]],
@@ -352,7 +331,6 @@ kernel void moe_sum(device const ushort4 *dout [[buffer(NN_MOET_BUF_X)]],
     if (c4 >= D4) return;
     float4 o = 0;
     for (uint j = 0; j < k; j++) {
-        if (route_prune && rid[t * k + j] < 0) continue;
         const ushort4 b = dout[(t * k + j) * D4 + c4];
         o += rw[t * k + j] * float4(as_type<float>((uint)b.x << 16), as_type<float>((uint)b.y << 16),
                                     as_type<float>((uint)b.z << 16), as_type<float>((uint)b.w << 16));

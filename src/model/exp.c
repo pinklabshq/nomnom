@@ -13,16 +13,9 @@ extern char **environ;
 #define EXP_PREFIX_LEN (sizeof EXP_PREFIX - 1)
 
 static const nn_exp_knob_t engine_knobs[] = {
-    {"TOPK", NN_EXP_INT, offsetof(nn_exp_t, topk), 1, 8},
-    {"TOPK_MIN_W", NN_EXP_FLOAT, offsetof(nn_exp_t, topk_min_w), 0, 1},
-    {"TOPK_MIN_ABS", NN_EXP_FLOAT, offsetof(nn_exp_t, topk_min_abs), 0, 1},
-    {"TOPK_MASS", NN_EXP_FLOAT, offsetof(nn_exp_t, topk_mass), 0, 1},
-    {"TOPK_RENORM", NN_EXP_INT, offsetof(nn_exp_t, topk_renorm), 0, 1},
-    {"KV_FP8", NN_EXP_INT, offsetof(nn_exp_t, kv_fp8), 0, 1},
     {"SPEC", NN_EXP_INT, offsetof(nn_exp_t, spec), 0, 1},
     {"SPEC_W", NN_EXP_INT, offsetof(nn_exp_t, spec_w), 2, 16},
     {"SPEC_MIN", NN_EXP_FLOAT, offsetof(nn_exp_t, spec_min), 0, 16},
-    {"UNEMBED_PROXY", NN_EXP_INT, offsetof(nn_exp_t, unembed_proxy), 0, 64},
     {"ATTN_COOP", NN_EXP_INT, offsetof(nn_exp_t, attn_coop), 0, 3},
     {0},
 };
@@ -136,10 +129,6 @@ int nn_exp_parse(const char *const *envp,
         }
     }
     return count;
-}
-
-int nn_exp_prunes(const nn_exp_t *x) {
-    return x && ((x->topk > 0 && x->topk < 8) || x->topk_min_w > 0 || x->topk_min_abs > 0 || x->topk_mass > 0);
 }
 
 int nn_exp_load(nn_exp_t *out, char *err, size_t errlen) {

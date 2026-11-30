@@ -104,11 +104,6 @@ int nn_exec_model_open(
         return NN_E_ARG;
     }
     int rc = nn_weights_open(&m->w, path, err, errlen);
-    if (rc == NN_OK && m->exp.unembed_proxy) {
-        snprintf(err, errlen, "NOMNOM_EXP_UNEMBED_PROXY needs an unembedding proxy, which checkpoints do not carry");
-        rc = NN_E_UNSUPPORTED;
-    }
-    if (rc == NN_OK && m->exp.kv_fp8) m->w->dm.kv_esize = 1;
     if (rc == NN_OK) rc = nn_gpu_init(&m->gpu, err, errlen) == 0 ? NN_OK : NN_E_GPU;
     if (rc == NN_OK) rc = fits(m, err, errlen);
     if (rc == NN_OK) rc = nn_weights_load(m->w, m->gpu, max_chunk, err, errlen);
@@ -290,13 +285,12 @@ static size_t kv_active_segments(const nn_dims_t *dm, const nn_ctx_bufs_t *b, in
     uint64_t total = 0, end = 0;
     int have = 0;
     for (int v = 0; v < NN_VISITS; v++) {
-        const int32_t esize = nn_visit_kv_esize(dm, v);
         const int64_t rows = nn_visit_kv_rows(dm, v, b->ctx);
         const int64_t used = pos < rows ? pos : rows;
         if (used <= 0) continue;
-        const size_t row = (size_t)dm->d * (size_t)esize;
+        const size_t row = (size_t)dm->d * 2;
         const size_t head = (size_t)rows * row;
-        const size_t half = nn_kv_half_bytes_e((int32_t)dm->G, (int32_t)dm->d, rows, esize);
+        const size_t half = nn_kv_half_bytes((int32_t)dm->G, (int32_t)dm->d, rows);
         for (int h = 0; h < 2; h++)
             for (int g = 0; g < dm->G; g++) {
                 const uint64_t off = b->kv_off[v] + (uint64_t)h * half + (uint64_t)g * head;
@@ -956,8 +950,7 @@ int nn_exec_greedy_submit(nn_exec_ctx_t *c, int32_t tok, char *err, size_t errle
             [bl copyFromBuffer:c->b.conv sourceOffset:0 toBuffer:c->snap destinationOffset:0 size:c->b.conv_bytes];
             [bl endEncoding];
         }
-        const int proxy = m->exp.unembed_proxy != 0;
-        nn_graph_encode(cb, &m->pipes, m->w, &c->b, tok, proxy ? NN_GRAPH_PICK : NN_GRAPH_LOGITS | NN_GRAPH_PICK);
+        nn_graph_encode(cb, &m->pipes, m->w, &c->b, tok, NN_GRAPH_LOGITS | NN_GRAPH_PICK);
         hist_push(c, tok < 0 ? -1 : tok);
         [cb commit];
         c->fly[c->nfly++] = cb;
@@ -966,20 +959,6 @@ int nn_exec_greedy_submit(nn_exec_ctx_t *c, int32_t tok, char *err, size_t errle
 }
 
 int nn_exec_ctx_drain(nn_exec_ctx_t *c, char *err, size_t errlen) { return drain_err(c, err, errlen); }
-
-int nn_exec_greedy_fill_logits(nn_exec_ctx_t *c, char *err, size_t errlen) {
-    if (!c->m->exp.unembed_proxy) return NN_OK;
-    if (c->failed) {
-        snprintf(err, errlen, "an earlier GPU failure left this context invalid; reset it");
-        return NN_E_GPU;
-    }
-    @autoreleasepool {
-        id<MTLCommandBuffer> cb = [c->m->gpu->queue commandBufferWithUnretainedReferences];
-        nn_graph_encode_unembed(cb, &c->m->pipes, c->m->w, &c->b, c->lslot);
-        [cb commit];
-        return check_cb(c, cb, err, errlen);
-    }
-}
 
 int nn_exec_greedy_wait(nn_exec_ctx_t *c, int32_t *next, char *err, size_t errlen) {
     if (!c->nfly) {
@@ -1061,7 +1040,6 @@ static int step_rows(nn_exec_model_t *m,
         nn_exec_ctx_t *c = rows[0].c;
         if ((rc = nn_exec_greedy_submit(c, rows[0].tok, err, errlen)) == NN_OK)
             rc = nn_exec_greedy_wait(c, pick, err, errlen);
-        if (rc == NN_OK && logits && m->exp.unembed_proxy) rc = nn_exec_greedy_fill_logits(c, err, errlen);
         if (rc == NN_OK && logits) memcpy(logits, nn_exec_logits(c), (size_t)m->info.vocab * 4);
         return rc;
     }

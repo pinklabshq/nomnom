@@ -100,9 +100,6 @@ int nn_exec_prefill(nn_exec_ctx_t *c, const int32_t *ids, size_t n, int chunk, f
 int nn_exec_greedy_submit(nn_exec_ctx_t *c, int32_t tok, char *err, size_t errlen);
 int nn_exec_greedy_wait(nn_exec_ctx_t *c, int32_t *next, char *err, size_t errlen);
 int nn_exec_greedy_cancel(nn_exec_ctx_t *c, char *err, size_t errlen);
-/* Fills the logits of the last completed greedy step from its saved final state with the full
- * unembedding. Used only under NOMNOM_EXP_UNEMBED_PROXY, whose steps themselves compute just the pick. */
-int nn_exec_greedy_fill_logits(nn_exec_ctx_t *c, char *err, size_t errlen);
 
 /* One decode step over n rows (1 <= n <= NN_ROWS_MAX), each a token of a context of m at that context's
  * next position, in one pass over the weights (docs/multirow.md). A context may contribute several
@@ -112,8 +109,7 @@ int nn_exec_greedy_fill_logits(nn_exec_ctx_t *c, char *err, size_t errlen);
  * row's are its nn_exec_logits. With pick, pick[i] is row i's argmax, found on the GPU (ties to the
  * lowest id). One row runs the decode graph. Waits for the GPU. NN_E_ARG for a bad row list or id,
  * NN_E_CTX when a context cannot hold its rows (nothing runs in either case), NN_E_UNSUPPORTED for a
- * file the multi-row kernels cannot read (q4 files only) or for more than one row with a NOMNOM_EXP_TOPK*
- * knob set, NN_E_GPU as nn_exec_run. */
+ * file the multi-row kernels cannot read (q4 files only), NN_E_GPU as nn_exec_run. */
 typedef struct {
     nn_exec_ctx_t *c;
     int32_t tok;

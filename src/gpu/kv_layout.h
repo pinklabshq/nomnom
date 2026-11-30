@@ -23,15 +23,6 @@ static inline size_t nn_kv_half_bytes(int32_t G, int32_t d, int64_t rows) {
 
 static inline size_t nn_kv_visit_bytes(int32_t G, int32_t d, int64_t rows) { return 2 * nn_kv_half_bytes(G, d, rows); }
 
-/* the same with esize bytes per element (2: bf16, 1: e4m3; 0 reads as 2) */
-static inline size_t nn_kv_half_bytes_e(int32_t G, int32_t d, int64_t rows, int32_t esize) {
-    return nn_kv_half_bytes(G, d, rows) / 2 * (size_t)(esize ? esize : 2);
-}
-
-static inline size_t nn_kv_visit_bytes_e(int32_t G, int32_t d, int64_t rows, int32_t esize) {
-    return 2 * nn_kv_half_bytes_e(G, d, rows, esize);
-}
-
 /* byte offset of (head g, row) inside a half */
 static inline size_t nn_kv_row_offset(int32_t g, int64_t row, int32_t d, int64_t rows) {
     return ((size_t)g * (size_t)rows + (size_t)row) * (size_t)d * 2;

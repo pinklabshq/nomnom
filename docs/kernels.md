@@ -29,11 +29,11 @@ The parity target is the HF reference in bf16 (`docs/inkling2.md` §6). The engi
   | Range | Block |
   |---|---|
   | 0-6 | dense GEMV, RMSNorm, AttnRes, message gates |
-  | 32-40 | decode attention, short conv |
-  | 64-68 | quantized weights: router, experts, quantized GEMV |
+  | 32-39 | decode attention, short conv |
+  | 64-70 | quantized weights: router, experts, quantized GEMV |
   | 96-98 | embedding, quantized message gates |
   | 128-133 | prefill |
-  | 160-165 | fused decode |
+  | 160-166 | fused decode |
   | 192-197 | multi-row decode |
 
   A new constant takes the next free index in its block's range.
@@ -182,20 +182,6 @@ One launch handles up to 4 gates (q, k, v, or mlp) of a layer: gate `g` is threa
 `e2m1 * e4m3` is exact in f32, so the NVFP4 embedding rounds once, when the factor is applied; the `fma` keeps fast math from reassociating that into `scale * factor` first.
 
 `argmax` splits the logits into `NN_ARGMAX_TGS` contiguous slices, one threadgroup each; the threadgroup that finishes last, found with a device-scope counter as in the router, reduces the slices' results. A single threadgroup reading the whole vocabulary took longer than that handoff. The result does not depend on the reduction order: (larger value, then lower index) is a total order.
-
-### 2.8 Experimental unembedding proxy
-
-These kernels run only for a greedy single-row decode pick with `NOMNOM_EXP_UNEMBED_PROXY` and a model file containing `unembed.proxy_u2h` (`docs/nnq-format.md` §5.1). Full-logit paths use `gemv_nvfp4` and `argmax` instead.
-
-| Kernel | File | Decode graph | Computes |
-|---|---|---|---|
-| `unembed_proxy_x` | `unembed_proxy.metal` | experimental | the final normed f32 state converted exactly to half |
-| `unembed_proxy` | `unembed_proxy.metal` | experimental | proxy logits `U x`, `U` u2h; 2-bit products and 16-element block sums in half, scaled chunk sums in f32 |
-| `unembed_topk` | `unembed_proxy.metal` | experimental | the best K proxy logits of one vocabulary slice, ties to the lower id |
-| `unembed_topk_merge` | `unembed_proxy.metal` | experimental | pairwise merges of the sorted slice lists into the final K candidate ids |
-| `unembed_rerank` | `unembed_proxy.metal` | experimental | exact NVFP4 logits of the K candidates, softcap, the argmax of the K candidates, and a snapshot of the exact f32 state |
-
-`unembed_rerank` uses the same `q_rows_dot` instantiation as `gemv_nvfp4`, applies the factor, bf16 rounding and softcap in the same order, and uses the same lowest-id tie rule, so a candidate's exact logit is bit-identical to that row of the full unembedding. The proxy decides only which rows are candidates.
 
 ### 2.9 Multi-row decode (`docs/multirow.md`)
 

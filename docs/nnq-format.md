@@ -166,7 +166,7 @@ The engine computes `factor * sum_blocks(e4m3(scale) * sum_block(e2m1 * x))`: th
 
 `w[r, c] = level(code) * e4m3(scale)`
 
-The payload is 8 code bytes plus 2 scale bytes per 32 elements, 2.5 bits per element. The layout and half-precision evaluation order are those of `bench/probes/aluprobe.metal` (`ap_chunk_h`, `AP_U2H`). u2h is an auxiliary approximation, not a weight format the model's matrix kernels read; `src/model/weights.m` binds it only for the experimental unembedding proxy.
+The payload is 8 code bytes plus 2 scale bytes per 32 elements, 2.5 bits per element. The layout and half-precision evaluation order are those of `bench/probes/aluprobe.metal` (`ap_chunk_h`, `AP_U2H`). u2h is an auxiliary approximation, not a weight format the model's matrix kernels read.
 
 The reader checks `nbytes` of every part against these formulas and the shape.
 
@@ -247,7 +247,7 @@ nomnom convert --add-proxy <in.nnq> -o <out.nnq>
 
 An MXFP8 unembedding cannot be proxied in place: re-convert the checkpoint with `--unembed nvfp4` first, then use `--add-proxy` (or pass `--unembed-proxy` during that conversion). At the real `[200058, 2304]` shape the proxy adds 144,041,760 bytes, about 144 MB.
 
-The proxy is computed from the dequantized NVFP4 `unembed.weight`, including its per-matrix factor, so its source values are exactly those the full NVFP4 unembedding multiplies. Each 16-element block takes the e4m3 scale with the lowest squared dequantization error among the representable scales considered from the block's critical values and their immediate e4m3 neighbours; each weight goes to the nearer of `±0.5s` and `±1.5s` by magnitude and sign. Ties in scale error take the lower scale byte. The tensor is u2h (section 4.1), shape equal to `unembed.weight`, 2.5 bits per element. It is auxiliary data: readers and engines that do not use the experimental proxy can ignore it, and files without it remain valid.
+The proxy is computed from the dequantized NVFP4 `unembed.weight`, including its per-matrix factor, so its source values are exactly those the full NVFP4 unembedding multiplies. Each 16-element block takes the e4m3 scale with the lowest squared dequantization error among the representable scales considered from the block's critical values and their immediate e4m3 neighbours; each weight goes to the nearer of `±0.5s` and `±1.5s` by magnitude and sign. Ties in scale error take the lower scale byte. The tensor is u2h (section 4.1), shape equal to `unembed.weight`, 2.5 bits per element. It is auxiliary data: readers and engines can ignore it, and files without it remain valid.
 
 `--unembed-proxy` is rejected with `--quant native` or `--unembed mxfp8`; `--add-proxy` rejects an input that is not q4, has no NVFP4 `unembed.weight`, or already has `unembed.proxy_u2h`. Input and output of `--add-proxy` must be different files.
 

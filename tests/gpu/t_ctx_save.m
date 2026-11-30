@@ -1,9 +1,8 @@
 /* t_ctx_save - persistent context snapshots on the tiny random checkpoint (window 8): compact
- * snapshots below, across and above the local ring round-trip bit for bit, including fp8 global KV;
- * copies over stale rows continue bit-identically; capture and background write split save from file
- * IO; a copy after lazy proxy generation carries the exact logits; and malformed versions, sizes,
- * ids, lengths and context widths are rejected without touching the target. Exits 77 when the
- * Python reference is unavailable. */
+ * snapshots below, across and above the local ring round-trip bit for bit; copies over stale rows
+ * continue bit-identically; capture and background write split save from file IO; and malformed
+ * versions, sizes, ids, lengths and context widths are rejected without touching the target. Exits 77
+ * when the Python reference is unavailable. */
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -48,14 +47,13 @@ static int sh_out(const char *cmd, char *out, size_t n) {
     return pclose(p);
 }
 
-static int prepare(const char *build, char *nnq, size_t nn, char *proxy, size_t np) {
+static int prepare(const char *build, char *nnq, size_t nn) {
     char hash[128], dir[1100], ckpt[1200], cli[1100], cmd[4096];
     if (sh_out("cat tools/ref/*.py | shasum -a 256", hash, sizeof hash) != 0 || strlen(hash) < 16) return -1;
     hash[16] = 0;
     snprintf(dir, sizeof dir, "%s/fixtures/ctx_save_tiny/%s-w8", build, hash);
     snprintf(ckpt, sizeof ckpt, "%s/ckpt", dir);
     snprintf(nnq, nn, "%s/model.nnq", dir);
-    snprintf(proxy, np, "%s/model_proxy.nnq", dir);
     snprintf(cli, sizeof cli, "%s/nomnom", build);
     if (access(cli, X_OK) != 0) {
         fprintf(stderr, "t_ctx_save: CLI %s not built\n", cli);
@@ -70,10 +68,6 @@ static int prepare(const char *build, char *nnq, size_t nn, char *proxy, size_t 
     }
     if (access(nnq, R_OK) != 0) {
         snprintf(cmd, sizeof cmd, "'%s' convert '%s' -o '%s' --quant native >/dev/null", cli, ckpt, nnq);
-        if (sh(cmd) != 0) return -1;
-    }
-    if (access(proxy, R_OK) != 0) {
-        snprintf(cmd, sizeof cmd, "'%s' convert '%s' -o '%s' --unembed-proxy >/dev/null", cli, ckpt, proxy);
         if (sh(cmd) != 0) return -1;
     }
     return 0;
@@ -160,14 +154,13 @@ static int tiny_visit_layer(int v) {
     return v - 24;
 }
 
-static uint64_t tiny_compact_kv_bytes(int64_t pos, int fp8) {
+static uint64_t tiny_compact_kv_bytes(int64_t pos) {
     uint64_t total = 0;
     for (int v = 0; v < TINY_VISITS; v++) {
         const int global = (tiny_visit_layer(v) + 1) % 6 == 0;
         const int64_t rows = global ? CTX : TINY_W;
         const int64_t used = pos < rows ? pos : rows;
-        const int esize = global && fp8 ? 1 : 2;
-        total += (uint64_t)2 * TINY_G * (uint64_t)used * TINY_HEAD * (uint64_t)esize;
+        total += (uint64_t)2 * TINY_G * (uint64_t)used * TINY_HEAD * 2;
     }
     return total;
 }
@@ -176,8 +169,8 @@ static uint64_t tiny_conv_bytes(void) {
     return (uint64_t)TINY_VISITS * (2u * 3 * TINY_G * TINY_HEAD * 4 + 2u * 3 * TINY_HIDDEN * 4);
 }
 
-static uint64_t expected_snap_bytes(int64_t pos, int64_t vocab, int fp8) {
-    return 128 + (uint64_t)pos * 4 + tiny_compact_kv_bytes(pos, fp8) + tiny_conv_bytes() + 2 * (uint64_t)vocab * 4;
+static uint64_t expected_snap_bytes(int64_t pos, int64_t vocab) {
+    return 128 + (uint64_t)pos * 4 + tiny_compact_kv_bytes(pos) + tiny_conv_bytes() + 2 * (uint64_t)vocab * 4;
 }
 
 static int continuation_equal(nn_ctx_t *x, nn_ctx_t *y, int64_t vocab) {
@@ -214,7 +207,7 @@ static void *snap_write_thread(void *arg) {
     return NULL;
 }
 
-static void check_case(nn_model_t *m, const int32_t *ids, int n, int fp8, const char *tag, const char *build) {
+static void check_case(nn_model_t *m, const int32_t *ids, int n, const char *tag, const char *build) {
     char savep[1400], threadp[1400], badp[1400];
     snprintf(savep, sizeof savep, "%s/tests/ctx_save_%s.snap", build, tag);
     snprintf(threadp, sizeof threadp, "%s/tests/ctx_save_%s_thread.snap", build, tag);
@@ -236,7 +229,7 @@ static void check_case(nn_model_t *m, const int32_t *ids, int n, int fp8, const 
     CHECK(nn_ctx_pos(src) == n, "%s: source position is %d", tag, n);
 
     const int64_t vocab = nn_model_vocab(m);
-    const uint64_t want_bytes = expected_snap_bytes(n, vocab, fp8);
+    const uint64_t want_bytes = expected_snap_bytes(n, vocab);
     int rc = nn_ctx_save(src, savep);
     CHECK(rc == NN_OK, "%s: save compact snapshot: %s", tag, nn_last_error());
     if (rc != NN_OK) goto done;
@@ -330,24 +323,22 @@ int main(int argc, char **argv) {
         printf("t_ctx_save: needs %s and tools/ref; skipped\n", PY);
         return 77;
     }
-    char build[1024], nnq[1200], proxyq[1200];
+    char build[1024], nnq[1200];
     snprintf(build, sizeof build, "%s", argv[0]);
     for (int up = 0; up < 2; up++) {
         char *slash = strrchr(build, '/');
         if (slash) *slash = 0;
         else snprintf(build, sizeof build, ".");
     }
-    if (prepare(build, nnq, sizeof nnq, proxyq, sizeof proxyq) != 0) return 1;
+    if (prepare(build, nnq, sizeof nnq) != 0) return 1;
 
     int32_t prompt[N_PROMPT];
     for (int i = 0; i < N_PROMPT; i++) prompt[i] = (i * 37 + 11) % 499 + 1;
-    char path[1200], path2[1200], path3[1200];
+    char path[1200], path2[1200];
     snprintf(path, sizeof path, "%s/tests/ctx_save.snap", build);
     snprintf(path2, sizeof path2, "%s/tests/ctx_save_generated.snap", build);
-    snprintf(path3, sizeof path3, "%s/tests/ctx_save_proxy.snap", build);
     unlink(path);
     unlink(path2);
-    unlink(path3);
 
     const nn_open_opts_t opts = {.ctx = CTX, .chunk = 128};
     nn_model_t *m = NULL;
@@ -356,19 +347,9 @@ int main(int argc, char **argv) {
         CHECK(0, "open %s: %s", nnq, nn_last_error());
         return 1;
     }
-    check_case(m, prompt, 5, 0, "short", build);
-    check_case(m, prompt, N_PROMPT, 0, "wrapped", build);
-    check_case(m, NULL, 0, 0, "empty", build);
-
-    nn_model_t *fm = NULL;
-    setenv("NOMNOM_EXP_KV_FP8", "1", 1);
-    const int frc = nn_model_open(nnq, &opts, &fm);
-    unsetenv("NOMNOM_EXP_KV_FP8");
-    CHECK(frc == NN_OK && fm, "open the fp8 KV sub-run: %s", nn_last_error());
-    if (fm) {
-        check_case(fm, prompt, N_PROMPT, 1, "fp8", build);
-        nn_model_close(fm);
-    }
+    check_case(m, prompt, 5, "short", build);
+    check_case(m, prompt, N_PROMPT, "wrapped", build);
+    check_case(m, NULL, 0, "empty", build);
 
     a = nn_ctx_new(m);
     b = nn_ctx_new(m);
@@ -402,28 +383,6 @@ int main(int argc, char **argv) {
     CHECK(nn_ctx_save(a, path2) == NN_OK && nn_ctx_load(d, path2) == NN_OK && nn_ctx_pos(d) == nn_ctx_pos(a) &&
               same_logits(a, d, vocab),
           "a post-generation snapshot round-trips: %s", nn_last_error());
-
-    nn_model_t *pm = NULL;
-    setenv("NOMNOM_EXP_UNEMBED_PROXY", "64", 1);
-    const int prc = nn_model_open(proxyq, &opts, &pm);
-    unsetenv("NOMNOM_EXP_UNEMBED_PROXY");
-    nn_ctx_t *pa = pm ? nn_ctx_new(pm) : NULL, *pb = pm ? nn_ctx_new(pm) : NULL;
-    rec_t rp;
-    memset(&rp, 0, sizeof rp);
-    const int grc = pa ? nn_generate(pa, prompt, N_PROMPT, &gp, record, &rp) : -1;
-    CHECK(prc == NN_OK && grc == NN_OK, "proxy generation before saving: %s", nn_last_error());
-    nn_ctx_t *pc = pm ? nn_ctx_new(pm) : NULL;
-    const int pcopy = grc == NN_OK && pc ? nn_ctx_copy(pc, pa) : -1;
-    CHECK(pcopy == NN_OK && same_logits(pc, pa, vocab), "a copy after lazy proxy generation takes the exact logits: %s",
-          nn_last_error());
-    nn_ctx_free(pc);
-    const int psave = grc == NN_OK ? nn_ctx_save(pa, path3) : -1;
-    const int pload = psave == NN_OK ? nn_ctx_load(pb, path3) : -1;
-    CHECK(psave == NN_OK && pload == NN_OK && nn_ctx_pos(pb) == nn_ctx_pos(pa) && same_logits(pa, pb, vocab),
-          "a snapshot after lazy proxy generation round-trips its logits: %s", nn_last_error());
-    nn_ctx_free(pa);
-    nn_ctx_free(pb);
-    nn_model_close(pm);
 
     nn_ctx_reset(b);
     CHECK(nn_ctx_save(b, path2) == NN_OK && nn_ctx_load(d, path2) == NN_OK && nn_ctx_pos(d) == 0,
@@ -481,7 +440,6 @@ int main(int argc, char **argv) {
     free(before);
     unlink(path);
     unlink(path2);
-    unlink(path3);
     printf("t_ctx_save: %s\n", fails ? "FAILED" : "all passed");
     return fails ? 1 : 0;
 }

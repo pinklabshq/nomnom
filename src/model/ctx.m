@@ -35,17 +35,6 @@ static nn_arena_t arena_layout(const nn_dims_t *m, int64_t ctx) {
     a.yf = nn_take(&top, D * 4);
     a.logits = nn_take(&top, 2 * (size_t)m->Vu * 4);
     a.ids = nn_take(&top, 2 * sizeof(int32_t));
-    a.yfsnap = nn_take(&top, 2 * D * 4);
-    a.xh = nn_take(&top, D * 2);
-    a.proxy_logits = nn_take(&top, (size_t)m->Vu * 4);
-    size_t slices = ((size_t)m->Vu + NN_UTOPK_TG * NN_UTOPK_LOCAL - 1) / (NN_UTOPK_TG * NN_UTOPK_LOCAL);
-    size_t width = 1;
-    while (width < slices) width <<= 1;
-    a.topk_vals = nn_take(&top, width * NN_UTOPK_MAX_K * 4);
-    a.topk_ids = nn_take(&top, width * NN_UTOPK_MAX_K * 4);
-    a.cand_vals = nn_take(&top, NN_UTOPK_MAX_K * 4);
-    a.cand_ids = nn_take(&top, NN_UTOPK_MAX_K * 4);
-    a.cand_exact = nn_take(&top, NN_UTOPK_MAX_K * 4);
     a.att_logits = nn_take(&top, nn_attn_logits_bytes((int32_t)H, ctx)); /* a query attends at most ctx keys */
     a.att_stats = nn_take(&top, nn_attn_stats_bytes((int32_t)H));
     a.att_part = nn_take(&top, nn_attn_part_bytes((int32_t)H, (int32_t)m->d));
@@ -63,8 +52,7 @@ static nn_arena_t arena_layout(const nn_dims_t *m, int64_t ctx) {
 static size_t kv_layout(const nn_dims_t *m, int64_t ctx, uint64_t *off) {
     size_t top = 0;
     for (int v = 0; v < NN_VISITS; v++) {
-        const size_t at = nn_take(&top, nn_kv_visit_bytes_e((int32_t)m->G, (int32_t)m->d, nn_visit_kv_rows(m, v, ctx),
-                                                            nn_visit_kv_esize(m, v)));
+        const size_t at = nn_take(&top, nn_kv_visit_bytes((int32_t)m->G, (int32_t)m->d, nn_visit_kv_rows(m, v, ctx)));
         if (off) off[v] = at;
     }
     return top;

@@ -139,8 +139,8 @@ const int32_t *nn_ctx_tokens(nn_ctx_t *c, size_t *n);
 int nn_ctx_save(nn_ctx_t *c, const char *path);
 int nn_ctx_load(nn_ctx_t *c, const char *path);
 int nn_ctx_load_prefix(nn_ctx_t *c, const char *path, const int32_t *ids, size_t n);
-/* Captures c's state into host memory: the KV rows in use, conv states, logits
- * (materializing lazy proxy logits first, as nn_ctx_save does), position and token ids.
+/* Captures c's state into host memory: the KV rows in use, conv states, logits,
+ * position and token ids.
  * One GPU blit; no file IO. NN_E_GPU and NN_E_ARG as nn_ctx_save. */
 int nn_ctx_snapshot(nn_ctx_t *c, nn_snap_t **out);
 /* Writes s to path atomically (temporary file, fsync, rename, fsync of the directory).

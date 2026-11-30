@@ -268,7 +268,7 @@ static void attention(px_t *x, const nn_layer_wt_t *L, int v, const size_t u[3],
     nn_dispatch(x->e, x->pp->kv[L->global], (NSUInteger)G, 2, nn_cdiv(T, NN_KVT_TOK), (NSUInteger)d);
 
     const int32_t window = L->global ? 0 : (int32_t)m->W, rows = (int32_t)nn_visit_kv_rows(m, v, x->c->ctx);
-    const size_t kv = x->c->kv_off[v], half = nn_kv_half_bytes_e(G, d, rows, nn_visit_kv_esize(m, v));
+    const size_t kv = x->c->kv_off[v], half = nn_kv_half_bytes(G, d, rows);
     const nn_apf_args aa = {d,
                             H,
                             (int32_t)m->X,
@@ -323,9 +323,7 @@ static void moe(px_t *x, const nn_layer_wt_t *L, int v, size_t yo) {
     PROF(x, NN_PG_ROUTER);
     gemm_run(x, &rg);
 
-    const nn_router_args *rp = &x->p->route;
-    const nn_routet_args ra = {E,           k,           E,        m->route_scale, rp->keep_k,
-                               rp->min_rel, rp->min_abs, rp->mass, rp->renorm,     {0}};
+    const nn_routet_args ra = {E, k, E, m->route_scale};
     sx(x, P->zr, NN_ROUTET_BUF_Z);
     sw(x, &L->router_b, NN_ROUTET_BUF_BIAS);
     sx(x, P->rids, NN_ROUTET_BUF_IDS);
@@ -387,7 +385,6 @@ static void moe(px_t *x, const nn_layer_wt_t *L, int v, size_t yo) {
     const size_t mo = P->xa + 2 * slot(x);
     sx(x, P->dout, NN_MOET_BUF_X);
     sx(x, P->rw, NN_MOET_BUF_RW);
-    sx(x, P->rids, NN_MOET_BUF_IDS);
     sx(x, mo, NN_MOET_BUF_OUT);
     nn_dispatch(x->e, x->pp->sum, nn_cdiv(m->D / 4, NN_MOE_SUM_TG), (NSUInteger)T, 1, NN_MOE_SUM_TG);
     sconv(x, mo, &L->mlp_sconv, v, NN_CONV_MLP, 1, 1);
