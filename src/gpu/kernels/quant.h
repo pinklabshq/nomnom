@@ -11,7 +11,7 @@ constant uint q_nan_bits = 0x7fc00000u;
 constant bool fc_q_mutate [[function_constant(NN_FC_Q_MUTATE)]];
 constant bool q_mutate = is_function_constant_defined(fc_q_mutate) && fc_q_mutate;
 
-/* e4m3 0x7F/0xFF are NaN scale codes. The loader scans every NVFP4 and u2h scale at open, so only
+/* e4m3 0x7F/0xFF are NaN scale codes. The loader scans every NVFP4 scale at open, so only
  * the scale decoders need the tests, and only unit tests that feed reserved codes turn them on. */
 constant bool fc_q_check_nan [[function_constant(NN_FC_Q_CHECK_NAN)]];
 constant bool q_check_nan = is_function_constant_defined(fc_q_check_nan) && fc_q_check_nan;

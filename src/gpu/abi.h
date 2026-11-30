@@ -154,7 +154,6 @@ enum nn_fc_attn {
     NN_FC_SCONV_MUTATE = 37,    /* bool */
     NN_FC_HEAD_D = 38,          /* int: d, required by qr_post, kv_post, attn_dec_* and attn_fused */
     NN_FC_REL_R = 39,           /* int: R, required by qr_post and attn_fused */
-    NN_FC_KV_FP8 = 40,          /* bool (experimental, lossy): K and V rows rounded to e4m3 values */
 };
 
 /* ---- qr_post (A1, A5) ----------------------------------------------------
@@ -282,7 +281,7 @@ NN_ABI_SIZE(nn_sconv_args, 12);
  * (values or scales) and ue8m0 255 produce NaN. ue8m0 >= NN_UE8M0_LIMIT (scales >= 2^120) is out of
  * range: the kernels decode it to inf, so zero codes give 0 * inf = NaN. The converter never writes
  * such a scale and the loader rejects one in a dense MXFP8 tensor; expert blocks, which native files
- * copy from the checkpoint, are not scanned. NVFP4 and u2h scales are instead always scanned at open
+ * copy from the checkpoint, are not scanned. NVFP4 scales are instead always scanned at open
  * (dense tensors and expert blocks), so the scale decoders skip their e4m3 NaN tests unless
  * NN_FC_Q_CHECK_NAN asks for them (unit tests that feed reserved codes do). MXFP8 element codes are
  * still tested in the loop. NN_QFMT_BF16 is plain row-major bf16 (2K bytes per row), not an expert
@@ -292,8 +291,6 @@ enum nn_fc_quant {
     NN_FC_Q_MUTATE = 65,      /* bool, read by every kernel in this block */
     NN_FC_GEMVQ_ROUND = 66,   /* bool: as NN_FC_GEMV_ROUND, for gemv_nvfp4 / gemv_mxfp8 */
     NN_FC_GEMVQ_SOFTCAP = 67, /* bool: as NN_FC_GEMV_SOFTCAP */
-    NN_FC_ROUTE_PRUNE = 68,   /* bool: router drops slots by nn_router_args; the experts skip them */
-    NN_FC_UPROXY_MUTATE = 69, /* bool: the experimental unembedding proxy kernels plant a bug */
     NN_FC_Q_CHECK_NAN = 70,   /* bool: decode reserved e4m3 scale codes to NaN; off: the loader scanned them */
 };
 enum { NN_QFMT_NVFP4 = 0, NN_QFMT_MXFP8 = 1, NN_QFMT_BF16 = 2 };
@@ -319,13 +316,7 @@ NN_ABI_SIZE(nn_route, 592);
  * z = W y (W bf16 [E, D]), s = sigmoid(z), ids = top-k of s + bias (ties: lower id wins),
  * w_e = route_scale * s_e / (sum_ids s + 1e-20). k <= E <= NN_ROUTER_MAX_E, k <= NN_MOE_MAX_K,
  * D % 8 == 0. Grid: ceil(E / NN_ROUTER_ROWS_PER_TG) threadgroups of NN_ROUTER_TG threads; the
- * last threadgroup to finish selects.
- * NN_FC_ROUTE_PRUNE (experimental, lossy): after selection, slots are ranked by weight (ties: lower
- * slot) and the first always kept; rank r > 0 is kept while r < keep_k (0: no limit), its weight is
- * at least min_rel times the first's and at least min_abs of the selected total, and the kept mass
- * before it is below mass (0: no limit). A dropped slot gets id -1 and weight 0; with renorm the kept
- * weights are scaled to the selected total. moe_w13_act and moe_w2_acc built with the same constant
- * skip slots with id -1. */
+ * last threadgroup to finish selects. */
 enum {
     NN_ROUTER_BUF_W = 0,
     NN_ROUTER_BUF_BIAS = 1,
@@ -336,11 +327,8 @@ enum {
 typedef struct {
     int32_t E, D, k;
     float route_scale;
-    int32_t keep_k;
-    float min_rel, min_abs, mass;
-    int32_t renorm, pad[3];
 } nn_router_args;
-NN_ABI_SIZE(nn_router_args, 48);
+NN_ABI_SIZE(nn_router_args, 16);
 
 #define NN_ROUTER_TG 128
 #define NN_ROUTER_ROWS_PER_TG (NN_ROUTER_TG / 32)
@@ -378,11 +366,6 @@ NN_ABI_SIZE(nn_moe_args, 28);
 #define NN_MOE_W13_ROWS_PER_TG 32
 #define NN_MOE_W2_TG 256
 #define NN_MOE_W2_ROWS_PER_TG 8
-/* with NN_FC_ROUTE_PRUNE fewer experts remain, so w13 runs threadgroups of NN_MOE_PRUNE_TG threads and
- * NN_MOE_W13_PRUNE_ROWS_PER_TG rows to give the GPU more of them; each row keeps its lanes and
- * summation order */
-#define NN_MOE_PRUNE_TG 64
-#define NN_MOE_W13_PRUNE_ROWS_PER_TG 16
 
 /* ---- gemv_nvfp4, gemv_mxfp8 ---------------------------------------------------
  * y[i] = epilogue(W[row0 + i, :] . x) for i < N, x f32 [K], y f32 [N]; epilogue as gemv_bf16:
@@ -658,11 +641,8 @@ enum {
 typedef struct {
     int32_t E, k, ldz;
     float route_scale;
-    int32_t keep_k; /* NN_FC_ROUTE_PRUNE: as nn_router_args; moe_group and moe_sum skip ids of -1 */
-    float min_rel, min_abs, mass;
-    int32_t renorm, pad[3];
 } nn_routet_args;
-NN_ABI_SIZE(nn_routet_args, 48);
+NN_ABI_SIZE(nn_routet_args, 16);
 
 /* ---- moe_group: the token lists of each expert --------------------------------------------------
  * Entry p = t k + j is slot j of token t. From ids [T, k]: off int32 [E + 1] (off[e] = entries routed
@@ -723,8 +703,7 @@ enum {
     NN_MOET_BUF_X = 6,
     NN_MOET_BUF_OUT = 7,
     NN_MOET_BUF_ARGS = 8,
-    NN_MOET_BUF_RW = 9,   /* moe_sum: the route weights */
-    NN_MOET_BUF_IDS = 10, /* moe_sum with NN_FC_ROUTE_PRUNE: the route ids */
+    NN_MOET_BUF_RW = 9, /* moe_sum: the route weights */
 };
 typedef struct {
     int32_t D, I, k, ldx, ldo;
@@ -982,8 +961,7 @@ NN_ABI_SIZE(nn_routerr_args, 8);
  * moe_w2_rows: dout[p, c] = bf16(f_e W2[c, :] . act of p) for c < D; f32 [R k, D]; NN_MOEW2R_ROWS_PER_TG
  *   rows per threadgroup.
  *   Grid: indirect, (D / NN_MOEW2R_ROWS_PER_TG, tiles) threadgroups of NN_MOE_TG threads.
- * moe_sum_rows: m = bf16(sum_j w[r, j] dout[r k + j]) in slot order over the slots whose id is not -1
- *   (pruned), then the MLP conv per row (state at
+ * moe_sum_rows: m = bf16(sum_j w[r, j] dout[r k + j]) in slot order, then the MLP conv per row (state at
  *   rows[r].conv + conv_off) and h = bf16(base + SConv(m)) to OUT[r D ..] (may alias BASE).
  *   Grid: ceil(D / NN_MOESR_TG) threadgroups of NN_MOESR_TG threads.
  * D % 32 == 0, I % 32 == 0. */
@@ -1023,8 +1001,7 @@ NN_ABI_SIZE(nn_moer_args, 52);
 
 /* ---- kv_rows, attn_rows, split rows, kv_commit_rows (§3.3 A1-A8 for R rows) -------------------------
  * The visit's region of row r's KV cache starts at rows[r].kv + kv_off: [K | V] halves of `v_off` bytes,
- * one element per byte with NN_FC_KV_FP8 (global visits) else bf16, [G][crows][d], position s in row
- * s mod window (local) or s (global, window 0). qg rows are the
+ * bf16 [G][crows][d], position s in row s mod window (local) or s (global, window 0). qg rows are the
  * fused u_q projection [q (H d) | gate (H d) | r (H R) | sink (H)] at ld nq.
  * kv_rows: for each run, threadgroup (g, k|v) runs rows run .. in order. Rows below tmax use
  *   attn_fused's conv (static or dynamic), clip and RMS; rows at t >= tmax use kv_post's reduction,
@@ -1099,74 +1076,5 @@ typedef struct {
     float ff[NN_GEMM_MAX_BATCH], fg[NN_GEMM_MAX_BATCH];
 } nn_msgot_args;
 NN_ABI_SIZE(nn_msgot_args, 80);
-
-/* ---- unembed_proxy_x, unembed_proxy, unembed_topk, unembed_topk_merge, unembed_rerank -------------
- * The experimental greedy unembedding path. unembed_proxy_x rounds the final normed f32 state x [D]
- * to half. unembed_proxy multiplies it by the u2h proxy [N, K]: 32 elements per chunk in two u32
- * words, pair j of word k at bits 2j and 16+2j holding elements 16k+2j and 16k+2j+1, one e4m3
- * scale per 16. Products and 16-element accumulation are in half as in bench/probes/aluprobe's u2h;
- * the scaled chunk sums accumulate in f32. Grid: ceil(N / NN_UPROXY_ROWS_PER_TG) threadgroups of
- * NN_UPROXY_TG threads, 2 rows per simdgroup.
- * unembed_topk scans ceil(V / (NN_UTOPK_TG * NN_UTOPK_LOCAL)) contiguous slices, one threadgroup of
- * NN_UTOPK_TG per slice. Every thread keeps its up to NN_UTOPK_LOCAL best; a bitonic sort orders the
- * threadgroup and the best K are written at vals/ids + slice * NN_UTOPK_MAX_K, best first, ties to
- * the lower id. unembed_topk_merge pairwise merges those sorted lists in place in one threadgroup
- * and writes the final K. K <= NN_UTOPK_MAX_K; list rows stride NN_UTOPK_MAX_K.
- * unembed_rerank evaluates the exact NVFP4 rows of the K candidate ids with q_rows_dot in the same
- * lane, chunk and accumulation order as gemv_nvfp4, applies factor, bf16 rounding and softcap, and
- * writes the K exact logits plus the argmax (lowest id on ties) to ring + ring_slot and copies x
- * to snap for a possible later full unembedding. Grid: one threadgroup of NN_GEMVQ_TG threads. */
-enum { NN_UPX_BUF_X = 0, NN_UPX_BUF_Y = 1, NN_UPX_BUF_ARGS = 2 };
-typedef struct {
-    int32_t D, pad[3];
-} nn_upx_args;
-NN_ABI_SIZE(nn_upx_args, 16);
-#define NN_UPX_TG 256
-
-enum {
-    NN_UPROXY_BUF_CODES = 0,
-    NN_UPROXY_BUF_SCALES = 1,
-    NN_UPROXY_BUF_X = 2,
-    NN_UPROXY_BUF_Y = 3,
-    NN_UPROXY_BUF_ARGS = 4,
-};
-typedef struct {
-    int32_t N, K, pad[2];
-} nn_uproxy_args;
-NN_ABI_SIZE(nn_uproxy_args, 16);
-#define NN_UPROXY_TG 256
-#define NN_UPROXY_ROWS_PER_TG 16
-
-enum {
-    NN_UTOPK_BUF_LOGITS = 0,
-    NN_UTOPK_BUF_VALS = 1,
-    NN_UTOPK_BUF_IDS = 2,
-    NN_UTOPK_BUF_ARGS = 3,
-    NN_UTOPK_BUF_OUTV = 4,
-    NN_UTOPK_BUF_OUTI = 5,
-};
-typedef struct {
-    int32_t V, K, nslices, pad;
-} nn_utopk_args;
-NN_ABI_SIZE(nn_utopk_args, 16);
-#define NN_UTOPK_TG 256
-#define NN_UTOPK_LOCAL 8
-#define NN_UTOPK_MAX_K 64
-
-enum {
-    NN_URERANK_BUF_W = 0,
-    NN_URERANK_BUF_S = 1,
-    NN_URERANK_BUF_X = 2,
-    NN_URERANK_BUF_CIDS = 3,
-    NN_URERANK_BUF_EXACT = 4,
-    NN_URERANK_BUF_RING = 5,
-    NN_URERANK_BUF_SNAP = 6,
-    NN_URERANK_BUF_ARGS = 7,
-};
-typedef struct {
-    int32_t K, D, ring_slot, pad;
-    float factor, softcap;
-} nn_urerank_args;
-NN_ABI_SIZE(nn_urerank_args, 24);
 
 #endif /* NN_ABI_H */

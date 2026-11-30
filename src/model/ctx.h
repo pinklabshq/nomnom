@@ -19,7 +19,6 @@ enum { NN_CONV_K, NN_CONV_V, NN_CONV_ATTN, NN_CONV_MLP };
  * while the previous step's logits and picked token are still being read. */
 typedef struct {
     size_t S, emb, xa, xg, u, qg, k0, v0, dk, dv, q, lrel, o, x2, x2g, y, act, msgs, z, yf, logits, ids;
-    size_t yfsnap, xh, proxy_logits, topk_vals, topk_ids, cand_vals, cand_ids, cand_exact;
     size_t att_logits, att_stats, att_part, att_coop, route, amax;
     size_t coop_done, coop_done_bytes; /* attn_coop's per-head handoff counters, inside att_coop */
     size_t total;
@@ -41,12 +40,6 @@ typedef struct nn_ctx_bufs {
 } nn_ctx_bufs_t;
 
 /* KV rows per kv head of visit v (gpu/kv_layout.h nn_kv_rows) */
-/* bytes per KV element of visit v: global visits take the dims' kv_esize (1 with NOMNOM_EXP_KV_FP8),
- * local visits, whose rings stay small, keep bf16 */
-static inline int32_t nn_visit_kv_esize(const nn_dims_t *m, int v) {
-    return nn_layer_global(nn_visit_layer(v)) && m->kv_esize == 1 ? 1 : 2;
-}
-
 static inline int64_t nn_visit_kv_rows(const nn_dims_t *m, int v, int64_t ctx) {
     return nn_kv_rows(nn_layer_global(nn_visit_layer(v)) ? 0 : (int32_t)m->W, ctx);
 }

@@ -96,6 +96,6 @@ kernel void kv_post(device const float *xk [[buffer(NN_KV_BUF_XK)]],
     float ss = 0;
     for (uint i = 0; i < d / 32; i++) ss += part[i];
 
-    const float o = attn_kv_round(is_v ? y * precise::rsqrt(ss / (float)d + a.eps) : attn_clip(y, ss, a.theta));
+    const float o = bf16_round(is_v ? y * precise::rsqrt(ss / (float)d + a.eps) : attn_clip(y, ss, a.theta));
     attn_kv_store((device uchar *)(is_v ? vc : kc), ((ulong)g * (uint)a.rows + (uint)a.row) * d + ti, o);
 }

@@ -54,7 +54,7 @@ struct nn_ctx {
     float *rows; /* every row of the last prefill that asked for them */
     size_t n_rows, rows_cap;
     int64_t last_row; /* prompt row whose logits nn_logits holds, -1 after a decode step */
-    int have_logits, lazy_logits;
+    int have_logits;
 };
 
 int nn_model_open(const char *path, const nn_open_opts_t *opts, nn_model_t **out) {
@@ -142,7 +142,6 @@ int64_t nn_ctx_pos(const nn_ctx_t *c) { return c ? nn_exec_ctx_pos(c->x) : 0; }
 
 static void drop_logits(nn_ctx_t *c) {
     c->have_logits = 0;
-    c->lazy_logits = 0;
     c->n_rows = 0;
     c->last_row = -1;
 }
@@ -156,13 +155,6 @@ void nn_ctx_reset(nn_ctx_t *c) {
 int nn_ctx_copy(nn_ctx_t *dst, nn_ctx_t *src) {
     if (!dst || !src || dst == src || dst->m != src->m)
         return fail(NN_E_ARG, "nn_ctx_copy: two different contexts of one model are needed");
-    if (src->lazy_logits) {
-        const int drc = nn_exec_ctx_drain(src->x, g_err, sizeof g_err);
-        if (drc != NN_OK) return drc;
-        const int rc = nn_exec_greedy_fill_logits(src->x, g_err, sizeof g_err);
-        if (rc != NN_OK) return rc;
-        src->lazy_logits = 0;
-    }
     drop_logits(dst);
     const int rc = nn_exec_ctx_copy(dst->x, src->x, g_err, sizeof g_err);
     if (rc != NN_OK) return rc;
@@ -184,11 +176,6 @@ int nn_ctx_snapshot(nn_ctx_t *c, nn_snap_t **out) {
     *out = NULL;
     const int drc = nn_exec_ctx_drain(c->x, g_err, sizeof g_err);
     if (drc != NN_OK) return drc;
-    if (c->lazy_logits) {
-        const int rc = nn_exec_greedy_fill_logits(c->x, g_err, sizeof g_err);
-        if (rc != NN_OK) return rc;
-        c->lazy_logits = 0;
-    }
     return nn_exec_ctx_snapshot(c->x, out, g_err, sizeof g_err);
 }
 
@@ -319,10 +306,6 @@ int nn_decode_step(nn_ctx_t *c, int32_t id) {
 
 const float *nn_logits(nn_ctx_t *c) {
     if (!c || !c->have_logits) return NULL;
-    if (c->lazy_logits) {
-        if (nn_exec_greedy_fill_logits(c->x, g_err, sizeof g_err) != NN_OK) return NULL;
-        c->lazy_logits = 0;
-    }
     return nn_exec_logits(c->x);
 }
 
@@ -366,7 +349,6 @@ int nn_step_batch(nn_model_t *m, nn_ctx_t *const *ctxs, const int32_t *ids, int 
         drop_logits(c);
         if (rc != NN_OK) continue;
         c->have_logits = 1;
-        c->lazy_logits = next && n == 1 && nn_exec_model_exp(m->x)->unembed_proxy != 0;
         c->st.gen_tokens++;
         c->st.decode_ms += dt;
     }
@@ -379,7 +361,6 @@ int nn_step_submit(nn_ctx_t *c, int32_t tok) {
     const int rc = nn_exec_greedy_submit(c->x, tok, g_err, sizeof g_err);
     if (rc == NN_OK) {
         c->have_logits = 1;
-        c->lazy_logits = nn_exec_model_exp(c->m->x)->unembed_proxy != 0;
     }
     return rc;
 }
@@ -392,7 +373,6 @@ int nn_step_wait(nn_ctx_t *c, int32_t *next) {
     c->st.gen_tokens++;
     c->st.decode_ms += now_ms() - t0;
     c->have_logits = 1;
-    c->lazy_logits = nn_exec_model_exp(c->m->x)->unembed_proxy != 0;
     return NN_OK;
 }
 
@@ -781,7 +761,6 @@ static int spec_exec_batch(nn_spec_t **sps,
         }
         if (rc != NN_OK) return rc;
         c->have_logits = 1;
-        c->lazy_logits = (!sampled || !sampled[0]) && nn_exec_model_exp(m->x)->unembed_proxy != 0;
         return NN_OK;
     }
 
@@ -990,7 +969,6 @@ static int greedy_next(nn_ctx_t *c, const nn_gen_params_t *p, int32_t i, int32_t
         drop_logits(c);
         if ((rc = nn_exec_greedy_submit(c->x, id, g_err, sizeof g_err)) != NN_OK) return rc;
         c->have_logits = 1;
-        c->lazy_logits = nn_exec_model_exp(c->m->x)->unembed_proxy != 0;
         *inflight = 1;
     }
     if ((!p->max_tokens || i + 2 < p->max_tokens) && nn_exec_ctx_pos(c->x) < nn_exec_ctx_capacity(c->x)) {

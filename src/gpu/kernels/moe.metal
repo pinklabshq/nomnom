@@ -20,7 +20,6 @@ static_assert(moe_w2_rl <= moe_w2_lpr, "rows finish on summing lanes");
 static_assert(NN_MOE_W2_TG / 32 == NN_MOE_MAX_K, "one simdgroup per slot");
 static_assert(NN_MOE_W2_TG >= NN_MOE_W2_ROWS_PER_TG, "w2 sum");
 static_assert(moe_w13_rl % 2 == 0, "a lane holds whole gate/up pairs");
-static_assert(NN_MOE_W13_PRUNE_ROWS_PER_TG == NN_MOE_PRUNE_TG / 32 * (32 / moe_w13_lpr) * moe_w13_rl, "w13 tile");
 
 template <int LPR, int R, int P>
 static inline void moe_dot(device const uchar *codes,
@@ -52,12 +51,10 @@ kernel void moe_w13_act(device const uchar *w [[buffer(NN_MOE_BUF_W)]],
                         uint sg [[simdgroup_index_in_threadgroup]],
                         uint lane [[thread_index_in_simdgroup]]) {
     const int j = (int)tg.y, e = route.ids[j];
-    if (route_prune && e < 0) return;
     device const uchar *codes = w + (ulong)e * a.w13_stride;
     device const uchar *scales = s + (ulong)e * a.w13_scale_stride;
     const uint sub = lane % moe_w13_lpr;
-    const int rpt = route_prune ? NN_MOE_W13_PRUNE_ROWS_PER_TG : NN_MOE_W13_ROWS_PER_TG;
-    const int first = (int)tg.x * rpt + (int)(sg * 32 + lane - sub) / moe_w13_lpr * moe_w13_rl;
+    const int first = (int)tg.x * NN_MOE_W13_ROWS_PER_TG + (int)(sg * 32 + lane - sub) / moe_w13_lpr * moe_w13_rl;
     float acc[moe_w13_rl];
     moe_dot<moe_w13_lpr, moe_w13_rl, 1>(codes, scales, a.D, first, y, sub, acc);
 
@@ -95,7 +92,7 @@ kernel void moe_w2_acc(device const uchar *w [[buffer(NN_MOE_BUF_W)]],
     const int local = (int)(lane - sub) / moe_w2_group * moe_w2_rl;
     const int first = (int)tg * NN_MOE_W2_ROWS_PER_TG + local;
     const int j = (int)sg;
-    if (j < a.k && !(route_prune && route.ids[j] < 0)) {
+    if (j < a.k) {
         const int e = route.ids[j];
         device const uchar *codes = w + (ulong)e * a.w2_stride;
         device const uchar *scales = s + (ulong)e * a.w2_scale_stride;
@@ -114,8 +111,7 @@ kernel void moe_w2_acc(device const uchar *w [[buffer(NN_MOE_BUF_W)]],
     const int row = (int)tg * NN_MOE_W2_ROWS_PER_TG + (int)tid;
     if (tid >= (uint)NN_MOE_W2_ROWS_PER_TG) return;
     float o = 0;
-    for (int j = 0; j < a.k; j++)
-        if (!(route_prune && route.ids[j] < 0)) o += route.w[j] * part[j][tid];
+    for (int j = 0; j < a.k; j++) o += route.w[j] * part[j][tid];
     o = bf16_round(o);
     if (moe_sconv) {
         /* L10-L11 as sconv_res with round 1: h = bf16(r + SConv(m)) */

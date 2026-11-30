@@ -163,24 +163,16 @@ int nn_rows_pipes_init(nn_rows_pipes_t *p, nn_gpu_t *g, const nn_weights_t *w, i
     PIPE(p->ybf, "moe_ybf_rows", NULL, 0);
     PIPE(p->sum, "moe_sum_rows", NULL, 0);
     const nn_fc_t fd[2] = {{NN_FC_HEAD_D, 0, (int32_t)dm->d}, {NN_FC_REL_R, 0, (int32_t)dm->R}};
-    const nn_fc_t fk[3] = {{NN_FC_HEAD_D, 0, (int32_t)dm->d}, {NN_FC_KV_FP8, 1, 1}, {NN_FC_REL_R, 0, (int32_t)dm->R}};
-    PIPE(p->kv[0], "kv_rows", fd, 1);
+    PIPE(p->kv[0], "kv_rows", fd, 2);
     PIPE(p->attn[0], "attn_rows", fd, 2);
     PIPE(p->qr, "qr_rows", fd, 2);
     PIPE(p->qk[0], "attn_dec_qk_rows", fd, 2);
     PIPE(p->pv[0], "attn_dec_pv_rows", fd, 2);
     PIPE(p->out, "attn_dec_out_rows", fd, 2);
-    if (dm->kv_esize == 1) {
-        PIPE(p->kv[1], "kv_rows", fk, 3);
-        PIPE(p->attn[1], "attn_rows", fk, 3);
-        PIPE(p->qk[1], "attn_dec_qk_rows", fk, 3);
-        PIPE(p->pv[1], "attn_dec_pv_rows", fk, 3);
-    } else {
-        p->kv[1] = p->kv[0];
-        p->attn[1] = p->attn[0];
-        p->qk[1] = p->qk[0];
-        p->pv[1] = p->pv[0];
-    }
+    p->kv[1] = p->kv[0];
+    p->attn[1] = p->attn[0];
+    p->qk[1] = p->qk[0];
+    p->pv[1] = p->pv[0];
     PIPE(p->commit, "kv_commit_rows", fd, 1);
     PIPE(p->ring, "kv_ring_rows", fd, 1);
     const nn_fc_t fn = {NN_FC_ATTN_RES_NORM, 1, 1}, fm = {NN_FC_MSG_ROWS, 1, 1};
@@ -441,7 +433,7 @@ static void attention(rx_t *x, const nn_layer_wt_t *L, int v, const size_t u[3],
                        L->global ? NN_AF_MAX_KEYS : INT32_MAX,
                        (int32_t)nq_cols(m),
                        (uint32_t)c0->kv_off[v],
-                       (uint32_t)nn_kv_half_bytes_e(G, d, crows, nn_visit_kv_esize(m, v)),
+                       (uint32_t)nn_kv_half_bytes(G, d, crows),
                        {(uint32_t)c0->conv_off[v][NN_CONV_K], (uint32_t)c0->conv_off[v][NN_CONV_V]},
                        m->th_qk,
                        m->th_rel,
@@ -515,8 +507,7 @@ static void moe(rx_t *x, const nn_layer_wt_t *L, int v) {
     sx(x, P->zr, NN_ROUTERR_BUF_Z);
     nn_set_bytes(x->e, &ra, sizeof ra, NN_ROUTERR_BUF_ARGS);
     nn_dispatch(x->e, x->rp->router, nn_cdiv(E, NN_ROUTER_ROWS_PER_TG), 1, 1, NN_ROUTER_TG);
-    const nn_router_args *rp = &x->p->route;
-    const nn_routet_args rs = {E, k, E, m->route_scale, rp->keep_k, rp->min_rel, rp->min_abs, rp->mass, rp->renorm, {0}};
+    const nn_routet_args rs = {E, k, E, m->route_scale};
     sx(x, P->zr, NN_ROUTET_BUF_Z);
     sw(x, &L->router_b, NN_ROUTET_BUF_BIAS);
     sx(x, P->rids, NN_ROUTET_BUF_IDS);
@@ -578,7 +569,6 @@ static void moe(rx_t *x, const nn_layer_wt_t *L, int v) {
     }
     sx(x, P->dout, NN_MOER_BUF_X);
     sx(x, P->rw, NN_MOER_BUF_RW);
-    sx(x, P->rids, NN_MOER_BUF_IDS);
     sw(x, &L->mlp_sconv, NN_MOER_BUF_CW);
     set_rows(x, NN_MOER_BUF_ROWS);
     sx(x, S(x, x->nb), NN_MOER_BUF_OUT);

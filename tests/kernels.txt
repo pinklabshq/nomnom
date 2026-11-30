@@ -63,8 +63,3 @@ kv_commit_rows      | nn_ref_kv_post             | gpu/t_rows.m
 kv_ring_rows        | row copy and restore       | gpu/t_rows.m
 msg_gate_out_T      | nn_ref_msg_gate_out        | gpu/t_prefill_misc.m
 msg_gate_out_q_T    | nn_ref_msg_gate_out_q      | gpu/t_prefill_misc.m
-unembed_proxy_x     | (half conversion in the test) | gpu/t_unembed_proxy.m
-unembed_proxy       | (scalar u2h dot in the test) | gpu/t_unembed_proxy.m
-unembed_topk        | (sort in the test)           | gpu/t_unembed_proxy.m
-unembed_topk_merge  | (sort in the test)           | gpu/t_unembed_proxy.m
-unembed_rerank      | gemv_nvfp4 bitwise           | gpu/t_unembed_proxy.m

@@ -30,22 +30,15 @@ int nn_exp_parse(const char *const *envp,
                  char *err,
                  size_t errlen);
 
-/* The engine's knobs; desc lists the ones set. TOPK*: the router keeps fewer experts per visit
- * (gpu/abi.h, router: TOPK is keep_k, TOPK_MIN_W min_rel, TOPK_MIN_ABS min_abs, TOPK_MASS mass,
- * TOPK_RENORM renorm). KV_FP8: new K and V elements take e4m3 values (gpu/abi.h NN_FC_KV_FP8).
- * SPEC: prompt-lookup speculative decoding, SPEC_W rows per verify step, SPEC_MIN the adaptive
- * gate's minimum expected accepted drafts. ATTN_COOP: threadgroups per kv head (2 or 3) in local
- * single-token attention at full enough windows. */
+/* The engine's knobs; desc lists the ones set. SPEC: prompt-lookup speculative decoding, SPEC_W
+ * rows per verify step, SPEC_MIN the adaptive gate's minimum expected accepted drafts. ATTN_COOP:
+ * threadgroups per kv head (2 or 3) in local single-token attention at full enough windows. */
 typedef struct {
-    int topk, topk_renorm, kv_fp8, unembed_proxy, attn_coop;
-    float topk_min_w, topk_min_abs, topk_mass;
+    int attn_coop;
     int spec, spec_w;
     float spec_min;
     char desc[256];
 } nn_exp_t;
-
-/* nonzero when any TOPK* knob changes the routing */
-int nn_exp_prunes(const nn_exp_t *x);
 
 /* nn_exp_parse over the process environment (extern char **environ) and the engine's knob table,
  * into *out after zeroing it and applying the engine defaults. 0, or -1 with err set. */

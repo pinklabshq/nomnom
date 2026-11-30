@@ -613,7 +613,6 @@ static void case_moe(int fmt, const char *what, int64_t D, int64_t I, int E, int
     d = gt_begin(rows_pipe("moe_sum_rows", M_SUM, NULL, 0));
     [d.enc setBuffer:dout offset:0 atIndex:NN_MOER_BUF_X];
     [d.enc setBuffer:rwb offset:0 atIndex:NN_MOER_BUF_RW];
-    [d.enc setBuffer:idb offset:0 atIndex:NN_MOER_BUF_IDS];
     [d.enc setBuffer:cwb offset:0 atIndex:NN_MOER_BUF_CW];
     [d.enc setBytes:rs.rows length:(NSUInteger)R * sizeof(nn_row) atIndex:NN_MOER_BUF_ROWS];
     [d.enc setBuffer:hb offset:0 atIndex:NN_MOER_BUF_OUT];
@@ -690,11 +689,10 @@ static void case_attn(const char *what,
                       const int32_t *t0,
                       int nrun,
                       int32_t tmax,
-                      int cap,
-                      int fp8) {
+                      int cap) {
     const int global = window == 0, C = G * d, nq = 2 * H * d + H * Rr + H;
     const int64_t crows = nn_kv_rows(window, ctx);
-    const size_t half = nn_kv_half_bytes_e(G, d, crows, fp8 ? 1 : 2), cbytes = (size_t)C * 12;
+    const size_t half = nn_kv_half_bytes(G, d, crows), cbytes = (size_t)C * 12;
     runs_t rs = runs_new(len, nrun, t0);
     const int R = rs.R;
     uint16_t *qs = malloc((size_t)H * d * 2), *rsc = malloc((size_t)H * Rr * 2), *proj = malloc((size_t)Rr * X * 2);
@@ -728,29 +726,15 @@ static void case_attn(const char *what,
     actx_t A[NN_ROWS_MAX], B[NN_ROWS_MAX];
     for (int i = 0; i < nrun; i++) {
         A[i] = (actx_t){gt_buf(NULL, 2 * half), gt_buf(NULL, 2 * cbytes)};
-        if (fp8) {
-            uint8_t *cp = A[i].kv.contents;
-            for (int y = 0; y < 2; y++)
-                for (int g = 0; g < G; g++)
-                    for (int64_t r = 0; r < crows; r++) {
-                        const int live = r < t0[i] || (window && t0[i] >= window);
-                        uint8_t *row = cp + y * half + ((size_t)g * crows + r) * d;
-                        for (int c = 0; c < d; c++) {
-                            const uint8_t v = live ? (uint8_t)((gt_frand() + 1.0f) * 127.5f) : 0x7f;
-                            row[c] = (v & 0x7f) == 0x7f ? (uint8_t)(v ^ 1) : v;
-                        }
-                    }
-        } else {
-            uint16_t *cp = A[i].kv.contents;
-            for (int y = 0; y < 2; y++)
-                for (int g = 0; g < G; g++)
-                    for (int64_t r = 0; r < crows; r++) {
-                        const int live = r < t0[i] || (window && t0[i] >= window);
-                        uint16_t *row = cp + y * half / 2 + nn_kv_row_offset(g, r, d, crows) / 2;
-                        for (int c = 0; c < d; c++)
-                            row[c] = live ? nn_ref_f32_to_bf16(gt_frand() * (y ? 1.7f : 4.0f)) : 0x7fc0;
-                    }
-        }
+        uint16_t *cp = A[i].kv.contents;
+        for (int y = 0; y < 2; y++)
+            for (int g = 0; g < G; g++)
+                for (int64_t r = 0; r < crows; r++) {
+                    const int live = r < t0[i] || (window && t0[i] >= window);
+                    uint16_t *row = cp + y * half / 2 + nn_kv_row_offset(g, r, d, crows) / 2;
+                    for (int c = 0; c < d; c++)
+                        row[c] = live ? nn_ref_f32_to_bf16(gt_frand() * (y ? 1.7f : 4.0f)) : 0x7fc0;
+                }
         float *s = A[i].conv.contents;
         for (int j = 0; j < 6 * C; j++) s[j] = t0[i] ? nn_ref_bf16_round(gt_frand() * 3.0f) : 0.0f;
         B[i] = (actx_t){gt_buf(A[i].kv.contents, 2 * half), gt_buf(A[i].conv.contents, 2 * cbytes)};
@@ -775,11 +759,10 @@ static void case_attn(const char *what,
 
     /* A: attn_fused on each live row in order */
     nn_fc_t fd[2] = {{NN_FC_HEAD_D, 0, d}, {NN_FC_REL_R, 0, Rr}};
-    nn_fc_t fk[3] = {{NN_FC_HEAD_D, 0, d}, {NN_FC_KV_FP8, 1, fp8}, {NN_FC_REL_R, 0, Rr}};
-    id<MTLComputePipelineState> af = gt_pipeline("attn_fused", fk, 3);
-    id<MTLComputePipelineState> qr1 = gt_pipeline("qr_post", fd, 2), kv1 = gt_pipeline("kv_post", fk, 3);
-    id<MTLComputePipelineState> qk1 = gt_pipeline("attn_dec_qk", fk, 3);
-    id<MTLComputePipelineState> pv1 = gt_pipeline("attn_dec_pv", fk, 3);
+    id<MTLComputePipelineState> af = gt_pipeline("attn_fused", fd, 2);
+    id<MTLComputePipelineState> qr1 = gt_pipeline("qr_post", fd, 2), kv1 = gt_pipeline("kv_post", fd, 2);
+    id<MTLComputePipelineState> qk1 = gt_pipeline("attn_dec_qk", fd, 2);
+    id<MTLComputePipelineState> pv1 = gt_pipeline("attn_dec_pv", fd, 2);
     id<MTLComputePipelineState> out1 = gt_pipeline("attn_dec_out", fd, 2);
     id<MTLBuffer> q1 = gt_buf(NULL, (size_t)(R * H * d) * 4), lrel1 = gt_buf(NULL, (size_t)(R * H * X) * 4);
     id<MTLBuffer> logits1 = gt_buf(NULL, (size_t)R * nn_attn_logits_bytes(H, crows));
@@ -927,7 +910,7 @@ static void case_attn(const char *what,
         [e useResource:B[i].kv usage:MTLResourceUsageRead | MTLResourceUsageWrite];
         [e useResource:B[i].conv usage:MTLResourceUsageRead | MTLResourceUsageWrite];
     }
-    [e setComputePipelineState:rows_pipe("kv_rows", M_KV, fk, 3)];
+    [e setComputePipelineState:rows_pipe("kv_rows", M_KV, fd, 2)];
     [e setBuffer:xb[0] offset:0 atIndex:NN_KVR_BUF_XK];
     [e setBuffer:xb[1] offset:0 atIndex:NN_KVR_BUF_XV];
     [e setBuffer:wb[0] offset:0 atIndex:NN_KVR_BUF_WK];
@@ -966,15 +949,15 @@ static void case_attn(const char *what,
         [e setBytes:&aa length:sizeof aa atIndex:NN_ATTN_BUF_ARGS];
         [e setBytes:rs.rows length:(NSUInteger)R * sizeof(nn_row) atIndex:NN_ATTN_BUF_ROWS];
         const MTLSize grid = MTLSizeMake((NSUInteger)nsmax, (NSUInteger)G, (NSUInteger)R);
-        [e setComputePipelineState:rows_pipe("attn_dec_qk_rows", M_NONE, fk, 3)];
+        [e setComputePipelineState:rows_pipe("attn_dec_qk_rows", M_NONE, fd, 2)];
         [e dispatchThreadgroups:grid threadsPerThreadgroup:MTLSizeMake(NN_ATTN_TG, 1, 1)];
-        [e setComputePipelineState:rows_pipe("attn_dec_pv_rows", M_NONE, fk, 3)];
+        [e setComputePipelineState:rows_pipe("attn_dec_pv_rows", M_NONE, fd, 2)];
         [e dispatchThreadgroups:grid threadsPerThreadgroup:MTLSizeMake(NN_ATTN_TG, 1, 1)];
         [e setComputePipelineState:rows_pipe("attn_dec_out_rows", M_NONE, fd, 2)];
         [e dispatchThreadgroups:MTLSizeMake((NSUInteger)H, 1, (NSUInteger)R)
             threadsPerThreadgroup:MTLSizeMake((NSUInteger)d, 1, 1)];
     }
-    [e setComputePipelineState:rows_pipe("attn_rows", M_ATTN, fk, 3)];
+    [e setComputePipelineState:rows_pipe("attn_rows", M_ATTN, fd, 2)];
     [e setBuffer:qgb offset:0 atIndex:NN_AR_BUF_QIN];
     [e setBuffer:qsb offset:0 atIndex:NN_AR_BUF_QSCALE];
     [e setBuffer:rsb offset:0 atIndex:NN_AR_BUF_RSCALE];
@@ -1037,7 +1020,6 @@ static void case_attn(const char *what,
     for (int r = 0; r < R; r++) {
         const int32_t t = rs.rows[r].t, n = t - nn_attn_first_key(t, window) + 1;
         const int i = rs.run_of[r];
-        if (fp8) continue;
         uint16_t *cp = kv0[i];
         for (int y = 0; y < 2; y++) {
             nn_ref_kv_post((y ? xv : xk) + r * C, w[y], (y ? dv : dk) + r * G * 4, (float *)conv0[i] + y * 3 * C, G, d,
@@ -1064,7 +1046,7 @@ static void case_attn(const char *what,
 
     for (int r = 0; r < R; r++) {
         const int32_t t = rs.rows[r].t, last = rs.rows[r].run + len[rs.run_of[r]] - 1;
-        if (fp8 || rs.rows[last].t - t >= crows) continue;
+        if (rs.rows[last].t - t >= crows) continue;
         for (int y = 0; y < 2; y++) {
             const uint16_t *gp = B[rs.run_of[r]].kv.contents, *wp = kv0[rs.run_of[r]];
             for (int g = 0; g < G; g++) {
@@ -1119,35 +1101,19 @@ static int suite(int m) {
      * runs across the ring's wrap, a run longer than the tiny ring, global visits with a row left to the
      * split path */
     case_attn("real local", 24, 8, 128, 16, 1024, 1024, 8192, (int[]){1, 4, 3}, (int32_t[]){5, 1021, 3000}, 3,
-              INT32_MAX, 0, 0);
-    case_attn("real global", 24, 8, 128, 16, 1024, 0, 2048, (int[]){3, 2}, (int32_t[]){0, 1023}, 2, NN_AF_MAX_KEYS,
-              0, 0);
-    case_attn("real global fp8", 24, 8, 128, 16, 1024, 0, 2048, (int[]){3, 2}, (int32_t[]){0, 1023}, 2,
-              NN_AF_MAX_KEYS, 0, 1);
-    case_attn("tiny local", 6, 2, 32, 16, 8, 8, 64, (int[]){12, 1, 3}, (int32_t[]){3, 0, 30}, 3, INT32_MAX, 0, 0);
-    case_attn("tiny global", 6, 2, 32, 16, 8, 0, 64, (int[]){2, 5}, (int32_t[]){7, 40}, 2, INT32_MAX, 0, 0);
-    case_attn("tiny global fp8", 6, 2, 32, 16, 8, 0, 64, (int[]){2, 5}, (int32_t[]){7, 40}, 2, INT32_MAX, 0, 1);
+              INT32_MAX, 0);
+    case_attn("real global", 24, 8, 128, 16, 1024, 0, 2048, (int[]){3, 2}, (int32_t[]){0, 1023}, 2, NN_AF_MAX_KEYS, 0);
+    case_attn("tiny local", 6, 2, 32, 16, 8, 8, 64, (int[]){12, 1, 3}, (int32_t[]){3, 0, 30}, 3, INT32_MAX, 0);
+    case_attn("tiny global", 6, 2, 32, 16, 8, 0, 64, (int[]){2, 5}, (int32_t[]){7, 40}, 2, INT32_MAX, 0);
     for (int cap = 0; cap <= 1; cap++) {
-        case_attn("split R2", 24, 8, 128, 16, 1024, 0, 2048, (int[]){2}, (int32_t[]){1023}, 1, NN_AF_MAX_KEYS, cap,
-                  0);
-        case_attn("split R16", 24, 8, 128, 16, 1024, 0, 2048, (int[]){16}, (int32_t[]){1016}, 1, NN_AF_MAX_KEYS,
-                  cap, 0);
-        case_attn("split R2 fp8", 24, 8, 128, 16, 1024, 0, 2048, (int[]){2}, (int32_t[]){1023}, 1, NN_AF_MAX_KEYS,
-                  cap, 1);
-        case_attn("split R16 fp8", 24, 8, 128, 16, 1024, 0, 2048, (int[]){16}, (int32_t[]){1016}, 1, NN_AF_MAX_KEYS,
-                  cap, 1);
+        case_attn("split R2", 24, 8, 128, 16, 1024, 0, 2048, (int[]){2}, (int32_t[]){1023}, 1, NN_AF_MAX_KEYS, cap);
+        case_attn("split R16", 24, 8, 128, 16, 1024, 0, 2048, (int[]){16}, (int32_t[]){1016}, 1, NN_AF_MAX_KEYS, cap);
     }
-    case_attn("split R4", 24, 8, 128, 16, 1024, 0, 2048, (int[]){4}, (int32_t[]){1022}, 1, NN_AF_MAX_KEYS, 1, 0);
-    case_attn("split R4 fp8", 24, 8, 128, 16, 1024, 0, 2048, (int[]){4}, (int32_t[]){1022}, 1, NN_AF_MAX_KEYS, 1, 1);
-    case_attn("split runs", 24, 8, 128, 16, 1024, 0, 2048, (int[]){2, 2}, (int32_t[]){1023, 1024}, 2,
-              NN_AF_MAX_KEYS, 1, 0);
-    case_attn("split runs fp8", 24, 8, 128, 16, 1024, 0, 2048, (int[]){2, 2}, (int32_t[]){1023, 1024}, 2,
-              NN_AF_MAX_KEYS, 1, 1);
-    case_attn("split R8", 24, 8, 128, 16, 1024, 0, 2048, (int[]){8}, (int32_t[]){1020}, 1, NN_AF_MAX_KEYS, 1, 0);
-    case_attn("split R8 fp8", 24, 8, 128, 16, 1024, 0, 2048, (int[]){8}, (int32_t[]){1020}, 1, NN_AF_MAX_KEYS, 1, 1);
-    case_attn("split large", 6, 2, 32, 16, 1024, 0, 8300, (int[]){16}, (int32_t[]){8188}, 1, NN_AF_MAX_KEYS, 1, 0);
-    case_attn("split large fp8", 6, 2, 32, 16, 1024, 0, 8300, (int[]){16}, (int32_t[]){8188}, 1, NN_AF_MAX_KEYS, 1,
+    case_attn("split R4", 24, 8, 128, 16, 1024, 0, 2048, (int[]){4}, (int32_t[]){1022}, 1, NN_AF_MAX_KEYS, 1);
+    case_attn("split runs", 24, 8, 128, 16, 1024, 0, 2048, (int[]){2, 2}, (int32_t[]){1023, 1024}, 2, NN_AF_MAX_KEYS,
               1);
+    case_attn("split R8", 24, 8, 128, 16, 1024, 0, 2048, (int[]){8}, (int32_t[]){1020}, 1, NN_AF_MAX_KEYS, 1);
+    case_attn("split large", 6, 2, 32, 16, 1024, 0, 8300, (int[]){16}, (int32_t[]){8188}, 1, NN_AF_MAX_KEYS, 1);
     case_pack(16, 2304, 3);
     case_pack(7, 3072, 1);
     case_pack(1, 192, 2);
