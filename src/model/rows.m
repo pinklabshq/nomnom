@@ -489,7 +489,7 @@ static void attention(rx_t *x, const nn_layer_wt_t *L, int v, const size_t u[3],
 
 /* §3.4 and L10-L11 for every row: logits, selection, one tile per distinct expert, the two expert
  * matmuls, then the weighted sum with the MLP conv writing h over r at S[nb] */
-static void moe(rx_t *x, const nn_layer_wt_t *L, int v) {
+static void moe(rx_t *x, const nn_layer_wt_t *L, int l, int v) {
     const nn_dims_t *m = x->m;
     const nn_rows_layout_t *P = &x->L;
     const int32_t E = (int32_t)m->E, k = (int32_t)m->k;
@@ -511,16 +511,13 @@ static void moe(rx_t *x, const nn_layer_wt_t *L, int v) {
     nn_moer_args ma = {(int32_t)m->D,
                        (int32_t)m->I,
                        k,
-                       L->w13_stride,
-                       L->w13_sstride,
-                       L->w2_stride,
-                       L->w2_sstride,
                        (uint32_t)x->c[0]->conv_off[v][NN_CONV_MLP],
                        x->R,
                        E,
                        (int32_t)(2 * m->I / NN_MOE_W13_ROWS_PER_TG),
                        (int32_t)(m->D / NN_MOEW2R_ROWS_PER_TG),
                        0};
+    const NSUInteger xo = (NSUInteger)l * NN_XPARTS * (NSUInteger)E * 8;
     mark(x, NN_PG_MOE_GROUP);
     sx(x, P->rids, NN_MOER_BUF_IDS);
     sx(x, P->hdr, NN_MOER_BUF_HDR);
@@ -538,9 +535,7 @@ static void moe(rx_t *x, const nn_layer_wt_t *L, int v) {
     const int nv = L->xfmt == NN_QFMT_NVFP4;
     for (int s = 0; s < 2; s++) {
         mark(x, s ? NN_PG_W2 : NN_PG_W13);
-        const nn_wt_t *wt = s ? &L->w2 : &L->w13;
-        nn_set_buf(x->e, wt->buf, wt->off, NN_MOER_BUF_W);
-        nn_set_buf(x->e, wt->sbuf, wt->soff, NN_MOER_BUF_S);
+        nn_set_buf(x->e, x->w->xtab, xo, NN_MOER_BUF_XTAB);
         /* MXFP8 reads no factor; any buffer satisfies the binding */
         if (nv) nn_set_buf(x->e, L->factors.buf, L->factors.off + (s ? (uint64_t)E * 4 : 0), NN_MOER_BUF_FACTOR);
         else sx(x, P->rw, NN_MOER_BUF_FACTOR);
@@ -615,7 +610,7 @@ static void layer(rx_t *x, int l, int v, int j) {
         mark(x, NN_PG_ATTN_RES);
         rmsw(x, P->x2g, &L->mlp_norm, P->y, x->R);
     }
-    moe(x, L, v);
+    moe(x, L, l, v);
 }
 
 void nn_rows_encode(id<MTLCommandBuffer> cb,

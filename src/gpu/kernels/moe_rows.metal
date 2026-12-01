@@ -95,8 +95,7 @@ static inline void mr_dot(device const uchar *codes,
 }
 
 template <int NT>
-static inline void mr_w13(device const uchar *w,
-                          device const uchar *s,
+static inline void mr_w13(device const ulong *xtab,
                           device const float *factor,
                           device const int *list,
                           int4 tl,
@@ -107,8 +106,8 @@ static inline void mr_w13(device const uchar *w,
                           uint sg,
                           uint lane) {
     const int e = tl.x, p0 = tl.y, n = min(tl.z, NT);
-    device const uchar *codes = w + (ulong)e * a.w13_stride;
-    device const uchar *scales = s + (ulong)e * a.w13_scale_stride;
+    device const uchar *codes = moe_xpart(xtab, NN_XPART_W13, a.E, e);
+    device const uchar *scales = moe_xpart(xtab, NN_XPART_W13S, a.E, e);
     const uint sub = lane % 8;
     const int first = (int)tg.x * NN_MOE_W13_ROWS_PER_TG + (int)(sg * 32 + lane - sub) / 8 * 2;
     uint xo[NT];
@@ -150,8 +149,7 @@ static inline void mr_mma(device const uchar *codes,
 }
 
 template <int TB>
-static inline void mr_w13_mma(device const uchar *w,
-                              device const uchar *s,
+static inline void mr_w13_mma(device const ulong *xtab,
                               device const float *factor,
                               device const int *list,
                               int4 tl,
@@ -163,8 +161,8 @@ static inline void mr_w13_mma(device const uchar *w,
                               uint sg,
                               uint lane) {
     const int e = tl.x, p0 = tl.y, n = tl.z;
-    device const uchar *codes = w + (ulong)e * a.w13_stride;
-    device const uchar *scales = s + (ulong)e * a.w13_scale_stride;
+    device const uchar *codes = moe_xpart(xtab, NN_XPART_W13, a.E, e);
+    device const uchar *scales = moe_xpart(xtab, NN_XPART_W13S, a.E, e);
     const int n0 = (int)tg.x * NN_MOE_W13_ROWS_PER_TG + (int)sg * 8;
     const auto xrow = [&](int t) { return y + (long)(list[p0 + min(t, n - 1)] / a.k) * a.D; };
     simdgroup_float8x8 acc[TB];
@@ -188,8 +186,7 @@ static inline void mr_w13_mma(device const uchar *w,
 }
 
 template <int TB>
-static inline void mr_w2_mma(device const uchar *w,
-                             device const uchar *s,
+static inline void mr_w2_mma(device const ulong *xtab,
                              device const float *factor,
                              device const int *list,
                              int4 tl,
@@ -200,8 +197,8 @@ static inline void mr_w2_mma(device const uchar *w,
                              uint sg,
                              uint lane) {
     const int e = tl.x, p0 = tl.y, n = tl.z;
-    device const uchar *codes = w + (ulong)e * a.w2_stride;
-    device const uchar *scales = s + (ulong)e * a.w2_scale_stride;
+    device const uchar *codes = moe_xpart(xtab, NN_XPART_W2, a.E, e);
+    device const uchar *scales = moe_xpart(xtab, NN_XPART_W2S, a.E, e);
     const int n0 = (int)tg.x * NN_MOEW2R_ROWS_PER_TG + (int)sg * 8;
     device const uint *ap = (device const uint *)act + (long)p0 * a.I;
     const auto xpair = [&](int p) { return ap + (long)min(p, (n - 1) / 2) * a.I; };
@@ -217,8 +214,7 @@ static inline void mr_w2_mma(device const uchar *w,
         }
 }
 
-kernel void moe_w13_rows(device const uchar *w [[buffer(NN_MOER_BUF_W)]],
-                         device const uchar *s [[buffer(NN_MOER_BUF_S)]],
+kernel void moe_w13_rows(device const ulong *xtab [[buffer(NN_MOER_BUF_XTAB)]],
                          device const float *factor [[buffer(NN_MOER_BUF_FACTOR)]],
                          device const int *list [[buffer(NN_MOER_BUF_LIST)]],
                          device const int4 *tiles [[buffer(NN_MOER_BUF_TILES)]],
@@ -231,14 +227,13 @@ kernel void moe_w13_rows(device const uchar *w [[buffer(NN_MOER_BUF_W)]],
                          uint lane [[thread_index_in_simdgroup]]) {
     threadgroup float stage[NN_MOE_TG / 32][8][NN_ROWS_MAX];
     const int4 tl = tiles[tg.y];
-    if (rows_n <= 2) mr_w13<2>(w, s, factor, list, tl, yb, act, a, tg, sg, lane);
-    else if (rows_n <= 4) mr_w13<4>(w, s, factor, list, tl, yb, act, a, tg, sg, lane);
-    else if (rows_n <= 8) mr_w13_mma<1>(w, s, factor, list, tl, y, act, a, stage[sg], tg, sg, lane);
-    else mr_w13_mma<2>(w, s, factor, list, tl, y, act, a, stage[sg], tg, sg, lane);
+    if (rows_n <= 2) mr_w13<2>(xtab, factor, list, tl, yb, act, a, tg, sg, lane);
+    else if (rows_n <= 4) mr_w13<4>(xtab, factor, list, tl, yb, act, a, tg, sg, lane);
+    else if (rows_n <= 8) mr_w13_mma<1>(xtab, factor, list, tl, y, act, a, stage[sg], tg, sg, lane);
+    else mr_w13_mma<2>(xtab, factor, list, tl, y, act, a, stage[sg], tg, sg, lane);
 }
 
-kernel void moe_w2_rows(device const uchar *w [[buffer(NN_MOER_BUF_W)]],
-                        device const uchar *s [[buffer(NN_MOER_BUF_S)]],
+kernel void moe_w2_rows(device const ulong *xtab [[buffer(NN_MOER_BUF_XTAB)]],
                         device const float *factor [[buffer(NN_MOER_BUF_FACTOR)]],
                         device const int *list [[buffer(NN_MOER_BUF_LIST)]],
                         device const int4 *tiles [[buffer(NN_MOER_BUF_TILES)]],
@@ -249,8 +244,8 @@ kernel void moe_w2_rows(device const uchar *w [[buffer(NN_MOER_BUF_W)]],
                         uint sg [[simdgroup_index_in_threadgroup]],
                         uint lane [[thread_index_in_simdgroup]]) {
     const int4 tl = tiles[tg.y];
-    if (rows_n <= 8) mr_w2_mma<1>(w, s, factor, list, tl, act, dout, a, tg, sg, lane);
-    else mr_w2_mma<2>(w, s, factor, list, tl, act, dout, a, tg, sg, lane);
+    if (rows_n <= 8) mr_w2_mma<1>(xtab, factor, list, tl, act, dout, a, tg, sg, lane);
+    else mr_w2_mma<2>(xtab, factor, list, tl, act, dout, a, tg, sg, lane);
 }
 
 /* Thread e lists expert e's entries in row order; the experts' offsets come from a prefix sum over the

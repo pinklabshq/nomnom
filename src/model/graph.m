@@ -367,7 +367,7 @@ static void attention(gx_t *x, const nn_layer_wt_t *L, int v, const size_t u[3],
 
 /* §3.4 and L10-L11: router, then the selected experts; the ids stay in the route buffer on the
  * GPU. moe_w2_acc's epilogue runs the MLP conv and writes h_out = bf16(r + m') over r at S[nb]. */
-static void moe(gx_t *x, const nn_layer_wt_t *L, int v) {
+static void moe(gx_t *x, const nn_layer_wt_t *L, int l, int v) {
     const nn_dims_t *m = x->m;
     const nn_arena_t *ar = x->ar;
     const nn_router_args ra = x->p->route;
@@ -379,12 +379,11 @@ static void moe(gx_t *x, const nn_layer_wt_t *L, int v) {
     nn_set_bytes(x->e, &ra, sizeof ra, NN_ROUTER_BUF_ARGS);
     nn_dispatch(x->e, x->p->router, nn_cdiv(m->E, NN_ROUTER_ROWS_PER_TG), 1, 1, NN_ROUTER_TG);
 
-    const nn_moe_args ma = {(int32_t)m->D,  (int32_t)m->I, (int32_t)m->k, L->w13_stride,
-                            L->w13_sstride, L->w2_stride,  L->w2_sstride};
+    const nn_moe_args ma = {(int32_t)m->D, (int32_t)m->I, (int32_t)m->k, (int32_t)m->E};
+    const NSUInteger xo = (NSUInteger)l * NN_XPARTS * (NSUInteger)m->E * 8;
     const int nv = L->xfmt == NN_QFMT_NVFP4;
     PROF(x, NN_PG_W13);
-    nn_set_buf(x->e, L->w13.buf, L->w13.off, NN_MOE_BUF_W);
-    nn_set_buf(x->e, L->w13.sbuf, L->w13.soff, NN_MOE_BUF_S);
+    nn_set_buf(x->e, x->w->xtab, xo, NN_MOE_BUF_XTAB);
     /* MXFP8 reads no factor; any buffer satisfies the binding */
     if (nv) arg_w(x, &L->factors, NN_MOE_BUF_FACTOR);
     else arg_a(x, ar->route, NN_MOE_BUF_FACTOR);
@@ -400,8 +399,7 @@ static void moe(gx_t *x, const nn_layer_wt_t *L, int v) {
     arg_a(x, ar->route, NN_MOE_BUF_ROUTE);
     nn_set_bytes(x->e, &ma, sizeof ma, NN_MOE_BUF_ARGS);
 #endif
-    nn_set_buf(x->e, L->w2.buf, L->w2.off, NN_MOE_BUF_W);
-    nn_set_buf(x->e, L->w2.sbuf, L->w2.soff, NN_MOE_BUF_S);
+    nn_set_buf(x->e, x->w->xtab, xo, NN_MOE_BUF_XTAB);
     if (nv) nn_set_buf(x->e, L->factors.buf, L->factors.off + (uint64_t)m->E * 4, NN_MOE_BUF_FACTOR);
     arg_a(x, ar->act, NN_MOE_BUF_X);
     arg_a(x, S(x, x->nb), NN_MOE_BUF_OUT);
@@ -455,7 +453,7 @@ static void layer(gx_t *x, int l, int v, int j) {
         PROF(x, NN_PG_ATTN_RES);
         rmsw(x, ar->x2g, &L->mlp_norm, ar->y, 1);
     }
-    moe(x, L, v);
+    moe(x, L, l, v);
 }
 
 static void trace(gx_t *x, int v) {

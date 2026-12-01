@@ -152,8 +152,7 @@ static inline void mt_tile(device const uchar *codes,
 }
 
 template <int FMT, int MI>
-static inline void mt_w13(device const uchar *w,
-                          device const uchar *s,
+static inline void mt_w13(device const ulong *xtab,
                           device const float *factor,
                           device const int *list,
                           device const int4 *tiles,
@@ -168,8 +167,8 @@ static inline void mt_w13(device const uchar *w,
                           uint lane) {
     const int4 tl = tiles[tg.x];
     const int e = tl.x, p0 = tl.y, n = tl.z, I = a.I;
-    device const uchar *codes = w + (ulong)e * a.w13_stride;
-    device const uchar *scales = s + (ulong)e * a.w13_scale_stride;
+    device const uchar *codes = moe_xpart(xtab, NN_XPART_W13, a.E, e);
+    device const uchar *scales = moe_xpart(xtab, NN_XPART_W13S, a.E, e);
     simdgroup_float8x8 acc[4 * MI];
     const auto xrow_of = [&](int r) { return y + (long)(list[p0 + min(r, n - 1)] / a.k) * a.ldx; };
     mt_tile<FMT, MI, float>(codes, scales, a.D, 2 * I, xrow_of, xs, ws, tg.y, tid, sg, acc);
@@ -192,8 +191,7 @@ static inline void mt_w13(device const uchar *w,
 }
 
 template <int FMT, int MI>
-static inline void mt_w2(device const uchar *w,
-                         device const uchar *s,
+static inline void mt_w2(device const ulong *xtab,
                          device const float *factor,
                          device const int *list,
                          device const int4 *tiles,
@@ -208,8 +206,8 @@ static inline void mt_w2(device const uchar *w,
                          uint lane) {
     const int4 tl = tiles[tg.x];
     const int e = tl.x, p0 = tl.y, n = tl.z, D = a.D;
-    device const uchar *codes = w + (ulong)e * a.w2_stride;
-    device const uchar *scales = s + (ulong)e * a.w2_scale_stride;
+    device const uchar *codes = moe_xpart(xtab, NN_XPART_W2, a.E, e);
+    device const uchar *scales = moe_xpart(xtab, NN_XPART_W2S, a.E, e);
     simdgroup_float8x8 acc[4 * MI];
     const auto xrow_of = [&](int r) { return act + (long)(p0 + min(r, n - 1)) * a.I; };
     mt_tile<FMT, MI, ushort>(codes, scales, a.I, D, xrow_of, xs, ws, tg.y, tid, sg, acc);
@@ -237,8 +235,7 @@ static inline void mt_w2(device const uchar *w,
 /* the instantiation of a tile's MI (1 to 4) */
 template <int FMT>
 static inline void mt_w13_fill(int mi,
-                               device const uchar *w,
-                               device const uchar *s,
+                               device const ulong *xtab,
                                device const float *factor,
                                device const int *list,
                                device const int4 *tiles,
@@ -251,16 +248,15 @@ static inline void mt_w13_fill(int mi,
                                uint tid,
                                uint sg,
                                uint lane) {
-    if (mi == 1) mt_w13<FMT, 1>(w, s, factor, list, tiles, a, y, act, xs, ws, tg, tid, sg, lane);
-    else if (mi == 2) mt_w13<FMT, 2>(w, s, factor, list, tiles, a, y, act, xs, ws, tg, tid, sg, lane);
-    else if (mi == 3) mt_w13<FMT, 3>(w, s, factor, list, tiles, a, y, act, xs, ws, tg, tid, sg, lane);
-    else mt_w13<FMT, 4>(w, s, factor, list, tiles, a, y, act, xs, ws, tg, tid, sg, lane);
+    if (mi == 1) mt_w13<FMT, 1>(xtab, factor, list, tiles, a, y, act, xs, ws, tg, tid, sg, lane);
+    else if (mi == 2) mt_w13<FMT, 2>(xtab, factor, list, tiles, a, y, act, xs, ws, tg, tid, sg, lane);
+    else if (mi == 3) mt_w13<FMT, 3>(xtab, factor, list, tiles, a, y, act, xs, ws, tg, tid, sg, lane);
+    else mt_w13<FMT, 4>(xtab, factor, list, tiles, a, y, act, xs, ws, tg, tid, sg, lane);
 }
 
 template <int FMT>
 static inline void mt_w2_fill(int mi,
-                              device const uchar *w,
-                              device const uchar *s,
+                              device const ulong *xtab,
                               device const float *factor,
                               device const int *list,
                               device const int4 *tiles,
@@ -273,14 +269,13 @@ static inline void mt_w2_fill(int mi,
                               uint tid,
                               uint sg,
                               uint lane) {
-    if (mi == 1) mt_w2<FMT, 1>(w, s, factor, list, tiles, a, act, dout, xs, ws, tg, tid, sg, lane);
-    else if (mi == 2) mt_w2<FMT, 2>(w, s, factor, list, tiles, a, act, dout, xs, ws, tg, tid, sg, lane);
-    else if (mi == 3) mt_w2<FMT, 3>(w, s, factor, list, tiles, a, act, dout, xs, ws, tg, tid, sg, lane);
-    else mt_w2<FMT, 4>(w, s, factor, list, tiles, a, act, dout, xs, ws, tg, tid, sg, lane);
+    if (mi == 1) mt_w2<FMT, 1>(xtab, factor, list, tiles, a, act, dout, xs, ws, tg, tid, sg, lane);
+    else if (mi == 2) mt_w2<FMT, 2>(xtab, factor, list, tiles, a, act, dout, xs, ws, tg, tid, sg, lane);
+    else if (mi == 3) mt_w2<FMT, 3>(xtab, factor, list, tiles, a, act, dout, xs, ws, tg, tid, sg, lane);
+    else mt_w2<FMT, 4>(xtab, factor, list, tiles, a, act, dout, xs, ws, tg, tid, sg, lane);
 }
 
-kernel void moe_w13_T(device const uchar *w [[buffer(NN_MOET_BUF_W)]],
-                      device const uchar *s [[buffer(NN_MOET_BUF_S)]],
+kernel void moe_w13_T(device const ulong *xtab [[buffer(NN_MOET_BUF_XTAB)]],
                       device const float *factor [[buffer(NN_MOET_BUF_FACTOR)]],
                       device const int *list [[buffer(NN_MOET_BUF_LIST)]],
                       device const int4 *tiles [[buffer(NN_MOET_BUF_TILES)]],
@@ -296,12 +291,11 @@ kernel void moe_w13_T(device const uchar *w [[buffer(NN_MOET_BUF_W)]],
     threadgroup bfloat xs[NN_MOET_BM * gm_ld], ws[NN_MOET_BN * gm_ld];
     const int mi = (tiles[tg.x].z + 7) / 8;
     if (fc_pf_qfmt == NN_QFMT_NVFP4)
-        mt_w13_fill<NN_QFMT_NVFP4>(mi, w, s, factor, list, tiles, a, y, act, xs, ws, tg, tid, sg, lane);
-    else mt_w13_fill<NN_QFMT_MXFP8>(mi, w, s, factor, list, tiles, a, y, act, xs, ws, tg, tid, sg, lane);
+        mt_w13_fill<NN_QFMT_NVFP4>(mi, xtab, factor, list, tiles, a, y, act, xs, ws, tg, tid, sg, lane);
+    else mt_w13_fill<NN_QFMT_MXFP8>(mi, xtab, factor, list, tiles, a, y, act, xs, ws, tg, tid, sg, lane);
 }
 
-kernel void moe_w2_T(device const uchar *w [[buffer(NN_MOET_BUF_W)]],
-                     device const uchar *s [[buffer(NN_MOET_BUF_S)]],
+kernel void moe_w2_T(device const ulong *xtab [[buffer(NN_MOET_BUF_XTAB)]],
                      device const float *factor [[buffer(NN_MOET_BUF_FACTOR)]],
                      device const int *list [[buffer(NN_MOET_BUF_LIST)]],
                      device const int4 *tiles [[buffer(NN_MOET_BUF_TILES)]],
@@ -317,8 +311,8 @@ kernel void moe_w2_T(device const uchar *w [[buffer(NN_MOET_BUF_W)]],
     threadgroup bfloat xs[NN_MOET_BM * gm_ld], ws[NN_MOET_BN * gm_ld];
     const int mi = (tiles[tg.x].z + 7) / 8;
     if (fc_pf_qfmt == NN_QFMT_NVFP4)
-        mt_w2_fill<NN_QFMT_NVFP4>(mi, w, s, factor, list, tiles, a, act, dout, xs, ws, tg, tid, sg, lane);
-    else mt_w2_fill<NN_QFMT_MXFP8>(mi, w, s, factor, list, tiles, a, act, dout, xs, ws, tg, tid, sg, lane);
+        mt_w2_fill<NN_QFMT_NVFP4>(mi, xtab, factor, list, tiles, a, act, dout, xs, ws, tg, tid, sg, lane);
+    else mt_w2_fill<NN_QFMT_MXFP8>(mi, xtab, factor, list, tiles, a, act, dout, xs, ws, tg, tid, sg, lane);
 }
 
 kernel void moe_sum(device const ushort4 *dout [[buffer(NN_MOET_BUF_X)]],

@@ -52,58 +52,69 @@ gq_nvfp4_mat(id<MTLBuffer> codes, id<MTLBuffer> scales, int g, int64_t N, int64_
                          f};
 }
 
-/* One MoE layer's experts as four separate part arrays with distinct strides, every part base
- * 16-byte aligned as the uint4 code loads require, and each expert's
- * w13 and w2 NVFP4 factors f13, f2 f32 [E]. */
+/* One MoE layer's experts as four separate part arrays. Expert e's bytes sit at off[p][e], a
+ * shuffled and variably padded slot, so addresses are neither contiguous nor a fixed stride apart;
+ * xtab is the [NN_XPARTS][E] GPU-address table the kernels read. f13, f2: the w13 and w2 NVFP4
+ * factors f32 [E]. */
 typedef struct {
     int fmt, E, k;
     int64_t D, I;
     nn_moe_args args;
-    id<MTLBuffer> w13, w13s, w2, w2s, f13, f2;
-    size_t w13_off, w13_soff, w2_off, w2_soff;
+    id<MTLBuffer> w13, w13s, w2, w2s, f13, f2, xtab;
+    size_t off[NN_XPARTS][NN_ROUTER_MAX_E];
 } gq_layer_t;
 
 static inline uint32_t gq_align16(int64_t n) { return (uint32_t)((n + 15) & ~15); }
 
-static inline id<MTLBuffer> gq_part_new(int fmt, int codes, int64_t nbytes, uint32_t stride, int E, size_t off) {
-    id<MTLBuffer> b = gt_buf(NULL, off + (size_t)E * stride + 16);
-    uint8_t *p = (uint8_t *)b.contents + off;
+static inline id<MTLBuffer>
+gq_part_new(int fmt, int codes, int64_t nbytes, int part, int E, size_t base, size_t *off) {
+    const size_t stride = gq_align16(nbytes) + 64 + 16 * (size_t)part;
+    id<MTLBuffer> b = gt_buf(NULL, base + (size_t)E * stride + 64);
+    /* a generator of its own: drawing from the shared one would change every later test input */
+    uint64_t rng = 0x9e3779b97f4a7c15ull * (uint64_t)(part + 1);
+    int slot[NN_ROUTER_MAX_E];
+    for (int e = 0; e < E; e++) slot[e] = e;
+    for (int e = E - 1; e > 0; e--) {
+        rng ^= rng << 13, rng ^= rng >> 7, rng ^= rng << 17;
+        const int j = (int)(rng % (uint64_t)(e + 1));
+        const int t = slot[e];
+        slot[e] = slot[j];
+        slot[j] = t;
+    }
     for (int e = 0; e < E; e++) {
-        if (codes) gq_fill_codes(fmt, p + (size_t)e * stride, nbytes);
-        else gq_fill_scales(fmt, p + (size_t)e * stride, nbytes);
+        off[e] = base + (size_t)slot[e] * stride + (size_t)((e * 5 + part * 3) % 4) * 16;
+        if (codes) gq_fill_codes(fmt, (uint8_t *)b.contents + off[e], nbytes);
+        else gq_fill_scales(fmt, (uint8_t *)b.contents + off[e], nbytes);
     }
     return b;
 }
 
+static inline id<MTLBuffer> gq_part_buf(const gq_layer_t *L, int part) {
+    if (part == NN_XPART_W13) return L->w13;
+    if (part == NN_XPART_W13S) return L->w13s;
+    if (part == NN_XPART_W2) return L->w2;
+    return L->w2s;
+}
+
 static inline gq_layer_t gq_layer_new(int fmt, int64_t D, int64_t I, int E, int k) {
-    gq_layer_t L = {.fmt = fmt, .E = E, .k = k, .D = D, .I = I, .args = {.D = (int32_t)D, .I = (int32_t)I, .k = k}};
+    gq_layer_t L = {.fmt = fmt,
+                    .E = E,
+                    .k = k,
+                    .D = D,
+                    .I = I,
+                    .args = {.D = (int32_t)D, .I = (int32_t)I, .k = k, .E = E}};
     const int64_t nbytes[4] = {gq_code_bytes(fmt, 2 * I, D), gq_scale_bytes(fmt, 2 * I, D), gq_code_bytes(fmt, D, I),
                                gq_scale_bytes(fmt, D, I)};
-    uint32_t stride[4];
-    for (int i = 0; i < 4; i++) stride[i] = gq_align16(nbytes[i] + 16 * (i + 1));
-    for (int i = 1; i < 4; i++) {
-        int clash;
-        do {
-            clash = 0;
-            for (int j = 0; j < i; j++)
-                if (stride[i] == stride[j]) {
-                    stride[i] += 16;
-                    clash = 1;
-                }
-        } while (clash);
+    L.w13 = gq_part_new(fmt, 1, nbytes[0], NN_XPART_W13, E, 32, L.off[NN_XPART_W13]);
+    L.w13s = gq_part_new(fmt, 0, nbytes[1], NN_XPART_W13S, E, 48, L.off[NN_XPART_W13S]);
+    L.w2 = gq_part_new(fmt, 1, nbytes[2], NN_XPART_W2, E, 64, L.off[NN_XPART_W2]);
+    L.w2s = gq_part_new(fmt, 0, nbytes[3], NN_XPART_W2S, E, 80, L.off[NN_XPART_W2S]);
+    L.xtab = gt_buf(NULL, (size_t)NN_XPARTS * (size_t)E * 8);
+    uint64_t *tab = L.xtab.contents;
+    for (int p = 0; p < NN_XPARTS; p++) {
+        const uint64_t base = gq_part_buf(&L, p).gpuAddress;
+        for (int e = 0; e < E; e++) tab[p * E + e] = base + L.off[p][e];
     }
-    L.args.w13_stride = stride[0];
-    L.args.w13_scale_stride = stride[1];
-    L.args.w2_stride = stride[2];
-    L.args.w2_scale_stride = stride[3];
-    L.w13_off = 32;
-    L.w13_soff = 48;
-    L.w2_off = 64;
-    L.w2_soff = 80;
-    L.w13 = gq_part_new(fmt, 1, nbytes[0], stride[0], E, L.w13_off);
-    L.w13s = gq_part_new(fmt, 0, nbytes[1], stride[1], E, L.w13_soff);
-    L.w2 = gq_part_new(fmt, 1, nbytes[2], stride[2], E, L.w2_off);
-    L.w2s = gq_part_new(fmt, 0, nbytes[3], stride[3], E, L.w2_soff);
     /* f_e = amax_e / denominator with the tiny checkpoint's distinct w13 / w2 denominators */
     float f13[NN_ROUTER_MAX_E], f2[NN_ROUTER_MAX_E];
     for (int e = 0; e < E; e++) {
@@ -115,27 +126,23 @@ static inline gq_layer_t gq_layer_new(int fmt, int64_t D, int64_t I, int E, int 
     return L;
 }
 
-static inline void
-gq_bind_expert(id<MTLComputeCommandEncoder> enc, const gq_layer_t *L, int w2, NSUInteger wi, NSUInteger si) {
-    [enc setBuffer:w2 ? L->w2 : L->w13 offset:w2 ? L->w2_off : L->w13_off atIndex:wi];
-    [enc setBuffer:w2 ? L->w2s : L->w13s offset:w2 ? L->w2_soff : L->w13_soff atIndex:si];
+static inline void gq_bind_xtab(id<MTLComputeCommandEncoder> enc, const gq_layer_t *L, NSUInteger i) {
+    [enc useResource:L->w13 usage:MTLResourceUsageRead];
+    [enc useResource:L->w13s usage:MTLResourceUsageRead];
+    [enc useResource:L->w2 usage:MTLResourceUsageRead];
+    [enc useResource:L->w2s usage:MTLResourceUsageRead];
+    [enc setBuffer:L->xtab offset:0 atIndex:i];
 }
 
 /* expert e's w13 [2I, D] or (w2) w2 [D, I] */
 static inline nn_ref_qmat gq_expert(const gq_layer_t *L, int e, int w2) {
     const float *f = (w2 ? L->f2 : L->f13).contents;
-    if (w2)
-        return (nn_ref_qmat){L->fmt,
-                             L->D,
-                             L->I,
-                             (const uint8_t *)L->w2.contents + L->w2_off + (size_t)e * L->args.w2_stride,
-                             (const uint8_t *)L->w2s.contents + L->w2_soff + (size_t)e * L->args.w2_scale_stride,
-                             f[e]};
+    const int pc = w2 ? NN_XPART_W2 : NN_XPART_W13, ps = w2 ? NN_XPART_W2S : NN_XPART_W13S;
     return (nn_ref_qmat){L->fmt,
-                         2 * L->I,
-                         L->D,
-                         (const uint8_t *)L->w13.contents + L->w13_off + (size_t)e * L->args.w13_stride,
-                         (const uint8_t *)L->w13s.contents + L->w13_soff + (size_t)e * L->args.w13_scale_stride,
+                         w2 ? L->D : 2 * L->I,
+                         w2 ? L->I : L->D,
+                         (const uint8_t *)gq_part_buf(L, pc).contents + L->off[pc][e],
+                         (const uint8_t *)gq_part_buf(L, ps).contents + L->off[ps][e],
                          f[e]};
 }
 

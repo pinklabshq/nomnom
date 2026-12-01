@@ -299,7 +299,7 @@ static void attention(px_t *x, const nn_layer_wt_t *L, int v, const size_t u[3],
 
 /* §3.4 and L9-L11 over the chunk from y at yo: router logits, selection, the tokens grouped per
  * expert, the two expert GEMMs, the weighted sum m, then h_out = bf16(r + SConv(m)) over S[nb] */
-static void moe(px_t *x, const nn_layer_wt_t *L, int v, size_t yo) {
+static void moe(px_t *x, const nn_layer_wt_t *L, int l, int v, size_t yo) {
     const nn_dims_t *m = x->m;
     const nn_pf_layout_t *P = &x->L;
     const int T = x->T;
@@ -328,13 +328,11 @@ static void moe(px_t *x, const nn_layer_wt_t *L, int v, size_t yo) {
     nn_set_bytes(x->e, &ga, sizeof ga, NN_MGRP_BUF_ARGS);
     nn_dispatch(x->e, x->pp->group, 1, 1, 1, NN_MGRP_TG);
 
-    const nn_moet_args ma = {(int32_t)m->D,  (int32_t)m->I, k,
-                             (int32_t)m->D,  (int32_t)m->D, L->w13_stride,
-                             L->w13_sstride, L->w2_stride,  L->w2_sstride};
+    const nn_moet_args ma = {(int32_t)m->D, (int32_t)m->I, k, E, (int32_t)m->D, (int32_t)m->D};
+    const NSUInteger xo = (NSUInteger)l * NN_XPARTS * (NSUInteger)E * 8;
     const int nv = L->xfmt == NN_QFMT_NVFP4;
     PROF(x, NN_PG_W13);
-    nn_set_buf(x->e, L->w13.buf, L->w13.off, NN_MOET_BUF_W);
-    nn_set_buf(x->e, L->w13.sbuf, L->w13.soff, NN_MOET_BUF_S);
+    nn_set_buf(x->e, x->w->xtab, xo, NN_MOET_BUF_XTAB);
     /* MXFP8 reads no factor; any buffer satisfies the binding */
     if (nv) sw(x, &L->factors, NN_MOET_BUF_FACTOR);
     else sx(x, P->rw, NN_MOET_BUF_FACTOR);
@@ -357,8 +355,7 @@ static void moe(px_t *x, const nn_layer_wt_t *L, int v, size_t yo) {
     sx(x, P->hdr, NN_MOET_BUF_HDR);
     nn_set_bytes(x->e, &ma, sizeof ma, NN_MOET_BUF_ARGS);
 #endif
-    nn_set_buf(x->e, L->w2.buf, L->w2.off, NN_MOET_BUF_W);
-    nn_set_buf(x->e, L->w2.sbuf, L->w2.soff, NN_MOET_BUF_S);
+    nn_set_buf(x->e, x->w->xtab, xo, NN_MOET_BUF_XTAB);
     if (nv) nn_set_buf(x->e, L->factors.buf, L->factors.off + (uint64_t)E * 4, NN_MOET_BUF_FACTOR);
     sx(x, P->act, NN_MOET_BUF_X);
     sx(x, P->dout, NN_MOET_BUF_OUT);
@@ -424,7 +421,7 @@ static void layer(px_t *x, int l, int v, int j) {
         xin = P->xg;
     }
     rmsw(x, x->X, xin, &L->mlp_norm, x->X, P->u, x->T);
-    moe(x, L, v, P->u);
+    moe(x, L, l, v, P->u);
 }
 
 static void blit(px_t *x, id<MTLBuffer> src, size_t so, id<MTLBuffer> dst, size_t dof, size_t n) {

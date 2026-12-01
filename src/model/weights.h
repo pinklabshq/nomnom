@@ -63,11 +63,8 @@ typedef struct {
     nn_wt_t ctl_down[4], ctl_forget[4], ctl_gain[4]; /* q (controllers.attn, ambiguity 12), k, v, mlp */
     /* bytes from one controller's data to the next one's: [0] down, [1] forget and gain */
     uint32_t ctl_stride[2];
-    int xfmt; /* NN_QFMT_* */
-    nn_wt_t w13, w2;
+    int xfmt;        /* NN_QFMT_* */
     nn_wt_t factors; /* NVFP4: f32 [2, E], row 0 w13, row 1 w2 */
-    uint32_t w13_stride, w13_sstride;
-    uint32_t w2_stride, w2_sstride;
 } nn_layer_wt_t;
 
 typedef struct {
@@ -86,7 +83,8 @@ typedef struct nn_weights {
     int n_spans, cap_spans;
     uint64_t own_bytes, own_at;
     uint8_t *own_p;
-    id<MTLBuffer> own; /* tensors the checkpoint splits or misaligns, and the expert factors */
+    id<MTLBuffer> own;  /* tensors the checkpoint splits or misaligns, and the expert factors */
+    id<MTLBuffer> xtab; /* u64 [NN_LAYERS][NN_XPARTS][E]: expert part GPU addresses */
     int binding;
     id<MTLBuffer> msgq; /* f32 [NN_LOOP_LAYERS][4][D]: q, k, v, mlp message queries (§2.1, ambiguity 11) */
     id residency;
