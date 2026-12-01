@@ -8,7 +8,7 @@
 
 ## Testing
 
-- [ ] `make check` passes (test suite, mutation pass, ASan/UBSan run; skips are fine when model files are missing)
+- [ ] `make check` passes (test suite, mutation pass, ASan/UBSan run; skips are fine when checkpoint files are missing)
 - [ ] Engine, executor or tokenizer change: the tests that exercise it ran (`t_hf`, `t_exec_tiny`, `t_exec_real`, `t_generate`, `t_tok_model`)
 - [ ] Performance-relevant change: before/after numbers included below
 

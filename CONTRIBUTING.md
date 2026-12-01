@@ -24,7 +24,7 @@ nomnom builds and runs only on Apple Silicon Macs with macOS 15 or later. You ne
 make check
 ```
 
-runs the test suite, the mutation pass and the suite again under ASan and UBSan. It must pass before you open a PR. Skipped tests are fine when you lack the model files, but if your change touches the checkpoint reader, the executor or the tokenizer, run the tests that exercise them (`t_hf`, `t_exec_tiny`, `t_exec_real`, `t_generate`, `t_tok_model`) and say so in the PR.
+runs the test suite, the mutation pass and the suite again under ASan and UBSan. It must pass before you open a PR. Skipped tests are fine when you lack the checkpoint files, but if your change touches the checkpoint reader, the executor or the tokenizer, run the tests that exercise them (`t_hf`, `t_exec_tiny`, `t_exec_real`, `t_generate`, `t_tok_model`) and say so in the PR.
 
 The code must compile without warnings under `-Wall -Wextra -Werror -Wshadow -Wstrict-prototypes -Wmissing-prototypes`. Run `make fmt` before committing.
 

@@ -377,11 +377,11 @@ Each result names its probe, command and date. All were taken on AC power with `
 | 33.6 | 128.9 | 260 |
 | 67.1 | 254.3 | 264 |
 
-A dispatch reaches about 215 GB/s at 2-4 MB and 260 GB/s only past 32 MB; at 4 MB the ramp costs about 3.4 us, the gap between the 19.5 us measured and the 16.1 us the bytes take at 260 GB/s. The decode's `wo` (4 MB per visit) sits in that range.
+A dispatch reaches about 215 GB/s at 2-4 MB and 260 GB/s only past 32 MB; at 4 MB the ramp costs about 3.4 us, the gap between the 19.5 us measured and the 16.1 us the bytes take at 260 GB/s. The decode's `wo` is 14 MB per visit at the checkpoint's precision, just past that range.
 
 ### 10.3 GPU clock during decode (H6, first sample)
 
-`sudo -n /usr/bin/powermetrics --samplers gpu_power -i 100 -n 120` during `nomnom bench <q4> --prompt-tokens 64 --decode 512 --reps 3`: 109 of 120 samples at 1,578 MHz (the top state), the rest at 338 MHz between runs. During `nomnom ppl`, whose GPU work alternates with CPU scoring, the GPU sat at 1,312 MHz with 98% residency.
+`sudo -n /usr/bin/powermetrics --samplers gpu_power -i 100 -n 120` during `nomnom bench` on the former 4-bit model with `--prompt-tokens 64 --decode 512 --reps 3`: 109 of 120 samples at 1,578 MHz (the top state), the rest at 338 MHz between runs. During `nomnom ppl`, whose GPU work alternates with CPU scoring, the GPU sat at 1,312 MHz with 98% residency.
 
 ### 10.4 Weight decoders in a GEMV shape (H3)
 

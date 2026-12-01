@@ -1,6 +1,6 @@
 # Architecture
 
-nomnom runs one model, Inkling-2-Mini (`docs/inkling2.md`), on the GPU of an Apple Silicon Mac. This document describes how the code is organized and what happens between opening a model file and printing a token. It stays at the level that changes slowly. For the exact kernel sequence of a token, read `src/model/graph.h` and `src/model/graph.m`; they change as kernels are fused.
+nomnom runs one model, Inkling-2-Mini (`docs/inkling2.md`), on the GPU of an Apple Silicon Mac. This document describes how the code is organized and what happens between opening a checkpoint directory and printing a token. It stays at the level that changes slowly. For the exact kernel sequence of a token, read `src/model/graph.h` and `src/model/graph.m`; they change as kernels are fused.
 
 ## 1. Components
 
@@ -28,7 +28,7 @@ nomnom runs one model, Inkling-2-Mini (`docs/inkling2.md`), on the GPU of an App
 |---|---|
 | `src/api` | `src/api/nomnom.c`: the public API in `include/nomnom/nomnom.h`. Opens the model, owns contexts, runs `nn_generate` and `nn_step_batch`, keeps `nn_stats_t`. `gen.h` is the token side of a generation (picking, penalties, UTF-8 withholding, stop strings, the callback), which `nn_generate` and the server share. `test_hooks.h` exposes the executor context behind a public one to the tests. |
 | `src/format` | `hf.c` (the Hugging Face checkpoint directory reader), `nn_config.c` (the model config fields and their limits), `safetensors.c` (one safetensors file), `sha256.c` (multithreaded region hashing), `map.c` (mmap), `json_walk.c`, `fail.c` (the readers' error helper). |
-| `src/model` | `weights.m` (file to Metal buffers), `ctx.m` (per-sequence GPU state), `graph.m` (encodes one token), `prefill.m` (encodes a chunk of prompt tokens with the batched kernels), `rows.m` (encodes a multi-row decode step, `docs/multirow.md`), `exec.m` (runs tokens, owns command buffers), `enc.h` (encoder helpers shared by the graph, the prefill and the context layout), `prof.h` (kernel-group marks for `make profile`; empty unless compiled with `NN_PROFILE`). |
+| `src/model` | `weights.m` (checkpoint to Metal buffers), `ctx.m` (per-sequence GPU state), `graph.m` (encodes one token), `prefill.m` (encodes a chunk of prompt tokens with the batched kernels), `rows.m` (encodes a multi-row decode step, `docs/multirow.md`), `exec.m` (runs tokens, owns command buffers), `enc.h` (encoder helpers shared by the graph, the prefill and the context layout), `prof.h` (kernel-group marks for `make profile`; empty unless compiled with `NN_PROFILE`). |
 | `src/gpu` | `device.m` (device, queue, library, pipeline cache, no-copy wrapping, residency sets), `abi.h` (the host/kernel contract, `docs/kernels.md`), `kv_layout.h`, `kernels/` (Metal sources). |
 | `src/tok` | `tok_build.c` (the tokenizer blob, built from a checkpoint directory), `tokenizer.c` (byte-level BPE over that blob), `pretok.c` (the o200k split regex, hand-written over the tables in `unicode_tables.h`), `chat_template.c`. |
 | `src/sample` | `sampler.c`: penalties, temperature, top-k, top-p, min-p, categorical draw; `nn_argmax` for greedy. |
@@ -38,16 +38,15 @@ nomnom runs one model, Inkling-2-Mini (`docs/inkling2.md`), on the GPU of an App
 
 | Command | File | What it does |
 |---|---|---|
-| `nomnom convert <hf_dir> -o <out.nnq> [--quant q4\|native] [--unembed nvfp4\|mxfp8] [--unembed-proxy] [--threads N]` | `convert.c`, `quant.c`, `src/tok/tok_build.c` | Checkpoint to `.nnq`. Checks every tensor name, dtype and shape against `docs/inkling2.md` §2, requantizes for q4, writes the regions in parallel, writes the header last, fsyncs and renames into place. |
-| `nomnom convert --add-proxy <in.nnq> -o <out.nnq> [--threads N]` | `convert.c`, `quant.c` | Add `unembed.proxy_u2h` to an existing q4 file, writing a new file and leaving the input unchanged. |
-| `nomnom verify <file.nnq>` | `cmd_verify.c` | Opens the file with full validation and checks every SHA-256. |
+| `nomnom pull <model>` | `cmd_models.c`, `model.c` | Downloads the checkpoint's files into the Hugging Face hub cache and prints the snapshot path. |
+| `nomnom list` | `cmd_models.c` | Cached models with their sizes and snapshot paths. |
 | `nomnom run <model> --prompt <text> [...]` | `cmd_run.c` | One generation. `--chat` renders the prompt as a user turn and prints only the answer. |
 | `nomnom chat <model> [...]` | `cmd_chat.c` | Interactive chat, one user turn per input line. |
 | `nomnom bench <model> [...]` | `cmd_bench.c` | Prefill, TTFT and decode throughput (`docs/benchmarking.md`). |
 | `nomnom ppl <model> [<text-file>] [...]` | `cmd_ppl.c` | Perplexity and top-1 accuracy over a text, and logit agreement with `tools/ref` fixtures (`docs/benchmarking.md` §7). |
 | `nomnom serve <model> [--host] [--port] [--ctx] [--parallel]` | `cmd_serve.c`, `serve.c`, `http.c` | OpenAI-compatible HTTP server: `POST /v1/chat/completions`, `POST /v1/completions` (streaming or not), `GET /v1/models`, `GET /health`. Requests run together in batched decode steps (section 5). |
 
-`model` is an alias (`inkling-2-mini`), an `org/repo` id, or a checkpoint directory; `model.c` resolves it against the Hugging Face hub cache and downloads the checkpoint's needed files when they are missing.
+`model` is an alias (`inkling-2-mini`), an `org/repo` id, or a checkpoint directory; `model.c` resolves it against the Hugging Face hub cache (`$HF_HUB_CACHE`, else `$HF_HOME/hub`, else `~/.cache/huggingface/hub`) and downloads the checkpoint's needed files when they are missing. `HF_TOKEN` is used for gated repos.
 
 The runtime reads the checkpoint's safetensors itself, so `apps/` only resolves a model name to a directory.
 
@@ -58,18 +57,20 @@ The runtime reads the checkpoint's safetensors itself, so `apps/` only resolves 
 `nn_model_open(path, opts, &m)` in `src/api/nomnom.c` checks the options (context 1 to 32768 positions, default 4096; prefill chunk 1 to 512 tokens, default 512), then calls `nn_exec_model_open` (`src/model/exec.m`):
 
 1. **GPU init** (`src/gpu/device.m`). Creates the device and one command queue, and loads the kernel library: the embedded metallib if the build has one, otherwise the generated MSL source compiled at runtime.
-2. **Weights** (`nn_weights_open`, `src/model/weights.m`):
+2. **Weights, planned** (`nn_weights_open`, `src/model/weights.m`):
    - `hf_open` maps `config.json` and the safetensors file, or every shard the index lists, and computes the directory's identity over the config and shard headers (`src/format/hf.h`).
    - `check_dims` rejects any configuration the graph does not implement: 24 layers, blocks of 6, loop core 6..17 with 3 passes, conv width 4, 3 query heads per KV head, the MoE activation softcaps 4 and 25 that the expert kernels hardcode, and the dimension limits the kernels assume. A checkpoint for another model fails here with `NN_E_UNSUPPORTED`.
-   - `walk` resolves every tensor the graph reads and records the byte spans of those tensors in their shards; every NVFP4 scale tensor is also scanned for NaN codes. Nothing outside those spans is read: the vision tower and the MTP drafter never become resident.
+   - `walk` resolves every tensor the graph reads and records the byte spans of the tensors bound in place; every NVFP4 scale tensor is also scanned for NaN codes. Only those spans and the copied tensors are read: the vision tower and the MTP drafter never become resident. The same pass counts the bytes that must be copied instead of bound in place.
+   - The planned weight total is those spans plus the owned buffer and the message-query buffer.
+3. **Working-set check** (`fits`). Before any Metal buffer wraps the weights, the planned weights, one context, the rollback capture and a full prefill chunk's scratch must fit in the device's `recommendedMaxWorkingSetSize`; otherwise open fails with `NN_E_UNSUPPORTED`. The error prints the `sudo sysctl iogpu.wired_limit_mb=<N>` command that would make room, or says the machine cannot give the GPU that much. On a 24 GB Mac the official checkpoint's 18.9 GB leaves no room for a context at the default limit, so this is the failure a first run sees.
+4. **Weights, mapped** (`nn_weights_load`):
    - `wrap_spans` merges overlapping spans and wraps each run in **no-copy `MTLBuffer`s** (`newBufferWithBytesNoCopy`, shared storage, untracked hazards). A buffer starts on the page below its first span and takes the following spans of the same shard while they are close (within `NN_WT_GAP`) and the buffer stays within the device's `maxBufferLength`, so no tensor straddles two buffers.
-   - The same walk binds every tensor to `(buffer, offset, format, factor)` in the second pass. A dense tensor whose offset is not 16-byte aligned is copied into one owned buffer instead; the expert parts must be 16-byte aligned per expert and are bound in place. The fused attention input projection and the loop controllers are copied into that buffer because the checkpoint stores them as separate tensors, and the message queries are reordered there (`docs/inkling2.md` §2.1, ambiguity 11). The graph never looks a tensor up by name.
+   - The second `walk` binds every tensor to `(buffer, offset, format, factor)`. A dense tensor whose offset is not 16-byte aligned is copied into the owned buffer. The fused attention input projection (four separate tensors) and the twelve controller matrices of each loop layer are copied there too, the latter down, forget and gain per controller so the message-gate kernels reach them at a fixed stride (`docs/inkling2.md` §2.4). The message queries are reordered into their own buffer (`docs/inkling2.md` §2.1, ambiguity 11). An NVFP4 expert part whose per-expert span is misaligned is copied with every expert on a 16-byte boundary, and each NVFP4 layer's factor vectors `f_e` are computed into the owned buffer (`docs/inkling2.md` §5.2). Everything else stays in place. The graph never looks a tensor up by name.
    - All weight buffers go into one **residency set** committed on the queue (`nn_gpu_residency_new`, macOS 15 and later), so the whole model stays resident instead of being paged in by the first command buffer that touches it.
-3. **Pipelines** (`nn_pipes_init`, `src/model/graph.m`). Builds every pipeline the graph uses, specialized by function constants (bf16 rounding, softcap, weight format, fused epilogues). `nn_gpu_pipeline_fc` caches them by name and constant values.
-4. **Working-set check.** Weight bytes plus one context must fit in the device's `recommendedMaxWorkingSetSize`; otherwise open fails with `NN_E_UNSUPPORTED` and says how much was needed.
-5. **Tokenizer.** `nn_tok_build` reads `tiktoken/tokenizer.model`, `tokenizer_config.json` and `generation_config.json` from the directory into one blob, and `nn_tok_open` validates it. A checkpoint without a tokenizer opens without one; the text functions then return `NN_E_UNSUPPORTED`.
+5. **Pipelines** (`nn_pipes_init`, `src/model/graph.m`). Builds every pipeline the graph uses, specialized by function constants (bf16 rounding, softcap, weight format, fused epilogues). `nn_gpu_pipeline_fc` caches them by name and constant values.
+6. **Tokenizer.** `nn_tok_build` reads `tiktoken/tokenizer.model`, `tokenizer_config.json` and `generation_config.json` from the directory into one blob, and `nn_tok_open` validates it. A checkpoint without a tokenizer opens without one; the text functions then return `NN_E_UNSUPPORTED`.
 
-The shards stay mapped until `nn_model_close`. Nothing is copied: the GPU reads the page cache.
+The shards stay mapped until `nn_model_close`. Tensors bound in place are read from the page cache; the copied tensors live in the owned buffer.
 
 ## 3. Context state
 
@@ -89,7 +90,7 @@ Contexts cannot drop positions. The short-conv states hold only the latest three
 
 **Copies and snapshots move only live KV rows.** At position `pos` a visit uses rows `[0, min(pos, rows))` of each head's K and V half: all rows of a local ring once it has wrapped, and the first `pos` rows of a global visit. `nn_ctx_copy` blits only those row runs, plus the conv states and logits slots; rows past `pos` may be stale in the destination because attention and the next writes never read them before overwriting them.
 
-A persistent snapshot is version 2: a 128-byte header, the token ids as int32, the active KV row runs of every visit concatenated in visit, half and head order with no padding, the conv states, and the two logits slots. The header's KV size is the compact byte count, not the reserved size of the KV buffer; the loader recomputes it from `pos` and the bf16 row size and rejects any mismatch. `nn_ctx_snapshot` captures this exact file layout into one shared-storage buffer with one GPU blit command buffer and no file I/O. `nn_snap_write` writes that buffer atomically (temporary file, fsync, rename, directory fsync) and touches neither the GPU nor the context, so a server can write it on a background thread while inference continues. `nn_ctx_save` is capture, write and free. Loading validates the header, model, sizes, file length and ids before touching the context, then reads the compact KV through a staging buffer of at most 64 MB and scatters it into the active rows. A failure before overwriting starts leaves the context unchanged; after overwriting starts it resets the context to position 0.
+A persistent snapshot is version 2: a 128-byte header, the token ids as int32, the active KV row runs of every visit concatenated in visit, half and head order with no padding, the conv states, and the two logits slots. The header carries the checkpoint identity and the total size of its shards (`src/format/hf.h`), so a snapshot written for another checkpoint is rejected at load. Its KV size is the compact byte count, not the reserved size of the KV buffer; the loader recomputes it from `pos` and the bf16 row size and rejects any mismatch. `nn_ctx_snapshot` captures this exact file layout into one shared-storage buffer with one GPU blit command buffer and no file I/O. `nn_snap_write` writes that buffer atomically (temporary file, fsync, rename, directory fsync) and touches neither the GPU nor the context, so a server can write it on a background thread while inference continues. `nn_ctx_save` is capture, write and free. Loading validates the header, identity, sizes, file length and ids before touching the context, then reads the compact KV through a staging buffer of at most 64 MB and scatters it into the active rows. A failure before overwriting starts leaves the context unchanged; after overwriting starts it resets the context to position 0.
 
 ## 4. One token on the GPU
 
@@ -122,7 +123,7 @@ Design points:
 
 **Prompts** run in chunks of `nn_open_opts_t.chunk` tokens (0 means 512; `src/model/prefill.m`). Each chunk is one command buffer that runs all 48 visits over every token of the chunk, visit by visit, using the batched kernels (`gemm_*`, `*_T`, `attn_prefill`). That order is exact because a visit depends only on earlier visits and earlier positions (`docs/inkling2.md` §3.6). Two chunks are in flight at once. Only the last token runs the vocabulary head unless every row's logits are requested; then the unembedding runs 64 rows at a time. Prefill scratch (213 MB at 512 tokens) is allocated on first use, and the chunk is halved until weights, contexts and scratch fit the Metal working set. `chunk = 1` runs prompts token by token through the decode graph.
 
-**Decode** has two paths.
+**A single-row step** has two paths.
 
 - **Greedy** (`nn_exec_greedy_submit`, `nn_exec_greedy_wait`, `nn_exec_greedy_cancel` in `src/model/exec.m`). The decode graph also runs `argmax` over the logits on the GPU (ties go to the lowest id) and writes the chosen id into the arena. A step submitted without a token reads its input from there, so the next step can be queued before the CPU has seen the current token. At most two steps are in flight. `nn_exec_greedy_wait` waits for the oldest and returns the token it picked. `nn_exec_greedy_cancel` rolls back a step that was queued behind another: it restores the conv states from a snapshot taken when the step was queued and moves the position back; the KV rows it wrote lie past the position, where the next step overwrites them.
 - **Sampled** (`nn_decode_step`). One `nn_exec_run` with `n = 1`, which waits for the command buffer; the CPU then reads the logits.
@@ -131,13 +132,13 @@ Design points:
 
 ## 5. Generation
 
-`nn_generate` (`src/api/nomnom.c`) is the loop the CLI and server use:
+`nn_generate` (`src/api/nomnom.c`) is the generation loop; the CLI uses it, and the server runs the same token side through `src/api/gen.h`:
 
 1. `nn_prefill` runs the prompt; only the last row's logits are kept.
-2. The CPU picks the first token from the prompt's f32 logits in the shared arena: `nn_argmax` for greedy (ties go to the lowest id), or the sampler (`src/sample/sampler.c`) when temperature or a penalty is set. With the sampler, every later token is picked the same way. On a checkpoint whose kernels can run multi-row steps, greedy and sampled generation run synchronous prompt-lookup speculative steps (`docs/multirow.md` §10). Otherwise greedy generation is pipelined: the loop submits the first token and the step after it, then each iteration waits for the oldest step's token (picked on the GPU, section 4) and queues one more step, so the GPU computes the next token while the CPU detokenizes and delivers the current one.
+2. The CPU picks the first token from the prompt's f32 logits in the shared arena: `nn_argmax` for greedy (ties go to the lowest id), or the sampler (`src/sample/sampler.c`) when temperature or a penalty is set. With the sampler, every later token is picked the same way. Greedy and sampled generation then run synchronous prompt-lookup speculative steps (`docs/multirow.md` §10): the CPU drafts from the token history and one multi-row step verifies the drafts and the target's own next token. The official checkpoint always supports those steps; on a checkpoint that does not, greedy generation is pipelined instead: the loop submits the first token and the step after it, then each iteration waits for the oldest step's token (picked on the GPU, section 4) and queues one more step, so the GPU computes the next token while the CPU detokenizes and delivers the current one.
 3. The streaming detokenizer withholds bytes until they form complete UTF-8. Text that could be the start of a stop string is held back too. The callback gets final text only.
-4. Generation ends at EOS (unless `ignore_eos`), `max_tokens`, a stop string, the callback's request, or the context end (`NN_E_CTX`). The token that ends generation is not run through the model: in greedy mode, a step already queued for it is rolled back with `nn_exec_greedy_cancel`.
-5. Otherwise the loop repeats. With the sampler, `nn_decode_step` first runs the token. In greedy mode that step is already in flight, and the loop queues the one after it unless that step would pass `max_tokens` or the end of the context.
+4. Generation ends at EOS (unless `ignore_eos`), `max_tokens`, a stop string, the callback's request, or the context end (`NN_E_CTX`). The token that ends generation is not run through the model: a speculative run is trimmed back to the last emitted token, and in the pipelined fallback a step already queued for it is rolled back with `nn_exec_greedy_cancel`.
+5. Otherwise the loop repeats. With the sampler on the fallback path, `nn_decode_step` first runs the token. In the pipelined greedy fallback the step is already in flight, and the loop queues the one after it unless that step would pass `max_tokens` or the end of the context.
 
 **Several sequences.** A caller with several contexts runs each prompt with `nn_prefill`, then steps all of them together with `nn_step_batch` (up to `NN_BATCH_MAX` = 16 contexts a call). Steps are synchronous: the call waits for the GPU, so a context can join or leave between any two steps. `src/api/gen.h` gives such a caller what `nn_generate` does per token.
 
@@ -145,20 +146,22 @@ Design points:
 
 1. Admit queued requests while a context has no request, in arrival order; render and tokenize their prompts and place each in a context (the prompt cache, below).
 2. Prefill prompt tokens, earliest admitted prompts first: all of them while no request is generating, otherwise up to 256, so a long prompt takes several rounds. A prompt's last slice gives its first token.
-3. Step every request that is generating. When any request has a speculative object, one `nn_spec_gen_step_batch` verifies the group and requests without one take part as one-row streams; otherwise `nn_step_batch` runs the group. Greedy requests take the GPU's pick; sampled ones read their own row logits. A greedy request running alone keeps two steps in flight through `nn_step_submit`/`nn_step_wait` (the second submitted with token -1), as `nn_generate` does, so the GPU runs the next step while the CPU streams the current token; the in-flight steps are drained before the request joins a multi-request step, and cancelled when generation ends.
+3. Step every request that is generating. Every request on a checkpoint with multi-row support has a speculative object, so one `nn_spec_gen_step_batch` verifies the group; a request without one takes part as a one-row stream, and a checkpoint that cannot run multi-row steps falls back to `nn_step_batch` or the pipelined single-request path. Greedy requests take the GPU's pick; sampled ones read their own row logits.
 4. Retire the requests whose generation ended (EOS, `max_tokens`, a stop string, the context end, a client that stopped reading) and free their contexts.
 
 The 256-token budget bounds how long new prompts hold up the running requests between two steps.
 
 **Prompt cache.** A context without a request may hold a copy of a recent prompt as it stood after prefill, before generation. When a prompt is fully prefilled, the scheduler copies its context (`nn_ctx_copy`: the KV rows in use, conv states and position, one GPU blit) into a context without a request, an empty one first, else the least recently used cached one. A new request whose token sequence starts with a cached prompt, strictly shorter than its own, starts from a copy of that context (or takes the context over when no other is free) and prefills only the rest; the longest such prompt wins. Requests always take precedence: a cached prompt is evicted, least recently used first, when a request needs its context.
 
+Snapshot paths are keyed by the checkpoint identity plus every `*.safetensors` file's name, size and modification time, so a fine-tune with the same layout does not reuse another checkpoint's snapshots.
+
 With `--prefix-cache`, prefill also stops at the last 512-token boundary of the prompt and of a long system message. At each such position the scheduler calls `nn_ctx_snapshot` (the only GPU work: one blit of the live state into host memory) and queues the snapshot with its path. A writer thread owned by the server writes it with `nn_snap_write`, then evicts least-recently-used snapshots over `--prefix-cache-gb`. Writes to one path are deduplicated while queued or in flight; at most one snapshot is being written, with at most 1 GiB of further snapshots queued. A save over that cap is skipped. The queue has its own lock, and when the server shuts down the scheduler stops first and the writer is then closed and joined after writing every queued snapshot. A lookup skips a path whose write is queued or in flight, so it never reads a snapshot that the atomic rename has not yet published.
 
 A disk probe runs in the context chosen for the new request, which can be the context holding the in-memory hit. A failed `nn_ctx_load_prefix` leaves that context unchanged when it fails before overwriting, but resets it to position 0 once overwriting has started. The probe therefore compares positions, and the fallback uses the in-memory hit whenever it is still there: directly when the probe ran in its context, or through `nn_ctx_copy` when the probe ran in a spare. The request resets its context only when neither the disk nor the memory hit is usable. Corrupt snapshots (`NN_E_FORMAT`, `NN_E_ARG`) are unlinked as before.
 
-Only whole cached prompts are reused, never a shorter part of one. A context cannot go back to an earlier position: the short-conv states keep only the last three inputs, and the local visits' 1024-row rings have overwritten older keys. Snapshotting at the end of the prompt, rather than reusing the context after generation, is what makes multi-turn chat hit: the next turn's prompt repeats the conversation, but the template renders the previous answer without the reasoning the model generated, so the finished context's tokens are not a prefix of it, while the previous prompt is. Responses report the reused tokens as `usage.prompt_tokens_details.cached_tokens`. The token side runs through `src/api/gen.h`, so a request gets what `nn_generate` would give it with the same parameters, up to the multi-row step's f32 summation order. Output goes to the connection thread through a buffer, so a slow client never stalls the batch. A stream that asks for `stream_options.include_usage` gets a final chunk with no choices and the token counts before `[DONE]`, as OpenAI-compatible clients such as the AI SDK expect. On SIGINT or SIGTERM, queued requests get 503 and running ones end at their next token. A checkpoint the batched kernels cannot read is served one request per step.
+Only whole cached prompts are reused, never a shorter part of one. A context cannot go back to an earlier position: the short-conv states keep only the last three inputs, and the local visits' 1024-row rings have overwritten older keys. Snapshotting at the end of the prompt, rather than reusing the context after generation, is what makes multi-turn chat hit: the next turn's prompt repeats the conversation, but the template renders the previous answer without the reasoning the model generated, so the finished context's tokens are not a prefix of it, while the previous prompt is. Responses report the reused tokens as `usage.prompt_tokens_details.cached_tokens`. The token side runs through `src/api/gen.h`, so a request gets what `nn_generate` would give it with the same parameters, up to the multi-row step's f32 summation order. Output goes to the connection thread through a buffer, so a slow client never stalls the batch. A stream that asks for `stream_options.include_usage` gets a final chunk with no choices and the token counts before `[DONE]`, as OpenAI-compatible clients such as the AI SDK expect. On SIGINT or SIGTERM, queued requests get 503 and running ones end at their next token.
 
-`nn_stats` accumulates prompt and generated token counts, prefill and decode time, TTFT of the last call, load time, mapped weight bytes and reserved KV bytes. With the sampler, decode time sums the `nn_decode_step` calls. In greedy mode it is the wall time from the first submitted step to the end of the loop, including detokenization and the callback.
+`nn_stats` accumulates prompt and generated token counts, prefill and decode time, TTFT of the last call, load time, mapped weight bytes and reserved KV bytes. A speculative chain measures its wall time from the first step to the end, including detokenization and the callback. On the fallback path with the sampler, decode time sums the `nn_decode_step` calls; in the pipelined greedy fallback it is the wall time from the first submitted step to the end of the loop.
 
 ## 6. Tokenizer and chat
 
@@ -170,11 +173,11 @@ The tokenizer (`src/tok/tokenizer.c`) splits raw text on special tokens first (l
 
 ## 7. Memory
 
-The checkpoint's dense tensors stay bf16 and its experts keep their NVFP4 or MXFP8 encodings, so the resident weights are the checkpoint's own bytes for the tensors the graph reads. `nn_stats_t.weights_bytes` reports the total the open counted; the size and the number of contexts that fit are pending re-measurement against the official checkpoint.
+The checkpoint's dense tensors stay bf16 and its experts keep their NVFP4 or MXFP8 encodings, so the resident weights are the checkpoint's own bytes for the tensors the graph reads: 18.9 GB for the official checkpoint. `nn_stats_t.weights_bytes` reports the total the open counted.
 
 | Item | Size | Source |
 |---|---|---|
-| Weights | the checkpoint's own bytes | bf16 dense tensors, the checkpoint's NVFP4/MXFP8 experts, f32 queries (`docs/inkling2.md` §2, §5) |
+| Weights | 18.9 GB | bf16 dense tensors, the checkpoint's NVFP4/MXFP8 experts, f32 queries (`docs/inkling2.md` §2, §5) |
 | KV, global visits | 32,768 B per context position | 8 visits x 2 (K, V) x 8 heads x 128 x 2 B (`docs/inkling2.md` §4.2) |
 | KV, local visits | 4096 B x 40 x min(ctx, 1024) | 167.8 MB once the context reaches 1024 |
 | Conv states | 3.83 MB | 48 visits x 3 x (1024 + 1024 + 2304 + 2304) x 4 B (f32) |
@@ -182,7 +185,7 @@ The checkpoint's dense tensors stay bf16 and its experts keep their NVFP4 or MXF
 
 `nn_ctx_bytes` in `src/model/ctx.m` computes the context total. At the default 4096 positions a context takes about 0.31 GB; at the 32,768 maximum, about 1.25 GB, of which the global KV is exactly 1 GiB.
 
-At model open the engine requires weights plus one context to fit in Metal's `recommendedMaxWorkingSetSize`. On a 24 GB M4 Pro that limit is 19.07 GB. Each further `nn_ctx_new` must fit beside the weights and the other contexts together with a full chunk's prefill scratch and the multi-row scratch, which all contexts share; otherwise it fails and `nn_last_error` says how many contexts fit. The context bytes are independent of the weights:
+At model open the engine requires weights plus one context to fit in Metal's `recommendedMaxWorkingSetSize`, together with the rollback capture and a full prefill chunk's scratch. On a 24 GB M4 Pro that limit is 19.07 GB, below the official checkpoint's 18.9 GB plus a context, so the open fails until the wired limit is raised. Each further `nn_ctx_new` must fit beside the weights and the other contexts together with the prefill scratch and the multi-row scratch, which all contexts share; otherwise it fails and `nn_last_error` says how many contexts fit. The context bytes are independent of the weights:
 
 | Positions per context | Bytes per context |
 |---:|---:|
@@ -207,7 +210,7 @@ Each of these is a deliberate limit of the current code, not a bug:
 | Context above 32k | `NN_CTX_MAX` is 32768 in `src/api/nomnom.c`. |
 | More than 16 sequences per step | `NN_BATCH_MAX`; the server queues requests beyond its pool. |
 | Contexts of different capacities | Every context of a model has `nn_open_opts_t.ctx` positions: the multi-row step passes per-visit offsets once for all rows. |
-| Batched steps on some checkpoints | The multi-row kernels read NVFP4 dense weights and message gates; a checkpoint whose dense tensors are bf16 is refused for more than one row (`docs/multirow.md` §8). |
 | Dropping positions | The API has only `nn_ctx_reset` (section 3). |
+| Other precisions | The engine reads the checkpoint's own BF16 dense tensors and unembedding and its NVFP4 or MXFP8 experts; there is no quantizer or 4-bit build. |
 | Other models | `hf_open` requires Inkling-2's tensor names and `check_dims` its layer layout. |
 | Weights larger than the working set | All weights stay resident; there is no expert streaming from disk. |
