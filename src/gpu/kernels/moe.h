@@ -66,6 +66,12 @@ static inline float route_denom(threadgroup const float *ssel, int k) {
     return sum + 1e-20f;
 }
 
+/* part of expert e through a layer's address table (abi.h NN_XPART_*): a GPU address as a Metal 3
+ * device pointer */
+static inline device const uchar *moe_xpart(device const ulong *xtab, int part, int E, int e) {
+    return (device const uchar *)xtab[part * E + e];
+}
+
 /* M4, §6: the expert GEMM outputs g, u are bf16; the activation runs in f32 on them and rounds
  * (M:768-771) */
 static inline float moe_act(float g, float u) {

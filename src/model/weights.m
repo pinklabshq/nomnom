@@ -28,6 +28,8 @@ static int fail(int rc, char *err, size_t errlen, const char *fmt, ...) {
 
 static int pow2(int64_t v) { return v > 0 && (v & (v - 1)) == 0; }
 
+static uint64_t xtab_bytes(const nn_dims_t *dm) { return (uint64_t)NN_LAYERS * NN_XPARTS * (uint64_t)dm->E * 8; }
+
 /* every limit the kernels put on the dimensions (src/gpu/abi.h) */
 static int check_dims(const nn_config_t *c, nn_dims_t *dm, char *err, size_t errlen) {
     if (c->num_hidden_layers != NN_LAYERS || c->n_layers_per_attn_res_block != NN_BLOCK ||
@@ -463,13 +465,20 @@ static int load_experts(nn_weights_t *w, nn_layer_wt_t *L, int l, char *err, siz
             return fail(NN_E_FORMAT, err, errlen, "tensor %s: expected %s [%lld, %lld, %lld]", t[k]->name,
                         st_dtype_name(want_dt[k]), (long long)E, (long long)rows[k], (long long)cols[k]);
     L->xfmt = nv ? NN_QFMT_NVFP4 : NN_QFMT_MXFP8;
-    L->w13 = L->w2 = (nn_wt_t){0};
-    int rc;
-    if ((rc = bind_part(w, t[0], &L->w13.buf, &L->w13.off, &L->w13_stride, err, errlen)) ||
-        (rc = bind_part(w, t[1], &L->w13.sbuf, &L->w13.soff, &L->w13_sstride, err, errlen)) ||
-        (rc = bind_part(w, t[2], &L->w2.buf, &L->w2.off, &L->w2_stride, err, errlen)) ||
-        (rc = bind_part(w, t[3], &L->w2.sbuf, &L->w2.soff, &L->w2_sstride, err, errlen)))
-        return rc;
+    __unsafe_unretained id<MTLBuffer> buf[NN_XPARTS] = {nil};
+    uint64_t off[NN_XPARTS];
+    uint32_t stride[NN_XPARTS];
+    for (int p = 0; p < NN_XPARTS; p++) {
+        const int rc = bind_part(w, t[p], &buf[p], &off[p], &stride[p], err, errlen);
+        if (rc) return rc;
+    }
+    if (w->binding) {
+        uint64_t *tab = (uint64_t *)w->xtab.contents + (uint64_t)l * NN_XPARTS * E;
+        for (int p = 0; p < NN_XPARTS; p++) {
+            const uint64_t base = buf[p].gpuAddress + off[p];
+            for (int64_t e = 0; e < E; e++) tab[p * E + e] = base + (uint64_t)e * stride[p];
+        }
+    }
     return nv ? load_factors(w, L, l, err, errlen) : 0;
 }
 
@@ -649,7 +658,7 @@ int nn_weights_open(nn_weights_t **out, const char *dir, char *err, size_t errle
         return rc;
     }
     merge_spans(w);
-    uint64_t bytes = w->own_bytes + (uint64_t)(4 * NN_LOOP_LAYERS * w->dm.D) * 4;
+    uint64_t bytes = w->own_bytes + xtab_bytes(&w->dm) + (uint64_t)(4 * NN_LOOP_LAYERS * w->dm.D) * 4;
     for (int i = 0; i < w->n_spans; i++) bytes += w->spans[i].hi - w->spans[i].lo;
     w->bytes = (size_t)bytes;
     *out = w;
@@ -692,12 +701,16 @@ static int wrap_spans(nn_weights_t *w, nn_gpu_t *g, size_t max_chunk, char *err,
         w->cend[c] = end;
         bytes += b.length;
     }
-    w->bytes = (size_t)(bytes + w->own_bytes + (uint64_t)(4 * NN_LOOP_LAYERS * w->dm.D) * 4);
+    w->bytes = (size_t)(bytes + w->own_bytes + xtab_bytes(&w->dm) + (uint64_t)(4 * NN_LOOP_LAYERS * w->dm.D) * 4);
     return 0;
 }
 
 int nn_weights_load(nn_weights_t *w, nn_gpu_t *g, size_t max_chunk, char *err, size_t errlen) {
     int rc = wrap_spans(w, g, max_chunk, err, errlen);
+    if (rc == NN_OK) {
+        w->xtab = nn_gpu_alloc(g, (size_t)xtab_bytes(&w->dm), 0);
+        if (!w->xtab) rc = fail(NN_E_GPU, err, errlen, "expert address table allocation failed");
+    }
     if (rc == NN_OK && w->own_bytes) {
         w->own = nn_gpu_alloc(g, (size_t)w->own_bytes, 0);
         if (!w->own)
@@ -711,9 +724,10 @@ int nn_weights_load(nn_weights_t *w, nn_gpu_t *g, size_t max_chunk, char *err, s
         rc = walk(w, err, errlen);
     }
     if (rc == NN_OK) {
-        NSMutableArray<id<MTLBuffer>> *all = [NSMutableArray arrayWithCapacity:(NSUInteger)w->n_chunks + 2];
+        NSMutableArray<id<MTLBuffer>> *all = [NSMutableArray arrayWithCapacity:(NSUInteger)w->n_chunks + 3];
         for (int i = 0; i < w->n_chunks; i++) [all addObject:w->chunk[i]];
         [all addObject:w->msgq];
+        [all addObject:w->xtab];
         if (w->own) [all addObject:w->own];
         w->residency = nn_gpu_residency_new(g, all, err, errlen);
         if (!w->residency) rc = NN_E_GPU;
@@ -732,6 +746,7 @@ void nn_weights_free(nn_weights_t *w, nn_gpu_t *g) {
     free(w->cend);
     free(w->spans);
     w->msgq = nil;
+    w->xtab = nil;
     w->own = nil;
     hf_close(w->hf);
     free(w);

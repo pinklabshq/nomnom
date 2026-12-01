@@ -40,8 +40,7 @@ static inline void moe_dot(device const uchar *codes,
     else q_rows_dot<NN_QFMT_MXFP8, LPR, R, P>(cp, sp, x, (uint)K / 32, sub, false, acc);
 }
 
-kernel void moe_w13_act(device const uchar *w [[buffer(NN_MOE_BUF_W)]],
-                        device const uchar *s [[buffer(NN_MOE_BUF_S)]],
+kernel void moe_w13_act(device const ulong *xtab [[buffer(NN_MOE_BUF_XTAB)]],
                         device const float *factor [[buffer(NN_MOE_BUF_FACTOR)]],
                         device const nn_route &route [[buffer(NN_MOE_BUF_ROUTE)]],
                         device const float4 *y [[buffer(NN_MOE_BUF_X)]],
@@ -51,8 +50,8 @@ kernel void moe_w13_act(device const uchar *w [[buffer(NN_MOE_BUF_W)]],
                         uint sg [[simdgroup_index_in_threadgroup]],
                         uint lane [[thread_index_in_simdgroup]]) {
     const int j = (int)tg.y, e = route.ids[j];
-    device const uchar *codes = w + (ulong)e * a.w13_stride;
-    device const uchar *scales = s + (ulong)e * a.w13_scale_stride;
+    device const uchar *codes = moe_xpart(xtab, NN_XPART_W13, a.E, e);
+    device const uchar *scales = moe_xpart(xtab, NN_XPART_W13S, a.E, e);
     const uint sub = lane % moe_w13_lpr;
     const int first = (int)tg.x * NN_MOE_W13_ROWS_PER_TG + (int)(sg * 32 + lane - sub) / moe_w13_lpr * moe_w13_rl;
     float acc[moe_w13_rl];
@@ -73,8 +72,7 @@ kernel void moe_w13_act(device const uchar *w [[buffer(NN_MOE_BUF_W)]],
 
 /* Simdgroup s computes the tile's rows for slot s; the slots meet in threadgroup memory and are summed
  * in slot order, which is ascending expert id (nn_route). */
-kernel void moe_w2_acc(device const uchar *w [[buffer(NN_MOE_BUF_W)]],
-                       device const uchar *s [[buffer(NN_MOE_BUF_S)]],
+kernel void moe_w2_acc(device const ulong *xtab [[buffer(NN_MOE_BUF_XTAB)]],
                        device const float *factor [[buffer(NN_MOE_BUF_FACTOR)]],
                        device const nn_route &route [[buffer(NN_MOE_BUF_ROUTE)]],
                        device const float4 *act [[buffer(NN_MOE_BUF_X)]],
@@ -94,8 +92,8 @@ kernel void moe_w2_acc(device const uchar *w [[buffer(NN_MOE_BUF_W)]],
     const int j = (int)sg;
     if (j < a.k) {
         const int e = route.ids[j];
-        device const uchar *codes = w + (ulong)e * a.w2_stride;
-        device const uchar *scales = s + (ulong)e * a.w2_scale_stride;
+        device const uchar *codes = moe_xpart(xtab, NN_XPART_W2, a.E, e);
+        device const uchar *scales = moe_xpart(xtab, NN_XPART_W2S, a.E, e);
         float acc[moe_w2_rl];
         moe_dot<moe_w2_lpr, moe_w2_rl, moe_w2_pair>(codes, scales, a.I, first, act + (ulong)j * (uint)a.I / 4, sub,
                                                     acc);
