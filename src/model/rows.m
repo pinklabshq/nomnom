@@ -7,6 +7,7 @@
 #include "gpu/kv_layout.h"
 #include "model/enc.h"
 #include "model/prof.h"
+#include "model/xhop.h"
 #include "nomnom/nomnom.h"
 
 /* columns of the fused u_q projection: [q (H d) | gate (H d) | r (H R) | sink (H)] */
@@ -215,6 +216,7 @@ typedef struct {
     nn_ctx_bufs_t *const *c;
     nn_rows_layout_t L;
     id<MTLBuffer> X, rb;
+    nn_xhop_t *xhop;
     int R, rb_first, rb_n, nb; /* |B|; h lives at S[nb] */
     nn_row rows[NN_ROWS_MAX];
 } rx_t;
@@ -530,6 +532,11 @@ static void moe(rx_t *x, const nn_layer_wt_t *L, int l, int v) {
     sx(x, P->yb, NN_MOER_BUF_OUT);
     nn_set_bytes(x->e, &n4, sizeof n4, NN_MOER_BUF_ARGS);
     nn_dispatch(x->e, x->rp->ybf, nn_cdiv(n4, 256), 1, 1, 256);
+    if (x->xhop) {
+        const int32_t *ids = (const int32_t *)((const uint8_t *)x->X.contents + P->rids);
+        x->e = nn_xhop_encode(x->xhop, x->cb, x->e, l, ids, x->R, k);
+        use_ctx(x);
+    }
 
     /* one launch per tile class a row count can fill: an expert has at most R entries */
     const int nv = L->xfmt == NN_QFMT_NVFP4;
@@ -624,7 +631,8 @@ void nn_rows_encode(id<MTLCommandBuffer> cb,
                     id<MTLBuffer> scratch,
                     id<MTLBuffer> rollback,
                     int rb_first,
-                    int rb_n) {
+                    int rb_n,
+                    nn_xhop_t *xhop) {
     rx_t x = {.cb = cb,
               .p = p,
               .rp = rp,
@@ -634,6 +642,7 @@ void nn_rows_encode(id<MTLCommandBuffer> cb,
               .L = nn_rows_layout(&w->dm, R, c[0]->ctx),
               .X = scratch,
               .rb = rollback,
+              .xhop = xhop,
               .R = R,
               .rb_first = rb_first,
               .rb_n = rb_n};

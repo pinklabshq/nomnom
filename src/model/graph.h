@@ -12,6 +12,8 @@
 #include "model/ctx.h"
 #include "model/weights.h"
 
+typedef struct nn_xhop nn_xhop_t;
+
 /* the batched prefill kernels (model/prefill.h) */
 typedef struct {
     id<MTLComputePipelineState> gemm[2][2];    /* [round][softcap] */
@@ -42,11 +44,16 @@ enum { NN_GRAPH_LOGITS = 1, NN_GRAPH_PICK = 2 };
 /* Encodes one token at position c->pos and advances it. The token is id, or with id < 0 the one the
  * step at c->pos - 1 picked. NN_GRAPH_LOGITS runs the final AttnRes, norm and unembedding (T7, T8),
  * writing f32 [Vu] to logits slot c->pos % 2; NN_GRAPH_PICK also writes their argmax (the greedy next
- * token) to ids slot c->pos % 2. One serial compute encoder (with blits in between when c->trace)
- * covers the whole token. Every visit is the chain AttnRes + norm, the q/k/v projections in one
- * launch, attention, wo + the attention conv, AttnRes + norm, router, w13, w2 + the MLP conv; loop
- * passes 2 and 3 add the message gates. */
-void nn_graph_encode(
-    id<MTLCommandBuffer> cb, const nn_pipes_t *p, const nn_weights_t *w, nn_ctx_bufs_t *c, int32_t id, int flags);
+ * token) to ids slot c->pos % 2. One serial compute encoder (with blits in between when c->trace, and
+ * a new one after each expert-cache hop) covers the whole token. Every visit is the chain AttnRes + norm, the q/k/v
+ * projections in one launch, attention, wo + the attention conv, AttnRes + norm, router, w13, w2 + the MLP conv; loop
+ * passes 2 and 3 add the message gates. With xhop, one expert-cache hop follows every visit's router. */
+void nn_graph_encode(id<MTLCommandBuffer> cb,
+                     const nn_pipes_t *p,
+                     const nn_weights_t *w,
+                     nn_ctx_bufs_t *c,
+                     int32_t id,
+                     int flags,
+                     nn_xhop_t *xhop);
 
 #endif /* NN_GRAPH_H */

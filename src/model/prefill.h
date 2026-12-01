@@ -34,7 +34,8 @@ enum { NN_PF_LOGITS = 1, NN_PF_ROWS = 2 };
 /* Encodes ids[0..T) at positions c->pos.. and advances c->pos by T. NN_PF_LOGITS runs T7-T8 for the
  * last token into logits slot (c->pos + T - 1) % 2 of the arena; NN_PF_ROWS leaves the final-norm
  * output of every token for nn_pf_encode_rows. With c->trace, h after each visit and each visit's
- * expert ids of every token go to c->trace_ph and c->trace_pr. */
+ * expert ids of every token go to c->trace_ph and c->trace_pr. With xhop, one expert-cache hop follows
+ * every visit's grouping pass. */
 void nn_pf_encode(id<MTLCommandBuffer> cb,
                   const nn_pipes_t *p,
                   const nn_weights_t *w,
@@ -42,7 +43,8 @@ void nn_pf_encode(id<MTLCommandBuffer> cb,
                   id<MTLBuffer> scratch,
                   const int32_t *ids,
                   int T,
-                  int flags);
+                  int flags,
+                  nn_xhop_t *xhop);
 
 /* logits f32 [n, Vu] into out for rows r0 .. r0 + n - 1 of the chunk of T tokens nn_pf_encode ran
  * with NN_PF_ROWS; n <= NN_PF_HEAD_ROWS */

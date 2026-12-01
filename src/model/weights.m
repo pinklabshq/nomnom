@@ -419,6 +419,12 @@ static int bind_part(nn_weights_t *w,
     const uint64_t E = (uint64_t)w->dm.E, raw = t->nbytes / E;
     if (!raw || raw > UINT32_MAX)
         return fail(NN_E_UNSUPPORTED, err, errlen, "tensor %s is too large per expert", t->name);
+    if (w->xcached) {
+        *buf = nil;
+        *off = 0;
+        *stride = 0;
+        return 0;
+    }
     if (t->offset % NN_WT_ALIGN || raw % NN_WT_ALIGN) {
         const uint64_t padded = align_up(raw, NN_WT_ALIGN);
         if (padded > UINT32_MAX)
@@ -476,7 +482,7 @@ static int load_experts(nn_weights_t *w, nn_layer_wt_t *L, int l, char *err, siz
         const int rc = bind_part(w, t[p], &buf[p], &off[p], &stride[p], err, errlen);
         if (rc) return rc;
     }
-    if (w->binding) {
+    if (w->binding && !w->xcached) {
         uint64_t *tab = (uint64_t *)w->xtab.contents + (uint64_t)l * NN_XPARTS * E;
         for (int p = 0; p < NN_XPARTS; p++) {
             const uint64_t base = buf[p].gpuAddress + off[p];
@@ -648,10 +654,11 @@ static void merge_spans(nn_weights_t *w) {
     w->n_spans = n + 1;
 }
 
-int nn_weights_open(nn_weights_t **out, const char *dir, char *err, size_t errlen) {
+int nn_weights_open(nn_weights_t **out, const char *dir, int experts_cached, char *err, size_t errlen) {
     *out = NULL;
     nn_weights_t *w = calloc(1, sizeof *w);
     if (!w) return fail(NN_E_IO, err, errlen, "out of memory");
+    w->xcached = experts_cached != 0;
     int rc = hf_open(&w->hf, dir, err, errlen);
     if (rc == NN_OK) rc = check_dims(&w->hf->cfg, &w->dm, err, errlen);
     if (rc == NN_OK) rc = verify_scales(w, err, errlen);
@@ -709,7 +716,9 @@ static int wrap_spans(nn_weights_t *w, nn_gpu_t *g, size_t max_chunk, char *err,
     return 0;
 }
 
-int nn_weights_load(nn_weights_t *w, nn_gpu_t *g, size_t max_chunk, char *err, size_t errlen) {
+int nn_weights_load(nn_weights_t *w, nn_gpu_t *g, size_t max_chunk, int experts_cached, char *err, size_t errlen) {
+    if ((experts_cached != 0) != w->xcached)
+        return fail(NN_E_ARG, err, errlen, "weights open and load disagree on expert caching");
     int rc = wrap_spans(w, g, max_chunk, err, errlen);
     if (rc == NN_OK) {
         w->xtab = nn_gpu_alloc(g, (size_t)xtab_bytes(&w->dm), 0);

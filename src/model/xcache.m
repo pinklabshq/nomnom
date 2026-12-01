@@ -122,6 +122,18 @@ static int scan_formats(nn_xcache_t *c, uint64_t *weight, uint64_t *min_bytes, c
     return NN_OK;
 }
 
+uint64_t nn_xcache_floor_bytes(const nn_weights_t *w) {
+    uint64_t slot[XC_FORMATS] = {0}, total = 0;
+    for (int l = 0; l < NN_LAYERS; l++) {
+        const nn_layer_wt_t *L = &w->layer[l];
+        if ((L->xfmt != NN_QFMT_NVFP4 && L->xfmt != NN_QFMT_MXFP8) || slot[L->xfmt]) continue;
+        for (int p = 0; p < NN_XPARTS; p++) slot[L->xfmt] += align16(L->xsrc[p].raw);
+    }
+    for (int q = 0; q < XC_FORMATS; q++)
+        if (slot[q]) total += bytes_for_slots((uint64_t)w->dm.E, slot[q]);
+    return total;
+}
+
 static int split_budget(
     nn_xcache_t *c, uint64_t bytes, const uint64_t *weight, const uint64_t *min_bytes, char *err, size_t errlen) {
     uint64_t min_sum = 0, weight_sum = 0;

@@ -100,12 +100,17 @@ static int generate(const char *model, int chunk, const int32_t *ids, int T, int
     return rc != NN_OK || out[0] != N_GEN_LONG;
 }
 
-/* the multi-row checks of the header comment; 0 when they could run */
-static int run_rows(const char *model, const int32_t *ids, int T, const float *want, int64_t Vu) {
+/* the multi-row checks of the header comment, with every expert resident (xcache 0) or a pool of xcache
+ * bytes; 0 when they could run */
+/* the cache-mode expert pool: a third of the expert bytes, so most visits evict */
+#define POOL (6ull << 30)
+
+static int run_rows(const char *model, const int32_t *ids, int T, const float *want, int64_t Vu, uint64_t xcache) {
     char err[512];
     nn_exec_model_t *m = NULL;
     nn_exec_ctx_t *c[3] = {NULL};
-    int rc = nn_exec_model_open(&m, model, LONG_POS + 2 * LONG_ROWS, 0, err, sizeof err);
+    int rc = nn_exec_model_open(&m, model, LONG_POS + 2 * LONG_ROWS, 0, xcache, err, sizeof err);
+    if (rc == NN_OK && xcache) printf("multi-row checks with a %.0f GB expert pool:\n", (double)xcache / (1u << 30));
     for (int i = 0; rc == NN_OK && i < 3; i++) rc = nn_exec_ctx_new(&c[i], m, err, sizeof err);
     float *lg = malloc((size_t)LONG_ROWS * (size_t)Vu * 4), *dec = malloc((size_t)(LONG_ROWS + 1) * (size_t)Vu * 4);
     nn_exec_row_t rows[LONG_ROWS];
@@ -198,8 +203,12 @@ int main(void) {
     const nn_open_opts_t oo = {.ctx = MAX_T};
     const int orc = nn_model_open(model, &oo, &m);
     if (orc == NN_E_UNSUPPORTED) {
-        printf("skip: %s\n", nn_last_error());
-        return 77;
+        printf("full model does not fit (%s); running the internal checks in cache mode\n", nn_last_error());
+        const int bad = run_rows(model, ids, T, want, Vu, POOL);
+        free(ids);
+        free(want);
+        printf("t_exec_real: %s\n", fails || bad ? "FAILED" : "cache-mode checks passed");
+        return fails || bad ? 1 : 0;
     }
     if (orc != NN_OK) {
         printf("FAIL: open %s: %s\n", model, nn_last_error());
@@ -261,7 +270,8 @@ int main(void) {
         printf(" (token %d: %d batched, %d token by token)", n_same, batched[1 + n_same], serial[1 + n_same]);
     printf("\n");
     if (n_same < MIN_SAME) fails++;
-    run_rows(model, ids, T, want, Vu);
+    run_rows(model, ids, T, want, Vu, 0);
+    run_rows(model, ids, T, want, Vu, POOL);
     free(ids);
     free(want);
     printf("t_exec_real: %s\n", fails ? "FAILED" : "all passed");

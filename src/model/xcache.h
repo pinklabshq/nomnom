@@ -45,6 +45,8 @@ typedef struct nn_xcache {
  * Every format present gets at least E slots or the open fails with NN_E_UNSUPPORTED. Nothing is
  * preloaded. NN_OK, or NN_E_* with err set. */
 int nn_xcache_new(nn_xcache_t **out, nn_weights_t *w, nn_gpu_t *g, uint64_t bytes, char *err, size_t errlen);
+/* the smallest pool that holds E slots of every format w has */
+uint64_t nn_xcache_floor_bytes(const nn_weights_t *w);
 void nn_xcache_free(nn_xcache_t *c, nn_gpu_t *g);
 
 /* Makes experts ids[0..n) of layer present and writes their four addresses into w->xtab. ids may

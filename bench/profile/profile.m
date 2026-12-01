@@ -165,7 +165,7 @@ static int decode_step(prof_t *p, int32_t tok, int profiled, step_t *s) {
     id<MTLCommandBuffer> cb = [p->g->queue commandBufferWithUnretainedReferences];
     arm(profiled);
     const double t0 = now_ms();
-    nn_graph_encode(cb, &p->pipes, p->w, &p->c, tok, NN_GRAPH_LOGITS | NN_GRAPH_PICK);
+    nn_graph_encode(cb, &p->pipes, p->w, &p->c, tok, NN_GRAPH_LOGITS | NN_GRAPH_PICK, NULL);
     s->cpu_ms = now_ms() - t0;
     return finish(p, cb, profiled, s);
 }
@@ -175,7 +175,7 @@ static int prefill_chunk(prof_t *p, nn_ctx_bufs_t *c, const int32_t *ids, int T,
     id<MTLCommandBuffer> cb = [p->g->queue commandBufferWithUnretainedReferences];
     arm(profiled);
     const double t0 = now_ms();
-    nn_pf_encode(cb, &p->pipes, p->w, c, p->scratch, ids, T, flags);
+    nn_pf_encode(cb, &p->pipes, p->w, c, p->scratch, ids, T, flags, NULL);
     s->cpu_ms = now_ms() - t0;
     return finish(p, cb, profiled, s);
 }
@@ -317,7 +317,7 @@ static int prefill_rows(prof_t *p, const int32_t *ids, int R, id<MTLBuffer> head
     id<MTLCommandBuffer> cb = [p->g->queue commandBufferWithUnretainedReferences];
     arm(profiled);
     const double t0 = now_ms();
-    nn_pf_encode(cb, &p->pipes, p->w, &p->c, p->scratch, ids, R, NN_PF_ROWS);
+    nn_pf_encode(cb, &p->pipes, p->w, &p->c, p->scratch, ids, R, NN_PF_ROWS, NULL);
     nn_pf_encode_rows(cb, &p->pipes, p->w, p->scratch, R, 0, R, head);
     s->cpu_ms = now_ms() - t0;
     return finish(p, cb, profiled, s);
@@ -352,7 +352,7 @@ rows_step(prof_t *p, const nn_rows_pipes_t *rp, rows_t *r, const int32_t *ids, i
     id<MTLCommandBuffer> cb = [p->g->queue commandBufferWithUnretainedReferences];
     arm(profiled);
     const double t0 = now_ms();
-    nn_rows_encode(cb, &p->pipes, rp, p->w, r->c, ids, R, 0, p->rows_scratch, nil, -1, 0);
+    nn_rows_encode(cb, &p->pipes, rp, p->w, r->c, ids, R, 0, p->rows_scratch, nil, -1, 0, NULL);
     s->cpu_ms = now_ms() - t0;
     const int rc = finish(p, cb, profiled, s);
     s->wall_ms = now_ms() - t0;
@@ -370,7 +370,7 @@ static double rows_experts(prof_t *p, rows_t *r, const int32_t *ids, int R) {
         step_t s;
         if (nn_ctx_bufs_trace(c, p->g, &p->w->dm, 1) != NN_OK) return -1;
         id<MTLCommandBuffer> cb = [p->g->queue commandBufferWithUnretainedReferences];
-        nn_graph_encode(cb, &p->pipes, p->w, c, ids[i], 0);
+        nn_graph_encode(cb, &p->pipes, p->w, c, ids[i], 0, NULL);
         if (finish(p, cb, 0, &s)) return -1;
         const nn_route *rt = c->trace_route.contents;
         for (int v = 0; v < NN_VISITS; v++) memcpy(sel[i][v], rt[v].ids, (size_t)k * 4);
@@ -571,8 +571,9 @@ int main(int argc, char **argv) {
             if (pos[i] + warm + 2 * ntok + 1 > ctx) ctx = pos[i] + warm + 2 * ntok + 1;
         for (int i = 0; i < npf; i++)
             if (pfpos[i] + chunk > ctx) ctx = pfpos[i] + chunk;
-        if (nn_gpu_init(&p.g, err, sizeof err) || nn_weights_open(&p.w, path, err, sizeof err) ||
-            nn_weights_load(p.w, p.g, 0, err, sizeof err) || nn_pipes_init(&p.pipes, p.g, &p.w->dm, err, sizeof err) ||
+        if (nn_gpu_init(&p.g, err, sizeof err) || nn_weights_open(&p.w, path, 0, err, sizeof err) ||
+            nn_weights_load(p.w, p.g, 0, 0, err, sizeof err) ||
+            nn_pipes_init(&p.pipes, p.g, &p.w->dm, err, sizeof err) ||
             nn_ctx_bufs_init(&p.c, p.g, &p.w->dm, ctx, err, sizeof err)) {
             fprintf(stderr, "profile: %s\n", err[0] ? err : "GPU init failed");
             return 1;
