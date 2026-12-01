@@ -27,7 +27,7 @@ A test that exits with status 77 is skipped, the automake convention. Tests skip
 
 | Test | Needs |
 |---|---|
-| `t_exec_tiny`, `t_ctx_save` | `.venv/bin/python` with `requirements.txt` installed, and `tools/ref` |
+| `t_exec_tiny`, `t_ctx_save`, `t_xcache` | `.venv/bin/python` with `requirements.txt` installed, and `tools/ref` |
 | `t_generate` | the `.venv`, and the real tokenizer files in `$NOMNOM_INKLING_DIR` (default `~/models/inkling-2-mini`) |
 | `t_tok_model` | the same |
 | `t_sample` | `python3` with numpy, to generate `build/fixtures/sample` when it does not exist |
@@ -74,6 +74,8 @@ Inputs are built to exercise the edges: real model dimensions and small odd ones
 - `gt_check`: a relative bound, for f32 outputs.
 
 Where the math allows it, checks are bit for bit: `embed_gather` against its reference, the fused `attn_res` norm mode against `attn_res` followed by `rmsnorm_w`, the `moe_w2_acc` conv epilogue against the unfused kernels, and the conv states that `gemv_seg` and `attn_fused` leave behind.
+
+`t_xcache` runs no kernel. On the tiny checkpoint it checks the expert pool itself: slot bytes and address-table entries against the checkpoint tensors, hit and miss counters with repeated ids, LRU eviction on a full pool, a full-E grant, and NVFP4 and MXFP8 experts coexisting.
 
 `t_rows` covers the multi-row decode kernels (`docs/multirow.md`) with rows in runs over several contexts, each with its own buffers: the matmuls against the references with the GEMM tolerance, the conv epilogues over each run, the grouping against lists computed in C, and `kv_rows`, `attn_rows` and `kv_commit_rows` bit for bit against `attn_fused` run on each row in order (outputs, caches, conv states) as well as against the attention references. `t_argmax` checks `argmax_rows` against `nn_ref_argmax` row by row, with ties and rows whose winners sit at different indices; its mutant reads the rows at the wrong stride. `t_prefill_misc` checks the fused norm of `attn_res_T` against the one-row kernels, bit for bit.
 

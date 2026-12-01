@@ -320,7 +320,10 @@ static int collect_tensors(hf_model_t *m, const idx_t *idx, char *err, size_t er
 
 void hf_close(hf_model_t *m) {
     if (!m) return;
-    for (int i = 0; i < m->n_shards; i++) st_close(m->shards[i].st);
+    for (int i = 0; i < m->n_shards; i++) {
+        st_close(m->shards[i].st);
+        free(m->shards[i].path);
+    }
     free(m->shards);
     free(m->tensors);
     free(m);
@@ -377,8 +380,11 @@ int hf_open(hf_model_t **out, const char *dir, char *err, size_t errlen) {
             goto done;
         }
         rc = st_open(&m->shards[i].st, path, err, errlen);
-        free(path);
-        if (rc != NN_OK) goto done;
+        if (rc != NN_OK) {
+            free(path);
+            goto done;
+        }
+        m->shards[i].path = path;
         m->shards[i].map = m->shards[i].st->map;
         m->shards[i].size = m->shards[i].st->size;
     }
