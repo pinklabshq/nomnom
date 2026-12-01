@@ -15,10 +15,6 @@
 enum {
     F_BF16 = 1 << NN_FMT_BF16,
     F_F32 = 1 << NN_FMT_F32,
-    F_NVFP4 = 1 << NN_FMT_NVFP4,
-    F_MXFP8 = 1 << NN_FMT_MXFP8,
-    F_GEMV = F_BF16 | F_NVFP4 | F_MXFP8,
-    F_SEG = F_BF16 | F_NVFP4, /* the gemv_seg formats: attention projections */
 };
 
 static int fail(int rc, char *err, size_t errlen, const char *fmt, ...) __attribute__((format(printf, 4, 5)));
@@ -271,34 +267,23 @@ static int resolve(nn_weights_t *w,
     if (rc) return rc;
     const uint64_t esz = t->dtype == ST_BF16 ? 2 : 4;
     const uint64_t n = (uint64_t)d0 * (uint64_t)(ndim > 1 ? d1 : 1) * (uint64_t)(ndim > 2 ? d2 : 1) * esz;
-    *o = (nn_wt_t){.fmt = fmt_of(t->dtype), .rows = d0, .cols = ndim > 1 ? d1 : 1, .factor = 1.0f};
+    *o = (nn_wt_t){.fmt = fmt_of(t->dtype), .rows = d0, .cols = ndim > 1 ? d1 : 1};
     return bind(w, o, t, n, err, errlen);
 }
 
 /* A BF16 [rows, cols] read from the first rows of a 2-D tensor that may hold more. */
-static int resolve_rows(nn_weights_t *w,
-                        nn_wt_t *o,
-                        int64_t rows,
-                        int64_t cols,
-                        char *err,
-                        size_t errlen,
-                        const char *fmt,
-                        ...) __attribute__((format(printf, 7, 8)));
-static int resolve_rows(nn_weights_t *w,
-                        nn_wt_t *o,
-                        int64_t rows,
-                        int64_t cols,
-                        char *err,
-                        size_t errlen,
-                        const char *fmt,
-                        ...) {
+static int
+resolve_rows(nn_weights_t *w, nn_wt_t *o, int64_t rows, int64_t cols, char *err, size_t errlen, const char *fmt, ...)
+    __attribute__((format(printf, 7, 8)));
+static int
+resolve_rows(nn_weights_t *w, nn_wt_t *o, int64_t rows, int64_t cols, char *err, size_t errlen, const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
     const hf_tensor_t *t = NULL;
     int rc = lookup(w, &t, F_BF16, 2, rows, cols, 0, 1, err, errlen, fmt, ap);
     va_end(ap);
     if (rc) return rc;
-    *o = (nn_wt_t){.fmt = NN_FMT_BF16, .rows = rows, .cols = cols, .factor = 1.0f};
+    *o = (nn_wt_t){.fmt = NN_FMT_BF16, .rows = rows, .cols = cols};
     return bind(w, o, t, (uint64_t)rows * (uint64_t)cols * 2, err, errlen);
 }
 
@@ -329,7 +314,7 @@ static int concat_bf16(nn_weights_t *w,
     }
     uint64_t off;
     uint8_t *dst = own_take(w, total, &off);
-    *o = (nn_wt_t){.fmt = NN_FMT_BF16, .rows = sum, .cols = cols, .factor = 1.0f};
+    *o = (nn_wt_t){.fmt = NN_FMT_BF16, .rows = sum, .cols = cols};
     if (!dst) return 0;
     for (int i = 0; i < n; i++) {
         memcpy(dst, t[i]->data, t[i]->nbytes);
@@ -346,8 +331,9 @@ static int load_msgq(nn_weights_t *w, nn_gpu_t *g, char *err, size_t errlen) {
     const hf_tensor_t *kv = tensor(w, "middle_cycle_cross_pass_kv_queries");
     for (int i = 0; i < 2; i++) {
         const hf_tensor_t *t = i ? kv : q;
-        if (!t) return fail(NN_E_FORMAT, err, errlen, "tensor model.llm.middle_cycle_cross_pass_%squeries is missing",
-                            i ? "kv_" : "");
+        if (!t)
+            return fail(NN_E_FORMAT, err, errlen, "tensor model.llm.middle_cycle_cross_pass_%squeries is missing",
+                        i ? "kv_" : "");
         if (t->dtype != ST_F32 || t->ndim != 2 || t->shape[0] != n || t->shape[1] != D)
             return fail(NN_E_FORMAT, err, errlen, "tensor %s: expected f32 [%lld, %lld]", t->name, (long long)n,
                         (long long)D);
@@ -398,7 +384,7 @@ static int load_factors(nn_weights_t *w, nn_layer_wt_t *L, int l, char *err, siz
     }
     uint64_t off;
     uint8_t *dst = own_take(w, (uint64_t)(2 * E) * 4, &off);
-    L->factors = (nn_wt_t){.fmt = NN_FMT_F32, .rows = 2, .cols = E, .factor = 1.0f};
+    L->factors = (nn_wt_t){.fmt = NN_FMT_F32, .rows = 2, .cols = E};
     for (int k = 0; k < 2; k++) {
         const float d = bf16_round(f32_at(den[k]->data, 0));
         if (!isfinite(d) || !(d > 0))
@@ -429,10 +415,12 @@ static int bind_part(nn_weights_t *w,
                      char *err,
                      size_t errlen) {
     const uint64_t E = (uint64_t)w->dm.E, raw = t->nbytes / E;
-    if (!raw || raw > UINT32_MAX) return fail(NN_E_UNSUPPORTED, err, errlen, "tensor %s is too large per expert", t->name);
+    if (!raw || raw > UINT32_MAX)
+        return fail(NN_E_UNSUPPORTED, err, errlen, "tensor %s is too large per expert", t->name);
     if (t->offset % NN_WT_ALIGN || raw % NN_WT_ALIGN) {
         const uint64_t padded = align_up(raw, NN_WT_ALIGN);
-        if (padded > UINT32_MAX) return fail(NN_E_UNSUPPORTED, err, errlen, "tensor %s is too large per expert", t->name);
+        if (padded > UINT32_MAX)
+            return fail(NN_E_UNSUPPORTED, err, errlen, "tensor %s is too large per expert", t->name);
         uint64_t at;
         uint8_t *dst = own_take(w, padded * (E - 1) + raw, &at);
         if (dst)
@@ -486,29 +474,24 @@ static int load_experts(nn_weights_t *w, nn_layer_wt_t *L, int l, char *err, siz
 }
 
 /* The message-gate kernels reach controller g's matrices at a fixed byte stride from controller 0's:
- * one stride per matrix role for the data and one for the scales, forget and gain sharing theirs. */
+ * one stride per matrix role, forget and gain sharing theirs. */
 static int ctl_strides(nn_layer_wt_t *L, int l, char *err, size_t errlen) {
     static const char *const role[3] = {"down", "forget", "gain"};
     const nn_wt_t *const t[3] = {L->ctl_down, L->ctl_forget, L->ctl_gain};
-    int64_t dd[3], ds[3];
+    int64_t dd[3];
     for (int r = 0; r < 3; r++) {
         dd[r] = (int64_t)t[r][1].off - (int64_t)t[r][0].off;
-        ds[r] = (int64_t)t[r][1].soff - (int64_t)t[r][0].soff;
-        int ok = dd[r] > 0 && ds[r] > 0 && dd[r] <= INT32_MAX && ds[r] <= INT32_MAX;
+        int ok = dd[r] > 0 && dd[r] <= INT32_MAX;
         for (int g = 1; ok && g < 4; g++)
-            ok = t[r][g].buf == t[r][0].buf && t[r][g].sbuf == t[r][0].sbuf &&
-                 t[r][g].off == t[r][0].off + (uint64_t)(g * dd[r]) &&
-                 t[r][g].soff == t[r][0].soff + (uint64_t)(g * ds[r]);
+            ok = t[r][g].buf == t[r][0].buf && t[r][g].off == t[r][0].off + (uint64_t)(g * dd[r]);
         if (!ok)
             return fail(NN_E_UNSUPPORTED, err, errlen,
                         "layers.%d.controllers: the %s matrices are not at a fixed stride", l, role[r]);
     }
-    if (dd[1] != dd[2] || ds[1] != ds[2])
+    if (dd[1] != dd[2])
         return fail(NN_E_UNSUPPORTED, err, errlen, "layers.%d.controllers: forget and gain strides differ", l);
     L->ctl_stride[0] = (uint32_t)dd[0];
-    L->ctl_sstride[0] = (uint32_t)ds[0];
     L->ctl_stride[1] = (uint32_t)dd[1];
-    L->ctl_sstride[1] = (uint32_t)ds[1];
     return 0;
 }
 
@@ -578,17 +561,17 @@ static int load_layer(nn_weights_t *w, int l, char *err, size_t errlen) {
                                       "attn.attn_sink_proj.weight"};
     if ((rc = concat_bf16(w, &L->uq, l, 4, uq, (const int64_t[]){Dq, Dq, m->H * m->R, m->H}, D, err, errlen)))
         return rc;
-    R(&L->wk, F_SEG, 2, Dkv, D, 0, "attn.wk_dv.weight", l);
-    R(&L->wv, F_SEG, 2, Dkv, D, 0, "attn.wv_dv.weight", l);
-    R(&L->wo, F_SEG, 2, D, Dq, 0, "attn.wo_ud.weight", l);
+    R(&L->wk, F_BF16, 2, Dkv, D, 0, "attn.wk_dv.weight", l);
+    R(&L->wv, F_BF16, 2, Dkv, D, 0, "attn.wv_dv.weight", l);
+    R(&L->wo, F_BF16, 2, D, Dq, 0, "attn.wo_ud.weight", l);
     R(&L->rel_proj, F_BF16, 2, m->R, m->X, 0, "attn.rel_logits_proj.proj", l);
     R(&L->rel_scale, F_BF16, 2, m->H, m->R, 0, "attn.rel_l2_clip.scale", l);
     R(&L->q_scale, F_BF16, 2, m->H, m->d, 0, "attn.q_l2_clip.scale", l);
     if (L->global) {
         R(&L->k_conv, F_BF16, 2, 4, Dkv, 0, "attn.k_sconv.static_w", l);
         R(&L->v_conv, F_BF16, 2, 4, Dkv, 0, "attn.v_sconv.static_w", l);
-        R(&L->k_dyn, F_SEG, 2, m->G * 4, D, 0, "attn.k_sconv.weight_proj", l);
-        R(&L->v_dyn, F_SEG, 2, m->G * 4, D, 0, "attn.v_sconv.weight_proj", l);
+        R(&L->k_dyn, F_BF16, 2, m->G * 4, D, 0, "attn.k_sconv.weight_proj", l);
+        R(&L->v_dyn, F_BF16, 2, m->G * 4, D, 0, "attn.v_sconv.weight_proj", l);
         R(&L->in_norm[0], F_BF16, 1, D, 0, 0, "q_input_norm.weight", l);
         R(&L->in_norm[1], F_BF16, 1, D, 0, 0, "k_input_norm.weight", l);
         R(&L->in_norm[2], F_BF16, 1, D, 0, 0, "v_input_norm.weight", l);
@@ -699,8 +682,9 @@ static int wrap_spans(nn_weights_t *w, nn_gpu_t *g, size_t max_chunk, char *err,
             end = w->spans[i].hi;
         const hf_shard_t *s = &w->hf->shards[shard];
         id<MTLBuffer> b = nn_gpu_wrap(g, s->map + start, (size_t)(end - start));
-        if (!b) return fail(NN_E_GPU, err, errlen, "cannot wrap file bytes [%llu, %llu) in a Metal buffer",
-                            (unsigned long long)start, (unsigned long long)end);
+        if (!b)
+            return fail(NN_E_GPU, err, errlen, "cannot wrap file bytes [%llu, %llu) in a Metal buffer",
+                        (unsigned long long)start, (unsigned long long)end);
         const int c = w->n_chunks++;
         w->chunk[c] = b;
         w->cshard[c] = shard;
@@ -716,8 +700,9 @@ int nn_weights_load(nn_weights_t *w, nn_gpu_t *g, size_t max_chunk, char *err, s
     int rc = wrap_spans(w, g, max_chunk, err, errlen);
     if (rc == NN_OK && w->own_bytes) {
         w->own = nn_gpu_alloc(g, (size_t)w->own_bytes, 0);
-        if (!w->own) rc = fail(NN_E_GPU, err, errlen, "weight buffer allocation of %llu bytes failed",
-                               (unsigned long long)w->own_bytes);
+        if (!w->own)
+            rc = fail(NN_E_GPU, err, errlen, "weight buffer allocation of %llu bytes failed",
+                      (unsigned long long)w->own_bytes);
         else w->own_p = w->own.contents;
     }
     if (rc == NN_OK) rc = load_msgq(w, g, err, errlen);
