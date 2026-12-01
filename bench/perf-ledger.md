@@ -2673,3 +2673,29 @@ A cooled pair, five-minute idle before each, gave nomnom 84.7 single / 63.8 four
 Against the strongest 4-bit competitor on each metric, nomnom is 1.58x single (MLX-Serve 48.4) and 1.38x four-stream end-to-end (llama.cpp 46.6); against Splash 1.93x and 1.71x. Counting only the decode window, the four-stream aggregate is nomnom 70.7, MLX-Serve 48.5, llama.cpp 47.3, oMLX 45.1, Splash 40.0, MLX-LM 24.3: nomnom 1.46x and 1.49x against the two strongest. The 4x figure was synthetic SPEC `tg128` 102.5 against plain MLX `tg128` 25.2. nomnom and Splash were rerun last, under the same conditions as the other five; an earlier nomnom run measured 68.0/60.8. The earlier mixed-format table in this ledger (MTPLX FP16, MLX-Serve 8-bit) is superseded.
 
 Memory flags that were required: MLX-Serve `--skip-mem-preflight --os-reserve-gib 0 --prefill-chunk 256` (18.0 GB preflight vs 17.7 GB free); oMLX `--memory-guard-gb 20` (default guard ceiling 15.8 GB for a 17.16 GB model); llama.cpp `--cache-type-k q4_0 --cache-type-v q4_0` for four 2K slots; MLX-LM `--kv-bits 8 --prefill-step-size 128 --prompt-cache-size 1` to avoid a Metal OOM. MTPLX's 4-bit pack still refuses a second concurrent request. Full protocol and per-engine caveats: `bench/results/2026-11-28-serving-24gb.md`. Raw records: `bench/results/2026-11-28-4bit-*.json` and `2026-11-28-fair-24gb-*.json`.
+
+## 2026-12-01: official precision from the checkpoint directory
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, 20-core GPU, macOS 27.2; AC power, `powermode 2`, `iogpu.wired_limit_mb=21504`; other user applications open, swap 3.4-4.2 GB in use |
+| Commit | `6c889e8` |
+| Model | `~/models/inkling-2-mini` (official safetensors: BF16 dense and unembedding, NVFP4 and MXFP8 experts), 18,886 MB resident |
+| End to end | `nomnom bench --reps 3`, two runs: pp512 579.2 / 558.0 tok/s, tg128 40.95 / 39.59 tok/s, TTFT 884 / 918 ms. Speculation is always on; on the synthetic ids it accepts 17 of 40 drafts in 19 verify steps. |
+| Generation | `nomnom run -n 256 --stats`: a copy-a-passage prompt decodes at 58.8 tok/s (90.4% of drafts accepted); a short story prompt at 37.6 tok/s (26.9%). |
+| Streams | `nomnom bench --streams 1,2,4,8 --text bench/data/short.txt`, 32-token prompts, median of 3: 38.9, 54.9, 78.4, 86.2 tok/s aggregate (step 25.7, 36.5, 51.0, 92.9 ms). |
+| Serving | `bench/serving_bench.py`, protocol of 2026-11-28, `serve --ctx 2048 --parallel 4`: single 47.7 tok/s median (42.4-65.5, n=12), four streams 33.3 tok/s wall-clock aggregate (26.6, 44.4, 33.3). Four-stream TTFT reached 26 s: the prefill of four 700-900-token prompts under memory pressure dominates the wall time. |
+
+### Quality
+
+`nomnom ppl bench/data/short.txt --ctx 2048 --chunk 512 --kl ~/models/evals/ref-native-809382e/prefill` against the container build of the same official weights at `809382e`: 27,904 rows, KL 0 at every percentile, same top-1 100%, NLL 1.38066 on both (ppl 3.9775, top-1 71.69%). Removing the dense NVFP4/MXFP8 kernels and loading from the directory changed no logit.
+
+### Against the earlier builds
+
+| Build | pp512 | tg128 | Serve single | Serve four streams |
+|---|---:|---:|---:|---:|
+| 4-bit container, `b7a691f` | 548.4 | 57.8 | 76.7 | 64.1 |
+| Official precision in the container, `809382e` | 557 | 38.1 | - | - |
+| Official precision from the directory, `6c889e8` | 579.2 / 558.0 | 41.0 / 39.6 | 47.7 | 33.3 |
+
+The dense weights are BF16 instead of NVFP4: a decode step reads about 3.7 GB of them (`docs/multirow.md`) instead of about 1 GB, which accounts for the drop from 57.8 to about 40 tok/s. Raw records: `bench/results/2026-12-01-m4pro-24gb-nomnom-official.json` and `2026-12-01-official-24gb-nomnom.json`.

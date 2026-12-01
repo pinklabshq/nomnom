@@ -98,17 +98,19 @@ The default bind is localhost. `--host 0.0.0.0` exposes the server to your netwo
 
 ## Benchmarks
 
-**Pending re-measurement.** The table below was measured on the former 4-bit container build, which no longer exists; it does not describe the engine that opens the checkpoint. It stays here until the same runs are repeated at the checkpoint's own precision. Inkling-2-Mini, Apple M4 Pro 24 GB, macOS 27.2, 2K context, 256 greedy output tokens, real prose prompts, each engine's speculative path enabled. Higher is better.
+Inkling-2-Mini, Apple M4 Pro 24 GB, macOS 27.2, AC power, 2K context, 256 greedy output tokens, real prose prompts, each engine's speculative path enabled. nomnom runs the official checkpoint at its own precision (18.9 GB resident, measured 2026-12-01); the other engines are the 4-bit builds of the 2026-11-28 comparison, so the rows differ in precision as well as engine. Higher is better.
 
-| Engine | 4-bit build | Single stream (tok/s) | Four streams (tok/s) |
+| Engine | Weights | Single stream (tok/s) | Four streams (tok/s) |
 |---|---|---:|---:|
-| **nomnom** | NVFP4, 14.71 GB | **76.7** | **64.1** |
+| **nomnom** | official BF16 + NVFP4/MXFP8 experts, 18.9 GB | 47.7 (42.4-65.5) | 33.3 (26.6-44.4) |
 | MLX-Serve 26.11.4 | oQ4e, 16.21 GB | 48.4 | 37.0 |
 | oMLX 0.8.4 | oQ4e, 16.21 GB | 46.2 | 45.2 |
 | llama.cpp `1f8baae` | IQ4_NL, 17.63 GB | 25.5 | 46.6 |
 | MLX-LM 0.32.3 | affine 4-bit, 17.33 GB | 24.4 | 19.5 |
 
-On the synthetic `pp512`/`tg128` protocol (plain decoding, no speculation), the former 4-bit build measured 548.4 and 57.8 tok/s. Those are microbenchmark ratios, not chat rates, and they are also pending re-measurement.
+The four-stream figure is wall-clock throughput including prefill. With 18.9 GB of weights resident, a 24 GB Mac has about 5 GB left for everything else, and four 700-900-token prompts queued at once took up to 26 s to first token. Measured without the prefill, the decode steps of four streams run at 78.4 tok/s in total (`nomnom bench --streams 4`).
+
+On the synthetic protocol, `nomnom bench` measures `pp512` 579.2 and 558.0 tok/s and `tg128` 41.0 and 39.6 tok/s in two runs. Decoding always speculates, and on random token ids it accepts 17 of 40 drafts. On a prompt that asks for a passage to be copied, the drafter's acceptance rises to 90% and decoding reaches 58.8 tok/s. Logits match the former container build of the same official weights exactly: KL 0 and identical NLL over 27,904 positions.
 
 Protocol, per-run spread, memory flags, failed loads and raw records: [bench/results/](bench/results/) and [docs/benchmarking.md](docs/benchmarking.md).
 

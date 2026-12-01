@@ -1,0 +1,131 @@
+{
+ "date": "2026-12-01",
+ "engine": "nomnom",
+ "version": "6c889e8",
+ "weights": {
+  "dir": "inkling-2-mini (official safetensors)",
+  "resident_mb": 18886.3
+ },
+ "machine": {
+  "chip": "Apple M4 Pro",
+  "mem_gb": 24
+ },
+ "macos": "27.2",
+ "power": "AC Power",
+ "wired_limit_mb": 21504,
+ "bench_pp512_tg128": [
+  {
+   "model": "inkling-2-mini",
+   "chip": "Apple M4 Pro",
+   "mem_gb": 24,
+   "macos": "27.2",
+   "power": "AC Power",
+   "prompt_tokens": 512,
+   "decode_tokens": 128,
+   "reps": 3,
+   "prefill_tps": 579.21,
+   "decode_tps": 40.95,
+   "ttft_ms": 884.24,
+   "load_ms": 8764.4,
+   "spec_steps": [
+    19,
+    19,
+    19
+   ],
+   "spec_drafted": [
+    40,
+    40,
+    40
+   ],
+   "spec_accepted": [
+    17,
+    17,
+    17
+   ],
+   "spec_plain_steps": [
+    92,
+    92,
+    92
+   ]
+  },
+  {
+   "model": "inkling-2-mini",
+   "chip": "Apple M4 Pro",
+   "mem_gb": 24,
+   "macos": "27.2",
+   "power": "AC Power",
+   "prompt_tokens": 512,
+   "decode_tokens": 128,
+   "reps": 3,
+   "prefill_tps": 558.04,
+   "decode_tps": 39.59,
+   "ttft_ms": 917.82,
+   "load_ms": 4917.7,
+   "spec_steps": [
+    19,
+    19,
+    19
+   ],
+   "spec_drafted": [
+    40,
+    40,
+    40
+   ],
+   "spec_accepted": [
+    17,
+    17,
+    17
+   ],
+   "spec_plain_steps": [
+    92,
+    92,
+    92
+   ]
+  }
+ ],
+ "bench_streams_32tok_prompts": [
+  {
+   "streams": 1.0,
+   "aggregate_tps": 38.9,
+   "per_stream_tps": 38.94,
+   "step_ms": 25.7,
+   "ttft_mean_ms": 174.0,
+   "ttft_max_ms": 174.0
+  },
+  {
+   "streams": 2.0,
+   "aggregate_tps": 54.9,
+   "per_stream_tps": 27.43,
+   "step_ms": 36.5,
+   "ttft_mean_ms": 269.0,
+   "ttft_max_ms": 348.0
+  },
+  {
+   "streams": 4.0,
+   "aggregate_tps": 78.4,
+   "per_stream_tps": 19.6,
+   "step_ms": 51.0,
+   "ttft_mean_ms": 398.0,
+   "ttft_max_ms": 628.0
+  },
+  {
+   "streams": 8.0,
+   "aggregate_tps": 86.2,
+   "per_stream_tps": 10.77,
+   "step_ms": 92.9,
+   "ttft_mean_ms": 1238.0,
+   "ttft_max_ms": 1922.0
+  }
+ ],
+ "run_256_tokens": {
+  "copy_prompt": [
+   "prefill: 284 tok in 2576.7 ms (110.2 tok/s) | decode: 255 tok in 4339.6 ms (58.8 tok/s) | ttft 2577.1 ms | kv 305.8 MB | weights 18886.3 MB | load 5257.1 ms | rss 2143 MB",
+   "spec: 21 verify steps, 122/135 drafts accepted (90.4%), 119 plain steps"
+  ],
+  "story_prompt": [
+   "prefill: 11 tok in 263.2 ms (41.8 tok/s) | decode: 255 tok in 6789.6 ms (37.6 tok/s) | ttft 263.4 ms | kv 305.8 MB | weights 18886.3 MB | load 2449.0 ms | rss 2332 MB",
+   "spec: 13 verify steps, 7/26 drafts accepted (26.9%), 235 plain steps"
+  ]
+ },
+ "kl_vs_native_nnq_809382e": "27904 rows, mean KL 0, max 0, same top-1 100%, NLL 1.38066 both"
+}
