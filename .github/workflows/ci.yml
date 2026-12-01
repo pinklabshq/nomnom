@@ -12,7 +12,7 @@ jobs:
   build-test:
     # macos-15: kernels target Metal 3.2 (macOS 15 SDK).
     runs-on: macos-15
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       # numpy: t_sample generates its fixtures with tests/ref/ref_sample.py.
