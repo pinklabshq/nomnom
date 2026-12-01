@@ -8,6 +8,7 @@
 #include <stdint.h>
 
 #include "format/hf.h"
+#include "gpu/abi.h"
 #include "gpu/device.h"
 
 /* the Inkling-2 layout the graph implements (docs/inkling2.md §1.2); the open rejects others */
@@ -52,6 +53,11 @@ typedef struct {
 } nn_wt_t;
 
 typedef struct {
+    int shard;
+    uint64_t off, raw; /* file offset of expert 0 and bytes per expert */
+} nn_xsrc_t;
+
+typedef struct {
     int global, loop;
     nn_wt_t uq; /* [wq | gate_attn | wr | attn_sink] rows */
     nn_wt_t wk, wv, wo, rel_proj, rel_scale, q_scale;
@@ -64,6 +70,7 @@ typedef struct {
     /* bytes from one controller's data to the next one's: [0] down, [1] forget and gain */
     uint32_t ctl_stride[2];
     int xfmt;        /* NN_QFMT_* */
+    nn_xsrc_t xsrc[NN_XPARTS]; /* checkpoint source of each expert part */
     nn_wt_t factors; /* NVFP4: f32 [2, E], row 0 w13, row 1 w2 */
 } nn_layer_wt_t;
 

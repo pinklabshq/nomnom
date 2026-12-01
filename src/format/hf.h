@@ -29,6 +29,7 @@ typedef struct {
     const uint8_t *map;
     size_t size;
     st_file_t *st;
+    char *path;
 } hf_shard_t;
 
 typedef struct {

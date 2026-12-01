@@ -459,11 +459,15 @@ static int load_experts(nn_weights_t *w, nn_layer_wt_t *L, int l, char *err, siz
                                    nv ? ST_F8_E4M3 : ST_U8};
     const int64_t rows[4] = {2 * I, 2 * I, D, D};
     const int64_t cols[4] = {nv ? D / 2 : D, D / (nv ? 16 : 32), nv ? I / 2 : I, I / (nv ? 16 : 32)};
-    for (int k = 0; k < 4; k++)
+    for (int k = 0; k < 4; k++) {
         if (t[k]->dtype != want_dt[k] || t[k]->ndim != 3 || t[k]->shape[0] != E || t[k]->shape[1] != rows[k] ||
             t[k]->shape[2] != cols[k])
             return fail(NN_E_FORMAT, err, errlen, "tensor %s: expected %s [%lld, %lld, %lld]", t[k]->name,
                         st_dtype_name(want_dt[k]), (long long)E, (long long)rows[k], (long long)cols[k]);
+        if (t[k]->nbytes % (uint64_t)E)
+            return fail(NN_E_FORMAT, err, errlen, "tensor %s does not split into whole experts", t[k]->name);
+        L->xsrc[k] = (nn_xsrc_t){.shard = t[k]->shard_index, .off = t[k]->offset, .raw = t[k]->nbytes / (uint64_t)E};
+    }
     L->xfmt = nv ? NN_QFMT_NVFP4 : NN_QFMT_MXFP8;
     __unsafe_unretained id<MTLBuffer> buf[NN_XPARTS] = {nil};
     uint64_t off[NN_XPARTS];
