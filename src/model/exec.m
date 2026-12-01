@@ -16,6 +16,8 @@
 #include "model/prefill.h"
 #include "model/rows.h"
 #include "model/weights.h"
+#include "model/xcache.h"
+#include "model/xhop.h"
 
 /* command buffers in flight during a prompt before the oldest is waited on */
 #define NN_INFLIGHT 8
@@ -23,6 +25,9 @@
 struct nn_exec_model {
     nn_gpu_t *gpu;
     nn_weights_t *w;
+    nn_xcache_t *xc;
+    nn_xhop_t *xhop;
+    uint64_t xcache_bytes;
     nn_pipes_t pipes;
     nn_exec_info_t info;
     int64_t ctx;
@@ -57,7 +62,7 @@ struct nn_exec_ctx {
 static uint64_t resident_bytes(const nn_exec_model_t *m, int n) {
     const nn_dims_t *dm = &m->w->dm;
     const uint64_t rb = nn_rollback_layout(dm, nn_rows_unsupported(m->w) ? 1 : NN_RB_MAX).total;
-    return (uint64_t)m->w->bytes + (uint64_t)n * nn_ctx_bytes(dm, m->ctx) + rb +
+    return (uint64_t)m->w->bytes + m->xcache_bytes + (uint64_t)n * nn_ctx_bytes(dm, m->ctx) + rb +
            (n > 1 ? nn_rows_layout(dm, NN_ROWS_MAX, m->ctx).total : 0);
 }
 
@@ -88,7 +93,7 @@ static int fits(const nn_exec_model_t *m, char *err, size_t errlen) {
 }
 
 int nn_exec_model_open(
-    nn_exec_model_t **out, const char *path, int64_t ctx, size_t max_chunk, char *err, size_t errlen) {
+    nn_exec_model_t **out, const char *path, int64_t ctx, size_t max_chunk, uint64_t xcache, char *err, size_t errlen) {
     *out = NULL;
     nn_exec_model_t *m = calloc(1, sizeof *m);
     if (!m) {
@@ -96,10 +101,13 @@ int nn_exec_model_open(
         return NN_E_IO;
     }
     m->ctx = ctx;
-    int rc = nn_weights_open(&m->w, path, err, errlen);
+    m->xcache_bytes = xcache;
+    int rc = nn_weights_open(&m->w, path, xcache != 0, err, errlen);
     if (rc == NN_OK) rc = nn_gpu_init(&m->gpu, err, errlen) == 0 ? NN_OK : NN_E_GPU;
     if (rc == NN_OK) rc = fits(m, err, errlen);
-    if (rc == NN_OK) rc = nn_weights_load(m->w, m->gpu, max_chunk, err, errlen);
+    if (rc == NN_OK) rc = nn_weights_load(m->w, m->gpu, max_chunk, xcache != 0, err, errlen);
+    if (rc == NN_OK && xcache) rc = nn_xcache_new(&m->xc, m->w, m->gpu, xcache, err, errlen);
+    if (rc == NN_OK && xcache) rc = nn_xhop_new(&m->xhop, m->xc, m->gpu, err, errlen);
     if (rc == NN_OK) rc = nn_pipes_init(&m->pipes, m->gpu, &m->w->dm, err, errlen);
     if (rc == NN_OK) {
         const nn_dims_t *dm = &m->w->dm;
@@ -122,6 +130,8 @@ void nn_exec_model_close(nn_exec_model_t *m) {
     m->pf = nil;
     m->head = nil;
     nn_pipes_free(&m->pipes);
+    nn_xhop_free(m->xhop);
+    nn_xcache_free(m->xc, m->gpu);
     nn_weights_free(m->w, m->gpu);
     nn_gpu_free(m->gpu);
     free(m);
@@ -185,11 +195,14 @@ static int drain_err(nn_exec_ctx_t *c, char *err, size_t errlen) {
         [c->fly[i] waitUntilCompleted];
         if (c->fly[i].status != MTLCommandBufferStatusCompleted) {
             c->failed = 1;
+            NSString *desc = c->fly[i].error.localizedDescription;
+            const char *why = desc ? desc.UTF8String : "unknown error";
+            nn_xhop_gpu_failed(c->m->xhop, why);
             if (rc == NN_OK) {
-                if (errlen)
-                    snprintf(err, errlen, "GPU command buffer failed: %s",
-                             c->fly[i].error ? c->fly[i].error.localizedDescription.UTF8String : "unknown error");
+                if (errlen) snprintf(err, errlen, "GPU command buffer failed: %s", why);
                 rc = NN_E_GPU;
+                const int xrc = nn_xhop_error(c->m->xhop, err, errlen);
+                if (xrc != NN_OK) rc = xrc;
             }
         } else {
             c->nfly--;
@@ -199,7 +212,8 @@ static int drain_err(nn_exec_ctx_t *c, char *err, size_t errlen) {
         c->fly[i] = nil;
     }
     c->nfly = 0;
-    return rc;
+    const int xrc = nn_xhop_error(c->m->xhop, err, errlen);
+    return rc == NN_OK ? xrc : rc;
 }
 
 static void drain(nn_exec_ctx_t *c) { (void)drain_err(c, NULL, 0); }
@@ -251,12 +265,14 @@ int64_t nn_exec_ctx_kv_bytes(const nn_exec_ctx_t *c) { return (int64_t)(c->b.kv_
 
 static int check_cb(nn_exec_ctx_t *c, id<MTLCommandBuffer> cb, char *err, size_t errlen) {
     [cb waitUntilCompleted];
-    if (cb.status == MTLCommandBufferStatusCompleted) return NN_OK;
-    if (!c->failed)
-        snprintf(err, errlen, "GPU command buffer failed: %s",
-                 cb.error ? cb.error.localizedDescription.UTF8String : "unknown error");
+    if (cb.status == MTLCommandBufferStatusCompleted) return nn_xhop_error(c->m->xhop, err, errlen);
+    NSString *desc = cb.error.localizedDescription;
+    const char *why = desc ? desc.UTF8String : "unknown error";
+    nn_xhop_gpu_failed(c->m->xhop, why);
+    if (!c->failed) snprintf(err, errlen, "GPU command buffer failed: %s", why);
     c->failed = 1;
-    return NN_E_GPU;
+    const int xrc = nn_xhop_error(c->m->xhop, err, errlen);
+    return xrc == NN_OK ? NN_E_GPU : xrc;
 }
 
 typedef struct {
@@ -754,7 +770,11 @@ done:
 /* waits for any greedy step in flight, then checks that n ids fit and are in range */
 static int run_check(nn_exec_ctx_t *c, const int32_t *ids, size_t n, char *err, size_t errlen) {
     const nn_exec_model_t *m = c->m;
+    const int xrc = nn_xhop_error(m->xhop, err, errlen);
+    if (xrc != NN_OK) return xrc;
     drain(c);
+    const int xrc2 = nn_xhop_error(m->xhop, err, errlen);
+    if (xrc2 != NN_OK) return xrc2;
     rb_forget(c);
     if (c->failed) {
         snprintf(err, errlen, "an earlier GPU failure left this context invalid; reset it");
@@ -784,7 +804,7 @@ int nn_exec_run(nn_exec_ctx_t *c, const int32_t *ids, size_t n, float *rows, cha
             /* every buffer the graph binds is owned by the model or the context and outlives the wait */
             id<MTLCommandBuffer> cb = [m->gpu->queue commandBufferWithUnretainedReferences];
             c->lslot = (int)(c->b.pos % 2);
-            nn_graph_encode(cb, &m->pipes, m->w, &c->b, ids[i], rows || i + 1 == n ? NN_GRAPH_LOGITS : 0);
+            nn_graph_encode(cb, &m->pipes, m->w, &c->b, ids[i], rows || i + 1 == n ? NN_GRAPH_LOGITS : 0, m->xhop);
             hist_push(c, ids[i]);
             [cb commit];
             if (rows) {
@@ -819,7 +839,7 @@ static int pf_scratch(nn_exec_model_t *m, int want, char *err, size_t errlen) {
     m->pf_req = m->pf_T = 0;
     if (T > 1) {
         const size_t bytes = nn_pf_layout(&m->w->dm, T).total;
-        if (!(m->pf = nn_gpu_alloc(m->gpu, bytes, 1))) {
+        if (!(m->pf = nn_gpu_alloc(m->gpu, bytes, m->xhop ? 0 : 1))) {
             snprintf(err, errlen, "prefill scratch for %d tokens (%zu bytes) could not be allocated", T, bytes);
             return NN_E_GPU;
         }
@@ -870,7 +890,8 @@ int nn_exec_prefill(nn_exec_ctx_t *c, const int32_t *ids, size_t n, int chunk, f
             nn_pf_encode(cb, &m->pipes, m->w, &c->b, m->pf, ids + i, T,
                          rows                 ? NN_PF_ROWS
                          : i + (size_t)T == n ? NN_PF_LOGITS
-                                              : 0);
+                                              : 0,
+                         m->xhop);
             for (int t = 0; t < T; t++) hist_push(c, ids[i + (size_t)t]);
             [cb commit];
             if (fly[k % 2]) rc = check_cb(c, fly[k % 2], err, errlen);
@@ -904,6 +925,8 @@ const float *nn_exec_logits(const nn_exec_ctx_t *c) {
 
 int nn_exec_greedy_submit(nn_exec_ctx_t *c, int32_t tok, char *err, size_t errlen) {
     const nn_exec_model_t *m = c->m;
+    const int xrc = nn_xhop_error(m->xhop, err, errlen);
+    if (xrc != NN_OK) return xrc;
     rb_forget(c);
     if (c->failed) {
         snprintf(err, errlen, "an earlier GPU failure left this context invalid; reset it");
@@ -936,7 +959,7 @@ int nn_exec_greedy_submit(nn_exec_ctx_t *c, int32_t tok, char *err, size_t errle
             [bl copyFromBuffer:c->b.conv sourceOffset:0 toBuffer:c->snap destinationOffset:0 size:c->b.conv_bytes];
             [bl endEncoding];
         }
-        nn_graph_encode(cb, &m->pipes, m->w, &c->b, tok, NN_GRAPH_LOGITS | NN_GRAPH_PICK);
+        nn_graph_encode(cb, &m->pipes, m->w, &c->b, tok, NN_GRAPH_LOGITS | NN_GRAPH_PICK, m->xhop);
         hist_push(c, tok < 0 ? -1 : tok);
         [cb commit];
         c->fly[c->nfly++] = cb;
@@ -1095,7 +1118,7 @@ static int step_rows(nn_exec_model_t *m,
             [bl endEncoding];
         }
         nn_rows_encode(cb, &m->pipes, &m->rows[n], m->w, bufs, ids, n, pick != NULL, m->rows_buf, nrb ? m->rb : nil,
-                       rb_row0, rb_n);
+                       rb_row0, rb_n, m->xhop);
         for (int i = 0; i < n; i++) hist_push(rows[i].c, rows[i].tok);
         [cb commit];
         [cb waitUntilCompleted];
@@ -1252,6 +1275,8 @@ int nn_exec_ctx_rollback(nn_exec_ctx_t *c, int64_t pos, char *err, size_t errlen
     c->n_hist = (size_t)pos;
     return NN_OK;
 }
+
+struct nn_xcache *nn_exec_model_xcache(nn_exec_model_t *m) { return m ? m->xc : NULL; }
 
 const struct nn_ctx_bufs *nn_exec_ctx_bufs(const nn_exec_ctx_t *c) { return &c->b; }
 

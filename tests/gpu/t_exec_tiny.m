@@ -50,6 +50,7 @@
 #include "api/test_hooks.h"
 #include "model/exec.h"
 #include "model/weights.h"
+#include "model/xcache.h"
 #include "nomnom/nomnom.h"
 #include "ref/ref_quant.h"
 
@@ -145,13 +146,13 @@ static int prepare_fixture(const char *src, const char *fxdir) {
     snprintf(meta, sizeof meta, "%s/meta.txt", fxdir);
     if (access(meta, R_OK) == 0) return 0;
     printf("generating fixtures in %s\n", fxdir);
-    snprintf(
-        cmd, sizeof cmd,
-        "rm -rf '%s.tmp' && " PY
-        " tools/ref/dump_fixtures.py '%s' '%s.tmp' --tokens %d --seed %d --exact-dequant >/dev/null && " PY
-        " tests/ref/gen_exec_noise.py '%s' '%s.tmp' '%s.tmp/noise' --exact-dequant --factor-after-sum --mutants '%s.tmp/mutants' && "
-        "rm -rf '%s' && mv '%s.tmp' '%s'",
-        fxdir, src, fxdir, T_TOKENS, SEED, src, fxdir, fxdir, fxdir, fxdir, fxdir, fxdir);
+    snprintf(cmd, sizeof cmd,
+             "rm -rf '%s.tmp' && " PY
+             " tools/ref/dump_fixtures.py '%s' '%s.tmp' --tokens %d --seed %d --exact-dequant >/dev/null && " PY
+             " tests/ref/gen_exec_noise.py '%s' '%s.tmp' '%s.tmp/noise' --exact-dequant --factor-after-sum --mutants "
+             "'%s.tmp/mutants' && "
+             "rm -rf '%s' && mv '%s.tmp' '%s'",
+             fxdir, src, fxdir, T_TOKENS, SEED, src, fxdir, fxdir, fxdir, fxdir, fxdir, fxdir);
     return sh(cmd);
 }
 
@@ -617,7 +618,7 @@ static void run_chunked(const char *ckpt, const fixture_t *fx, const float *ref)
     char err[512];
     nn_exec_model_t *m;
     nn_exec_ctx_t *c;
-    int rc = nn_exec_model_open(&m, ckpt, 64, 1, err, sizeof err);
+    int rc = nn_exec_model_open(&m, ckpt, 64, 1, 0, err, sizeof err);
     if (rc != NN_OK) {
         expect("chunked open", 0, "%s", err);
         return;
@@ -731,7 +732,7 @@ static void run_rows(const char *ckpt, const fixture_t *fx, const float *ref) {
     const int T = fx->T, Vu = fx->Vu;
     nn_exec_model_t *m = NULL;
     nn_exec_ctx_t *c[NN_ROWS_MAX] = {0};
-    int rc = nn_exec_model_open(&m, ckpt, 64, 0, err, sizeof err);
+    int rc = nn_exec_model_open(&m, ckpt, 64, 0, 0, err, sizeof err);
     for (int i = 0; rc == NN_OK && i < NN_ROWS_MAX; i++) rc = nn_exec_ctx_new(&c[i], m, err, sizeof err);
     if (rc != NN_OK) {
         expect("rows: open", 0, "%s", err);
@@ -980,6 +981,177 @@ static void run_batch(const char *ckpt, const fixture_t *fx) {
     nn_model_close(m);
 }
 
+/* the smallest expert pool for this checkpoint: exactly E slots of every expert format */
+static uint64_t cache_floor_bytes(const char *ckpt) {
+    char err[512];
+    nn_weights_t *w = NULL;
+    uint64_t bytes = 0;
+    if (nn_weights_open(&w, ckpt, 1, err, sizeof err) == NN_OK) bytes = nn_xcache_floor_bytes(w);
+    nn_weights_free(w, NULL);
+    /* 1 byte fails the cached open instead of silently opening Full */
+    return bytes ? bytes : 1;
+}
+
+static int
+cache_pair_open(const char *ckpt, nn_exec_model_t **full, nn_exec_model_t **cached, char *err, size_t errlen) {
+    const uint64_t bytes = cache_floor_bytes(ckpt);
+    int rc = nn_exec_model_open(full, ckpt, 64, 0, 0, err, errlen);
+    if (rc == NN_OK) rc = nn_exec_model_open(cached, ckpt, 64, 0, bytes, err, errlen);
+    return rc;
+}
+
+static int same_exec_logits(nn_exec_ctx_t *a, nn_exec_ctx_t *b, const fixture_t *fx) {
+    return !memcmp(nn_exec_logits(a), nn_exec_logits(b), (size_t)fx->Vu * 4);
+}
+
+/* Cache mode against Full on the same operations. Every comparison is bitwise: the pool only changes
+ * where the expert bytes live, never a kernel or a summation order. */
+static void run_cache(const char *ckpt, const fixture_t *fx) {
+    char err[512], xerr[512];
+    nn_exec_model_t *fm = NULL, *xm = NULL;
+    nn_exec_ctx_t *fc = NULL, *xc = NULL;
+    int rc = cache_pair_open(ckpt, &fm, &xm, err, sizeof err);
+    expect("cache: full and floor-sized cache models open", rc == NN_OK, "%s", rc == NN_OK ? " " : err);
+    if (rc != NN_OK) goto done_models;
+    rc = nn_exec_ctx_new(&fc, fm, err, sizeof err);
+    if (rc == NN_OK) rc = nn_exec_ctx_new(&xc, xm, err, sizeof err);
+    expect("cache: contexts open", rc == NN_OK, "%s", rc == NN_OK ? " " : err);
+    if (rc != NN_OK) goto done_models;
+
+    int same = 1;
+    for (int t = 0; rc == NN_OK && t < 6; t++) {
+        rc = nn_exec_run(fc, fx->ids + t, 1, NULL, err, sizeof err);
+        int xr = nn_exec_run(xc, fx->ids + t, 1, NULL, xerr, sizeof xerr);
+        same &= rc == NN_OK && xr == NN_OK && same_exec_logits(fc, xc, fx);
+        if (xr != NN_OK) rc = xr;
+    }
+    expect("cache: single decode steps bit-identical", same, " ");
+
+    nn_exec_ctx_reset(fc);
+    nn_exec_ctx_reset(xc);
+    int32_t fpick[2] = {-1, -1}, xpick[2] = {-1, -1};
+    rc = nn_exec_greedy_submit(fc, fx->ids[0], err, sizeof err);
+    int xr = nn_exec_greedy_submit(xc, fx->ids[0], xerr, sizeof xerr);
+    if (rc == NN_OK) rc = nn_exec_greedy_submit(fc, -1, err, sizeof err);
+    if (xr == NN_OK) xr = nn_exec_greedy_submit(xc, -1, xerr, sizeof xerr);
+    if (rc == NN_OK) rc = nn_exec_greedy_wait(fc, &fpick[0], err, sizeof err);
+    if (xr == NN_OK) xr = nn_exec_greedy_wait(xc, &xpick[0], xerr, sizeof xerr);
+    const int first_same = fpick[0] == xpick[0] && same_exec_logits(fc, xc, fx);
+    if (rc == NN_OK) rc = nn_exec_greedy_wait(fc, &fpick[1], err, sizeof err);
+    if (xr == NN_OK) xr = nn_exec_greedy_wait(xc, &xpick[1], xerr, sizeof xerr);
+    expect("cache: two pipelined greedy steps bit-identical",
+           rc == NN_OK && xr == NN_OK && first_same && fpick[1] == xpick[1] && same_exec_logits(fc, xc, fx),
+           "rc %d/%d picks %d/%d %d/%d", rc, xr, fpick[0], xpick[0], fpick[1], xpick[1]);
+
+    nn_exec_ctx_reset(fc);
+    nn_exec_ctx_reset(xc);
+    nn_exec_row_t one[4];
+    for (int i = 0; i < 4; i++) one[i] = (nn_exec_row_t){fc, fx->ids[i]};
+    const size_t rowbytes = 4 * (size_t)fx->Vu * 4;
+    float *fl = malloc(rowbytes), *xl = malloc(rowbytes);
+    rc = fl && xl ? nn_exec_step_rows_capture(fm, one, 4, fl, NULL, err, sizeof err) : NN_E_IO;
+    for (int i = 0; i < 4; i++) one[i].c = xc;
+    xr = fl && xl ? nn_exec_step_rows_capture(xm, one, 4, xl, NULL, xerr, sizeof xerr) : NN_E_IO;
+    int rb_same = rc == NN_OK && xr == NN_OK && !memcmp(fl, xl, rowbytes);
+    if (rc == NN_OK) rc = nn_exec_ctx_rollback(fc, 2, err, sizeof err);
+    if (xr == NN_OK) xr = nn_exec_ctx_rollback(xc, 2, xerr, sizeof xerr);
+    rb_same &= rc == NN_OK && xr == NN_OK && nn_exec_ctx_pos(fc) == nn_exec_ctx_pos(xc) && same_exec_logits(fc, xc, fx);
+    expect("cache: captured rows and rollback bit-identical", rb_same, "rc %d/%d", rc, xr);
+
+    nn_exec_ctx_reset(fc);
+    nn_exec_ctx_reset(xc);
+    const int npf = 13;
+    float *fr = malloc((size_t)npf * (size_t)fx->Vu * 4), *xrbuf = malloc((size_t)npf * (size_t)fx->Vu * 4);
+    rc = fr && xrbuf ? nn_exec_prefill(fc, fx->ids, npf, 7, fr, err, sizeof err) : NN_E_IO;
+    xr = fr && xrbuf ? nn_exec_prefill(xc, fx->ids, npf, 7, xrbuf, xerr, sizeof xerr) : NN_E_IO;
+    expect("cache: batched prefill chunk 7 rows bit-identical",
+           rc == NN_OK && xr == NN_OK && !memcmp(fr, xrbuf, (size_t)npf * (size_t)fx->Vu * 4) &&
+               same_exec_logits(fc, xc, fx),
+           "rc %d/%d", rc, xr);
+    nn_exec_ctx_reset(fc);
+    nn_exec_ctx_reset(xc);
+    rc = fr && xrbuf ? nn_exec_prefill(fc, fx->ids, npf, 1, fr, err, sizeof err) : NN_E_IO;
+    xr = fr && xrbuf ? nn_exec_prefill(xc, fx->ids, npf, 1, xrbuf, xerr, sizeof xerr) : NN_E_IO;
+    expect("cache: token-by-token prefill rows bit-identical",
+           rc == NN_OK && xr == NN_OK && !memcmp(fr, xrbuf, (size_t)npf * (size_t)fx->Vu * 4) &&
+               same_exec_logits(fc, xc, fx),
+           "rc %d/%d", rc, xr);
+    free(fr);
+    free(xrbuf);
+
+    nn_exec_ctx_t *fc4[4] = {NULL}, *xc4[4] = {NULL};
+    int ok4 = 1;
+    for (int i = 0; i < 4; i++) {
+        if (nn_exec_ctx_new(&fc4[i], fm, err, sizeof err) != NN_OK ||
+            nn_exec_ctx_new(&xc4[i], xm, xerr, sizeof xerr) != NN_OK)
+            ok4 = 0;
+        for (int t = 0; ok4 && t < i; t++) {
+            ok4 &= nn_exec_run(fc4[i], fx->ids + t, 1, NULL, err, sizeof err) == NN_OK;
+            ok4 &= nn_exec_run(xc4[i], fx->ids + t, 1, NULL, xerr, sizeof xerr) == NN_OK;
+        }
+    }
+    nn_exec_row_t rf[4], rx[4];
+    for (int i = 0; i < 4; i++) {
+        rf[i] = (nn_exec_row_t){fc4[i], fx->ids[i + 4]};
+        rx[i] = (nn_exec_row_t){xc4[i], fx->ids[i + 4]};
+    }
+    float *lf = malloc(rowbytes), *lx = malloc(rowbytes);
+    int32_t pf[4] = {0}, px[4] = {0};
+    rc = lf && lx ? nn_exec_step_rows(fm, rf, 4, lf, pf, err, sizeof err) : NN_E_IO;
+    xr = lf && lx ? nn_exec_step_rows(xm, rx, 4, lx, px, xerr, sizeof xerr) : NN_E_IO;
+    expect("cache: four-context multi-row step bit-identical",
+           ok4 && rc == NN_OK && xr == NN_OK && !memcmp(lf, lx, rowbytes) && !memcmp(pf, px, sizeof pf), "rc %d/%d", rc,
+           xr);
+    free(lf);
+    free(lx);
+    for (int i = 0; i < 4; i++) {
+        nn_exec_ctx_free(fc4[i]);
+        nn_exec_ctx_free(xc4[i]);
+    }
+
+    nn_exec_ctx_t *fdst = NULL, *xdst = NULL;
+    rc = nn_exec_ctx_new(&fdst, fm, err, sizeof err);
+    xr = nn_exec_ctx_new(&xdst, xm, xerr, sizeof xerr);
+    if (rc == NN_OK) rc = nn_exec_ctx_copy(fdst, fc, err, sizeof err);
+    if (xr == NN_OK) xr = nn_exec_ctx_copy(xdst, xc, xerr, sizeof xerr);
+    expect("cache: context copy bit-identical",
+           rc == NN_OK && xr == NN_OK && nn_exec_ctx_pos(fdst) == nn_exec_ctx_pos(xdst) &&
+               same_exec_logits(fdst, xdst, fx),
+           "rc %d/%d", rc, xr);
+    nn_exec_ctx_free(fdst);
+    nn_exec_ctx_free(xdst);
+    free(fl);
+    free(xl);
+
+done_models:
+    nn_exec_ctx_free(xc);
+    nn_exec_ctx_free(fc);
+    nn_exec_model_close(xm);
+    nn_exec_model_close(fm);
+
+    /* a shard read failure must reach the owning step as NN_E_IO and poison later steps, not hang */
+    nn_exec_model_t *bm = NULL;
+    nn_exec_ctx_t *bc = NULL;
+    const uint64_t bytes = cache_floor_bytes(ckpt);
+    rc = nn_exec_model_open(&bm, ckpt, 64, 0, bytes, err, sizeof err);
+    if (rc == NN_OK) rc = nn_exec_ctx_new(&bc, bm, err, sizeof err);
+    if (rc == NN_OK) {
+        nn_xcache_t *pool = (nn_xcache_t *)nn_exec_model_xcache(bm);
+        if (pool && pool->fd[0] >= 0) {
+            close(pool->fd[0]);
+            pool->fd[0] = -1;
+        }
+        rc = nn_exec_run(bc, fx->ids, 1, NULL, err, sizeof err);
+        const int again = nn_exec_run(bc, fx->ids + 1, 1, NULL, xerr, sizeof xerr);
+        expect("cache: grant failure is NN_E_IO and later steps fail", rc == NN_E_IO && again == NN_E_IO,
+               "rc %d/%d: %s", rc, again, err);
+    } else {
+        expect("cache: failure-test model opens", 0, "%s", err);
+    }
+    nn_exec_ctx_free(bc);
+    nn_exec_model_close(bm);
+}
+
 static void free_fixture(fixture_t *fx) {
     free(fx->ids);
     free_trace(&fx->ref);
@@ -1012,6 +1184,7 @@ static void run_file(const char *ckpt, const char *fxdir, int bench) {
         run_batch(ckpt, &fx);
         run_api(m, &fx, logits);
         run_chunked(ckpt, &fx, logits);
+        run_cache(ckpt, &fx);
         run_short_ctx(ckpt, &fx, logits);
         static const int chunks[2] = {512, 7};
         for (int i = 0; i < 2; i++) {

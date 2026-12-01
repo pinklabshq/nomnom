@@ -43,7 +43,7 @@ size_t nn_rollback_logits_off(const nn_dims_t *m, int slot);
 /* the kernels of the step specialized for one R */
 typedef struct {
     id<MTLComputePipelineState> pack, proj, wo, head, router, group, ybf, sum, commit, ring;
-    id<MTLComputePipelineState> kv[2], attn[2], qk[2], pv[2];                  /* [local, global] */
+    id<MTLComputePipelineState> kv[2], attn[2], qk[2], pv[2]; /* [local, global] */
     id<MTLComputePipelineState> qr, out;
     id<MTLComputePipelineState> w13[2][NN_MOE_CLASSES], w2[2][NN_MOE_CLASSES]; /* [NN_QFMT_*][tile class] */
     id<MTLComputePipelineState> attn_res_norm, msg_down, msg_out, argmax;
@@ -60,7 +60,8 @@ const char *nn_rows_unsupported(const nn_weights_t *w);
  * rows consecutive) and advances each context's position by its rows. Logits f32 [R, Vu] land in
  * the scratch's logits slot, and with pick each row's argmax in its pick slot, int32 [R]; each
  * context's last row's logits also go to its arena logits slot (position % 2), as a decode step
- * leaves them. Every context has room for its rows and all share one capacity. */
+ * leaves them. Every context has room for its rows and all share one capacity. With xhop, one
+ * expert-cache hop follows every visit's grouping pass. */
 void nn_rows_encode(id<MTLCommandBuffer> cb,
                     const nn_pipes_t *p,
                     const nn_rows_pipes_t *rp,
@@ -72,7 +73,8 @@ void nn_rows_encode(id<MTLCommandBuffer> cb,
                     id<MTLBuffer> scratch,
                     id<MTLBuffer> rollback,
                     int rb_first,
-                    int rb_n);
+                    int rb_n,
+                    nn_xhop_t *xhop);
 
 /* Encodes the restore half of kv_ring_rows for rows first .. first + n - 1 of a step of R rows, from
  * the snapshot in rollback. rows[i] describes step row i (only those rows are read). */

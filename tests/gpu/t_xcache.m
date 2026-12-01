@@ -136,12 +136,12 @@ static void run_xcache(const char *ckpt) {
     uint64_t *resident = NULL;
     int ok = 1;
 
-    if (nn_weights_open(&w, ckpt, err, sizeof err) != NN_OK) {
+    if (nn_weights_open(&w, ckpt, 0, err, sizeof err) != NN_OK) {
         expect("weights open", 0, "%s", err);
         goto done;
     }
     expect("weights open", 1, " ");
-    if (nn_weights_load(w, gt_gpu, 0, err, sizeof err) != NN_OK) {
+    if (nn_weights_load(w, gt_gpu, 0, 0, err, sizeof err) != NN_OK) {
         expect("weights load", 0, "%s", err);
         goto done;
     }

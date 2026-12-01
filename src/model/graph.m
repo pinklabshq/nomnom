@@ -7,6 +7,7 @@
 #include "gpu/kv_layout.h"
 #include "model/enc.h"
 #include "model/prof.h"
+#include "model/xhop.h"
 #include "nomnom/nomnom.h"
 
 int nn_pipes_init(nn_pipes_t *p, nn_gpu_t *g, const nn_dims_t *dm, char *err, size_t errlen) {
@@ -104,6 +105,7 @@ typedef struct {
     const nn_dims_t *m;
     const nn_arena_t *ar;
     id<MTLBuffer> A;
+    nn_xhop_t *xhop;
     int nb; /* |B|; h lives at S[nb] */
     int32_t t;
 } gx_t;
@@ -378,6 +380,10 @@ static void moe(gx_t *x, const nn_layer_wt_t *L, int l, int v) {
     arg_a(x, ar->route, NN_ROUTER_BUF_ROUTE);
     nn_set_bytes(x->e, &ra, sizeof ra, NN_ROUTER_BUF_ARGS);
     nn_dispatch(x->e, x->p->router, nn_cdiv(m->E, NN_ROUTER_ROWS_PER_TG), 1, 1, NN_ROUTER_TG);
+    if (x->xhop) {
+        const int32_t *ids = (const int32_t *)((const uint8_t *)x->A.contents + ar->route + offsetof(nn_route, ids));
+        x->e = nn_xhop_encode(x->xhop, x->cb, x->e, l, ids, 1, (int)m->k);
+    }
 
     const nn_moe_args ma = {(int32_t)m->D, (int32_t)m->I, (int32_t)m->k, (int32_t)m->E};
     const NSUInteger xo = (NSUInteger)l * NN_XPARTS * (NSUInteger)m->E * 8;
@@ -470,9 +476,15 @@ static void trace(gx_t *x, int v) {
     x->e = [x->cb computeCommandEncoder];
 }
 
-void nn_graph_encode(
-    id<MTLCommandBuffer> cb, const nn_pipes_t *p, const nn_weights_t *w, nn_ctx_bufs_t *c, int32_t id, int flags) {
-    gx_t x = {.cb = cb, .p = p, .w = w, .c = c, .m = &w->dm, .ar = &c->ar, .A = c->arena, .t = (int32_t)c->pos};
+void nn_graph_encode(id<MTLCommandBuffer> cb,
+                     const nn_pipes_t *p,
+                     const nn_weights_t *w,
+                     nn_ctx_bufs_t *c,
+                     int32_t id,
+                     int flags,
+                     nn_xhop_t *xhop) {
+    gx_t x = {
+        .cb = cb, .p = p, .w = w, .c = c, .m = &w->dm, .ar = &c->ar, .A = c->arena, .xhop = xhop, .t = (int32_t)c->pos};
     const nn_arena_t *ar = &c->ar;
     const size_t slot = (size_t)(c->pos % 2), prev = 1 - slot;
     x.e = [cb computeCommandEncoder];

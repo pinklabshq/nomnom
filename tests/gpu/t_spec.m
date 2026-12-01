@@ -17,6 +17,8 @@
 #include "api/test_hooks.h"
 #include "gpu/gpu_test.h"
 #include "model/exec.h"
+#include "model/weights.h"
+#include "model/xcache.h"
 #include "nomnom/nomnom.h"
 
 #define PY ".venv/bin/python"
@@ -735,6 +737,55 @@ static void numerics(nn_exec_model_t *m, int64_t p, int k, int require_picks) {
     nn_exec_ctx_free(base);
 }
 
+static uint64_t cache_floor_bytes(const char *ckpt) {
+    char err[512];
+    nn_weights_t *w = NULL;
+    uint64_t bytes = 0;
+    if (nn_weights_open(&w, ckpt, 1, err, sizeof err) == NN_OK) bytes = nn_xcache_floor_bytes(w);
+    nn_weights_free(w, NULL);
+    /* 1 byte fails the cached open instead of silently opening Full */
+    return bytes ? bytes : 1;
+}
+
+/* one speculative verify shape in cache mode: a multi-row capture followed by a partial rollback */
+static void cache_verify_case(const char *ckpt) {
+    char err[512], xe[512];
+    nn_exec_model_t *fm = NULL, *xm = NULL;
+    nn_exec_ctx_t *fc = NULL, *xc = NULL;
+    const uint64_t pool = cache_floor_bytes(ckpt);
+    int rc = nn_exec_model_open(&fm, ckpt, CTX, 0, 0, err, sizeof err);
+    int xr = nn_exec_model_open(&xm, ckpt, CTX, 0, pool, xe, sizeof xe);
+    if (rc == NN_OK) rc = nn_exec_ctx_new(&fc, fm, err, sizeof err);
+    if (xr == NN_OK) xr = nn_exec_ctx_new(&xc, xm, xe, sizeof xe);
+    int32_t ids[24];
+    for (int i = 0; i < 24; i++) ids[i] = tok_at(i, 3);
+    if (rc == NN_OK) rc = nn_exec_prefill(fc, ids, 20, 256, NULL, err, sizeof err);
+    if (xr == NN_OK) xr = nn_exec_prefill(xc, ids, 20, 256, NULL, xe, sizeof xe);
+    const int64_t p0 = fc && xc ? nn_exec_ctx_pos(fc) : 0;
+    const size_t V = fm ? (size_t)nn_exec_model_info(fm)->vocab : 0;
+    float *lf = malloc(4 * V * 4), *lx = malloc(4 * V * 4);
+    int32_t pf[4] = {0}, px[4] = {0};
+    nn_exec_row_t rf[4], rx[4];
+    for (int i = 0; i < 4; i++) {
+        rf[i] = (nn_exec_row_t){fc, ids[20 + i]};
+        rx[i] = (nn_exec_row_t){xc, ids[20 + i]};
+    }
+    if (rc == NN_OK) rc = nn_exec_step_rows_capture(fm, rf, 4, lf, pf, err, sizeof err);
+    if (xr == NN_OK) xr = nn_exec_step_rows_capture(xm, rx, 4, lx, px, xe, sizeof xe);
+    int same = rc == NN_OK && xr == NN_OK && !memcmp(lf, lx, 4 * V * 4) && !memcmp(pf, px, sizeof pf);
+    if (rc == NN_OK) rc = nn_exec_ctx_rollback(fc, p0 + 2, err, sizeof err);
+    if (xr == NN_OK) xr = nn_exec_ctx_rollback(xc, p0 + 2, xe, sizeof xe);
+    same &= rc == NN_OK && xr == NN_OK && nn_exec_ctx_pos(fc) == nn_exec_ctx_pos(xc) &&
+            !memcmp(nn_exec_logits(fc), nn_exec_logits(xc), V * 4);
+    expect("cache: speculative verify capture and rollback are bit-identical", same, "rc %d/%d", rc, xr);
+    free(lf);
+    free(lx);
+    nn_exec_ctx_free(xc);
+    nn_exec_ctx_free(fc);
+    nn_exec_model_close(xm);
+    nn_exec_model_close(fm);
+}
+
 /* A local window wider than the fused attention's keys refuses multi-row steps, so nn_generate falls
  * back to its pipelined greedy loop: it must equal the token-by-token reference, and a callback stop
  * must undo the step queued behind the last token. */
@@ -942,11 +993,12 @@ int main(int argc, char **argv) {
 
     char err[512];
     nn_exec_model_t *xm = NULL;
-    if (nn_exec_model_open(&xm, random_ckpt, CTX, 0, err, sizeof err) == NN_OK) {
+    if (nn_exec_model_open(&xm, random_ckpt, CTX, 0, 0, err, sizeof err) == NN_OK) {
         numerics(xm, 24, 4, 1);
         numerics(xm, 1020, 4, 1);
         numerics(xm, 1020, 8, 0);
         nn_exec_model_close(xm);
+        cache_verify_case(random_ckpt);
     } else {
         expect("multi-row numerics model", 0, "%s", err);
     }

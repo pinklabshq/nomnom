@@ -11,6 +11,9 @@
 #include <unistd.h>
 
 #include "nomnom/nomnom.h"
+#include "model/exec.h"
+#include "model/weights.h"
+#include "model/xcache.h"
 
 #define PY ".venv/bin/python"
 #define CTX 1120
@@ -263,8 +266,7 @@ static void check_case(nn_model_t *m, const int32_t *ids, int n, const char *tag
     if (rc == NN_OK) {
         const int initial = n ? same_logits(src, ld, vocab) : !nn_logits(src) && !nn_logits(ld);
         CHECK(initial, "%s: loaded logits are bit-identical", tag);
-        CHECK(continuation_equal(src, ld, vocab), "%s: the next step and 8-token continuation are bit-identical",
-              tag);
+        CHECK(continuation_equal(src, ld, vocab), "%s: the next step and 8-token continuation are bit-identical", tag);
     }
 
     int32_t vids[32];
@@ -281,8 +283,7 @@ static void check_case(nn_model_t *m, const int32_t *ids, int n, const char *tag
         CHECK(copied == 0 && patched == 0 && v1 == NN_E_FORMAT && strstr(nn_last_error(), "not a version 2"),
               "%s: a version 1 header is rejected: %s", tag, nn_last_error());
         const float *vnow = nn_logits(victim);
-        CHECK(vbefore && nn_ctx_pos(victim) == vpos && vnow &&
-                  memcmp(vbefore, vnow, (size_t)vocab * sizeof *vnow) == 0,
+        CHECK(vbefore && nn_ctx_pos(victim) == vpos && vnow && memcmp(vbefore, vnow, (size_t)vocab * sizeof *vnow) == 0,
               "%s: a version 1 header leaves the target position and logits unchanged", tag);
 
         const int copied_kv = copy_file(savep, badp);
@@ -291,8 +292,7 @@ static void check_case(nn_model_t *m, const int32_t *ids, int n, const char *tag
         CHECK(copied_kv == 0 && flipped == 0 && wrong_kv == NN_E_FORMAT && strstr(nn_last_error(), "state sizes"),
               "%s: a wrong compact KV size is rejected: %s", tag, nn_last_error());
         vnow = nn_logits(victim);
-        CHECK(vbefore && nn_ctx_pos(victim) == vpos && vnow &&
-                  memcmp(vbefore, vnow, (size_t)vocab * sizeof *vnow) == 0,
+        CHECK(vbefore && nn_ctx_pos(victim) == vpos && vnow && memcmp(vbefore, vnow, (size_t)vocab * sizeof *vnow) == 0,
               "%s: a wrong compact KV size leaves the target position and logits unchanged", tag);
         free(vbefore);
     }
@@ -306,6 +306,64 @@ done:
     unlink(savep);
     unlink(threadp);
     unlink(badp);
+}
+
+static uint64_t cache_floor_bytes(const char *ckpt) {
+    char err[512];
+    nn_weights_t *w = NULL;
+    uint64_t bytes = 0;
+    if (nn_weights_open(&w, ckpt, 1, err, sizeof err) == NN_OK) bytes = nn_xcache_floor_bytes(w);
+    nn_weights_free(w, NULL);
+    /* 1 byte fails the cached open instead of silently opening Full */
+    return bytes ? bytes : 1;
+}
+
+/* Snapshot capture, atomic write and load in cache mode, against the same operations in Full. */
+static void cache_snapshot_case(const char *ckpt, const int32_t *ids, int n, const char *build) {
+    char err[512], xe[512], fp[1400], xp[1400];
+    snprintf(fp, sizeof fp, "%s/tests/ctx_cache_full.snap", build);
+    snprintf(xp, sizeof xp, "%s/tests/ctx_cache_pool.snap", build);
+    unlink(fp);
+    unlink(xp);
+    nn_exec_model_t *fm = NULL, *xm = NULL;
+    nn_exec_ctx_t *fc = NULL, *xc = NULL, *fd = NULL, *xd = NULL;
+    const uint64_t pool = cache_floor_bytes(ckpt);
+    int rc = nn_exec_model_open(&fm, ckpt, CTX, 0, 0, err, sizeof err);
+    int xr = nn_exec_model_open(&xm, ckpt, CTX, 0, pool, xe, sizeof xe);
+    if (rc == NN_OK) rc = nn_exec_ctx_new(&fc, fm, err, sizeof err);
+    if (xr == NN_OK) xr = nn_exec_ctx_new(&xc, xm, xe, sizeof xe);
+    if (rc == NN_OK) rc = nn_exec_prefill(fc, ids, (size_t)n, 128, NULL, err, sizeof err);
+    if (xr == NN_OK) xr = nn_exec_prefill(xc, ids, (size_t)n, 128, NULL, xe, sizeof xe);
+    nn_snap_t *fs = NULL, *xs = NULL;
+    if (rc == NN_OK) rc = nn_exec_ctx_snapshot(fc, &fs, err, sizeof err);
+    if (xr == NN_OK) xr = nn_exec_ctx_snapshot(xc, &xs, xe, sizeof xe);
+    if (rc == NN_OK) rc = nn_exec_snap_write(fs, fp, err, sizeof err);
+    if (xr == NN_OK) xr = nn_exec_snap_write(xs, xp, xe, sizeof xe);
+    const int files_same = rc == NN_OK && xr == NN_OK && files_equal(fp, xp);
+    if (rc == NN_OK) rc = nn_exec_ctx_new(&fd, fm, err, sizeof err);
+    if (xr == NN_OK) xr = nn_exec_ctx_new(&xd, xm, xe, sizeof xe);
+    if (rc == NN_OK) rc = nn_exec_ctx_load(fd, fp, NULL, 0, err, sizeof err);
+    if (xr == NN_OK) xr = nn_exec_ctx_load(xd, xp, NULL, 0, xe, sizeof xe);
+    int same = files_same && rc == NN_OK && xr == NN_OK && nn_exec_ctx_pos(fd) == nn_exec_ctx_pos(xd);
+    const int64_t vocab = fm ? nn_exec_model_info(fm)->vocab : 0;
+    if (same) same = !memcmp(nn_exec_logits(fd), nn_exec_logits(xd), (size_t)vocab * 4);
+    const int32_t next = ids[n];
+    if (same) {
+        rc = nn_exec_run(fd, &next, 1, NULL, err, sizeof err);
+        xr = nn_exec_run(xd, &next, 1, NULL, xe, sizeof xe);
+        same = rc == NN_OK && xr == NN_OK && !memcmp(nn_exec_logits(fd), nn_exec_logits(xd), (size_t)vocab * 4);
+    }
+    CHECK(same, "cache: snapshot write and load continue bit-identically");
+    nn_exec_snap_free(xs);
+    nn_exec_snap_free(fs);
+    nn_exec_ctx_free(xd);
+    nn_exec_ctx_free(fd);
+    nn_exec_ctx_free(xc);
+    nn_exec_ctx_free(fc);
+    nn_exec_model_close(xm);
+    nn_exec_model_close(fm);
+    unlink(fp);
+    unlink(xp);
 }
 
 int main(int argc, char **argv) {
@@ -341,6 +399,7 @@ int main(int argc, char **argv) {
     check_case(m, prompt, 5, "short", build);
     check_case(m, prompt, N_PROMPT, "wrapped", build);
     check_case(m, NULL, 0, "empty", build);
+    cache_snapshot_case(ckpt, prompt, 96, build);
 
     a = nn_ctx_new(m);
     b = nn_ctx_new(m);

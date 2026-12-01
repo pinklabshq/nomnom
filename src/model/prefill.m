@@ -7,6 +7,7 @@
 #include "gpu/kv_layout.h"
 #include "model/enc.h"
 #include "model/prof.h"
+#include "model/xhop.h"
 
 /* columns of the fused u_q projection: [q (H d) | gate (H d) | r (H R) | sink (H)] */
 static size_t nq_cols(const nn_dims_t *m) { return (size_t)(2 * m->H * m->d + m->H * m->R + m->H); }
@@ -63,6 +64,7 @@ typedef struct {
     const nn_dims_t *m;
     nn_pf_layout_t L;
     id<MTLBuffer> X;
+    nn_xhop_t *xhop;
     int T, nb; /* |B|; h lives at S[nb] */
     int32_t t0;
 } px_t;
@@ -99,8 +101,8 @@ static void gemm_run(px_t *x, const gemm_in_t *g) {
     const int batch = g->batch ? g->batch : 1;
     const NSUInteger tx = nn_cdiv(g->n, NN_GEMM_BM), ty = nn_cdiv(t->rows, NN_GEMM_BN);
     const int s = ksplit((int64_t)(tx * ty) * batch, (int)t->cols);
-    nn_gemm_args a = {g->n,    (int32_t)t->rows, (int32_t)t->cols, 0, g->ldx, g->ldy, g->x_bs, g->y_bs,
-                      g->w_bs, g->s_bs,          x->m->softcap,    s};
+    nn_gemm_args a = {g->n,    (int32_t)t->rows, (int32_t)t->cols, 0,       g->ldx,        g->ldy,
+                      g->x_bs, g->y_bs,          g->w_bs,          g->s_bs, x->m->softcap, s};
     sw(x, t, NN_GEMM_BUF_W);
     nn_set_buf(x->e, t->sbuf, t->soff, NN_GEMM_BUF_S);
     nn_set_buf(x->e, g->xb, g->xo, NN_GEMM_BUF_X);
@@ -327,6 +329,10 @@ static void moe(px_t *x, const nn_layer_wt_t *L, int l, int v, size_t yo) {
     sx(x, P->tiles, NN_MGRP_BUF_TILES);
     nn_set_bytes(x->e, &ga, sizeof ga, NN_MGRP_BUF_ARGS);
     nn_dispatch(x->e, x->pp->group, 1, 1, 1, NN_MGRP_TG);
+    if (x->xhop) {
+        const int32_t *ids = (const int32_t *)((const uint8_t *)x->X.contents + P->rids);
+        x->e = nn_xhop_encode(x->xhop, x->cb, x->e, l, ids, T, k);
+    }
 
     const nn_moet_args ma = {(int32_t)m->D, (int32_t)m->I, k, E, (int32_t)m->D, (int32_t)m->D};
     const NSUInteger xo = (NSUInteger)l * NN_XPARTS * (NSUInteger)E * 8;
@@ -446,7 +452,8 @@ void nn_pf_encode(id<MTLCommandBuffer> cb,
                   id<MTLBuffer> scratch,
                   const int32_t *ids,
                   int T,
-                  int flags) {
+                  int flags,
+                  nn_xhop_t *xhop) {
     px_t x = {.cb = cb,
               .p = p,
               .pp = &p->pf,
@@ -455,6 +462,7 @@ void nn_pf_encode(id<MTLCommandBuffer> cb,
               .m = &w->dm,
               .L = nn_pf_layout(&w->dm, T),
               .X = scratch,
+              .xhop = xhop,
               .T = T,
               .t0 = (int32_t)c->pos};
     const nn_pf_layout_t *P = &x.L;

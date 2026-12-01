@@ -352,7 +352,7 @@ static void case_long_ring(const char *ckpt8) {
     char err[512];
     nn_exec_model_t *m = NULL;
     nn_exec_ctx_t *c = NULL;
-    int rc = nn_exec_model_open(&m, ckpt8, 32, 0, err, sizeof err);
+    int rc = nn_exec_model_open(&m, ckpt8, 32, 0, 0, err, sizeof err);
     if (rc == NN_OK) rc = nn_exec_ctx_new(&c, m, err, sizeof err);
     if (rc == NN_OK) {
         nn_exec_row_t rows[NN_ROWS_MAX];
@@ -383,7 +383,7 @@ int main(int argc, char **argv) {
     char err[512];
     nn_exec_model_t *m = NULL;
     nn_exec_ctx_t *base = NULL, *base_small = NULL;
-    int rc = nn_exec_model_open(&m, ckpt, CTX, 0, err, sizeof err);
+    int rc = nn_exec_model_open(&m, ckpt, CTX, 0, 0, err, sizeof err);
     if (rc == NN_OK) rc = nn_exec_ctx_new(&base, m, err, sizeof err);
     if (rc == NN_OK) rc = nn_exec_ctx_new(&base_small, m, err, sizeof err);
     int32_t *ids = malloc((size_t)BASE_POS * 4);

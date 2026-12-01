@@ -25,11 +25,12 @@ typedef struct {
 #define NN_CHUNK_MAX 512
 
 /* Opens the checkpoint directory path with ctx positions for each context; max_chunk bounds each
- * weight buffer (0 = the device limit). Fails with NN_E_UNSUPPORTED, before mapping any weights, when
- * the weights plus a context exceed the device's recommended working set (err names the sysctl that
- * raises it). NN_OK, or NN_E_* with err set. */
+ * weight buffer (0 = the device limit). xcache is the expert pool's bytes: 0 keeps every expert
+ * resident, nonzero runs cache mode. Fails with NN_E_UNSUPPORTED, before mapping any weights, when
+ * the weights (without the cached experts), the pool and a context exceed the device's recommended
+ * working set (err names the sysctl that raises it). NN_OK, or NN_E_* with err set. */
 int nn_exec_model_open(
-    nn_exec_model_t **out, const char *path, int64_t ctx, size_t max_chunk, char *err, size_t errlen);
+    nn_exec_model_t **out, const char *path, int64_t ctx, size_t max_chunk, uint64_t xcache, char *err, size_t errlen);
 void nn_exec_model_close(nn_exec_model_t *m);
 const nn_exec_info_t *nn_exec_model_info(const nn_exec_model_t *m);
 /* A model holds any number of contexts, which share its prefill and multi-row scratch. The first
@@ -137,8 +138,9 @@ int nn_exec_ctx_rollback(nn_exec_ctx_t *c, int64_t pos, char *err, size_t errlen
 /* longest consecutive run the context can roll back: its local KV ring rows */
 int64_t nn_exec_ctx_rollback_max(const nn_exec_ctx_t *c);
 
-/* Test hooks: the context's GPU buffers and the model's latest rollback capture, both owned by
- * their objects. */
+/* Test hooks: the context's GPU buffers, the model's latest rollback capture and its expert pool,
+ * all owned by their objects. */
+struct nn_xcache *nn_exec_model_xcache(nn_exec_model_t *m);
 const struct nn_ctx_bufs *nn_exec_ctx_bufs(const nn_exec_ctx_t *c);
 const void *nn_exec_model_rb(const nn_exec_model_t *m, size_t *len);
 /* Test hook: with trace on, every token records h after each visit, f32 [n_visits][hidden], and

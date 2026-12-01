@@ -74,7 +74,7 @@ int nn_model_open(const char *path, const nn_open_opts_t *opts, nn_model_t **out
     const double t0 = now_ms();
     nn_model_t *m = calloc(1, sizeof *m);
     if (!m) return fail(NN_E_IO, "out of memory");
-    const int rc = nn_exec_model_open(&m->x, path, ctx, 0, g_err, sizeof g_err);
+    const int rc = nn_exec_model_open(&m->x, path, ctx, 0, 0, g_err, sizeof g_err);
     if (rc != NN_OK) {
         free(m);
         return rc;
