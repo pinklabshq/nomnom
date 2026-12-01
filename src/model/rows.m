@@ -144,13 +144,13 @@ int nn_rows_pipes_init(nn_rows_pipes_t *p, nn_gpu_t *g, const nn_weights_t *w, i
         dst = nn_gpu_pipeline_fc(g, fn, fcs, n);                                                                       \
         if (!dst && !bad) bad = fn;                                                                                    \
     } while (0)
-    const nn_fc_t rows = {NN_FC_ROWS, 0, R}, bf16 = {NN_FC_ROWS_FMT, 0, NN_QFMT_BF16};
-    const nn_fc_t fproj[2] = {rows, bf16}, fwo[3] = {rows, bf16, {NN_FC_ROWS_SCONV, 1, 1}};
-    const nn_fc_t fhead[3] = {rows, bf16, {NN_FC_ROWS_SOFTCAP, 1, 1}};
+    const nn_fc_t rows = {NN_FC_ROWS, 0, R};
+    const nn_fc_t fwo[2] = {rows, {NN_FC_ROWS_SCONV, 1, 1}};
+    const nn_fc_t fhead[2] = {rows, {NN_FC_ROWS_SOFTCAP, 1, 1}};
     PIPE(p->pack, "rows_pack", NULL, 0);
-    PIPE(p->proj, "gemv_rows", fproj, 2);
-    PIPE(p->wo, "gemv_rows", fwo, 3);
-    PIPE(p->head, "gemv_rows", fhead, 3);
+    PIPE(p->proj, "gemv_rows", &rows, 1);
+    PIPE(p->wo, "gemv_rows", fwo, 2);
+    PIPE(p->head, "gemv_rows", fhead, 2);
     PIPE(p->router, "router_rows", &rows, 1);
     for (int f = 0; f < 2; f++)
         for (int c = 0; c < rows_moe_classes(R); c++) {
@@ -197,7 +197,8 @@ const char *nn_rows_unsupported(const nn_weights_t *w) {
         for (int i = 0; i < (L->global ? 6 : 4); i++)
             if (t[i]->fmt != NN_FMT_BF16) return "a dense projection is not BF16";
         for (int c = 0; L->loop && c < 4; c++)
-            if (L->ctl_down[c].fmt != NN_FMT_BF16 || L->ctl_forget[c].fmt != NN_FMT_BF16 || L->ctl_gain[c].fmt != NN_FMT_BF16)
+            if (L->ctl_down[c].fmt != NN_FMT_BF16 || L->ctl_forget[c].fmt != NN_FMT_BF16 ||
+                L->ctl_gain[c].fmt != NN_FMT_BF16)
                 return "a message gate is not BF16";
     }
     return NULL;
@@ -288,7 +289,7 @@ static void gemv_rows(rx_t *x,
         nn_set_buf(x->e, t->sbuf, t->soff, NN_GEMVR_BUF_S + (NSUInteger)i);
         if (i >= n) continue;
         tiles += (int)nn_cdiv(t->rows, NN_GEMVR_ROWS_PER_TG);
-        a.s[i] = (nn_seg){tiles, (int32_t)t->rows, (int32_t)(in[i].xo / 4), (int32_t)(in[i].yo / 4), t->factor, {0}};
+        a.s[i] = (nn_seg){tiles, (int32_t)t->rows, (int32_t)(in[i].xo / 4), (int32_t)(in[i].yo / 4), {0}};
     }
     sx(x, 0, NN_GEMVR_BUF_X);
     sx(x, 0, NN_GEMVR_BUF_Y);
@@ -650,15 +651,14 @@ void nn_rows_encode(id<MTLCommandBuffer> cb,
     use_ctx(&x);
 
     /* T1 */
-    const nn_embedt_args ea = {(int32_t)w->dm.D, w->embed.factor};
+    const nn_embedt_args ea = {(int32_t)w->dm.D};
     mark(&x, NN_PG_EMBED);
     sw(&x, &w->embed, NN_EMBEDT_BUF_W);
     nn_set_buf(x.e, w->embed.sbuf, w->embed.soff, NN_EMBEDT_BUF_S);
     sx(&x, P->xa, NN_EMBEDT_BUF_OUT);
     nn_set_bytes(x.e, ids, (NSUInteger)R * 4, NN_EMBEDT_BUF_IDS);
     nn_set_bytes(x.e, &ea, sizeof ea, NN_EMBEDT_BUF_ARGS);
-    nn_dispatch(x.e, p->pf.embed[w->embed.fmt == NN_FMT_NVFP4 ? NN_EMBED_NVFP4 : NN_EMBED_BF16],
-                nn_cdiv(w->dm.D, NN_EMBED_TG), (NSUInteger)R, 1, NN_EMBED_TG);
+    nn_dispatch(x.e, p->pf.embed, nn_cdiv(w->dm.D, NN_EMBED_TG), (NSUInteger)R, 1, NN_EMBED_TG);
     rmsw(&x, P->xa, &w->embed_norm, S(&x, 0), R);
 
     for (int v = 0; v < NN_VISITS; v++) {

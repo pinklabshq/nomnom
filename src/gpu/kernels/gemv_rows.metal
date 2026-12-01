@@ -27,8 +27,8 @@ static inline device const uchar *gr_pick(int si,
     return si == 0 ? p0 : si == 1 ? p1 : si == 2 ? p2 : si == 3 ? p3 : p4;
 }
 
-/* y = epilogue of row i's value v for row t: times f (NVFP4), bf16, then softcap, or the conv
- * epilogue (one lane walks the rows of channel i in order) */
+/* y = epilogue of row i's value v for row t: bf16, then softcap, or the conv epilogue (one lane
+ * walks the rows of channel i in order) */
 template <int TB>
 static inline void gr_rows(device const uchar *w,
                            device const uchar *s,
@@ -45,23 +45,19 @@ static inline void gr_rows(device const uchar *w,
                            uint tg,
                            uint sg,
                            uint lane) {
-    const bool nv = fc_rows_fmt == NN_QFMT_NVFP4, mx = fc_rows_fmt == NN_QFMT_MXFP8;
     const int N = a.s[si].N, K = a.K, fr = gm_frag_row(lane), fc = gm_frag_col(lane);
     const int n0 = ((int)tg - tile0) * NN_GEMVR_ROWS_PER_TG + (int)sg * 8 * gr_rb;
     device const uchar *cp[gr_rb], *sp[gr_rb];
     for (int rb = 0; rb < gr_rb; rb++) {
         const ulong row = (ulong)min(n0 + 8 * rb + fr, N - 1);
-        cp[rb] = w + row * (nv ? (ulong)K / 2 : mx ? (ulong)K : (ulong)K * 2);
-        sp[rb] = nv || mx ? s + row * (nv ? (ulong)K / 16 : (ulong)K / 32) : s;
+        cp[rb] = w + row * (ulong)K * 2;
+        sp[rb] = s;
     }
     device const uint *xp = (device const uint *)X + a.s[si].x;
     const auto xpair = [&](int p) { return xp + (long)min(p, (rows_n - 1) / 2) * K; };
     simdgroup_float8x8 acc[gr_rb * TB];
-    if (nv) mmr_dot<NN_QFMT_NVFP4, gr_rb, TB, true>(cp, sp, xpair, K, rows_mutate, lane, acc);
-    else if (mx) mmr_dot<NN_QFMT_MXFP8, gr_rb, TB, true>(cp, sp, xpair, K, rows_mutate, lane, acc);
-    else mmr_dot<NN_QFMT_BF16, gr_rb, TB, true>(cp, sp, xpair, K, rows_mutate, lane, acc);
+    mmr_dot<NN_QFMT_BF16, gr_rb, TB, true>(cp, sp, xpair, K, rows_mutate, lane, acc);
 
-    const float f = a.s[si].factor;
     if (!gr_sconv) {
 #pragma clang loop unroll(full)
         for (int rb = 0; rb < gr_rb; rb++)
@@ -72,7 +68,6 @@ static inline void gr_rows(device const uchar *w,
                     const int t = 8 * tb + fc + e, i = n0 + 8 * rb + fr;
                     if (t >= rows_n || i >= N) continue;
                     float v = acc[rb * TB + tb].thread_elements()[e];
-                    if (nv) v *= f;
                     v = bf16_round(v);
                     /* docs/inkling2.md §3.5: logits are the bf16 matmul output, softcapped in f32 */
                     if (gr_softcap) v = a.softcap * precise::tanh(v / a.softcap);
@@ -88,8 +83,7 @@ static inline void gr_rows(device const uchar *w,
         for (int tb = 0; tb < TB; tb++)
 #pragma clang loop unroll(full)
             for (int e = 0; e < 2; e++)
-                stage[8 * rb + fr][8 * tb + fc + e] =
-                    bf16_round(acc[rb * TB + tb].thread_elements()[e] * (nv ? f : 1.0f));
+                stage[8 * rb + fr][8 * tb + fc + e] = bf16_round(acc[rb * TB + tb].thread_elements()[e]);
     simdgroup_barrier(mem_flags::mem_threadgroup);
     const int c = n0 + (int)lane;
     if (lane >= 8 * gr_rb || c >= N) return;

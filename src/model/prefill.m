@@ -76,8 +76,6 @@ static size_t S(const px_t *x, int i) { return x->L.S + (size_t)i * slot(x); }
 static void sx(px_t *x, size_t off, NSUInteger i) { nn_set_buf(x->e, x->X, off, i); }
 static void sw(px_t *x, const nn_wt_t *t, NSUInteger i) { nn_set_buf(x->e, t->buf, t->off, i); }
 
-static int fmt_index(int fmt) { return fmt == NN_FMT_BF16 ? 0 : fmt == NN_FMT_NVFP4 ? 1 : 2; }
-
 /* Y[t] = epilogue(t's X row . W rows) for n tokens; batch problems at the given strides */
 typedef struct {
     const nn_wt_t *t;
@@ -86,7 +84,6 @@ typedef struct {
     int n, ldx, ldy, round, cap;
     int batch, x_bs, y_bs;
     uint32_t w_bs, s_bs;
-    float factor[NN_GEMM_MAX_BATCH];
 } gemm_in_t;
 
 /* K splits for a GEMM of the given tiles: one with too few threadgroups to fill the GPU (the router,
@@ -103,8 +100,7 @@ static void gemm_run(px_t *x, const gemm_in_t *g) {
     const NSUInteger tx = nn_cdiv(g->n, NN_GEMM_BM), ty = nn_cdiv(t->rows, NN_GEMM_BN);
     const int s = ksplit((int64_t)(tx * ty) * batch, (int)t->cols);
     nn_gemm_args a = {g->n,    (int32_t)t->rows, (int32_t)t->cols, 0, g->ldx, g->ldy, g->x_bs, g->y_bs,
-                      g->w_bs, g->s_bs,          x->m->softcap,    s, {0}};
-    for (int b = 0; b < NN_GEMM_MAX_BATCH; b++) a.factor[b] = g->batch ? g->factor[b] : t->factor;
+                      g->w_bs, g->s_bs,          x->m->softcap,    s};
     sw(x, t, NN_GEMM_BUF_W);
     nn_set_buf(x->e, t->sbuf, t->soff, NN_GEMM_BUF_S);
     nn_set_buf(x->e, g->xb, g->xo, NN_GEMM_BUF_X);
@@ -112,7 +108,7 @@ static void gemm_run(px_t *x, const gemm_in_t *g) {
     nn_set_bytes(x->e, &a, sizeof a, NN_GEMM_BUF_ARGS);
     sx(x, x->L.kpart, NN_GEMM_BUF_PART);
     sx(x, x->L.kcnt, NN_GEMM_BUF_CNT);
-    nn_dispatch(x->e, x->pp->gemm[fmt_index(t->fmt)][g->round][g->cap], tx, ty, (NSUInteger)(batch * s), NN_GEMM_TG);
+    nn_dispatch(x->e, x->pp->gemm[g->round][g->cap], tx, ty, (NSUInteger)(batch * s), NN_GEMM_TG);
 }
 
 /* bf16-rounded projection of the chunk: scratch [T, cols] at xo -> scratch [T, rows] at yo */
@@ -181,28 +177,18 @@ static void msg_gate(px_t *x, size_t xo, size_t x_gs, size_t mo, const nn_layer_
                    .batch = ng,
                    .x_bs = T * 2 * D,
                    .y_bs = T * R,
-                   .w_bs = L->ctl_stride[0],
-                   .s_bs = L->ctl_sstride[0]};
-    for (int i = 0; i < ng; i++) g.factor[i] = L->ctl_down[c0 + i].factor;
+                   .w_bs = L->ctl_stride[0]};
     gemm_run(x, &g);
     const nn_wt_t *F = &L->ctl_forget[c0], *Gn = &L->ctl_gain[c0];
-    nn_msgot_args oa = {D,   R,  T, T * R, (int32_t)(x_gs / 4), D, td, D, td, D, L->ctl_stride[1], L->ctl_sstride[1],
-                        {0}, {0}};
-    for (int i = 0; i < ng; i++) {
-        oa.ff[i] = F[i].factor;
-        oa.fg[i] = Gn[i].factor;
-    }
+    nn_msgot_args oa = {D, R, T, T * R, (int32_t)(x_gs / 4), D, td, D, td, D, L->ctl_stride[1]};
     sw(x, F, NN_MSGOT_BUF_F);
-    nn_set_buf(x->e, F->sbuf, F->soff, NN_MSGOT_BUF_FS);
     sw(x, Gn, NN_MSGOT_BUF_G);
-    nn_set_buf(x->e, Gn->sbuf, Gn->soff, NN_MSGOT_BUF_GS);
     sx(x, x->L.z, NN_MSGOT_BUF_Z);
     sx(x, xo, NN_MSGOT_BUF_X);
     sx(x, mo, NN_MSGOT_BUF_M);
     sx(x, out, NN_MSGOT_BUF_OUT);
     nn_set_bytes(x->e, &oa, sizeof oa, NN_MSGOT_BUF_ARGS);
-    nn_dispatch(x->e, x->pp->msg_out[F->fmt == NN_FMT_NVFP4], nn_cdiv(T, NN_GEMM_BM), nn_cdiv(2 * D, NN_GEMM_BN),
-                (NSUInteger)ng, NN_GEMM_TG);
+    nn_dispatch(x->e, x->pp->msg_out, nn_cdiv(T, NN_GEMM_BM), nn_cdiv(2 * D, NN_GEMM_BN), (NSUInteger)ng, NN_GEMM_TG);
 }
 
 /* sconv_res_T: conv input at xo, state of visit v slot s, out = [base +] SConv over S[nb] */
@@ -482,15 +468,14 @@ void nn_pf_encode(id<MTLCommandBuffer> cb,
     x.e = [cb computeCommandEncoder];
 
     /* T1 */
-    const nn_embedt_args ea = {(int32_t)w->dm.D, w->embed.factor};
+    const nn_embedt_args ea = {(int32_t)w->dm.D};
     PROF(&x, NN_PG_EMBED);
     sw(&x, &w->embed, NN_EMBEDT_BUF_W);
     nn_set_buf(x.e, w->embed.sbuf, w->embed.soff, NN_EMBEDT_BUF_S);
     sx(&x, P->xa, NN_EMBEDT_BUF_OUT);
     nn_set_bytes(x.e, ids, (NSUInteger)T * 4, NN_EMBEDT_BUF_IDS);
     nn_set_bytes(x.e, &ea, sizeof ea, NN_EMBEDT_BUF_ARGS);
-    nn_dispatch(x.e, x.pp->embed[w->embed.fmt == NN_FMT_NVFP4 ? NN_EMBED_NVFP4 : NN_EMBED_BF16],
-                nn_cdiv(w->dm.D, NN_EMBED_TG), (NSUInteger)T, 1, NN_EMBED_TG);
+    nn_dispatch(x.e, x.pp->embed, nn_cdiv(w->dm.D, NN_EMBED_TG), (NSUInteger)T, 1, NN_EMBED_TG);
     rmsw(&x, scratch, P->xa, &w->embed_norm, scratch, S(&x, 0), T);
 
     for (int v = 0; v < NN_VISITS; v++) {

@@ -41,7 +41,7 @@ typedef struct {
 } nn_dims_t;
 
 /* how a tensor's bytes are encoded in the checkpoint; abi.h has the kernels' view of the same formats */
-enum { NN_FMT_BF16 = 1, NN_FMT_F32, NN_FMT_NVFP4, NN_FMT_MXFP8 };
+enum { NN_FMT_BF16 = 1, NN_FMT_F32 };
 
 /* One tensor: data (and scales) at byte offsets into chunk buffers. 1-D tensors have cols 1. */
 typedef struct {
@@ -49,7 +49,6 @@ typedef struct {
     uint64_t off, soff;
     int fmt; /* NN_FMT_* */
     int64_t rows, cols;
-    float factor;
 } nn_wt_t;
 
 typedef struct {
@@ -62,8 +61,8 @@ typedef struct {
     nn_wt_t attn_query;     /* [1 or 3, D]; none for layer 0 (ambiguity 10) */
     nn_wt_t mlp_query, attn_sconv, mlp_norm, mlp_sconv, router_w, router_b;
     nn_wt_t ctl_down[4], ctl_forget[4], ctl_gain[4]; /* q (controllers.attn, ambiguity 12), k, v, mlp */
-    /* bytes from one controller's data / scales to the next one's: [0] down, [1] forget and gain */
-    uint32_t ctl_stride[2], ctl_sstride[2];
+    /* bytes from one controller's data to the next one's: [0] down, [1] forget and gain */
+    uint32_t ctl_stride[2];
     int xfmt; /* NN_QFMT_* */
     nn_wt_t w13, w2;
     nn_wt_t factors; /* NVFP4: f32 [2, E], row 0 w13, row 1 w2 */
