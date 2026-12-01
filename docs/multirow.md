@@ -35,7 +35,7 @@ Distinct experts per visit decide the expert bytes. On the 3,419 generated token
 |---|---|---|
 | embedding, norms | `embed_gather_T`, `rmsnorm_w` | unchanged, R rows |
 | AttnRes (+ norm) | `attn_res_T` | gains `NN_FC_ATTN_RES_NORM`, the fused norm `attn_res` has |
-| message gates | `msg_gate_down_rows`, `msg_gate_out_rows` | one row per grid z |
+| message gates | `msg_gate_down_rows`, `msg_gate_out_rows` | one launch for the step's R rows, grid z = 1 |
 | q/k/v, `wo`, unembedding | `rows_pack`, `gemv_rows` | the input as bf16 row pairs, then simdgroup matrices; `wo` with the attention conv epilogue per run |
 | K, V rows | `kv_rows` | per run, rows in order: conv, clip, RMS |
 | attention | `attn_rows` | per (kv head, row): `attn_fused`'s phases (shared code, `attn_fused.h`) |
@@ -117,7 +117,7 @@ At the end: `attn_res_T` with the final norm, `gemv_rows` for the unembedding wi
 
 ## 7. Cost
 
-Bytes per step on the official checkpoint: about 3,656 MB of dense BF16 weights (everything but the experts, including the unembedding) plus at most 230 MB per expert distinct in every visit (44 NVFP4 visits x 4.48 MB and 4 MXFP8 visits x 8.21 MB). Floor at 260 GB/s, with the distinct-expert counts of section 1:
+Bytes moved per step on the official checkpoint: the 48 visits re-read their dense BF16 weights, about 3,656 MB in total (everything but the experts, including the unembedding), plus at most 230 MB per expert distinct in every visit (44 NVFP4 visits x 4.48 MB and 4 MXFP8 visits x 8.21 MB). The resident weights are 18.9 GB; this is the traffic of one step, not the size of the model. Floor at 260 GB/s, with the distinct-expert counts of section 1:
 
 | R | consecutive MB | floor ms | floor tok/s | independent MB | floor ms | floor tok/s |
 |---:|---:|---:|---:|---:|---:|---:|

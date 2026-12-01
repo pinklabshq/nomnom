@@ -7,13 +7,14 @@ nomnom is an inference engine for Apple Silicon, written in C11, Objective-C and
 
 Today the engine supports one model family, [Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini): a 26.4B-parameter mixture-of-experts model with a looped core. It runs the official checkpoint at its own precision: bf16 dense tensors and the unembedding, and the checkpoint's NVFP4 and MXFP8 experts. The model layer and kernels are built around its forward pass; support for more families is the next step.
 
-One command gives you an OpenAI-compatible endpoint for local agents:
+Two commands give you an OpenAI-compatible endpoint for local agents:
 
 ```bash
+nomnom pull inkling-2-mini
 nomnom serve --model inkling-2-mini
 ```
 
-The first run downloads and caches the model. Later runs open the cache and start in seconds.
+`pull` downloads the 19.5 GB checkpoint into the Hugging Face hub cache; `serve` opens it. Later runs skip the download. To run a checkpoint you already have, pass its directory: `nomnom serve --model /path/to/checkpoint`.
 
 ## Install
 
@@ -28,17 +29,22 @@ Homebrew installs a prebuilt macOS arm64 binary; no compiler is needed. To insta
 
 Upgrade with `brew upgrade nomnom`.
 
-Requirements: Apple Silicon, macOS 15 or later, and at least 24 GB of memory.
+Requirements: Apple Silicon, macOS 15 or later, and at least 24 GB of memory. The checkpoint's tensors hold 18.9 GB on the GPU, and a context adds up to 1.25 GB more. On a 24 GB Mac that is above Metal's default 19.07 GB working set, so the first open fails and prints the command that raises the limit until the next reboot:
+
+```bash
+sudo sysctl iogpu.wired_limit_mb=<N>
+```
+
+Run it once per boot; use the value the error prints.
 
 ## Run
 
 ```bash
+nomnom pull inkling-2-mini
 nomnom serve --model inkling-2-mini
 ```
 
-On a fresh machine the first run downloads the 19.5 GB checkpoint into the Hugging Face hub cache. The first run needs about 20 GB free.
-
-`nomnom pull inkling-2-mini` does the download without starting the server. `nomnom list` shows what is cached.
+`pull` downloads the 19.5 GB checkpoint into the Hugging Face hub cache and prints its snapshot path; the download needs about 20 GB free. `nomnom list` shows what is cached.
 
 `--model` accepts:
 
@@ -84,9 +90,9 @@ The default bind is localhost. `--host 0.0.0.0` exposes the server to your netwo
 
 ## Why it is fast
 
-- **The checkpoint's own precision.** Dense tensors and the unembedding stay bf16, the experts keep their NVFP4 and MXFP8 encodings, and only the tensors the graph reads are made resident. The weights stay on the GPU; size and fit on a 24 GB Mac are pending re-measurement.
+- **The checkpoint's own precision.** Dense tensors and the unembedding stay bf16, the experts keep their NVFP4 and MXFP8 encodings, and only the tensors the graph reads are made resident. The weights stay on the GPU at 18.9 GB, which is why a 24 GB Mac needs the wired-limit setting above.
 - **Batched prefill.** Prompt chunks of up to 512 tokens run as one command buffer with batched GEMM and attention kernels.
-- **Pipelined greedy decode.** The GPU picks the next token, so the next step is queued while the CPU detokenizes and streams the current one. Prompt-lookup speculative decoding is always on when multi-row steps are supported and is about twice as fast on copy-heavy text.
+- **Speculative decode.** Prompt-lookup drafting is always on: one multi-row step verifies the drafts and the target's own next token.
 - **Continuous batching.** Up to 16 requests decode in one pass over the weights; new requests join between steps.
 - **Reference-checked.** A Python reference is bit-exact with HF transformers; the engine is compared at every one of the 48 layer visits, and every Metal kernel against a scalar C reference.
 
@@ -102,7 +108,7 @@ The default bind is localhost. `--host 0.0.0.0` exposes the server to your netwo
 | llama.cpp `1f8baae` | IQ4_NL, 17.63 GB | 25.5 | 46.6 |
 | MLX-LM 0.32.3 | affine 4-bit, 17.33 GB | 24.4 | 19.5 |
 
-On the synthetic `pp512`/`tg128` protocol (plain decoding, no speculation), nomnom measures 548.4 and 57.8 tok/s. Those are microbenchmark ratios, not chat rates; the serving table above is the end-to-end number.
+On the synthetic `pp512`/`tg128` protocol (plain decoding, no speculation), the former 4-bit build measured 548.4 and 57.8 tok/s. Those are microbenchmark ratios, not chat rates, and they are also pending re-measurement.
 
 Protocol, per-run spread, memory flags, failed loads and raw records: [bench/results/](bench/results/) and [docs/benchmarking.md](docs/benchmarking.md).
 
@@ -111,7 +117,7 @@ Protocol, per-run spread, memory flags, failed loads and raw records: [bench/res
 1. `nn_model_open` maps the checkpoint's shards and wraps the tensors the graph reads in no-copy Metal buffers; a residency set keeps them on the GPU.
 2. A token makes 48 layer visits. Local-attention visits keep a 1024-row ring; global visits keep every position.
 3. A prompt runs in chunks of up to 512 tokens, one command buffer per chunk. A decode step is one command buffer with one serial compute encoder, and routing stays on the GPU.
-4. Greedy decoding keeps up to two steps in flight; a step queued past the end of generation is rolled back.
+4. Prompt-lookup speculative decoding verifies up to 16 rows, the drafts plus the target's own pick, in one multi-row step; a rejected tail is rolled back.
 
 [docs/architecture.md](docs/architecture.md) covers the request path, memory and limits; [docs/kernels.md](docs/kernels.md) covers the kernels.
 
@@ -121,6 +127,7 @@ Protocol, per-run spread, memory flags, failed loads and raw records: [bench/res
 - Contexts up to 32,768 tokens.
 - Up to 16 sequences per decode step; the server decodes 16 requests together and queues the rest.
 - Apple Silicon and macOS 15 or later only.
+- The checkpoint's precision only: bf16 dense tensors and the unembedding, the checkpoint's NVFP4 and MXFP8 experts. There is no quantizer and no 4-bit build.
 - No speculative decoding with the model's bundled MTP drafter yet; prompt lookup is the implemented path.
 - The C API is pre-1.0 and may change.
 

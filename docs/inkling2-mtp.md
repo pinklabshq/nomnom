@@ -244,18 +244,18 @@ What the verify forward mutates in the main model (`docs/inkling2.md` §4.1), an
 | State | Action |
 |---|---|
 | Global KV (8 visits) | append 8 rows, then set length to `p + acc + 1` (truncate) |
-| Local KV rings (40 visits) | **The ring must hold `W + w − 1` = 1031 rows**, or verify rows must go to scratch first and be copied in on commit. A 1024-row ring overwrites rows `p−1024 .. p−1024+7`. After a rejection with `w − n_commit ≥ 2`, the next query at `p' = p + n_commit` still needs keys from `p' − 1023` on, and some of them were overwritten. SGLang sizes the target SWA pool at `W` instead of `W − 1` under DSPARK (`PRM:540-542`) and checks the draft window against it (`IW:72-76`) for the same reason |
+| Local KV rings (40 visits) | The multi-row step stages its new K and V rows in scratch and commits them to the ring after attention, and rollback restores the ring rows a rejected run overwrote (`docs/multirow.md` §5, §9). A 1024-row ring is therefore enough. Without staging, the ring would have to hold `W + w − 1` = 1031 rows: a 1024-row ring overwrites rows `p−1024 .. p−1024+7`, and after a rejection with `w − n_commit ≥ 2`, the next query at `p' = p + n_commit` still needs keys from `p' − 1023` on, some of them overwritten. SGLang sizes the target SWA pool at `W` instead of `W − 1` under DSPARK (`PRM:540-542`) and checks the draft window against it (`IW:72-76`) for the same reason |
 | Conv input histories (4 per visit, last 3 inputs) | keep the per-row conv inputs of the window (the batched path computes them anyway). New history = last 3 of `old ++ inputs[0..acc]`. SGLang's verify mode keeps the intermediate conv windows (`PR inkling2_sconv.py`, `_intermediate_window`) |
 | Position counter | `p ← p + acc + 1` |
 | `h`, `B`, messages | per token, nothing to roll back |
 
 The drafter itself needs only its context caches and `f_rnn`, both written **after** verify for committed rows, so a rejection leaves nothing to undo. The Markov `state` resets to 0 every block.
 
-## 7. Cost model (M4 Pro 24 GB, the 4-bit nomnom build)
+## 7. Cost model (M4 Pro 24 GB, the former 4-bit nomnom build)
 
 ### 7.1 Main model
 
-Measured decode: 57.2 tok/s = **17.5 ms/token** (`README.md`, commit `f6161c2`). Bytes per decoded token in the 4-bit build (NVFP4 everywhere, MXFP8 `unembed`):
+Measured decode on the former 4-bit build: 57.2 tok/s = **17.5 ms/token**. Bytes per decoded token in that build (NVFP4 everywhere, MXFP8 `unembed`):
 
 | Part | Bytes/token |
 |---|---|
@@ -326,7 +326,7 @@ Best `w` per row, from the tables above:
 
 **Projection from the measured acceptance (section 9).** Assumptions:
 
-- `T_dec` = **15.8 ms**: the q4 model with the MXFP8 `unembed` decodes at 63.45 tok/s (`bench/perf-ledger.md`, 2026-11-23, attention and the NVFP4 option together). Its 3,062 MB per token then stream at an effective 194 GB/s.
+- `T_dec` = **15.8 ms**: the former 4-bit model with the MXFP8 `unembed` decodes at 63.45 tok/s (`bench/perf-ledger.md`, 2026-11-23, attention and the NVFP4 option together). Its 3,062 MB per token then stream at an effective 194 GB/s.
 - `T_verify(w)` = `T_dec` × verify bytes / 3,062 MB, from the generated-token row of 7.3: 15.8 / 20.7 / 24.7 / 27.9 / 30.8 / 33.4 / 35.7 / 37.7 ms for `w` = 1..8. This assumes a batched verify pass that streams each distinct expert once at decode bandwidth.
 - `T_draft` from 7.2 at 194 GB/s: 9.1 ms (BF16 fold), 5.4 ms (top-K bias), 3.6 ms (NVFP4 backbone + top-K bias), and 0 as an upper bound. The top-K and NVFP4 variants are assumed to keep the BF16 drafter's acceptance. That was not measured.
 - `N(w)`: the measured trajectory tokens per step, not the i.i.d. formula. Best `w` per cell.
@@ -348,7 +348,7 @@ Best `w` per row, from the tables above:
 ## 8. Risks and open questions
 
 - **R1. Bit-identical verify (the hardest one).** Exactness requires every verify row to reproduce the single-token decode path bit for bit: the same GEMM reduction order and split-K, BF16 roundings (`docs/inkling2.md` §6), router fp32 top-k ties, ascending-id expert summation per token, attention softmax and sink, and conv taps. nomnom's batched prefill kernels (`docs/architecture.md`) are a different code path from the decode GEMVs, and near-tie argmaxes will flip. Two fixes: make the batched kernels row-deterministic and equal to decode, **or** define greedy output as what the batched kernel produces and decode through that same kernel even at `w = 1`. Test: generate N tokens with and without speculation and require identical token streams across many prompts.
-- **R2. Local-ring overwrite on rejection.** Section 6.1: rings need `W + w − 1` rows, or staged writes.
+- **R2. Local-ring overwrite on rejection.** Multi-row steps stage their new rows and commit after attention, and rollback restores the ring rows a rejected run overwrote (`docs/multirow.md` §5, §9); an MTP verify window can use the same machinery.
 - **R3. Conv-state rollback** for 48 visits × 4 slots. Pick the history from the window's per-row inputs.
 - **R4. Feature taps.** `F5`, `F23` and `F41` are `h` **entering** visits 5, 23 and 41: the partial block sums, unnormalized, BF16 (`PRM:384-386`). It is easy to take a visit *output* by mistake (off by one) or to normalize. Visits 23 and 41 lie in loop passes 2 and 3, so the tap index must use execution-order visit numbering, not the layer id.
 - **R5. Block-anchored local window.** Local drafter layers see context `[p−1024, p)` for **all** block rows (`FA:1884-1924`), not a per-query window. Getting this wrong only lowers acceptance, but it is silent.
@@ -361,7 +361,7 @@ Best `w` per row, from the tables above:
 
 ## 9. Measuring acceptance
 
-**Status: measured** on 8 greedy trajectories of the q4 engine, 3,363 anchors. Pooled: **0.67 conditional acceptance per draft, 1.95 accepted drafts per anchor, 2.52 tokens per verify step at `w = 8`**. Acceptance depends strongly on the content: code and step-by-step arithmetic reach `α` ≈ 0.75–0.84, chat and explanatory prose only 0.5–0.6.
+**Status: measured** on 8 greedy trajectories of the former 4-bit engine, 3,363 anchors. Pooled: **0.67 conditional acceptance per draft, 1.95 accepted drafts per anchor, 2.52 tokens per verify step at `w = 8`**. Acceptance depends strongly on the content: code and step-by-step arithmetic reach `α` ≈ 0.75–0.84, chat and explanatory prose only 0.5–0.6.
 
 The first attempt used `tools/ref/inkling_ref.py` with a capture subclass (`tools/ref/mtp_capture.py`). It ran at 20–220 s/token on the CPU, too slow for trajectories of hundreds of tokens, so the features now come from the engine.
 
@@ -378,7 +378,7 @@ It renders the prompt as a user turn, then runs every token, prompt included, th
 The capture was checked two ways (R4):
 
 - **Tap indices, tiny model.** `build/mtp_dump` on the tiny checkpoint against `mtp_capture.py`'s reference with `exact_dequant` on the same checkpoint, 16 positions (10 teacher-forced, 6 greedy). At every position, each engine tap is closest to reference visit output 4, 22 and 40 respectively: relative L2 error at most 0.10 (the tiny model's usual chaos, `docs/testing.md` §2.5), against at least 0.33 for the neighbouring visits. The reference's argmax of `unembed(y_engine)` equals the engine's greedy token at all 7 generated positions.
-- **Real model.** Engine q4 against the BF16 reference (`mtp_capture.py` on the HF checkpoint), 20 teacher-forced positions of two chat prompts. Cosine similarity is 0.995–0.9999 for F5, F23 and F41 (relative error 0.02–0.20), and 0.97–0.99 for F48 (relative error 0.11–0.24). Across taps the cosine is at most 0.42. The error grows with depth, as quantization error does, and F48 is the most affected.
+- **Real model.** The former 4-bit engine against the BF16 reference (`mtp_capture.py` on the HF checkpoint), 20 teacher-forced positions of two chat prompts. Cosine similarity is 0.995–0.9999 for F5, F23 and F41 (relative error 0.02–0.20), and 0.97–0.99 for F48 (relative error 0.11–0.24). Across taps the cosine is at most 0.42. The error grows with depth, as quantization error does, and F48 is the most affected.
 
 ### 9.2 Trajectories
 
@@ -435,7 +435,7 @@ Effort `none` accepts as much or more for every prompt. The gap is small for cha
 
 The large drops from removing RoPE, the context or the row shift show that the drafter reads the context features as specified. The Markov head nearly doubles the accepted length. This does not prove the reimplementation equals SGLang's, but no single detail tried improves it.
 
-**Feature noise.** Gaussian noise added to every tap at 1× and 2× the q4-vs-BF16 relative error measured in 9.1 (0.05, 0.06, 0.11 and 0.21 for F5..F48) left acceptance unchanged (1.235 and 1.24, against 1.225). So the q4 features probably cost little acceptance. A BF16 trajectory was not measured: the reference ran at 20 s/token, over an hour for one 200-token trajectory.
+**Feature noise.** Gaussian noise added to every tap at 1× and 2× the 4-bit-vs-BF16 relative error measured in 9.1 (0.05, 0.06, 0.11 and 0.21 for F5..F48) left acceptance unchanged (1.235 and 1.24, against 1.225). So the 4-bit features probably cost little acceptance. A BF16 trajectory was not measured: the reference ran at 20 s/token, over an hour for one 200-token trajectory.
 
 ### 9.5 Not measured
 

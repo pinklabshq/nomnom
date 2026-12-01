@@ -2,7 +2,7 @@
 
 nomnom's goal is to be the fastest way to run Inkling-2-Mini on a Mac. A claim like that is only worth something if anyone can reproduce the measurement. This document is the protocol: what `nomnom bench` measures, how to run it, how to run llama.cpp and MLX the same way, and how to record a result.
 
-No results are published yet. Numbers go into `bench/results/` (section 6) when they come from a recorded run on a stated machine.
+No results at the checkpoint's own precision are published yet. Numbers go into `bench/results/` (section 6) when they come from a recorded run on a stated machine.
 
 ## 1. What `nomnom bench` measures
 
@@ -18,16 +18,16 @@ Each repetition does two runs, each from an empty context (`nn_ctx_reset`):
 |---|---|---|
 | prefill tok/s (`pp`) | `nn_generate` on an N-token prompt, `max_tokens = 1` | N / time spent in `nn_prefill` |
 | TTFT | same run | time from the start of `nn_generate` to the first token: prefill plus one argmax over the logits |
-| decode tok/s (`tg`) | `nn_generate` on a 1-token prompt, `max_tokens = N + 1`, `ignore_eos` | decode tokens / wall time of the pipelined greedy loop (`decode_ms`) |
+| decode tok/s (`tg`) | `nn_generate` on a 1-token prompt, `max_tokens = N + 1`, `ignore_eos` | decode tokens / wall time of the decode loop (`decode_ms`) |
 
 Details that affect comparisons:
 
 - **Token ids are synthetic.** A fixed linear congruential sequence over ids 1000..50999, the ordinary-text range. They are not a real prompt. Routing depends on the tokens, so a real prompt may route differently; the expert bytes read per token are the same (8 per visit), but cache locality may differ.
-- **Greedy decoding.** No sampler runs. `nn_generate` takes the pipelined greedy path (`docs/architecture.md` §4, §5): the GPU picks each next token, and up to two steps are in flight.
+- **Greedy decoding.** No sampler runs. `nn_generate` runs prompt-lookup speculative steps (section 1.2): the GPU picks every row's token and each step is synchronous.
 - **Decode time is end to end.** For each `nn_generate`, `decode_ms` runs from its first decode step to its return, so it includes encoding, the GPU work, waiting, and the detokenization and callback of every token. Greedy and sampled generation measure it the same way. It is the rate a streaming client sees after the first token. A direct `nn_decode_step` adds only its own duration.
 - **Decode runs at short context.** Positions 1..N. Long-context decode is slower because global attention reads all earlier keys (section 4).
 - **Prefill runs in chunks** of up to 512 tokens, one command buffer per chunk (`docs/architecture.md` §4).
-- **Load time** (`load_ms`, from `nn_model_open`) is reported once. On a cold page cache it is dominated by reading the file; run once to warm it, or record which case you measured.
+- **Load time** (`load_ms`, from `nn_model_open`) is reported once. On a cold page cache it is dominated by reading the shards; run once to warm it, or record which case you measured.
 
 Output, text form:
 
@@ -55,13 +55,13 @@ For each count N, through the library API (no HTTP): N contexts are reset, their
 | step ms | wall time per batched step |
 | TTFT mean, max | from the start of the repetition to each stream's first token; stream i waits for the i prompts before it, as requests arriving together do |
 
-Prompts are windows of the `--text` files, stream i from file `i mod count` at its own offset; without `--text` they are synthetic ids. Text prompts lead to realistic continuations; synthetic ones select fewer distinct experts per step and overstate throughput (`docs/multirow.md` §1). The model opens with contexts of `prompt + decode + 16` positions. N = 1 runs the decode graph synchronously, one step per call, so it is a little slower than the pipelined `tg` number.
+Prompts are windows of the `--text` files, stream i from file `i mod count` at its own offset; without `--text` they are synthetic ids. Text prompts lead to realistic continuations; synthetic ones select fewer distinct experts per step and overstate throughput (`docs/multirow.md` §1). The model opens with contexts of `prompt + decode + 16` positions. N = 1 runs synchronous single-row decode steps, one per call, so it is slower than the `tg` number.
 
 ### 1.2 Speculative decoding and split attention
 
-Greedy and sampled generation use prompt-lookup speculative decoding whenever the checkpoint can run multi-row steps. A verify step is at most 16 rows; the adaptive gate picks how many drafts to verify and requires at least 0.5 expected accepted drafts. Local single-token attention of 512 or more keys splits each KV head over two threadgroups (`attn_coop_qk`, `attn_coop_pv`) instead of one `attn_fused` threadgroup.
+Greedy and sampled generation use prompt-lookup speculative decoding. A verify step is at most 16 rows; the adaptive gate picks how many drafts to verify and requires at least 0.5 expected accepted drafts. Local single-token attention of 512 or more keys splits each KV head over two threadgroups (`attn_coop_qk`, `attn_coop_pv`) instead of one `attn_fused` threadgroup.
 
-Speculative tg generation is a chain of synchronous steps rather than the pipelined greedy loop; sampled streams verify rows through the ordinary temperature, top-k/top-p/min-p and penalty pipeline. The adaptive gate verifies the number of drafts n that maximises `(1 + E(n)) / cost(n + 1)`, the expected emitted tokens per row cost, among the n whose expected accepted drafts `E(n) = p (1 - p^n) / (1 - p)` reach 0.5, and none when that ratio is not above 1; `p` is the decayed chance that a draft is accepted given the drafts before it were, per matched suffix length (accepted drafts over accepted drafts plus verifies that rejected one). The relative cost is the position-2000 table of the ledger entry "2026-11-26, multi-row step costs after the expert row kernels": 1.44 at 2 rows, 1.69 at 3, 1.89 at 4, 2.39 at 6, 2.70 at 8, 3.88 at 12 and 4.49 at 16 against a 17.25 ms decode step, linearly interpolated between those points. Verify steps, drafted and accepted tokens, and plain fallback steps are in `nn_stats_t`; text stats print their acceptance and bench JSON carries per-measured-rep arrays as `spec_steps`, `spec_drafted`, `spec_accepted` and `spec_plain_steps`. See `docs/multirow.md` §10.
+A tg run is a chain of synchronous steps; sampled streams verify rows through the ordinary temperature, top-k/top-p/min-p and penalty pipeline. The adaptive gate verifies the number of drafts n that maximises `(1 + E(n)) / cost(n + 1)`, the expected emitted tokens per row cost, among the n whose expected accepted drafts `E(n) = p (1 - p^n) / (1 - p)` reach 0.5, and none when that ratio is not above 1; `p` is the decayed chance that a draft is accepted given the drafts before it were, per matched suffix length (accepted drafts over accepted drafts plus verifies that rejected one). The relative cost is the position-2000 table of the ledger entry "2026-11-26, multi-row step costs after the expert row kernels": 1.44 at 2 rows, 1.69 at 3, 1.89 at 4, 2.39 at 6, 2.70 at 8, 3.88 at 12 and 4.49 at 16 against a 17.25 ms decode step, linearly interpolated between those points. Verify steps, drafted and accepted tokens, and plain fallback steps are in `nn_stats_t`; text stats print their acceptance and bench JSON carries per-measured-rep arrays as `spec_steps`, `spec_drafted`, `spec_accepted` and `spec_plain_steps`. See `docs/multirow.md` §10.
 
 ### 1.3 The scoreboard
 
@@ -150,7 +150,7 @@ The ceiling is
 decode tok/s <= BW / (5.50 GB + KV bytes at n)
 ```
 
-where BW is the GPU's sustained read bandwidth. Measure it with `make probes` (`bench/probes/gpuprobe.m`) rather than taking the spec sheet number. For example, a sustained 200 GB/s gives at most 67 tok/s at short context and 47 tok/s at 32k.
+where BW is the GPU's sustained read bandwidth. Measure it with `make probes` (`bench/probes/gpuprobe.m`) rather than taking the spec sheet number. For example, a sustained 200 GB/s gives at most 36 tok/s at short context and 30 tok/s at 32k.
 
 The ceiling ignores everything except bytes: launch latency, command-buffer round trips, the CPU work between steps, and imperfect bandwidth use on small matrices. Report decode results as a fraction of this ceiling on the same machine; that number says how much is left.
 
