@@ -2699,3 +2699,43 @@ Memory flags that were required: MLX-Serve `--skip-mem-preflight --os-reserve-gi
 | Official precision from the directory, `6c889e8` | 579.2 / 558.0 | 41.0 / 39.6 | 47.7 | 33.3 |
 
 The dense weights are BF16 instead of NVFP4: a decode step reads about 3.7 GB of them (`docs/multirow.md`) instead of about 1 GB, which accounts for the drop from 57.8 to about 40 tok/s. Raw records: `bench/results/2026-12-01-m4pro-24gb-nomnom-official.json` and `2026-12-01-official-24gb-nomnom.json`.
+
+## 2026-12-02: memory settings, expert cache from the SSD
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, 20-core GPU, macOS 27.2; AC power, `powermode 2`, `iogpu.wired_limit_mb` at the default; other user applications open |
+| Commit | `7efdf01` (whole resident expert layers, the spinning hop thread, the plan bounded by the RAM the running apps leave) |
+| Model | `~/models/inkling-2-mini` (official safetensors) |
+| Protocol | `nomnom bench --memory <setting> --reps 2`, one process per setting, started once wired memory was back under 4 GB. Before each setting the checkpoint's pages are dropped from the page cache, so expert misses read the SSD. |
+
+| memory | pool GB | pp512 | tg128 | TTFT ms | misses/token | SSD MB/s | predicted tg128 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 4 | 4.00 | 218.1 | 8.29 | 2357 | 83.5 | 6741 (part from memory) | |
+| 6 | 6.00 | 216.4 | 11.12 | 2366 | 45.9 | 5270 | |
+| 8 | 8.00 | 194.9 | 14.23 | 2627 | 23.2 | 3561 | 21-35 |
+| lite (7.05) | 7.05 | 171.5 | 12.21 | 2989 | 32.6 | 4278 | |
+| 10 | 5.98 | 220.4 | 19.57 | 2323 | 16.5 | 3762 | 28-35 |
+| balanced (10.19) | 5.59 | 220.9 | 17.23 | 2319 | 16.0 | 3648 | |
+| 12 | 3.97 | 237.7 | 23.37 | 2155 | 8.0 | 2935 | |
+| auto (about 14.2) | 1.61 | 393.1 | 29.22 | 1303 | 1.6 | 3520 | about 35 |
+| Full, same day at limit 21504 on a quieter Mac | - | 565 | 39.3-39.8 | | 0 | | |
+
+At 10 GB and above the setting is split into whole resident layers and a smaller streamed pool; the pool column is the streamed part. `auto` sized itself to the RAM the apps left at that moment, about 14.2 GB of expert memory. Earlier the same day, with fewer apps holding memory, `auto` took 15.5 GB and decoded at 36.5 tok/s. Through the sweep the memory compressor grew from 0.9 to 4.1 GB as runs pushed app memory into it, and the plan counts compressed pages in full.
+
+`auto` with other workloads (separate processes, same commit): a 4096-token prompt prefills at 530 tok/s, with tg128 23.3 tok/s after it. `--streams 1,4 --text bench/data/short.txt` gives 31.7 tok/s for one stream and 40.3 tok/s aggregate for four.
+
+### Against the predictions
+
+`auto` lands within 20% of the prediction (29.2 here, 36.5 with more room, against about 35). 8 GB and 10 GB miss by more than 20%, for two reasons:
+
+- **More misses than simulated.** The cache simulation over route traces predicted 65 MB of expert reads per token at 8 GB; the engine reads 23.2 misses × 4.48 MB ≈ 104 MB. Speculative verification steps route several rows per visit and touch more distinct experts than the traces.
+- **Reads do not overlap compute.** The GPU waits at each hop while the CPU reads that visit's misses at 3.5-3.8 GB/s. At 8 GB that is about 29 ms of reads on top of about 25 ms of compute per token, plus the hops: about 17 tok/s at best, 14.2 measured. The prediction assumed most reads would hide behind compute. Cross-pass prefetch, which reads a later pass's likely experts during the current one, is the planned fix.
+
+### Quality
+
+Cache mode reads the checkpoint's expert bytes unchanged, so logits are bit-identical to Full at every setting. `t_exec_real` checks this against Full on the real model, and `t_exec_tiny` checks every executor path with no layer resident, with one, and with all of them.
+
+### Against other engines
+
+The 4-bit references on this Mac decode at 25.2 tok/s (MLX) and 27.1 tok/s (llama.cpp). The official-precision `auto` at 29.2-36.5 tok/s is 1.16-1.45x MLX and 1.08-1.35x llama.cpp, without raising the GPU limit.
