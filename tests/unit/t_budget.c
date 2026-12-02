@@ -10,12 +10,15 @@
 
 #include "check.h"
 
-#define DENSE 3226000000ull /* the input embedding included: it stays resident in cache mode */
+#define DENSE 2296000000ull  /* non-expert weights; cache mode pages the input embedding */
+#define EMBED 930000000ull   /* the input embedding, resident only in Full mode */
 #define EXPERTS 15670000000ull
 #define CTX 300000000ull
 #define SCRATCH 400000000ull
+#define STAGE 8000000ull
 #define FIXED (DENSE + CTX + SCRATCH)
-#define NEED_FULL (FIXED + EXPERTS)
+#define CACHE_FIXED (FIXED + STAGE)
+#define NEED_FULL (FIXED + EMBED + EXPERTS)
 #define LITE_CACHE ((uint64_t)(0.45 * (double)EXPERTS))
 #define BALANCED_CACHE ((uint64_t)(0.65 * (double)EXPERTS))
 #define GIB (1ull << 30)
@@ -32,7 +35,14 @@
 /* Metal's default working set is about two thirds of RAM on 8-16 GB Macs and three quarters above */
 static nn_budget_in_t mac(uint64_t ram_gib, uint64_t ws) {
     return (nn_budget_in_t){
-        .ws = ws, .ram = ram_gib * GIB, .dense = DENSE, .experts = EXPERTS, .ctx = CTX, .scratch = SCRATCH};
+        .ws = ws,
+        .ram = ram_gib * GIB,
+        .dense = DENSE,
+        .embed = EMBED,
+        .experts = EXPERTS,
+        .ctx = CTX,
+        .scratch = SCRATCH,
+        .embed_stage = STAGE};
 }
 
 static nn_budget_in_t busy(nn_budget_in_t in, uint64_t gpu_used) {
@@ -50,9 +60,10 @@ typedef struct {
 
 static const plan_case_t CASES[] = {
     {"48 GB Mac auto is Full", 48, WS48, TIER(NN_BUDGET_AUTO), 1, EXPERTS},
-    {"24 GB Mac at the default limit caches the room", 24, WS24, TIER(NN_BUDGET_AUTO), 0, WS24 - HEAD - FIXED},
+    {"24 GB Mac at the default limit caches the room", 24, WS24, TIER(NN_BUDGET_AUTO), 0, WS24 - HEAD - CACHE_FIXED},
     {"24 GB Mac with the wired limit raised is Full", 24, WS24_RAISED, TIER(NN_BUDGET_AUTO), 1, EXPERTS},
-    {"16 GB Mac auto caches the room", 16, WS16, TIER(NN_BUDGET_AUTO), 0, WS16 - HEAD - FIXED},
+    {"16 GB Mac auto caches the room", 16, WS16, TIER(NN_BUDGET_AUTO), 0, WS16 - HEAD - CACHE_FIXED},
+    {"16 GB Mac fits lite", 16, WS16, TIER(NN_BUDGET_LITE), 0, LITE_CACHE},
     {"24 GB Mac fits lite", 24, WS24, TIER(NN_BUDGET_LITE), 0, LITE_CACHE},
     {"24 GB Mac fits balanced", 24, WS24, TIER(NN_BUDGET_BALANCED), 0, BALANCED_CACHE},
     {"a GB request past the expert bytes on a big Mac is Full", 48, WS48, GBREQ(16000000000ull), 1, EXPERTS},
@@ -145,7 +156,7 @@ int main(void) {
         CHECK(got.tier == t->req.tier, "%s: tier %d, want %d", t->what, (int)got.tier, (int)t->req.tier);
         const double want_share = t->full ? 1.0 : (double)t->cache / (double)EXPERTS;
         CHECK(fabs(got.share - want_share) <= 1e-12, "%s: share %.6f, want %.6f", t->what, got.share, want_share);
-        CHECK(got.dense == DENSE && got.weight_bytes == DENSE + EXPERTS && got.full_bytes == NEED_FULL,
+        CHECK(got.dense == DENSE && got.weight_bytes == DENSE + EMBED + EXPERTS && got.full_bytes == NEED_FULL,
               "%s: byte split", t->what);
     }
 
@@ -154,16 +165,14 @@ int main(void) {
               (const uint64_t[]){NEED_FULL, WS24 - HEAD}, 2, "sudo sysctl iogpu.wired_limit_mb=19456");
     check_err("full on a 16 GB Mac, which cannot raise the limit that far", m16, TIER(NN_BUDGET_FULL),
               (const uint64_t[]){NEED_FULL}, 1, "more than this 16 GB Mac can give the GPU");
-    check_err("lite on the 16 GB Mac misses by the margin", m16, TIER(NN_BUDGET_LITE),
-              (const uint64_t[]){LITE_CACHE, FIXED + LITE_CACHE, WS16 - HEAD}, 3, "use auto");
     check_err("balanced on the 16 GB Mac", m16, TIER(NN_BUDGET_BALANCED),
-              (const uint64_t[]){BALANCED_CACHE, FIXED + BALANCED_CACHE, WS16 - HEAD}, 3, "use auto");
+              (const uint64_t[]){BALANCED_CACHE, CACHE_FIXED + BALANCED_CACHE, WS16 - HEAD}, 3, "use auto");
     check_err("a GB request above the room", m24, GBREQ(16000000000ull),
-              (const uint64_t[]){16000000000ull, FIXED + 16000000000ull, WS24 - HEAD}, 3, NULL);
+              (const uint64_t[]){16000000000ull, CACHE_FIXED + 16000000000ull, WS24 - HEAD}, 3, NULL);
     check_err("a 3 GB request is below the minimum", m24, GBREQ(3000000000ull), (const uint64_t[]){3000000000ull}, 1,
               "below the 4.00 GB minimum");
     check_err("auto on an 8 GB Mac is below the floor", mac(8, WS8), TIER(NN_BUDGET_AUTO),
-              (const uint64_t[]){WS8 - HEAD, FIXED + NN_BUDGET_FLOOR}, 2, "smallest expert cache");
+              (const uint64_t[]){WS8 - HEAD, CACHE_FIXED + NN_BUDGET_FLOOR}, 2, "smallest expert cache");
     check_err("other apps' GPU memory counts: full at the raised limit with 3 GB in use elsewhere",
               busy(mac(24, WS24_RAISED), 3000000000ull), TIER(NN_BUDGET_FULL), (const uint64_t[]){NEED_FULL}, 1,
               "beside what other apps hold");
@@ -187,11 +196,11 @@ int main(void) {
     }
     check_desc("Full", mac(48, WS48), TIER(NN_BUDGET_AUTO), "memory: full, all experts resident (18.90 GB)", NULL);
     check_desc("24 GB auto names the raised limit", m24, TIER(NN_BUDGET_AUTO),
-               "memory: auto, 14.61 GB expert cache (93%", "sudo sysctl iogpu.wired_limit_mb=19456");
+               "memory: auto, 15.53 GB expert cache (99%", "sudo sysctl iogpu.wired_limit_mb=19456");
     check_desc("the raised limit covers what other apps hold", busy(m24, 2000000000ull), TIER(NN_BUDGET_AUTO),
-               "memory: auto, 12.61 GB expert cache", "sudo sysctl iogpu.wired_limit_mb=21504");
+               "memory: auto, 13.53 GB expert cache", "sudo sysctl iogpu.wired_limit_mb=21504");
     check_desc("16 GB auto has no sysctl line: the limit cannot rise that far", m16, TIER(NN_BUDGET_AUTO),
-               "memory: auto, 6.99 GB expert cache (45% of experts), 3.23 GB dense", NULL);
+               "memory: auto, 7.91 GB expert cache (50% of experts), 2.30 GB dense", NULL);
     check_desc("a GB setting", m24, GBREQ(6000000000ull), "memory: 6.00 GB expert cache (38% of experts)",
                "sudo sysctl");
 

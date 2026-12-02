@@ -58,6 +58,11 @@ typedef struct {
 } nn_xsrc_t;
 
 typedef struct {
+    int shard;
+    uint64_t off, row; /* file offset of row 0 and bytes per row */
+} nn_embed_src_t;
+
+typedef struct {
     int global, loop;
     nn_wt_t uq; /* [wq | gate_attn | wr | attn_sink] rows */
     nn_wt_t wk, wv, wo, rel_proj, rel_scale, q_scale;
@@ -97,7 +102,9 @@ typedef struct nn_weights {
     uint64_t expert_bytes; /* every expert tensor byte in the checkpoint */
     id<MTLBuffer> msgq;    /* f32 [NN_LOOP_LAYERS][4][D]: q, k, v, mlp message queries (§2.1, ambiguity 11) */
     id residency;
-    size_t bytes; /* resident weight bytes */
+    size_t bytes;            /* resident weight bytes */
+    uint64_t embed_bytes;   /* checkpoint bytes of the input embedding, resident or not */
+    nn_embed_src_t embed_src; /* where cache mode reads one row */
     nn_wt_t embed, embed_norm, norm, unembed, out_query;
     nn_layer_wt_t layer[NN_LAYERS];
 } nn_weights_t;

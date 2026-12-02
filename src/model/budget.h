@@ -33,13 +33,15 @@ typedef struct {
 } nn_budget_req_t;
 
 typedef struct {
-    uint64_t ws;       /* the GPU working set (Metal's recommendedMaxWorkingSetSize) */
-    uint64_t ram;      /* physical memory, which bounds how far the wired limit can be raised */
-    uint64_t gpu_used; /* GPU memory other processes hold now; it counts against the same wired limit */
-    uint64_t dense;    /* resident non-expert weights, the input embedding included */
-    uint64_t experts;  /* every expert byte in the checkpoint */
-    uint64_t ctx;      /* one context */
-    uint64_t scratch;  /* prefill scratch plus the rollback capture */
+    uint64_t ws;          /* the GPU working set (Metal's recommendedMaxWorkingSetSize) */
+    uint64_t ram;         /* physical memory, which bounds how far the wired limit can be raised */
+    uint64_t gpu_used;    /* GPU memory other processes hold now; it counts against the same wired limit */
+    uint64_t dense;       /* resident non-expert weights, the input embedding excluded */
+    uint64_t embed;       /* every input embedding byte in the checkpoint */
+    uint64_t experts;     /* every expert byte in the checkpoint */
+    uint64_t ctx;         /* one context */
+    uint64_t scratch;     /* prefill scratch plus the rollback capture */
+    uint64_t embed_stage; /* cache mode's embedding staging; only a cache plan pays it */
 } nn_budget_in_t;
 
 typedef struct {
@@ -48,7 +50,7 @@ typedef struct {
     nn_budget_tier_t tier; /* the tier the request named */
     double share;          /* cache / experts */
     uint64_t dense;        /* resident non-expert bytes */
-    uint64_t weight_bytes; /* dense + experts: the weights Full keeps resident */
+    uint64_t weight_bytes; /* dense + embed + experts: the weights Full keeps resident */
     uint64_t full_bytes;   /* weight_bytes + one context and the fixed scratch */
     uint64_t raise_mb;     /* the wired limit that would run Full when the working set kept it from Full and
                               this Mac can give the GPU that much; 0 otherwise */

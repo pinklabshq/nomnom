@@ -175,7 +175,7 @@ static int prefill_chunk(prof_t *p, nn_ctx_bufs_t *c, const int32_t *ids, int T,
     id<MTLCommandBuffer> cb = [p->g->queue commandBufferWithUnretainedReferences];
     arm(profiled);
     const double t0 = now_ms();
-    nn_pf_encode(cb, &p->pipes, p->w, c, p->scratch, ids, T, flags, NULL);
+    nn_pf_encode(cb, &p->pipes, p->w, c, p->scratch, ids, T, 0, flags, NULL);
     s->cpu_ms = now_ms() - t0;
     return finish(p, cb, profiled, s);
 }
@@ -317,7 +317,7 @@ static int prefill_rows(prof_t *p, const int32_t *ids, int R, id<MTLBuffer> head
     id<MTLCommandBuffer> cb = [p->g->queue commandBufferWithUnretainedReferences];
     arm(profiled);
     const double t0 = now_ms();
-    nn_pf_encode(cb, &p->pipes, p->w, &p->c, p->scratch, ids, R, NN_PF_ROWS, NULL);
+    nn_pf_encode(cb, &p->pipes, p->w, &p->c, p->scratch, ids, R, 0, NN_PF_ROWS, NULL);
     nn_pf_encode_rows(cb, &p->pipes, p->w, p->scratch, R, 0, R, head);
     s->cpu_ms = now_ms() - t0;
     return finish(p, cb, profiled, s);

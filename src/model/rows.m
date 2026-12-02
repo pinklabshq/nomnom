@@ -655,12 +655,22 @@ void nn_rows_encode(id<MTLCommandBuffer> cb,
     use_ctx(&x);
 
     /* T1 */
+    nn_wt_t table = w->embed;
+    const int32_t *eids = ids;
+    if (xhop) {
+        /* every writer of the large slots (prefill, multi-row steps) waits for its command buffers before
+         * returning, and decode writes only the small ring, inside its own hop, so large slot 0 is free */
+        const size_t eo = nn_xhop_embed_large_off(xhop, 0);
+        nn_xhop_embed_copy(xhop, ids, R, eo);
+        table = nn_xhop_embed_wt(xhop, eo, R);
+        eids = nn_xhop_embed_seq(xhop);
+    }
     const nn_embedt_args ea = {(int32_t)w->dm.D};
     mark(&x, NN_PG_EMBED);
-    sw(&x, &w->embed, NN_EMBEDT_BUF_W);
-    nn_set_buf(x.e, w->embed.sbuf, w->embed.soff, NN_EMBEDT_BUF_S);
+    sw(&x, &table, NN_EMBEDT_BUF_W);
+    nn_set_buf(x.e, table.sbuf, table.soff, NN_EMBEDT_BUF_S);
     sx(&x, P->xa, NN_EMBEDT_BUF_OUT);
-    nn_set_bytes(x.e, ids, (NSUInteger)R * 4, NN_EMBEDT_BUF_IDS);
+    nn_set_bytes(x.e, eids, (NSUInteger)R * 4, NN_EMBEDT_BUF_IDS);
     nn_set_bytes(x.e, &ea, sizeof ea, NN_EMBEDT_BUF_ARGS);
     nn_dispatch(x.e, p->pf.embed, nn_cdiv(w->dm.D, NN_EMBED_TG), (NSUInteger)R, 1, NN_EMBED_TG);
     rmsw(&x, P->xa, &w->embed_norm, S(&x, 0), R);

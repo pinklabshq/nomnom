@@ -47,7 +47,8 @@ enum { NN_GRAPH_LOGITS = 1, NN_GRAPH_PICK = 2 };
  * token) to ids slot c->pos % 2. One serial compute encoder (with blits in between when c->trace, and
  * a new one after each expert-cache hop) covers the whole token. Every visit is the chain AttnRes + norm, the q/k/v
  * projections in one launch, attention, wo + the attention conv, AttnRes + norm, router, w13, w2 + the MLP conv; loop
- * passes 2 and 3 add the message gates. With xhop, one expert-cache hop follows every visit's router. */
+ * passes 2 and 3 add the message gates. With xhop the embedding row comes from its stage through a start-of-step
+ * hop, and one expert-cache hop follows every visit's router. */
 void nn_graph_encode(id<MTLCommandBuffer> cb,
                      const nn_pipes_t *p,
                      const nn_weights_t *w,

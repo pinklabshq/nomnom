@@ -34,8 +34,8 @@ int nn_exec_model_plan(
 /* Opens the checkpoint directory path with ctx positions for each context; max_chunk bounds each
  * weight buffer (0 = the device limit). xcache is the expert pool's bytes: 0 keeps every expert
  * resident, nonzero runs cache mode. Fails with NN_E_UNSUPPORTED, before mapping any weights, when
- * the weights (without the cached experts), the pool and a context exceed the device's recommended
- * working set (err names the sysctl that raises it). NN_OK, or NN_E_* with err set. */
+ * the weights (without the cached experts and paged embedding), the pool and a context exceed the device's
+ * recommended working set (err names the sysctl that raises it). NN_OK, or NN_E_* with err set. */
 int nn_exec_model_open(
     nn_exec_model_t **out, const char *path, int64_t ctx, size_t max_chunk, uint64_t xcache, char *err, size_t errlen);
 void nn_exec_model_close(nn_exec_model_t *m);
@@ -47,7 +47,7 @@ typedef struct {
     uint64_t hits, misses;
     uint64_t read_bytes;
     double read_ms; /* wall time reading expert bytes from SSD */
-    double hop_ms;  /* wall time in expert-cache listener blocks */
+    double hop_ms;  /* wall time in cache-mode listener blocks */
 } nn_exec_xcache_stats_t;
 /* model-wide expert-pool counters; zero in Full mode */
 void nn_exec_model_xcache_stats(const nn_exec_model_t *m, nn_exec_xcache_stats_t *out);

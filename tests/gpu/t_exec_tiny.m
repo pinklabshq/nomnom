@@ -1013,6 +1013,29 @@ static void run_cache(const char *ckpt, const fixture_t *fx) {
     int rc = cache_pair_open(ckpt, &fm, &xm, err, sizeof err);
     expect("cache: full and floor-sized cache models open", rc == NN_OK, "%s", rc == NN_OK ? " " : err);
     if (rc != NN_OK) goto done_models;
+    const nn_exec_info_t *finfo = nn_exec_model_info(fm), *xinfo = nn_exec_model_info(xm);
+    const int64_t embed_bytes = finfo->n_embed * finfo->hidden * 2;
+    /* expert removal and page-rounded no-copy gaps make a byte subtraction ambiguous; the exact
+     * embedding check is that cache mode binds no resident buffer for it */
+    const nn_xcache_t *xpool = (const nn_xcache_t *)nn_exec_model_xcache(xm);
+    const nn_weights_t *xw = xpool ? xpool->w : NULL;
+    uint64_t embed_covered = UINT64_MAX;
+    if (xw) {
+        const uint64_t page = (uint64_t)getpagesize();
+        const uint64_t lo = xw->embed_src.off, hi = lo + xw->embed_bytes;
+        embed_covered = 0;
+        for (int i = 0; i < xw->n_chunks; i++) {
+            if (xw->cshard[i] != xw->embed_src.shard) continue;
+            const uint64_t ce = (xw->cend[i] + page - 1) / page * page;
+            if (xw->cstart[i] < hi && lo < ce)
+                embed_covered += (ce < hi ? ce : hi) - (xw->cstart[i] > lo ? xw->cstart[i] : lo);
+        }
+    }
+    expect("cache: no resident buffer covers the input embedding",
+           xw && !xw->embed.buf && xw->embed_bytes == (uint64_t)embed_bytes &&
+               embed_covered <= 2 * (uint64_t)getpagesize(),
+           "full resident %lld, cache resident %lld, embedding %lld, covered %lld", (long long)finfo->weights_bytes,
+           (long long)xinfo->weights_bytes, (long long)embed_bytes, (long long)embed_covered);
     rc = nn_exec_ctx_new(&fc, fm, err, sizeof err);
     if (rc == NN_OK) rc = nn_exec_ctx_new(&xc, xm, err, sizeof err);
     expect("cache: contexts open", rc == NN_OK, "%s", rc == NN_OK ? " " : err);
@@ -1060,7 +1083,7 @@ static void run_cache(const char *ckpt, const fixture_t *fx) {
 
     nn_exec_ctx_reset(fc);
     nn_exec_ctx_reset(xc);
-    const int npf = 13;
+    const int npf = 21; /* three chunks of 7: the third reuses the first one's staging slot */
     float *fr = malloc((size_t)npf * (size_t)fx->Vu * 4), *xrbuf = malloc((size_t)npf * (size_t)fx->Vu * 4);
     rc = fr && xrbuf ? nn_exec_prefill(fc, fx->ids, npf, 7, fr, err, sizeof err) : NN_E_IO;
     xr = fr && xrbuf ? nn_exec_prefill(xc, fx->ids, npf, 7, xrbuf, xerr, sizeof xerr) : NN_E_IO;
@@ -1085,6 +1108,31 @@ static void run_cache(const char *ckpt, const fixture_t *fx) {
         if (nn_exec_ctx_new(&fc4[i], fm, err, sizeof err) != NN_OK ||
             nn_exec_ctx_new(&xc4[i], xm, xerr, sizeof xerr) != NN_OK)
             ok4 = 0;
+    }
+
+    /* four contexts at the same positions collide in every fixed decode-staging slot unless their
+     * embedding-row copies are ordered */
+    int pipe4 = ok4;
+    for (int i = 0; pipe4 && i < 4; i++) {
+        pipe4 &= nn_exec_greedy_submit(fc4[i], fx->ids[0], err, sizeof err) == NN_OK;
+        pipe4 &= nn_exec_greedy_submit(xc4[i], fx->ids[0], xerr, sizeof xerr) == NN_OK;
+    }
+    for (int i = 0; pipe4 && i < 4; i++) {
+        pipe4 &= nn_exec_greedy_submit(fc4[i], -1, err, sizeof err) == NN_OK;
+        pipe4 &= nn_exec_greedy_submit(xc4[i], -1, xerr, sizeof xerr) == NN_OK;
+    }
+    for (int step = 0; pipe4 && step < 2; step++)
+        for (int i = 0; pipe4 && i < 4; i++) {
+            int32_t fp = -1, xp = -2;
+            pipe4 &= nn_exec_greedy_wait(fc4[i], &fp, err, sizeof err) == NN_OK;
+            pipe4 &= nn_exec_greedy_wait(xc4[i], &xp, xerr, sizeof xerr) == NN_OK;
+            pipe4 &= fp == xp && same_exec_logits(fc4[i], xc4[i], fx);
+        }
+    expect("cache: interleaved greedy contexts bit-identical", pipe4, " ");
+
+    for (int i = 0; i < 4; i++) {
+        if (fc4[i]) nn_exec_ctx_reset(fc4[i]);
+        if (xc4[i]) nn_exec_ctx_reset(xc4[i]);
         for (int t = 0; ok4 && t < i; t++) {
             ok4 &= nn_exec_run(fc4[i], fx->ids + t, 1, NULL, err, sizeof err) == NN_OK;
             ok4 &= nn_exec_run(xc4[i], fx->ids + t, 1, NULL, xerr, sizeof xerr) == NN_OK;

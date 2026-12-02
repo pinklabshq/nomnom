@@ -60,7 +60,8 @@ const char *nn_rows_unsupported(const nn_weights_t *w);
  * rows consecutive) and advances each context's position by its rows. Logits f32 [R, Vu] land in
  * the scratch's logits slot, and with pick each row's argmax in its pick slot, int32 [R]; each
  * context's last row's logits also go to its arena logits slot (position % 2), as a decode step
- * leaves them. Every context has room for its rows and all share one capacity. With xhop, one
+ * leaves them. Every context has room for its rows and all share one capacity. With xhop, the rows'
+ * embedding rows are copied from the checkpoint into the stage's large slot 0 on the CPU and one
  * expert-cache hop follows every visit's grouping pass. */
 void nn_rows_encode(id<MTLCommandBuffer> cb,
                     const nn_pipes_t *p,
