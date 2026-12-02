@@ -9,6 +9,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "gpu/abi.h"
 #include "nomnom/nomnom.h"
 
 /* smallest expert cache worth streaming around: a smaller cache reads so much per token that the
@@ -18,6 +19,9 @@
 #define NN_WS_HEADROOM_MB 512
 /* a raised wired limit must leave the system at least this much RAM */
 #define NN_OS_RESERVE_MB 3072
+/* resident expert layers leave the streamed pool at least this share of the streamed bytes; measured
+ * as the point where fewer hops stop paying for the extra reads */
+#define NN_STREAM_SHARE 0.5
 
 typedef enum {
     NN_BUDGET_AUTO = 0, /* full when it fits, otherwise the whole room */
@@ -32,16 +36,34 @@ typedef struct {
     uint64_t bytes; /* cache bytes when tier is NN_BUDGET_GB */
 } nn_budget_req_t;
 
+/* one expert layer's memory shape: every expert byte in the checkpoint, and one expert's aligned slot */
 typedef struct {
-    uint64_t ws;          /* the GPU working set (Metal's recommendedMaxWorkingSetSize) */
-    uint64_t ram;         /* physical memory, which bounds how far the wired limit can be raised */
-    uint64_t gpu_used;    /* GPU memory other processes hold now; it counts against the same wired limit */
-    uint64_t dense;       /* resident non-expert weights, the input embedding excluded */
-    uint64_t embed;       /* every input embedding byte in the checkpoint */
-    uint64_t experts;     /* every expert byte in the checkpoint */
-    uint64_t ctx;         /* one context */
-    uint64_t scratch;     /* prefill scratch plus the rollback capture */
-    uint64_t embed_stage; /* cache mode's embedding staging; only a cache plan pays it */
+    int xfmt; /* NN_QFMT_NVFP4 or NN_QFMT_MXFP8 */
+    uint64_t bytes;
+    uint64_t slot_bytes;
+} nn_budget_layer_t;
+
+typedef struct {
+    int nresident;
+    uint64_t resident_bytes;
+    uint64_t pool_bytes;
+    uint64_t streamed_bytes;
+    uint64_t floor_bytes;
+} nn_budget_split_t;
+
+typedef struct {
+    uint64_t ws;                      /* the GPU working set (Metal's recommendedMaxWorkingSetSize) */
+    uint64_t ram;                     /* physical memory, which bounds how far the wired limit can be raised */
+    uint64_t gpu_used;                /* GPU memory other processes hold now; it counts against the same wired limit */
+    uint64_t dense;                   /* resident non-expert weights, the input embedding excluded */
+    uint64_t embed;                   /* every input embedding byte in the checkpoint */
+    uint64_t experts;                 /* every expert byte in the checkpoint */
+    uint64_t ctx;                     /* one context */
+    uint64_t scratch;                 /* prefill scratch plus the rollback capture */
+    uint64_t embed_stage;             /* cache mode's embedding staging; only a cache plan pays it */
+    const nn_budget_layer_t *xlayers; /* NULL: no resident-layer split */
+    int n_xlayers, loop_start, loop_end;
+    uint64_t xE;
 } nn_budget_in_t;
 
 typedef struct {
@@ -54,6 +76,8 @@ typedef struct {
     uint64_t full_bytes;   /* weight_bytes + one context and the fixed scratch */
     uint64_t raise_mb;     /* the wired limit that would run Full when the working set kept it from Full and
                               this Mac can give the GPU that much; 0 otherwise */
+    int xsplit;            /* x is a resident/streamed split of cache */
+    nn_budget_split_t x;
 } nn_budget_t;
 
 /* Parses auto, full, balanced, lite, or a positive decimal number of GB (bytes = value * 1e9).
@@ -64,6 +88,18 @@ int nn_budget_parse(const char *s, nn_budget_req_t *out);
  * that cache is; the tier named by req. NN_OK, or NN_E_UNSUPPORTED with err naming the GB the
  * setting needs and the GB the GPU may use. */
 int nn_budget_plan(const nn_budget_in_t *in, const nn_budget_req_t *req, nn_budget_t *out, char *err, size_t errlen);
+
+/* Splits expert-memory bytes into whole resident layers and the streamed pool. Layers are added in
+ * layer order: the loop range first, then the other NVFP4 layers, then MXFP8. resident has n entries.
+ * Pure C, no allocation. */
+void nn_budget_resident_layers(const nn_budget_layer_t *layers,
+                               int n,
+                               int loop_start,
+                               int loop_end,
+                               uint64_t E,
+                               uint64_t bytes,
+                               uint8_t *resident,
+                               nn_budget_split_t *out);
 
 /* Writes the startup description of a successful plan. With raise_mb, a second line names the wired
  * limit that runs every expert resident. 0, or -1 when out is too small. */

@@ -10,8 +10,8 @@
 
 #include "check.h"
 
-#define DENSE 2296000000ull  /* non-expert weights; cache mode pages the input embedding */
-#define EMBED 930000000ull   /* the input embedding, resident only in Full mode */
+#define DENSE 2296000000ull /* non-expert weights; cache mode pages the input embedding */
+#define EMBED 930000000ull  /* the input embedding, resident only in Full mode */
 #define EXPERTS 15670000000ull
 #define CTX 300000000ull
 #define SCRATCH 400000000ull
@@ -34,15 +34,14 @@
 
 /* Metal's default working set is about two thirds of RAM on 8-16 GB Macs and three quarters above */
 static nn_budget_in_t mac(uint64_t ram_gib, uint64_t ws) {
-    return (nn_budget_in_t){
-        .ws = ws,
-        .ram = ram_gib * GIB,
-        .dense = DENSE,
-        .embed = EMBED,
-        .experts = EXPERTS,
-        .ctx = CTX,
-        .scratch = SCRATCH,
-        .embed_stage = STAGE};
+    return (nn_budget_in_t){.ws = ws,
+                            .ram = ram_gib * GIB,
+                            .dense = DENSE,
+                            .embed = EMBED,
+                            .experts = EXPERTS,
+                            .ctx = CTX,
+                            .scratch = SCRATCH,
+                            .embed_stage = STAGE};
 }
 
 static nn_budget_in_t busy(nn_budget_in_t in, uint64_t gpu_used) {
@@ -141,7 +140,102 @@ static void check_desc(const char *what, nn_budget_in_t in, nn_budget_req_t req,
     CHECK(nn_budget_describe(&b, tiny, sizeof tiny) == -1 && tiny[0] == 0, "%s: a short buffer fails cleanly", what);
 }
 
+static void tiny_layers(nn_budget_layer_t x[24]) {
+    for (int i = 0; i < 24; i++) {
+        const int loop = i >= 6 && i < 18;
+        const int mx = i >= 20;
+        x[i] = (nn_budget_layer_t){.xfmt = mx ? NN_QFMT_MXFP8 : NN_QFMT_NVFP4,
+                                   .bytes = loop ? 100
+                                            : mx ? 400
+                                                 : 200,
+                                   .slot_bytes = mx ? 64 : 32};
+    }
+}
+
+static void check_split(void) {
+    nn_budget_layer_t x[24];
+    tiny_layers(x);
+    uint8_t resident[24];
+    nn_budget_split_t sp;
+
+    nn_budget_resident_layers(x, 24, 6, 18, 4, 2200, resident, &sp);
+    int n = 0;
+    for (int i = 0; i < 24; i++) n += resident[i] != 0;
+    CHECK(n == 0 && sp.nresident == 0 && sp.pool_bytes == 2200,
+          "split: a pool at exactly half the experts keeps every layer streamed");
+
+    nn_budget_resident_layers(x, 24, 6, 18, 4, 2400, resident, &sp);
+    int want = 1;
+    for (int i = 0; i < 24; i++) {
+        const int should = i >= 6 && i < 10;
+        want &= resident[i] == should;
+    }
+    CHECK(want && sp.nresident == 4 && sp.resident_bytes == 400 && sp.pool_bytes == 2000 && sp.streamed_bytes == 4000,
+          "split: loop layers first to exactly half of the remaining stream (got %d, %llu/%llu)", sp.nresident,
+          (unsigned long long)sp.resident_bytes, (unsigned long long)sp.pool_bytes);
+
+    nn_budget_resident_layers(x, 24, 6, 18, 4, 3600, resident, &sp);
+    want = 1;
+    for (int i = 0; i < 24; i++) {
+        const int should = i < 20;
+        want &= resident[i] == should;
+    }
+    CHECK(want && sp.nresident == 20 && sp.streamed_bytes == 1600 && sp.pool_bytes == 800,
+          "split: every NVFP4 layer precedes the MXFP8 layers");
+
+    nn_budget_resident_layers(x, 24, 6, 18, 4, 4400, resident, &sp);
+    want = 1;
+    for (int i = 0; i < 24; i++) want &= resident[i] != 0;
+    CHECK(want && sp.nresident == 24 && sp.pool_bytes == 0 && sp.streamed_bytes == 0,
+          "split: when every layer fits there is no streamed pool");
+
+    x[6].bytes = 1000;
+    x[7].bytes = 10;
+    nn_budget_resident_layers(x, 24, 6, 18, 4, 3000, resident, &sp);
+    n = 0;
+    for (int i = 0; i < 24; i++) n += resident[i] != 0;
+    CHECK(n == 0 && sp.nresident == 0, "split: the first layer that cannot be added stops the order");
+
+    nn_budget_layer_t two[2] = {
+        {.xfmt = NN_QFMT_NVFP4, .bytes = 100, .slot_bytes = 1000},
+        {.xfmt = NN_QFMT_MXFP8, .bytes = 100, .slot_bytes = 1000},
+    };
+    uint8_t r2[2];
+    nn_budget_split_t s2;
+    nn_budget_resident_layers(two, 2, 0, 1, 1, 1050, r2, &s2);
+    CHECK(!r2[0] && !r2[1] && s2.nresident == 0, "split: adding a layer may not leave the pool under its format floor");
+    nn_budget_layer_t three[3] = {
+        {.xfmt = NN_QFMT_NVFP4, .bytes = 100, .slot_bytes = 1000},
+        {.xfmt = NN_QFMT_MXFP8, .bytes = 100, .slot_bytes = 1000},
+        {.xfmt = NN_QFMT_MXFP8, .bytes = 1000, .slot_bytes = 1000},
+    };
+    uint8_t r3[3];
+    nn_budget_split_t s3;
+    nn_budget_resident_layers(three, 3, 0, 1, 1, 1100, r3, &s3);
+    CHECK(r3[0] && !r3[1] && !r3[2] && s3.pool_bytes == 1000 && s3.floor_bytes == 1000,
+          "split: the floor of a fully resident format leaves the pool");
+
+    const uint64_t mb = 1ull << 20;
+    nn_budget_layer_t seg[2] = {
+        {.xfmt = NN_QFMT_NVFP4, .bytes = 100, .slot_bytes = 100 * mb},
+        {.xfmt = NN_QFMT_NVFP4, .bytes = 100, .slot_bytes = 100 * mb},
+    };
+    nn_budget_resident_layers(seg, 2, 0, 1, 3, 100 + 330 * mb, r2, &s2);
+    CHECK(!r2[0] && !r2[1], "split: the floor rounds slots into whole 256 MB segments (356 MB for three 100 MB slots)");
+
+    const nn_budget_t b = {.cache = 7050000000ull,
+                           .tier = NN_BUDGET_LITE,
+                           .dense = 2300000000ull,
+                           .xsplit = 1,
+                           .x = {.nresident = 6, .pool_bytes = 4600000000ull}};
+    char d[160];
+    CHECK(nn_budget_describe(&b, d, sizeof d) == 0 &&
+              !strcmp(d, "memory: lite, 7.05 GB of experts: 6 layers resident, 4.60 GB pool, 2.30 GB dense"),
+          "split: description names resident layers and the pool: %s", d);
+}
+
 int main(void) {
+    check_split();
     for (size_t i = 0; i < sizeof CASES / sizeof *CASES; i++) {
         const plan_case_t *t = &CASES[i];
         const nn_budget_in_t in = mac(t->ram_gib, t->ws);

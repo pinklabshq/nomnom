@@ -1,7 +1,6 @@
 /* xhop - the expert-cache hop inside a command buffer: after a router has written a visit's ids,
- * the GPU signals one value of the model's shared event and waits for the next. The listener's serial
- * queue reads the ids from shared memory, grants them in the pool and signals the wait value.
- * ObjC (ARC). */
+ * the GPU signals one value of the model's shared event and waits for the next. One service thread
+ * reads the ids from shared memory, grants them in the pool and signals the wait value. ObjC (ARC). */
 #ifndef NN_XHOP_H
 #define NN_XHOP_H
 
@@ -9,7 +8,14 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "model/exec.h"
 #include "model/xcache.h"
+
+/* Most hops encoded and not yet served. A token-by-token prompt keeps NN_INFLIGHT decode command
+ * buffers going and encodes one more before waiting for the oldest; each has NN_VISITS expert hops
+ * and its embedding hop. Greedy decoding (2 x 49), a multi-row step (48) and prefill (2 x 48) stay
+ * below this; arbitrary interleaving across contexts can exceed it and is reported as a service error. */
+#define NN_XHOP_RING ((NN_INFLIGHT + 1) * (NN_VISITS + 1))
 
 typedef struct nn_xhop nn_xhop_t;
 
@@ -17,8 +23,8 @@ typedef struct nn_xhop nn_xhop_t;
 int nn_xhop_new(nn_xhop_t **out, nn_xcache_t *xc, nn_gpu_t *g, char *err, size_t errlen);
 void nn_xhop_free(nn_xhop_t *h);
 
-/* Ends e, encodes signal 2n-1 and wait 2n in cb, registers the grant of layer's ids on the service
- * queue and returns a new compute encoder. ids is row-major rows x cols, read from shared memory after
+/* Ends e, encodes signal 2n-1 and wait 2n in cb, appends the grant of layer's ids to the service
+ * ring and returns a new compute encoder. ids is row-major rows x cols, read from shared memory after
  * the signal. */
 id<MTLComputeCommandEncoder> nn_xhop_encode(nn_xhop_t *h,
                                             id<MTLCommandBuffer> cb,
@@ -44,9 +50,9 @@ const int32_t *nn_xhop_embed_seq(const nn_xhop_t *h);
 /* copies rows ids[0..n) bit for bit from the checkpoint map into the stage at off; the ids must already
  * have been validated */
 void nn_xhop_embed_copy(nn_xhop_t *h, const int32_t *ids, int n, size_t off);
-/* nn_xhop_encode for an input token: after the signal the listener copies that embedding row into the
- * stage at off, reading *picked when the GPU picked it and using known otherwise. The previous step must
- * have finished before this signal. */
+/* nn_xhop_encode for an input token: after the signal the service thread copies that embedding row into
+ * the stage at off, reading *picked when the GPU picked it and using known otherwise. The previous step
+ * must have finished before this signal. */
 id<MTLComputeCommandEncoder> nn_xhop_embed_encode(nn_xhop_t *h,
                                                   id<MTLCommandBuffer> cb,
                                                   id<MTLComputeCommandEncoder> e,
@@ -56,9 +62,10 @@ id<MTLComputeCommandEncoder> nn_xhop_embed_encode(nn_xhop_t *h,
 
 /* The first service or GPU failure recorded on the model, NN_OK while there is none. */
 int nn_xhop_error(nn_xhop_t *h, char *err, size_t errlen);
-/* wall time spent in listener blocks granting experts, nanoseconds */
+/* wall time the service thread spent granting experts and copying embeddings, nanoseconds */
 uint64_t nn_xhop_service_ns(const nn_xhop_t *h);
-/* Marks the service failed after a GPU command-buffer failure and releases every later wait. */
+/* Marks the service failed after a GPU command-buffer failure, releases every later wait and returns
+ * after the thread has drained what was already encoded. */
 void nn_xhop_gpu_failed(nn_xhop_t *h, const char *why);
 
 #endif /* NN_XHOP_H */

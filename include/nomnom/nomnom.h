@@ -65,29 +65,30 @@ typedef struct {
 /* Counters and times accumulate over the context's lifetime; nn_ctx_reset does
  * not clear them. Times are wall-clock milliseconds. */
 typedef struct {
-    int64_t prompt_tokens;     /* tokens run by nn_prefill */
-    int64_t gen_tokens;        /* tokens run by nn_decode_step and nn_step_batch; nn_generate runs all it samples
-                                  but the last */
-    double load_ms;            /* nn_model_open */
-    double prefill_ms;         /* time inside nn_prefill */
-    double decode_ms;          /* time inside nn_decode_step and nn_step_batch, plus for each nn_generate the time
-                                  from its first decode step to its return, callbacks and detokenization included */
-    double ttft_ms;            /* last nn_generate call: start to first token */
-    int64_t weights_bytes;     /* weight bytes wrapped into GPU buffers */
-    int64_t kv_reserved_bytes; /* GPU memory the context holds for its KV caches and conv states */
-    int64_t pos;               /* same as nn_ctx_pos */
-    int64_t spec_steps;        /* speculative verify steps run */
-    int64_t spec_drafted;      /* draft tokens those steps verified */
-    int64_t spec_accepted;     /* leading draft tokens the model picked */
-    int64_t spec_plain;        /* plain decode steps taken instead */
-    const char *xcache_tier;   /* memory tier the model opened with; a static string */
-    int64_t xcache_bytes;      /* expert-pool bytes; 0 in Full mode */
-    double xcache_share;       /* share of expert bytes the pool holds, 0..1; 0 in Full mode */
-    int64_t xcache_hits;       /* unique requested experts already in the pool */
-    int64_t xcache_misses;     /* unique requested experts read from the checkpoint */
-    int64_t xcache_read_bytes; /* expert bytes read from the checkpoint */
-    double xcache_read_ms;     /* wall time reading expert bytes */
-    double xcache_hop_ms;      /* wall time in expert-cache listener blocks */
+    int64_t prompt_tokens;          /* tokens run by nn_prefill */
+    int64_t gen_tokens;             /* tokens run by nn_decode_step and nn_step_batch; nn_generate runs all it samples
+                                       but the last */
+    double load_ms;                 /* nn_model_open */
+    double prefill_ms;              /* time inside nn_prefill */
+    double decode_ms;               /* time inside nn_decode_step and nn_step_batch, plus for each nn_generate the time
+                                       from its first decode step to its return, callbacks and detokenization included */
+    double ttft_ms;                 /* last nn_generate call: start to first token */
+    int64_t weights_bytes;          /* weight bytes wrapped into GPU buffers */
+    int64_t kv_reserved_bytes;      /* GPU memory the context holds for its KV caches and conv states */
+    int64_t pos;                    /* same as nn_ctx_pos */
+    int64_t spec_steps;             /* speculative verify steps run */
+    int64_t spec_drafted;           /* draft tokens those steps verified */
+    int64_t spec_accepted;          /* leading draft tokens the model picked */
+    int64_t spec_plain;             /* plain decode steps taken instead */
+    const char *xcache_tier;        /* memory tier the model opened with; a static string */
+    int64_t xcache_bytes;           /* expert-pool bytes; 0 in Full mode or with every expert layer resident */
+    int64_t xcache_resident_layers; /* cache-mode expert layers held outside the pool; 0 in Full mode */
+    double xcache_share;            /* share of expert bytes the pool holds, 0..1; 0 in Full mode */
+    int64_t xcache_hits;            /* unique requested experts already in the pool */
+    int64_t xcache_misses;          /* unique requested experts read from the checkpoint */
+    int64_t xcache_read_bytes;      /* expert bytes read from the checkpoint */
+    double xcache_read_ms;          /* wall time reading expert bytes */
+    double xcache_hop_ms;           /* wall time in expert-cache service thread work */
 } nn_stats_t;
 
 typedef struct {

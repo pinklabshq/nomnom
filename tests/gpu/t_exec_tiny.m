@@ -981,20 +981,19 @@ static void run_batch(const char *ckpt, const fixture_t *fx) {
     nn_model_close(m);
 }
 
-/* the smallest expert pool for this checkpoint: exactly E slots of every expert format */
+/* the smallest cache-mode expert memory for this checkpoint: exactly E slots of every expert format */
 static uint64_t cache_floor_bytes(const char *ckpt) {
     char err[512];
     nn_weights_t *w = NULL;
     uint64_t bytes = 0;
-    if (nn_weights_open(&w, ckpt, 1, err, sizeof err) == NN_OK) bytes = nn_xcache_floor_bytes(w);
+    if (nn_weights_open(&w, ckpt, 1, 0, err, sizeof err) == NN_OK) bytes = nn_xcache_floor_bytes(w);
     nn_weights_free(w, NULL);
     /* 1 byte fails the cached open instead of silently opening Full */
     return bytes ? bytes : 1;
 }
 
-static int
-cache_pair_open(const char *ckpt, nn_exec_model_t **full, nn_exec_model_t **cached, char *err, size_t errlen) {
-    const uint64_t bytes = cache_floor_bytes(ckpt);
+static int cache_pair_open(
+    const char *ckpt, uint64_t bytes, nn_exec_model_t **full, nn_exec_model_t **cached, char *err, size_t errlen) {
     int rc = nn_exec_model_open(full, ckpt, 64, 0, 0, err, errlen);
     if (rc == NN_OK) rc = nn_exec_model_open(cached, ckpt, 64, 0, bytes, err, errlen);
     return rc;
@@ -1006,12 +1005,14 @@ static int same_exec_logits(nn_exec_ctx_t *a, nn_exec_ctx_t *b, const fixture_t 
 
 /* Cache mode against Full on the same operations. Every comparison is bitwise: the pool only changes
  * where the expert bytes live, never a kernel or a summation order. */
-static void run_cache(const char *ckpt, const fixture_t *fx) {
+enum { CACHE_STREAMED, CACHE_MIXED, CACHE_ALL };
+
+static void run_cache_one(const char *ckpt, const fixture_t *fx, uint64_t bytes, int split, int failure_test) {
     char err[512], xerr[512];
     nn_exec_model_t *fm = NULL, *xm = NULL;
     nn_exec_ctx_t *fc = NULL, *xc = NULL;
-    int rc = cache_pair_open(ckpt, &fm, &xm, err, sizeof err);
-    expect("cache: full and floor-sized cache models open", rc == NN_OK, "%s", rc == NN_OK ? " " : err);
+    int rc = cache_pair_open(ckpt, bytes, &fm, &xm, err, sizeof err);
+    expect("cache: full and cache models open", rc == NN_OK, "%s", rc == NN_OK ? " " : err);
     if (rc != NN_OK) goto done_models;
     const nn_exec_info_t *finfo = nn_exec_model_info(fm), *xinfo = nn_exec_model_info(xm);
     const int64_t embed_bytes = finfo->n_embed * finfo->hidden * 2;
@@ -1036,6 +1037,17 @@ static void run_cache(const char *ckpt, const fixture_t *fx) {
                embed_covered <= 2 * (uint64_t)getpagesize(),
            "full resident %lld, cache resident %lld, embedding %lld, covered %lld", (long long)finfo->weights_bytes,
            (long long)xinfo->weights_bytes, (long long)embed_bytes, (long long)embed_covered);
+    if (split == CACHE_MIXED)
+        expect("cache: mixed split has resident and streamed layers",
+               xw && xw->xsplit.nresident > 0 && xw->xsplit.nresident < NN_LAYERS, "%d layers resident",
+               xw ? xw->xsplit.nresident : -1);
+    if (split == CACHE_ALL) {
+        nn_xcache_stats_t st = {0};
+        if (xpool) nn_xcache_stats((nn_xcache_t *)xpool, &st);
+        expect("cache: every expert layer resident with an empty pool",
+               xw && xw->xsplit.nresident == NN_LAYERS && st.pool_bytes == 0, "%d layers resident, pool %llu",
+               xw ? xw->xsplit.nresident : -1, (unsigned long long)st.pool_bytes);
+    }
     rc = nn_exec_ctx_new(&fc, fm, err, sizeof err);
     if (rc == NN_OK) rc = nn_exec_ctx_new(&xc, xm, err, sizeof err);
     expect("cache: contexts open", rc == NN_OK, "%s", rc == NN_OK ? " " : err);
@@ -1177,27 +1189,70 @@ done_models:
     nn_exec_model_close(xm);
     nn_exec_model_close(fm);
 
-    /* a shard read failure must reach the owning step as NN_E_IO and poison later steps, not hang */
-    nn_exec_model_t *bm = NULL;
-    nn_exec_ctx_t *bc = NULL;
-    const uint64_t bytes = cache_floor_bytes(ckpt);
-    rc = nn_exec_model_open(&bm, ckpt, 64, 0, bytes, err, sizeof err);
-    if (rc == NN_OK) rc = nn_exec_ctx_new(&bc, bm, err, sizeof err);
-    if (rc == NN_OK) {
-        nn_xcache_t *pool = (nn_xcache_t *)nn_exec_model_xcache(bm);
-        if (pool && pool->fd[0] >= 0) {
-            close(pool->fd[0]);
-            pool->fd[0] = -1;
+    if (failure_test) {
+        /* a shard read failure must reach the owning step as NN_E_IO and poison later steps, not hang */
+        nn_exec_model_t *bm = NULL;
+        nn_exec_ctx_t *bc = NULL;
+        const uint64_t floor = cache_floor_bytes(ckpt);
+        rc = nn_exec_model_open(&bm, ckpt, 64, 0, floor, err, sizeof err);
+        if (rc == NN_OK) rc = nn_exec_ctx_new(&bc, bm, err, sizeof err);
+        if (rc == NN_OK) {
+            nn_xcache_t *pool = (nn_xcache_t *)nn_exec_model_xcache(bm);
+            if (pool && pool->fd[0] >= 0) {
+                close(pool->fd[0]);
+                pool->fd[0] = -1;
+            }
+            rc = nn_exec_run(bc, fx->ids, 1, NULL, err, sizeof err);
+            const int again = nn_exec_run(bc, fx->ids + 1, 1, NULL, xerr, sizeof xerr);
+            expect("cache: grant failure is NN_E_IO and later steps fail", rc == NN_E_IO && again == NN_E_IO,
+                   "rc %d/%d: %s", rc, again, err);
+        } else {
+            expect("cache: failure-test model opens", 0, "%s", err);
         }
-        rc = nn_exec_run(bc, fx->ids, 1, NULL, err, sizeof err);
-        const int again = nn_exec_run(bc, fx->ids + 1, 1, NULL, xerr, sizeof xerr);
-        expect("cache: grant failure is NN_E_IO and later steps fail", rc == NN_E_IO && again == NN_E_IO,
-               "rc %d/%d: %s", rc, again, err);
-    } else {
-        expect("cache: failure-test model opens", 0, "%s", err);
+        nn_exec_ctx_free(bc);
+        nn_exec_model_close(bm);
     }
-    nn_exec_ctx_free(bc);
-    nn_exec_model_close(bm);
+}
+
+/* the smallest budget that makes some but not every expert layer resident, or with all set, the
+ * budget that makes them all resident; 0 when there is none */
+static uint64_t cache_split_bytes(const char *ckpt, int all) {
+    char err[512];
+    nn_weights_t *w = NULL;
+    uint64_t bytes = 0;
+    if (nn_weights_open(&w, ckpt, 1, 0, err, sizeof err) == NN_OK) {
+        nn_budget_layer_t x[NN_LAYERS];
+        nn_weights_budget_layers(w, x);
+        uint64_t total = 0;
+        for (int l = 0; l < NN_LAYERS; l++) total += x[l].bytes;
+        if (all) {
+            nn_weights_free(w, NULL);
+            return total;
+        }
+        uint64_t lo = 0, hi = total + nn_xcache_floor_bytes(w);
+        while (lo < hi) {
+            const uint64_t mid = lo + (hi - lo) / 2;
+            uint8_t resident[NN_LAYERS];
+            nn_budget_split_t sp;
+            nn_budget_resident_layers(x, NN_LAYERS, NN_LOOP_START, NN_LOOP_END, (uint64_t)w->dm.E, mid, resident, &sp);
+            if (sp.nresident) hi = mid;
+            else lo = mid + 1;
+        }
+        uint8_t resident[NN_LAYERS];
+        nn_budget_split_t sp;
+        nn_budget_resident_layers(x, NN_LAYERS, NN_LOOP_START, NN_LOOP_END, (uint64_t)w->dm.E, lo, resident, &sp);
+        if (sp.nresident > 0 && sp.nresident < NN_LAYERS) bytes = lo;
+    }
+    nn_weights_free(w, NULL);
+    return bytes;
+}
+
+static void run_cache(const char *ckpt, const fixture_t *fx) {
+    run_cache_one(ckpt, fx, cache_floor_bytes(ckpt), CACHE_STREAMED, 1);
+    const uint64_t mixed = cache_split_bytes(ckpt, 0);
+    expect("cache: a mixed resident/streamed budget exists", mixed != 0, " ");
+    if (mixed) run_cache_one(ckpt, fx, mixed, CACHE_MIXED, 0);
+    run_cache_one(ckpt, fx, cache_split_bytes(ckpt, 1), CACHE_ALL, 0);
 }
 
 static void free_fixture(fixture_t *fx) {

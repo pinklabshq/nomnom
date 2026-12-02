@@ -21,15 +21,13 @@
 #include "model/xcache.h"
 #include "model/xhop.h"
 
-/* command buffers in flight during a prompt before the oldest is waited on */
-#define NN_INFLIGHT 8
-
 struct nn_exec_model {
     nn_gpu_t *gpu;
     nn_weights_t *w;
     nn_xcache_t *xc;
     nn_xhop_t *xhop;
     uint64_t xcache_bytes;
+    int xmode;
     nn_pipes_t pipes;
     nn_exec_info_t info;
     int64_t ctx;
@@ -64,7 +62,7 @@ struct nn_exec_ctx {
 static uint64_t resident_bytes(const nn_exec_model_t *m, int n) {
     const nn_dims_t *dm = &m->w->dm;
     const uint64_t rb = nn_rollback_layout(dm, nn_rows_unsupported(m->w) ? 1 : NN_RB_MAX).total;
-    const uint64_t stage = m->xcache_bytes ? nn_xhop_embed_stage_bytes(dm) : 0;
+    const uint64_t stage = m->xmode ? nn_xhop_embed_stage_bytes(dm) : 0;
     return (uint64_t)m->w->bytes + m->xcache_bytes + stage + (uint64_t)n * nn_ctx_bytes(dm, m->ctx) + rb +
            (n > 1 ? nn_rows_layout(dm, NN_ROWS_MAX, m->ctx).total : 0);
 }
@@ -119,7 +117,7 @@ static uint64_t gpu_in_use(void) {
 int nn_exec_model_plan(
     const char *path, int64_t ctx, const nn_budget_req_t *req, nn_budget_t *out, char *err, size_t errlen) {
     nn_weights_t *w = NULL;
-    int rc = nn_weights_open(&w, path, 1, err, errlen);
+    int rc = nn_weights_open(&w, path, 1, 0, err, errlen);
     if (rc != NN_OK) return rc;
     id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
     if (!dev) {
@@ -130,6 +128,8 @@ int nn_exec_model_plan(
     const uint64_t rb = nn_rollback_layout(&w->dm, nn_rows_unsupported(w) ? 1 : NN_RB_MAX).total;
     /* the IOKit figure is device-wide: leave out what this process already holds, such as another model */
     const uint64_t used = gpu_in_use(), own = (uint64_t)dev.currentAllocatedSize;
+    nn_budget_layer_t xlayers[NN_LAYERS];
+    nn_weights_budget_layers(w, xlayers);
     const nn_budget_in_t in = {
         .ws = dev.recommendedMaxWorkingSetSize,
         .ram = (uint64_t)NSProcessInfo.processInfo.physicalMemory,
@@ -140,6 +140,11 @@ int nn_exec_model_plan(
         .ctx = nn_ctx_bytes(&w->dm, ctx),
         .scratch = nn_pf_layout(&w->dm, NN_CHUNK_MAX).total + rb,
         .embed_stage = nn_xhop_embed_stage_bytes(&w->dm),
+        .xlayers = xlayers,
+        .n_xlayers = NN_LAYERS,
+        .loop_start = NN_LOOP_START,
+        .loop_end = NN_LOOP_END,
+        .xE = (uint64_t)w->dm.E,
     };
     rc = nn_budget_plan(&in, req, out, err, errlen);
     nn_weights_free(w, NULL);
@@ -156,12 +161,13 @@ static int open_with_weights(
         return NN_E_IO;
     }
     m->ctx = ctx;
-    m->xcache_bytes = xcache;
+    m->xmode = xcache != 0;
+    m->xcache_bytes = xcache ? w->xsplit.pool_bytes : 0;
     m->w = w;
     int rc = nn_gpu_init(&m->gpu, err, errlen) == 0 ? NN_OK : NN_E_GPU;
     if (rc == NN_OK) rc = fits(m, err, errlen);
     if (rc == NN_OK) rc = nn_weights_load(m->w, m->gpu, max_chunk, xcache != 0, err, errlen);
-    if (rc == NN_OK && xcache) rc = nn_xcache_new(&m->xc, m->w, m->gpu, xcache, err, errlen);
+    if (rc == NN_OK && xcache) rc = nn_xcache_new(&m->xc, m->w, m->gpu, m->xcache_bytes, err, errlen);
     if (rc == NN_OK && xcache) rc = nn_xhop_new(&m->xhop, m->xc, m->gpu, err, errlen);
     if (rc == NN_OK) rc = nn_pipes_init(&m->pipes, m->gpu, &m->w->dm, err, errlen);
     if (rc == NN_OK) {
@@ -180,7 +186,7 @@ static int open_with_weights(
 int nn_exec_model_open(
     nn_exec_model_t **out, const char *path, int64_t ctx, size_t max_chunk, uint64_t xcache, char *err, size_t errlen) {
     nn_weights_t *w = NULL;
-    const int rc = nn_weights_open(&w, path, xcache != 0, err, errlen);
+    const int rc = nn_weights_open(&w, path, xcache != 0, xcache, err, errlen);
     if (rc != NN_OK) return rc;
     return open_with_weights(out, w, ctx, max_chunk, xcache, err, errlen);
 }
@@ -210,6 +216,7 @@ void nn_exec_model_xcache_stats(const nn_exec_model_t *m, nn_exec_xcache_stats_t
     nn_xcache_stats(m->xc, &st);
     out->pool_bytes = st.pool_bytes;
     out->expert_bytes = m->w->expert_bytes;
+    out->resident_layers = m->w->xsplit.nresident;
     out->hits = st.hits;
     out->misses = st.misses;
     out->read_bytes = st.bytes_read;

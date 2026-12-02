@@ -134,6 +134,17 @@ static void *scale_scan_worker(void *arg) {
 
 static uint64_t align_up(uint64_t x, uint64_t a) { return (x + a - 1) / a * a; }
 
+void nn_weights_budget_layers(const nn_weights_t *w, nn_budget_layer_t layers[NN_LAYERS]) {
+    for (int l = 0; l < NN_LAYERS; l++) {
+        uint64_t bytes = 0, slot = 0;
+        for (int p = 0; p < NN_XPARTS; p++) {
+            bytes += w->layer[l].xsrc[p].raw * (uint64_t)w->dm.E;
+            slot += align_up(w->layer[l].xsrc[p].raw, NN_WT_ALIGN);
+        }
+        layers[l] = (nn_budget_layer_t){.xfmt = w->layer[l].xfmt, .bytes = bytes, .slot_bytes = slot};
+    }
+}
+
 static const hf_tensor_t *tensor(const nn_weights_t *w, const char *name) {
     char full[192];
     snprintf(full, sizeof full, "model.llm.%s", name);
@@ -295,8 +306,8 @@ static int resolve_embed(nn_weights_t *w, char *err, size_t errlen) {
     const hf_tensor_t *t = tensor(w, "embed.weight");
     if (!t) return fail(NN_E_FORMAT, err, errlen, "tensor embed.weight is missing");
     if (t->dtype != ST_BF16 || t->ndim != 2 || t->shape[0] != w->dm.V || t->shape[1] != w->dm.D)
-        return fail(NN_E_FORMAT, err, errlen, "tensor %s: expected bf16 [%lld, %lld]", t->name,
-                    (long long)w->dm.V, (long long)w->dm.D);
+        return fail(NN_E_FORMAT, err, errlen, "tensor %s: expected bf16 [%lld, %lld]", t->name, (long long)w->dm.V,
+                    (long long)w->dm.D);
     const uint64_t row = (uint64_t)w->dm.D * 2;
     w->embed = (nn_wt_t){.fmt = NN_FMT_BF16, .rows = w->dm.V, .cols = w->dm.D};
     w->embed_src = (nn_embed_src_t){.shard = t->shard_index, .off = t->offset, .row = row};
@@ -427,6 +438,7 @@ static int load_factors(nn_weights_t *w, nn_layer_wt_t *L, int l, char *err, siz
  * bytes the open checks against the working set. */
 static int bind_part(nn_weights_t *w,
                      const hf_tensor_t *t,
+                     int resident,
                      __unsafe_unretained id<MTLBuffer> *buf,
                      uint64_t *off,
                      uint32_t *stride,
@@ -435,7 +447,7 @@ static int bind_part(nn_weights_t *w,
     const uint64_t E = (uint64_t)w->dm.E, raw = t->nbytes / E;
     if (!raw || raw > UINT32_MAX)
         return fail(NN_E_UNSUPPORTED, err, errlen, "tensor %s is too large per expert", t->name);
-    if (w->xcached) {
+    if (w->xcached && !resident) {
         *buf = nil;
         *off = 0;
         *stride = 0;
@@ -496,10 +508,10 @@ static int load_experts(nn_weights_t *w, nn_layer_wt_t *L, int l, char *err, siz
     uint64_t off[NN_XPARTS];
     uint32_t stride[NN_XPARTS];
     for (int p = 0; p < NN_XPARTS; p++) {
-        const int rc = bind_part(w, t[p], &buf[p], &off[p], &stride[p], err, errlen);
+        const int rc = bind_part(w, t[p], L->xresident, &buf[p], &off[p], &stride[p], err, errlen);
         if (rc) return rc;
     }
-    if (w->binding && !w->xcached) {
+    if (w->binding && (!w->xcached || L->xresident)) {
         uint64_t *tab = (uint64_t *)w->xtab.contents + (uint64_t)l * NN_XPARTS * E;
         for (int p = 0; p < NN_XPARTS; p++) {
             const uint64_t base = buf[p].gpuAddress + off[p];
@@ -672,7 +684,8 @@ static void merge_spans(nn_weights_t *w) {
     w->n_spans = n + 1;
 }
 
-int nn_weights_open(nn_weights_t **out, const char *dir, int experts_cached, char *err, size_t errlen) {
+int nn_weights_open(
+    nn_weights_t **out, const char *dir, int experts_cached, uint64_t xcache_bytes, char *err, size_t errlen) {
     *out = NULL;
     nn_weights_t *w = calloc(1, sizeof *w);
     if (!w) return fail(NN_E_IO, err, errlen, "out of memory");
@@ -682,6 +695,20 @@ int nn_weights_open(nn_weights_t **out, const char *dir, int experts_cached, cha
     if (rc == NN_OK) rc = verify_scales(w, err, errlen);
     if (rc == NN_OK) rc = load_msgq(w, NULL, err, errlen);
     if (rc == NN_OK) rc = walk(w, err, errlen);
+    if (rc == NN_OK && w->xcached && xcache_bytes) {
+        nn_budget_layer_t x[NN_LAYERS];
+        uint8_t resident[NN_LAYERS];
+        nn_weights_budget_layers(w, x);
+        nn_budget_resident_layers(x, NN_LAYERS, NN_LOOP_START, NN_LOOP_END, (uint64_t)w->dm.E, xcache_bytes, resident,
+                                  &w->xsplit);
+        for (int l = 0; l < NN_LAYERS; l++) w->layer[l].xresident = resident[l];
+        if (w->xsplit.nresident) {
+            /* the first pass only measured the expert tensors; wrap the resident ones on the second */
+            w->n_spans = 0;
+            w->own_bytes = 0;
+            rc = walk(w, err, errlen);
+        }
+    }
     if (rc != NN_OK) {
         nn_weights_free(w, NULL);
         return rc;
@@ -719,8 +746,7 @@ static int wrap_spans(nn_weights_t *w, nn_gpu_t *g, size_t max_chunk, char *err,
              i++) {
             /* a small embedding would otherwise ride in a gap the filler spans did not need */
             const nn_embed_src_t es = w->embed_src;
-            if (w->xcached && shard == es.shard && end <= es.off && w->spans[i].lo >= es.off + w->embed_bytes)
-                break;
+            if (w->xcached && shard == es.shard && end <= es.off && w->spans[i].lo >= es.off + w->embed_bytes) break;
             end = w->spans[i].hi;
         }
         const hf_shard_t *s = &w->hf->shards[shard];

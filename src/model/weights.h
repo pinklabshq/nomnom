@@ -10,6 +10,7 @@
 #include "format/hf.h"
 #include "gpu/abi.h"
 #include "gpu/device.h"
+#include "model/budget.h"
 
 /* the Inkling-2 layout the graph implements (docs/inkling2.md §1.2); the open rejects others */
 #define NN_LAYERS 24
@@ -75,6 +76,7 @@ typedef struct {
     /* bytes from one controller's data to the next one's: [0] down, [1] forget and gain */
     uint32_t ctl_stride[2];
     int xfmt;                  /* NN_QFMT_* */
+    int xresident;             /* cache mode keeps every expert of this layer resident */
     nn_xsrc_t xsrc[NN_XPARTS]; /* checkpoint source of each expert part */
     nn_wt_t factors;           /* NVFP4: f32 [2, E], row 0 w13, row 1 w2 */
 } nn_layer_wt_t;
@@ -98,25 +100,31 @@ typedef struct nn_weights {
     id<MTLBuffer> own;  /* tensors the checkpoint splits or misaligns, and the expert factors */
     id<MTLBuffer> xtab; /* u64 [NN_LAYERS][NN_XPARTS][E]: expert part GPU addresses */
     int binding;
-    int xcached;           /* experts stay out of the residency set for the pool */
-    uint64_t expert_bytes; /* every expert tensor byte in the checkpoint */
-    id<MTLBuffer> msgq;    /* f32 [NN_LOOP_LAYERS][4][D]: q, k, v, mlp message queries (§2.1, ambiguity 11) */
+    int xcached;              /* streamed experts stay out of the weight residency set for the pool */
+    nn_budget_split_t xsplit; /* cache mode's resident/streamed expert split */
+    uint64_t expert_bytes;    /* every expert tensor byte in the checkpoint */
+    id<MTLBuffer> msgq;       /* f32 [NN_LOOP_LAYERS][4][D]: q, k, v, mlp message queries (§2.1, ambiguity 11) */
     id residency;
-    size_t bytes;            /* resident weight bytes */
-    uint64_t embed_bytes;   /* checkpoint bytes of the input embedding, resident or not */
+    size_t bytes;             /* resident weight bytes */
+    uint64_t embed_bytes;     /* checkpoint bytes of the input embedding, resident or not */
     nn_embed_src_t embed_src; /* where cache mode reads one row */
     nn_wt_t embed, embed_norm, norm, unembed, out_query;
     nn_layer_wt_t layer[NN_LAYERS];
 } nn_weights_t;
 
 /* Opens the checkpoint directory dir and checks every tensor the graph reads; nothing touches the GPU
- * yet, and bytes is what nn_weights_load will keep resident. NN_OK, or NN_E_* with err set. */
-int nn_weights_open(nn_weights_t **out, const char *dir, int experts_cached, char *err, size_t errlen);
+ * yet, and bytes is what nn_weights_load will keep resident. experts_cached nonzero is cache mode and
+ * xcache_bytes is its whole expert-memory budget, split into resident layers and the streamed pool.
+ * NN_OK, or NN_E_* with err set. */
+int nn_weights_open(
+    nn_weights_t **out, const char *dir, int experts_cached, uint64_t xcache_bytes, char *err, size_t errlen);
 /* Wraps the tensors read in place in buffers of at most max_chunk bytes each (0 = the device limit; a
  * tensor larger than max_chunk gets a buffer of its own), fills the copied ones and makes all of it
- * resident. experts_cached must match the open; then expert tensors stay out of both and their xtab
- * entries stay zero for the pool. */
+ * resident. experts_cached must match the open; then streamed experts stay out of both and their xtab
+ * entries stay zero for the pool, while resident layers bind exactly as in Full mode. */
 int nn_weights_load(nn_weights_t *w, nn_gpu_t *g, size_t max_chunk, int experts_cached, char *err, size_t errlen);
+/* the memory shape of every expert layer, for nn_budget_resident_layers */
+void nn_weights_budget_layers(const nn_weights_t *w, nn_budget_layer_t layers[NN_LAYERS]);
 void nn_weights_free(nn_weights_t *w, nn_gpu_t *g);
 
 #endif /* NN_WEIGHTS_H */

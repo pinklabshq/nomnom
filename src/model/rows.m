@@ -532,7 +532,7 @@ static void moe(rx_t *x, const nn_layer_wt_t *L, int l, int v) {
     sx(x, P->yb, NN_MOER_BUF_OUT);
     nn_set_bytes(x->e, &n4, sizeof n4, NN_MOER_BUF_ARGS);
     nn_dispatch(x->e, x->rp->ybf, nn_cdiv(n4, 256), 1, 1, 256);
-    if (x->xhop) {
+    if (x->xhop && !L->xresident) {
         const int32_t *ids = (const int32_t *)((const uint8_t *)x->X.contents + P->rids);
         x->e = nn_xhop_encode(x->xhop, x->cb, x->e, l, ids, x->R, k);
         use_ctx(x);

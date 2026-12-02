@@ -136,7 +136,7 @@ static void run_xcache(const char *ckpt) {
     uint64_t *resident = NULL;
     int ok = 1;
 
-    if (nn_weights_open(&w, ckpt, 0, err, sizeof err) != NN_OK) {
+    if (nn_weights_open(&w, ckpt, 0, 0, err, sizeof err) != NN_OK) {
         expect("weights open", 0, "%s", err);
         goto done;
     }

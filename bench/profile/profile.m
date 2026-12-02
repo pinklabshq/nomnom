@@ -571,7 +571,7 @@ int main(int argc, char **argv) {
             if (pos[i] + warm + 2 * ntok + 1 > ctx) ctx = pos[i] + warm + 2 * ntok + 1;
         for (int i = 0; i < npf; i++)
             if (pfpos[i] + chunk > ctx) ctx = pfpos[i] + chunk;
-        if (nn_gpu_init(&p.g, err, sizeof err) || nn_weights_open(&p.w, path, 0, err, sizeof err) ||
+        if (nn_gpu_init(&p.g, err, sizeof err) || nn_weights_open(&p.w, path, 0, 0, err, sizeof err) ||
             nn_weights_load(p.w, p.g, 0, 0, err, sizeof err) ||
             nn_pipes_init(&p.pipes, p.g, &p.w->dm, err, sizeof err) ||
             nn_ctx_bufs_init(&p.c, p.g, &p.w->dm, ctx, err, sizeof err)) {

@@ -323,7 +323,7 @@ static int bench_plain(nn_model_t *m, int pp, int tg, int reps, int json, const 
         r->pp = median(pf + 1, reps);
         r->tg = median(de + 1, reps);
         r->ttft = median(ttft + 1, reps);
-        row_rates(r, st->xcache_bytes > 0, misses, gen, bytes, read_ms);
+        row_rates(r, st->xcache_bytes > 0 || st->xcache_resident_layers > 0, misses, gen, bytes, read_ms);
         if (json) {
             char memfrag[512];
             json_memory(memfrag, sizeof memfrag, r);
@@ -412,7 +412,7 @@ static int run_streams(nn_model_t *m,
     if (!ret) {
         const nn_stats_t *st = nn_stats(c[0]);
         row_plan(r, st);
-        row_rates(r, st->xcache_bytes > 0, misses, gen, bytes, read_ms);
+        row_rates(r, st->xcache_bytes > 0 || st->xcache_resident_layers > 0, misses, gen, bytes, read_ms);
         if (json) {
             char memfrag[512];
             json_memory(memfrag, sizeof memfrag, r);

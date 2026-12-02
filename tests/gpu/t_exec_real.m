@@ -100,9 +100,9 @@ static int generate(const char *model, int chunk, const int32_t *ids, int T, int
     return rc != NN_OK || out[0] != N_GEN_LONG;
 }
 
-/* the multi-row checks of the header comment, with every expert resident (xcache 0) or a pool of xcache
- * bytes; 0 when they could run */
-/* the cache-mode expert pool: a third of the expert bytes, so most visits evict */
+/* the multi-row checks of the header comment, with every expert resident (xcache 0) or xcache bytes of
+ * cache-mode expert memory; 0 when they could run */
+/* cache-mode expert memory: a third of the expert bytes, so most streamed visits evict */
 #define POOL (6ull << 30)
 
 static int run_rows(const char *model, const int32_t *ids, int T, const float *want, int64_t Vu, uint64_t xcache) {
@@ -110,7 +110,8 @@ static int run_rows(const char *model, const int32_t *ids, int T, const float *w
     nn_exec_model_t *m = NULL;
     nn_exec_ctx_t *c[3] = {NULL};
     int rc = nn_exec_model_open(&m, model, LONG_POS + 2 * LONG_ROWS, 0, xcache, err, sizeof err);
-    if (rc == NN_OK && xcache) printf("multi-row checks with a %.0f GB expert pool:\n", (double)xcache / (1u << 30));
+    if (rc == NN_OK && xcache)
+        printf("multi-row checks with %.0f GB of cache-mode expert memory:\n", (double)xcache / (1u << 30));
     for (int i = 0; rc == NN_OK && i < 3; i++) rc = nn_exec_ctx_new(&c[i], m, err, sizeof err);
     float *lg = malloc((size_t)LONG_ROWS * (size_t)Vu * 4), *dec = malloc((size_t)(LONG_ROWS + 1) * (size_t)Vu * 4);
     nn_exec_row_t rows[LONG_ROWS];
