@@ -1,6 +1,7 @@
 #include "gpu/quant_test.h"
 #include "ref/ref_attn.h"
 #include "ref/ref_embed.h"
+#include "ref/ref_msgq.h"
 
 static id<MTLComputePipelineState> pf_pipe(const char *fn, int mut) {
     nn_fc_t fc[1] = {{NN_FC_PF_MUTATE, 0, mut}};
@@ -149,17 +150,24 @@ static void case_attn_res_norm(int64_t D, int n, int nq, int64_t T) {
     free(sh);
 }
 
-/* rows of a random BF16 [V, D] table for T ids (repeats, the first and last row); bit-exact */
-static void case_embed(int64_t V, int64_t D, int64_t T) {
-    id<MTLBuffer> wb = gt_buf(NULL, (size_t)(V * D * 2)), sb = gt_buf(NULL, 16);
-    gt_fill_bf16(wb.contents, V * D, 3.0f);
+/* rows of a random [V, D] table for T ids (repeats, the first and last row); bit-exact */
+static void case_embed(int nvfp4, int64_t V, int64_t D, int64_t T) {
+    const float factor = 3.1e-4f;
+    const int64_t wbytes = nvfp4 ? V * D / 2 : V * D * 2, sbytes = nvfp4 ? V * D / 16 : 16;
+    id<MTLBuffer> wb = gt_buf(NULL, (size_t)wbytes), sb = gt_buf(NULL, (size_t)sbytes);
+    if (nvfp4) {
+        gq_fill_codes(NN_QFMT_NVFP4, wb.contents, wbytes);
+        gq_fill_scales(NN_QFMT_NVFP4, sb.contents, sbytes);
+    } else {
+        gt_fill_bf16(wb.contents, V * D, 3.0f);
+    }
     int32_t *ids = malloc((size_t)T * 4);
     for (int64_t t = 0; t < T; t++)
         ids[t] = t == 0 ? 0 : t == 1 ? (int32_t)(V - 1) : (int32_t)(gq_bits() % (uint64_t)V);
     id<MTLBuffer> ib = gt_buf(ids, (size_t)T * 4), ob = gt_buf(NULL, (size_t)(T * D) * 4);
-    nn_fc_t fc[1] = {{NN_FC_PF_MUTATE, 0, pf_mut}};
-    const nn_embedt_args a = {(int32_t)D};
-    gt_dispatch_t d = gt_begin(gt_pipeline("embed_gather_T", fc, 1));
+    nn_fc_t fc[2] = {{NN_FC_PF_EMBED_FMT, 0, nvfp4 ? NN_EMBED_NVFP4 : NN_EMBED_BF16}, {NN_FC_PF_MUTATE, 0, pf_mut}};
+    const nn_embedt_args a = {(int32_t)D, nvfp4 ? factor : 1.0f};
+    gt_dispatch_t d = gt_begin(gt_pipeline("embed_gather_T", fc, 2));
     [d.enc setBuffer:wb offset:0 atIndex:NN_EMBEDT_BUF_W];
     [d.enc setBuffer:sb offset:0 atIndex:NN_EMBEDT_BUF_S];
     [d.enc setBuffer:ob offset:0 atIndex:NN_EMBEDT_BUF_OUT];
@@ -170,19 +178,20 @@ static void case_embed(int64_t V, int64_t D, int64_t T) {
     const float *o = ob.contents;
     int64_t differ = 0;
     for (int64_t t = 0; t < T; t++) {
-        nn_ref_embed_gather(wb.contents, D, ids[t], want);
+        nn_ref_embed_gather(nvfp4, wb.contents, sb.contents, factor, D, ids[t], want);
         for (int64_t i = 0; i < D; i++) differ += memcmp(&o[t * D + i], &want[i], 4) != 0;
     }
     char nm[128];
-    snprintf(nm, sizeof nm, "embed_gather_T bf16 V=%lld D=%lld T=%lld", (long long)V, (long long)D, (long long)T);
+    snprintf(nm, sizeof nm, "embed_gather_T %s V=%lld D=%lld T=%lld", nvfp4 ? "nvfp4" : "bf16", (long long)V,
+             (long long)D, (long long)T);
     printf("%-52s %s  differ=%lld/%lld\n", nm, differ ? "FAIL" : "ok  ", (long long)differ, (long long)(T * D));
     if (differ) gt_fails++;
     free(ids);
     free(want);
 }
 
-/* z = bf16(Down u): within one bf16 step, or the f32 summation error of a cancelling z, about
- * K 2^-24 max |z| (K = 2D gives 2.7e-4) */
+/* z = bf16(Down u): within one bf16 step, or for a z that cancels toward zero within the f32
+ * accumulation error, about GT_GEMM_TOL sum |w u| ~ 1e-4 max |z| at K = 2D */
 static void check_z(const char *name, const float *got, const float *want, int64_t n) {
     double scale = 1e-30;
     int64_t diff = 0, bad = 0, unrounded = 0;
@@ -192,7 +201,7 @@ static void check_z(const char *name, const float *got, const float *want, int64
         memcpy(&u, &got[i], 4);
         unrounded += (u & 0xffff) != 0;
         diff += got[i] != want[i];
-        bad += !(gt_bf16_ulps(got[i], want[i]) <= 1 || fabs((double)got[i] - want[i]) <= 3e-4 * scale);
+        bad += !(gt_bf16_ulps(got[i], want[i]) <= 1 || fabs((double)got[i] - want[i]) <= 1e-4 * scale);
     }
     const int ok = bad == 0 && unrounded == 0 && diff * 50 <= n;
     printf("%-52s %s  differ=%lld/%lld bad=%lld\n", name, ok ? "ok  " : "FAIL", (long long)diff, (long long)n,
@@ -202,6 +211,7 @@ static void check_z(const char *name, const float *got, const float *want, int64
 
 /* one GEMM launch over ng gates (grid z) */
 static void encode_gemm(id<MTLComputeCommandEncoder> enc,
+                        int q4,
                         id<MTLBuffer> w,
                         id<MTLBuffer> s,
                         id<MTLBuffer> x,
@@ -210,7 +220,7 @@ static void encode_gemm(id<MTLComputeCommandEncoder> enc,
                         int ng,
                         int round) {
     nn_fc_t fc[2] = {{NN_FC_GEMM_ROUND, 1, round}, {NN_FC_GEMM_SOFTCAP, 1, 0}};
-    [enc setComputePipelineState:gt_pipeline("gemm_bf16", fc, 2)];
+    [enc setComputePipelineState:gt_pipeline(q4 ? "gemm_nvfp4" : "gemm_bf16", fc, 2)];
     [enc setBuffer:w offset:0 atIndex:NN_GEMM_BUF_W];
     [enc setBuffer:s offset:0 atIndex:NN_GEMM_BUF_S];
     [enc setBuffer:x offset:0 atIndex:NN_GEMM_BUF_X];
@@ -223,18 +233,23 @@ static void encode_gemm(id<MTLComputeCommandEncoder> enc,
 
 typedef struct {
     int64_t D, R, T;
-    int ng, shared_x;
+    int ng, shared_x, q4;
     float *x, *m;
     id<MTLBuffer> xb, mb, ub, zb, ob, down[2], f[2], gn[2];
+    float fd[4], ff[4], fg[4];
 } msg_t;
 
-static void fill_mat(__strong id<MTLBuffer> *codes, __strong id<MTLBuffer> *scales, int64_t n_el, float scale) {
-    *codes = gt_buf(NULL, (size_t)n_el * 2);
-    *scales = gt_buf(NULL, 16);
-    gt_fill_bf16((*codes).contents, n_el, scale);
+static void fill_mat(int q4, __strong id<MTLBuffer> *codes, __strong id<MTLBuffer> *scales, int64_t n_el, float scale) {
+    if (q4) {
+        gq_new_nvfp4(codes, scales, n_el);
+    } else {
+        *codes = gt_buf(NULL, (size_t)n_el * 2);
+        *scales = gt_buf(NULL, 16);
+        gt_fill_bf16((*codes).contents, n_el, scale);
+    }
 }
 
-/* the whole gate: msg_norm, the down GEMM (rounded), msg_gate_out_T */
+/* the whole gate: msg_norm, the down GEMM (rounded), msg_gate_out(_q)_T */
 static void encode_msg(id<MTLComputeCommandEncoder> enc, msg_t *g) {
     const int64_t D = g->D, R = g->R, T = g->T;
     const nn_msgt_args ma = {(int32_t)D,       (int32_t)T,       g->shared_x ? 0 : (int32_t)(T * D),
@@ -256,11 +271,13 @@ static void encode_msg(id<MTLComputeCommandEncoder> enc, msg_t *g) {
                       (int32_t)R,
                       (int32_t)(T * 2 * D),
                       (int32_t)(T * R),
-                      (uint32_t)(nd * 2),
+                      (uint32_t)(g->q4 ? nd / 2 : nd * 2),
+                      (uint32_t)(g->q4 ? nd / 16 : 0),
                       0,
                       0,
-                      0};
-    encode_gemm(enc, g->down[0], g->down[1], g->ub, g->zb, a, g->ng, 1);
+                      {0}};
+    memcpy(a.factor, g->fd, sizeof a.factor);
+    encode_gemm(enc, g->q4, g->down[0], g->down[1], g->ub, g->zb, a, g->ng, 1);
     const nn_msgot_args oa = {(int32_t)D,
                               (int32_t)R,
                               (int32_t)T,
@@ -271,10 +288,15 @@ static void encode_msg(id<MTLComputeCommandEncoder> enc, msg_t *g) {
                               (int32_t)D,
                               (int32_t)(T * D),
                               (int32_t)D,
-                              (uint32_t)(nf * 2)};
-    [enc setComputePipelineState:pf_pipe("msg_gate_out_T", pf_mut)];
+                              (uint32_t)(g->q4 ? nf / 2 : nf * 2),
+                              (uint32_t)(g->q4 ? nf / 16 : 0),
+                              {g->ff[0], g->ff[1], g->ff[2], g->ff[3]},
+                              {g->fg[0], g->fg[1], g->fg[2], g->fg[3]}};
+    [enc setComputePipelineState:pf_pipe(g->q4 ? "msg_gate_out_q_T" : "msg_gate_out_T", pf_mut)];
     [enc setBuffer:g->f[0] offset:0 atIndex:NN_MSGOT_BUF_F];
+    [enc setBuffer:g->f[1] offset:0 atIndex:NN_MSGOT_BUF_FS];
     [enc setBuffer:g->gn[0] offset:0 atIndex:NN_MSGOT_BUF_G];
+    [enc setBuffer:g->gn[1] offset:0 atIndex:NN_MSGOT_BUF_GS];
     [enc setBuffer:g->zb offset:0 atIndex:NN_MSGOT_BUF_Z];
     [enc setBuffer:g->xb offset:0 atIndex:NN_MSGOT_BUF_X];
     [enc setBuffer:g->mb offset:0 atIndex:NN_MSGOT_BUF_M];
@@ -285,8 +307,8 @@ static void encode_msg(id<MTLComputeCommandEncoder> enc, msg_t *g) {
         threadsPerThreadgroup:MTLSizeMake(NN_GEMM_TG, 1, 1)];
 }
 
-static msg_t msg_new(int64_t D, int64_t R, int ng, int shared_x, int64_t T) {
-    msg_t g = {.D = D, .R = R, .T = T, .ng = ng, .shared_x = shared_x};
+static msg_t msg_new(int q4, int64_t D, int64_t R, int ng, int shared_x, int64_t T) {
+    msg_t g = {.D = D, .R = R, .T = T, .ng = ng, .shared_x = shared_x, .q4 = q4};
     const int nx = shared_x ? 1 : ng;
     g.x = gt_fill_act(nx * T * D, 2.0f);
     g.m = gt_fill_act(ng * T * D, 0.3f);
@@ -295,15 +317,20 @@ static msg_t msg_new(int64_t D, int64_t R, int ng, int shared_x, int64_t T) {
     g.ub = gt_buf(NULL, (size_t)(ng * T * 2 * D) * 4);
     g.zb = gt_buf(NULL, (size_t)(ng * T * R) * 4);
     g.ob = gt_buf(NULL, (size_t)(ng * T * D) * 4);
-    /* scaled so z and the gate pre-activations land around 1 (t_msg_gate) */
-    fill_mat(&g.down[0], &g.down[1], ng * R * 2 * D, 1.7f / sqrtf((float)(2 * D)));
-    fill_mat(&g.f[0], &g.f[1], ng * D * R, 1.7f / sqrtf((float)R));
-    fill_mat(&g.gn[0], &g.gn[1], ng * D * R, 1.7f / sqrtf((float)R));
+    /* scaled so z and the gate pre-activations land around 1 (t_msg_gate, t_msg_gate_q) */
+    fill_mat(q4, &g.down[0], &g.down[1], ng * R * 2 * D, 1.7f / sqrtf((float)(2 * D)));
+    fill_mat(q4, &g.f[0], &g.f[1], ng * D * R, 1.7f / sqrtf((float)R));
+    fill_mat(q4, &g.gn[0], &g.gn[1], ng * D * R, 1.7f / sqrtf((float)R));
+    for (int i = 0; i < 4; i++) {
+        g.fd[i] = q4 ? (0.8f + 0.1f * (float)i) / (13.0f * sqrtf((float)(2 * D))) : 1.0f;
+        g.ff[i] = q4 ? (0.9f + 0.1f * (float)i) / (13.0f * sqrtf((float)R)) : 1.0f;
+        g.fg[i] = q4 ? (1.1f - 0.1f * (float)i) / (13.0f * sqrtf((float)R)) : 1.0f;
+    }
     return g;
 }
 
-static void case_msg(const char *what, int64_t D, int64_t R, int ng, int shared_x, int64_t T) {
-    msg_t g = msg_new(D, R, ng, shared_x, T);
+static void case_msg(const char *what, int q4, int64_t D, int64_t R, int ng, int shared_x, int64_t T) {
+    msg_t g = msg_new(q4, D, R, ng, shared_x, T);
     gt_dispatch_t d = gt_begin(pf_pipe("msg_norm", 0));
     encode_msg(d.enc, &g);
     gt_run_encoded(d);
@@ -314,7 +341,13 @@ static void case_msg(const char *what, int64_t D, int64_t R, int ng, int shared_
             const float *xg = g.x + ((shared_x ? 0 : k) * T + t) * D, *mg = g.m + (k * T + t) * D;
             const float *z = gz + (k * T + t) * R;
             float *zo = wz + (k * T + t) * R, *oo = wo + (k * T + t) * D;
-            {
+            if (q4) {
+                const nn_ref_qmat dm = gq_nvfp4_mat(g.down[0], g.down[1], k, R, 2 * D, g.fd[k]);
+                const nn_ref_qmat fm = gq_nvfp4_mat(g.f[0], g.f[1], k, D, R, g.ff[k]),
+                                  gm = gq_nvfp4_mat(g.gn[0], g.gn[1], k, D, R, g.fg[k]);
+                nn_ref_msg_gate_down_q(xg, mg, &dm, D, 1e-6f, zo);
+                nn_ref_msg_gate_out_q(xg, mg, &fm, &gm, z, oo);
+            } else {
                 const uint16_t *dn = (const uint16_t *)g.down[0].contents + k * R * 2 * D;
                 const uint16_t *f = (const uint16_t *)g.f[0].contents + k * D * R,
                                *gn = (const uint16_t *)g.gn[0].contents + k * D * R;
@@ -324,10 +357,10 @@ static void case_msg(const char *what, int64_t D, int64_t R, int ng, int shared_
         }
     /* each stage against its reference; the out stage takes the GPU's z (t_msg_gate) */
     char nm[160];
-    snprintf(nm, sizeof nm, "msg_norm + gemm down bf16 %s D=%lld R=%lld ng=%d T=%lld", what, (long long)D,
-             (long long)R, ng, (long long)T);
+    snprintf(nm, sizeof nm, "msg_norm + gemm down %s %s D=%lld R=%lld ng=%d T=%lld", q4 ? "nvfp4" : "bf16", what,
+             (long long)D, (long long)R, ng, (long long)T);
     check_z(nm, gz, wz, ng * T * R);
-    snprintf(nm, sizeof nm, "msg_gate_out_T %s", what);
+    snprintf(nm, sizeof nm, "msg_gate_out%s_T %s", q4 ? "_q" : "", what);
     gt_check(nm, g.ob.contents, wo, ng * T * D, 5e-6);
     free(g.x);
     free(g.m);
@@ -357,16 +390,19 @@ static int suite(int mut) {
     case_attn_res_norm(2304, 5, 1, 4);
     case_attn_res_norm(2304, 4, 3, 7);
     case_attn_res_norm(256, 3, 3, 16);
-    case_embed(64, 2304, 7);
-    case_embed(512, 256, 512);
-    case_embed(8, 16, 1);
-    for (int i = 0; i < 3; i++) {
-        case_msg("real q", 2304, 64, 1, 0, ta[i]);
-        case_msg("real q/k/v local", 2304, 64, 3, 1, ta[i]);
-        case_msg("real q/k/v/mlp", 2304, 64, 4, 0, ta[i]);
-        case_msg("tiny q/k/v local", 256, 16, 3, 1, ta[i]);
+    for (int nv = 0; nv < 2; nv++) {
+        case_embed(nv, 64, 2304, 7);
+        case_embed(nv, 512, 256, 512);
+        case_embed(nv, 8, 16, 1);
     }
-    case_msg("real q/k/v local, several token tiles", 2304, 64, 3, 1, 150);
+    for (int q4 = 0; q4 < 2; q4++)
+        for (int i = 0; i < 3; i++) {
+            case_msg("real q", q4, 2304, 64, 1, 0, ta[i]);
+            case_msg("real q/k/v local", q4, 2304, 64, 3, 1, ta[i]);
+            case_msg("real q/k/v/mlp", q4, 2304, 64, 4, 0, ta[i]);
+            case_msg("tiny q/k/v local", q4, 256, 16, 3, 1, ta[i]);
+        }
+    case_msg("real q/k/v local, several token tiles", 0, 2304, 64, 3, 1, 150);
     return gt_fails;
 }
 
@@ -415,11 +451,14 @@ static void bench(void) {
                 threadsPerThreadgroup:MTLSizeMake(NN_ATTN_RES_TG, 1, 1)];
         });
     }
-    __block msg_t g = msg_new(D, 64, 4, 0, T);
-    const double tm = bench_cb(^(id<MTLComputeCommandEncoder> e) { encode_msg(e, &g); });
+    double tm[2];
+    for (int q4 = 0; q4 < 2; q4++) {
+        __block msg_t g = msg_new(q4, D, 64, 4, 0, T);
+        tm[q4] = bench_cb(^(id<MTLComputeCommandEncoder> e) { encode_msg(e, &g); });
+    }
     printf("bench prefill misc T=512: sconv_res_T %.1f us, attn_res_T 5 src x1 %.1f us, 2 src x48 %.1f us, msg gate x4 "
-           "bf16 %.1f us\n",
-           ts * 1e6, tr[0] * 1e6, tr[1] * 1e6, tm * 1e6);
+           "bf16 %.1f us nvfp4 %.1f us\n",
+           ts * 1e6, tr[0] * 1e6, tr[1] * 1e6, tm[0] * 1e6, tm[1] * 1e6);
 }
 
 int main(int argc, char **argv) {

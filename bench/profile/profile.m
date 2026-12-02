@@ -185,6 +185,7 @@ static double wt_bytes(const nn_wt_t *t) {
     switch (t->fmt) {
     case NN_FMT_BF16: return 2 * n;
     case NN_FMT_F32: return 4 * n;
+    case NN_FMT_NVFP4: return n * 9 / 16;
     default: return 0;
     }
 }

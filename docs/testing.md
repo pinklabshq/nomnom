@@ -18,7 +18,7 @@ You can run one test directly from the repository root (fixture paths are relati
 ```bash
 build/tests/t_moe              # one kernel test
 build/tests/t_moe --mutate     # must fail
-build/tests/t_gemm --bench     # GPU tests: also time the kernel
+build/tests/t_gemv_q --bench   # GPU tests: also time the kernel
 ```
 
 ### 1.1 SKIP
@@ -66,7 +66,7 @@ Plain C, no GPU.
 
 ### 2.2 Kernel tests (`tests/gpu/t_*.m` against `tests/ref/`)
 
-Each Metal kernel has a test that runs it on random inputs and compares against a scalar C reference in `tests/ref/` (`ref_kernels.c`, `ref_attn.c`, `ref_quant.c`, `ref_embed.c`, `ref_prefill.c`). The references accumulate in f64 and round to bf16 exactly where `docs/inkling2.md` §6 rounds.
+Each Metal kernel has a test that runs it on random inputs and compares against a scalar C reference in `tests/ref/` (`ref_kernels.c`, `ref_attn.c`, `ref_quant.c`, `ref_msgq.c`, `ref_embed.c`, `ref_prefill.c`). The references accumulate in f64 and round to bf16 exactly where `docs/inkling2.md` §6 rounds.
 
 Inputs are built to exercise the edges: real model dimensions and small odd ones, activations rounded to bf16 as at a real rounding point, heads that clip next to heads that do not, NVFP4 scales spread over 8 binades so weights land at the checkpoint's magnitudes, positions on both sides of the window and the relative-bias cutoff, sentinel values around every output to catch out-of-bounds writes, and NaN-poisoned cache rows that nothing may read.
 
@@ -80,7 +80,7 @@ Where the math allows it, checks are bit for bit: `embed_gather` against its ref
 
 `t_xcache` runs no kernel. On the tiny checkpoint it checks the expert pool itself: slot bytes and address-table entries against the checkpoint tensors, hit and miss counters with repeated ids, LRU eviction on a full pool, a full-E grant, and NVFP4 and MXFP8 experts coexisting. `t_exec_tiny` opens the same checkpoint in Full mode and in cache mode twice: with the smallest legal expert-memory size (`E` slots of each format, so no layer is resident) and with a size the layer split chooses as mixed resident/streamed. It checks that the cache weight plan omits the input embedding and requires bit-identical logits and picks for token-by-token decode, two pipelined greedy steps, two pipelined steps interleaved across four contexts at the same positions, a captured multi-row step and rollback, batched and token-by-token prefill with logits rows, a four-context multi-row step and a context copy. It also closes one shard descriptor behind the pool's back and requires the step that needs that expert to fail with `NN_E_IO` rather than hang, with later steps poisoned. `t_spec` runs one cache-mode speculative verify shape: capture plus partial rollback bit-identical with Full. `t_ctx_save` captures, writes, loads and continues a cache-mode snapshot bit-identically with Full.
 
-`t_rows` covers the multi-row decode kernels (`docs/multirow.md`) with rows in runs over several contexts, each with its own buffers: the matmuls against the references with the GEMM tolerance, the conv epilogues over each run, the grouping against lists computed in C, and `kv_rows`, `attn_rows` and `kv_commit_rows` bit for bit against `attn_fused` run on each row in order (outputs, caches, conv states) as well as against the attention references. `t_argmax` checks `argmax_rows` against `nn_ref_argmax` row by row, with ties and rows whose winners sit at different indices; its mutant reads the rows at the wrong stride. `t_prefill_misc` checks the fused norm of `attn_res_T` against the one-row kernels, bit for bit.
+`t_rows` covers the multi-row decode kernels (`docs/multirow.md`) with rows in runs over several contexts, each with its own buffers: the matmuls against the references with the GEMM tolerance, the conv epilogues over each run, the grouping against lists computed in C, and `kv_rows`, `attn_rows` and `kv_commit_rows` bit for bit against `attn_fused` run on each row in order (outputs, caches, conv states) as well as against the attention references. `t_argmax` checks `argmax_rows` against `nn_ref_argmax` row by row, with ties and rows whose winners sit at different indices; its mutant reads the rows at the wrong stride. `t_msg_gate_q` and `t_prefill_misc` check the row variant of the quantized message gates and the fused norm of `attn_res_T` against the one-row kernels, bit for bit.
 
 ### 2.3 Mutation (`--mutate`, `make mutate`)
 

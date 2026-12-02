@@ -278,7 +278,8 @@ nn_wt_t nn_xhop_embed_wt(const nn_xhop_t *h, size_t off, int rows) {
                      .soff = off,
                      .fmt = NN_FMT_BF16,
                      .rows = rows,
-                     .cols = h->w->dm.D};
+                     .cols = h->w->dm.D,
+                     .factor = 1.0f};
 }
 
 const int32_t *nn_xhop_embed_seq(const nn_xhop_t *h) { return h->embed_seq; }

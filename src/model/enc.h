@@ -49,12 +49,20 @@ static inline void nn_gemv(id<MTLComputeCommandEncoder> e,
                            size_t yo,
                            float softcap,
                            int cap) {
-    nn_set_buf(e, b, xo, NN_GEMV_BUF_X);
-    nn_set_buf(e, b, yo, NN_GEMV_BUF_Y);
-    nn_set_buf(e, t->buf, t->off, NN_GEMV_BUF_W);
-    const nn_gemv_args a = {(int32_t)t->rows, (int32_t)t->cols, 0, softcap};
-    nn_set_bytes(e, &a, sizeof a, NN_GEMV_BUF_ARGS);
-    nn_dispatch(e, p->gemv[cap], nn_cdiv(t->rows, NN_GEMV_ROWS_PER_TG), 1, 1, NN_GEMV_TG);
+    const int bf = t->fmt == NN_FMT_BF16;
+    nn_set_buf(e, b, xo, bf ? NN_GEMV_BUF_X : NN_GEMVQ_BUF_X);
+    nn_set_buf(e, b, yo, bf ? NN_GEMV_BUF_Y : NN_GEMVQ_BUF_Y);
+    nn_set_buf(e, t->buf, t->off, bf ? NN_GEMV_BUF_W : NN_GEMVQ_BUF_W);
+    if (bf) {
+        const nn_gemv_args a = {(int32_t)t->rows, (int32_t)t->cols, 0, softcap};
+        nn_set_bytes(e, &a, sizeof a, NN_GEMV_BUF_ARGS);
+        nn_dispatch(e, p->gemv[0][cap], nn_cdiv(t->rows, NN_GEMV_ROWS_PER_TG), 1, 1, NN_GEMV_TG);
+        return;
+    }
+    const nn_gemvq_args a = {(int32_t)t->rows, (int32_t)t->cols, 0, softcap, t->factor};
+    nn_set_buf(e, t->sbuf, t->soff, NN_GEMVQ_BUF_S);
+    nn_set_bytes(e, &a, sizeof a, NN_GEMVQ_BUF_ARGS);
+    nn_dispatch(e, p->gemv[1][cap], nn_cdiv(t->rows, NN_GEMVQ_ROWS_PER_TG), 1, 1, NN_GEMVQ_TG);
 }
 
 #endif /* NN_ENC_H */

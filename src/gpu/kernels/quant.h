@@ -49,6 +49,25 @@ static inline void q_e2m1x8(uint w, thread float4 &lo, thread float4 &hi) {
     hi = float4(h[0].y, h[1].y, h[2].y, h[3].y);
 }
 
+/* e2m1 code -> value */
+constant float q_e2m1_lut[16] = {0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
+                                 -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f};
+
+/* Element c of row `row` of an embedding table in format fmt (NN_EMBED_*, abi.h embed_gather), with
+ * odd the parity of the element read (c's, unless a test flips it). §5.2: e2m1 * scale is exact in
+ * f32, so the factor rounds once; the fma (adding -0, which keeps the sign of zero) stops fast math
+ * from reassociating into scale * factor first. */
+static inline float
+q_embed_elem(int fmt, device const uchar *w, device const uchar *s, ulong row, uint c, uint D, uint odd, float factor) {
+    if (fmt == NN_EMBED_NVFP4) {
+        const uint b = w[row * (D / 2) + c / 2];
+        const float ws = q_e2m1_lut[odd ? b >> 4 : b & 15u] * q_e4m3(s[row * (D / 16) + c / 16]);
+        return fma(ws, factor, -0.0f);
+    }
+    const uint u = ((device const ushort *)w)[row * D + (c & ~1u) + odd];
+    return as_type<float>(u << 16);
+}
+
 /* 4 e4m3 bytes -> values times 2^-8 (e4m3 exponent bias 7 under half's 15). Reserved 0x7F codes come
  * out finite here; callers test q_e4m3_nan. */
 static inline float4 q_e4m3x4(uint w) {
