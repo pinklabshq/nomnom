@@ -31,7 +31,7 @@ Upgrade with `brew upgrade nomnom`.
 
 Requirements: Apple Silicon, macOS 15 or later, and 24 GB of memory or more recommended; smaller Macs run with a smaller expert cache. By default `auto` opens the model with every expert resident when that fits memory, and otherwise with as large an expert cache as memory leaves; the rest stream from the checkpoint. A 24 GB Mac can run without changing the GPU wired limit.
 
-`run`, `chat`, `serve` and `ppl` accept `--memory`:
+`run`, `chat`, `serve`, `ppl` and `bench` accept `--memory` (`bench` measures once per setting; `docs/benchmarking.md` §1.4):
 
 - `auto` (the default): Full when it fits, otherwise the largest expert cache memory leaves
 - `full`: every expert resident; when it does not fit, the error names the `sudo sysctl iogpu.wired_limit_mb=<N>` value that would make room until the next reboot
