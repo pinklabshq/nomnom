@@ -31,7 +31,7 @@ static inline void gemm_tiles(device const uchar *w,
     const int ks = (a.K + S * gm_bk - 1) / (S * gm_bk) * gm_bk, kb = min(sp * ks, a.K), K = min(ks, a.K - kb);
     x += (long)b * a.x_bs + kb;
     y += (long)b * a.y_bs;
-    const ulong cb = FMT == NN_QFMT_NVFP4 ? (ulong)kb / 2 : FMT == NN_QFMT_MXFP8 ? (ulong)kb : (ulong)kb * 2;
+    const ulong cb = FMT == NN_QFMT_NVFP4 ? (ulong)kb / 2 : (ulong)kb * 2;
     const ulong sb = FMT == NN_QFMT_NVFP4 ? (ulong)kb / 16 : (ulong)kb / 32;
     const gm_wmat W = gm_wmat_at<FMT>(w + (ulong)b * a.w_bs + cb, s + (ulong)b * a.s_bs + sb, a.K);
     const bool mutate = pf_mutate == NN_PFM_GEMM;
@@ -77,6 +77,7 @@ static inline void gemm_tiles(device const uchar *w,
         if (tid == 0) atomic_store_explicit(cnt + (uint)b * nt + tl, 0u, memory_order_relaxed);
     }
 
+    const float f = FMT == NN_QFMT_NVFP4 ? a.factor[b] : 1.0f;
 #pragma clang loop unroll(full)
     for (int i = 0; i < 4; i++) {
         const int t = m0 + r0 + 8 * i + fr;
@@ -88,7 +89,7 @@ static inline void gemm_tiles(device const uchar *w,
             for (int e = 0; e < 2; e++) {
                 const int n = n0 + c0 + 8 * j + fc + e;
                 if (n >= a.N) continue;
-                float o = v[e];
+                float o = FMT == NN_QFMT_NVFP4 ? v[e] * f : v[e];
                 if (gemm_round) o = bf16_round(o);
                 /* docs/inkling2.md §3.5: logits are the bf16 matmul output, softcapped in f32 */
                 if (gemm_softcap) o = a.softcap * precise::tanh(o / a.softcap);
@@ -113,4 +114,21 @@ kernel void gemm_bf16(device const uchar *w [[buffer(NN_GEMM_BUF_W)]],
     threadgroup bfloat xs[NN_GEMM_BM * gm_ld], ws[NN_GEMM_BN * gm_ld];
     threadgroup bool last;
     gemm_tiles<gm_bf16>(w, s, x, y, a, part, cnt, xs, ws, last, tg, ntg, tid, sg, lane);
+}
+
+kernel void gemm_nvfp4(device const uchar *w [[buffer(NN_GEMM_BUF_W)]],
+                       device const uchar *s [[buffer(NN_GEMM_BUF_S)]],
+                       device const float *x [[buffer(NN_GEMM_BUF_X)]],
+                       device float *y [[buffer(NN_GEMM_BUF_Y)]],
+                       constant nn_gemm_args &a [[buffer(NN_GEMM_BUF_ARGS)]],
+                       coherent(device) device float *part [[buffer(NN_GEMM_BUF_PART)]],
+                       device atomic_uint *cnt [[buffer(NN_GEMM_BUF_CNT)]],
+                       uint3 tg [[threadgroup_position_in_grid]],
+                       uint3 ntg [[threadgroups_per_grid]],
+                       uint tid [[thread_index_in_threadgroup]],
+                       uint sg [[simdgroup_index_in_threadgroup]],
+                       uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup bfloat xs[NN_GEMM_BM * gm_ld], ws[NN_GEMM_BN * gm_ld];
+    threadgroup bool last;
+    gemm_tiles<NN_QFMT_NVFP4>(w, s, x, y, a, part, cnt, xs, ws, last, tg, ntg, tid, sg, lane);
 }

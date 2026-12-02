@@ -1,4 +1,4 @@
-/* The P9 message-gate norms shared by msg_gate_down and msg_norm (docs/inkling2.md P9). */
+/* The P9 message-gate norms shared by msg_gate_down, msg_gate_down_q and msg_norm (docs/inkling2.md P9). */
 #ifndef NN_KERNELS_MSG_H
 #define NN_KERNELS_MSG_H
 

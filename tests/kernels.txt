@@ -16,14 +16,19 @@ sconv_res           | nn_ref_sconv_res           | gpu/t_sconv.m
 router              | nn_ref_router              | gpu/t_router.m
 moe_w13_act         | nn_ref_gemv_q, nn_ref_swiglu_capped | gpu/t_moe.m
 moe_w2_acc          | nn_ref_moe_w2_acc          | gpu/t_moe.m
+gemv_nvfp4          | nn_ref_gemv_q              | gpu/t_gemv_q.m
 embed_gather        | nn_ref_embed_gather        | gpu/t_embed.m
+msg_gate_down_q     | nn_ref_msg_gate_down_q     | gpu/t_msg_gate_q.m
+msg_gate_out_q      | nn_ref_msg_gate_out_q      | gpu/t_msg_gate_q.m
 msg_gate_down_rows  | nn_ref_msg_gate_down       | gpu/t_msg_gate_rows.m
 msg_gate_out_rows   | nn_ref_msg_gate_out        | gpu/t_msg_gate_rows.m
 gemv_seg_bf16       | nn_ref_gemv_bf16           | gpu/t_gemv_seg.m
+gemv_seg_nvfp4      | nn_ref_gemv_q              | gpu/t_gemv_seg.m
 attn_fused          | nn_ref_attn_out            | gpu/t_attn_fused.m
 attn_coop_qk        | nn_ref_attn_out            | gpu/t_attn_fused.m
 attn_coop_pv        | nn_ref_attn_out            | gpu/t_attn_fused.m
 gemm_bf16           | nn_ref_gemv_bf16           | gpu/t_gemm.m
+gemm_nvfp4          | nn_ref_gemv_q              | gpu/t_gemm.m
 route_T             | nn_ref_route_sel           | gpu/t_moe_prefill.m
 moe_group           | nn_ref_moe_group           | gpu/t_moe_prefill.m
 moe_w13_T           | nn_ref_gemv_q              | gpu/t_moe_prefill.m
@@ -39,7 +44,7 @@ attn_res_T          | nn_ref_attn_res            | gpu/t_prefill_misc.m
 embed_gather_T      | nn_ref_embed_gather        | gpu/t_prefill_misc.m
 msg_norm            | nn_ref_msg_gate_down       | gpu/t_prefill_misc.m
 rows_pack           | (pairs in the test)      | gpu/t_rows.m
-gemv_rows           | nn_ref_gemv_bf16, nn_ref_sconv_res | gpu/t_rows.m
+gemv_rows           | nn_ref_gemv_q, nn_ref_gemv_bf16, nn_ref_sconv_res | gpu/t_rows.m
 router_rows         | nn_ref_gemv_bf16           | gpu/t_rows.m
 moe_group_rows      | (entry lists in the test)  | gpu/t_rows.m
 moe_w13_rows        | nn_ref_q_dot (gq_act_ok)   | gpu/t_rows.m
@@ -55,3 +60,4 @@ attn_rows           | nn_ref_attn_out            | gpu/t_rows.m
 kv_commit_rows      | nn_ref_kv_post             | gpu/t_rows.m
 kv_ring_rows        | row copy and restore       | gpu/t_rows.m
 msg_gate_out_T      | nn_ref_msg_gate_out        | gpu/t_prefill_misc.m
+msg_gate_out_q_T    | nn_ref_msg_gate_out_q      | gpu/t_prefill_misc.m

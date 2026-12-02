@@ -5,6 +5,9 @@
 #include "gpu/kernels/quant.h"
 #include "gpu/kernels/sconv.h"
 
+constant int fc_pf_embed_fmt [[function_constant(NN_FC_PF_EMBED_FMT)]];
+constant int pf_embed_fmt = is_function_constant_defined(fc_pf_embed_fmt) ? fc_pf_embed_fmt : NN_EMBED_BF16;
+
 /* sconv_res for a run of NN_SCONVT_TOK tokens of one channel per thread. Only the first run reads the
  * conv state, and the same thread rewrites it, so no other threadgroup races with the update. */
 kernel void sconv_res_T(device const float *x [[buffer(NN_SCONV_BUF_X)]],
@@ -76,8 +79,7 @@ kernel void embed_gather_T(device const uchar *w [[buffer(NN_EMBEDT_BUF_W)]],
     const uint D = (uint)a.D, c = tg.x * NN_EMBED_TG + tid.x;
     if (c >= D) return;
     const uint odd = (c & 1u) ^ (pf_mutate == NN_PFM_EMBED ? 1u : 0u);
-    out[(ulong)tg.y * D + c] =
-        as_type<float>(((device const ushort *)w)[(ulong)(uint)ids[tg.y] * D + (c & ~1u) + odd] << 16);
+    out[(ulong)tg.y * D + c] = q_embed_elem(pf_embed_fmt, w, s, (ulong)(uint)ids[tg.y], c, D, odd, a.factor);
 }
 
 /* msg_gate_down's norms (msg.h) and bf16 input for gate g of token t */
@@ -106,8 +108,11 @@ kernel void msg_norm(device const float4 *x [[buffer(NN_MSGT_BUF_X)]],
 /* msg_gate_out over a tile of tokens: the F and Gn GEMMs as one, with rows interleaved (gm_wpair), and
  * the mix as the epilogue. Virtual row 2 i + j is row i of F (j = 0) or Gn (j = 1), so a lane's column
  * pair is (fz, gz) of one output. */
+template <int FMT>
 static inline void mgo_tiles(device const uchar *fw,
+                             device const uchar *fs,
                              device const uchar *gw,
+                             device const uchar *gs,
                              device const float *z,
                              device const float *x,
                              device const float *m,
@@ -120,8 +125,8 @@ static inline void mgo_tiles(device const uchar *fw,
                              uint sg,
                              uint lane) {
     const int g = (int)tg.z, m0 = (int)tg.x * NN_GEMM_BM, n0 = (int)tg.y * NN_GEMM_BN, R = a.R;
-    const ulong wo = (ulong)g * a.w_bs;
-    const gm_wpair W = {gm_wmat_at<gm_bf16>(fw + wo, fw + wo, R), gm_wmat_at<gm_bf16>(gw + wo, gw + wo, R)};
+    const ulong wo = (ulong)g * a.w_bs, so = (ulong)g * a.s_bs;
+    const gm_wpair W = {gm_wmat_at<FMT>(fw + wo, fs + so, R), gm_wmat_at<FMT>(gw + wo, gs + so, R)};
     constexpr int sgn = NN_GEMM_BN / 32, XU = (NN_GEMM_BM * gm_upr + NN_GEMM_TG - 1) / NN_GEMM_TG;
     const int r0 = (int)(sg / sgn) * 32, c0 = (int)(sg % sgn) * 32;
     int wrow[NN_GEMM_BN * gm_upr / NN_GEMM_TG];
@@ -131,9 +136,10 @@ static inline void mgo_tiles(device const uchar *fw,
     for (int i = 0; i < XU; i++)
         xrow[i] = z + (long)g * a.z_gs + (long)min(m0 + gm_unit_row(tid, i, NN_GEMM_TG), a.T - 1) * R;
     simdgroup_float8x8 acc[16];
-    gm_block<gm_bf16, NN_GEMM_BM, NN_GEMM_BN, NN_GEMM_TG, 4>(xrow, wrow, W, R, false, xs, ws, tid, r0, c0, acc);
+    gm_block<FMT, NN_GEMM_BM, NN_GEMM_BN, NN_GEMM_TG, 4>(xrow, wrow, W, R, false, xs, ws, tid, r0, c0, acc);
 
     const int fr = gm_frag_row(lane), fc = gm_frag_col(lane);
+    const float ff = FMT == NN_QFMT_NVFP4 ? a.ff[g] : 1.0f, fg = FMT == NN_QFMT_NVFP4 ? a.fg[g] : 1.0f;
 #pragma clang loop unroll(full)
     for (int i = 0; i < 4; i++) {
         const int t = m0 + r0 + 8 * i + fr;
@@ -143,7 +149,7 @@ static inline void mgo_tiles(device const uchar *fw,
             const int c = (n0 + c0 + 8 * j + fc) / 2;
             if (c >= a.D) continue;
             const auto v = acc[4 * i + j].thread_elements();
-            float f = v[0], h = v[1];
+            float f = FMT == NN_QFMT_NVFP4 ? v[0] * ff : v[0], h = FMT == NN_QFMT_NVFP4 ? v[1] * fg : v[1];
             if (pf_mutate == NN_PFM_MSG_OUT) {
                 const float sw = f;
                 f = h;
@@ -157,7 +163,9 @@ static inline void mgo_tiles(device const uchar *fw,
 }
 
 kernel void msg_gate_out_T(device const uchar *fw [[buffer(NN_MSGOT_BUF_F)]],
+                           device const uchar *fs [[buffer(NN_MSGOT_BUF_FS)]],
                            device const uchar *gw [[buffer(NN_MSGOT_BUF_G)]],
+                           device const uchar *gs [[buffer(NN_MSGOT_BUF_GS)]],
                            device const float *z [[buffer(NN_MSGOT_BUF_Z)]],
                            device const float *x [[buffer(NN_MSGOT_BUF_X)]],
                            device const float *m [[buffer(NN_MSGOT_BUF_M)]],
@@ -168,5 +176,22 @@ kernel void msg_gate_out_T(device const uchar *fw [[buffer(NN_MSGOT_BUF_F)]],
                            uint sg [[simdgroup_index_in_threadgroup]],
                            uint lane [[thread_index_in_simdgroup]]) {
     threadgroup bfloat xs[NN_GEMM_BM * gm_ld], ws[NN_GEMM_BN * gm_ld];
-    mgo_tiles(fw, gw, z, x, m, out, a, xs, ws, tg, tid, sg, lane);
+    mgo_tiles<gm_bf16>(fw, fs, gw, gs, z, x, m, out, a, xs, ws, tg, tid, sg, lane);
+}
+
+kernel void msg_gate_out_q_T(device const uchar *fw [[buffer(NN_MSGOT_BUF_F)]],
+                             device const uchar *fs [[buffer(NN_MSGOT_BUF_FS)]],
+                             device const uchar *gw [[buffer(NN_MSGOT_BUF_G)]],
+                             device const uchar *gs [[buffer(NN_MSGOT_BUF_GS)]],
+                             device const float *z [[buffer(NN_MSGOT_BUF_Z)]],
+                             device const float *x [[buffer(NN_MSGOT_BUF_X)]],
+                             device const float *m [[buffer(NN_MSGOT_BUF_M)]],
+                             device float *out [[buffer(NN_MSGOT_BUF_OUT)]],
+                             constant nn_msgot_args &a [[buffer(NN_MSGOT_BUF_ARGS)]],
+                             uint3 tg [[threadgroup_position_in_grid]],
+                             uint tid [[thread_index_in_threadgroup]],
+                             uint sg [[simdgroup_index_in_threadgroup]],
+                             uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup bfloat xs[NN_GEMM_BM * gm_ld], ws[NN_GEMM_BN * gm_ld];
+    mgo_tiles<NN_QFMT_NVFP4>(fw, fs, gw, gs, z, x, m, out, a, xs, ws, tg, tid, sg, lane);
 }

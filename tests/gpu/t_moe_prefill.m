@@ -35,7 +35,7 @@ encode_moe(id<MTLComputeCommandEncoder> enc, const layer_t *L, run_t *R, int ind
     const int E = L->x.E, k = L->x.k;
     nn_fc_t gf[1] = {{NN_FC_PF_MUTATE, 0, mut}};
     if (first <= 1) {
-        const nn_gemm_args ga = {(int32_t)T, E, (int32_t)D, 0, (int32_t)D, E, 0, 0, 0, 0, 0, 0};
+        const nn_gemm_args ga = {(int32_t)T, E, (int32_t)D, 0, (int32_t)D, E, 0, 0, 0, 0, 0, 0, {1}};
         [enc setComputePipelineState:gt_pipeline("gemm_bf16", gf, 1)];
         [enc setBuffer:L->rw offset:0 atIndex:NN_GEMM_BUF_W];
         [enc setBuffer:L->rw offset:0 atIndex:NN_GEMM_BUF_S];

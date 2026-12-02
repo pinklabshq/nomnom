@@ -1179,7 +1179,7 @@ static int step_rows(nn_exec_model_t *m,
         snprintf(err, errlen, "multi-row step: %s", why);
         return NN_E_UNSUPPORTED;
     }
-    if (!m->rows[n].proj && (rc = nn_rows_pipes_init(&m->rows[n], m->gpu, m->w, n, err, errlen)) != NN_OK) return rc;
+    if (!m->rows[n].proj[0] && (rc = nn_rows_pipes_init(&m->rows[n], m->gpu, m->w, n, err, errlen)) != NN_OK) return rc;
     if (!m->rows_buf) {
         const size_t bytes = nn_rows_layout(&m->w->dm, NN_ROWS_MAX, m->ctx).total;
         if (!(m->rows_buf = nn_gpu_alloc(m->gpu, bytes, 0))) {

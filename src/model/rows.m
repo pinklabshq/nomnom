@@ -146,12 +146,15 @@ int nn_rows_pipes_init(nn_rows_pipes_t *p, nn_gpu_t *g, const nn_weights_t *w, i
         if (!dst && !bad) bad = fn;                                                                                    \
     } while (0)
     const nn_fc_t rows = {NN_FC_ROWS, 0, R};
-    const nn_fc_t fwo[2] = {rows, {NN_FC_ROWS_SCONV, 1, 1}};
-    const nn_fc_t fhead[2] = {rows, {NN_FC_ROWS_SOFTCAP, 1, 1}};
     PIPE(p->pack, "rows_pack", NULL, 0);
-    PIPE(p->proj, "gemv_rows", &rows, 1);
-    PIPE(p->wo, "gemv_rows", fwo, 2);
-    PIPE(p->head, "gemv_rows", fhead, 2);
+    for (int f = 0; f < 2; f++) {
+        const nn_fc_t fmt = {NN_FC_ROWS_FMT, 0, f ? NN_QFMT_NVFP4 : NN_QFMT_BF16};
+        const nn_fc_t fproj[2] = {rows, fmt}, fwo[3] = {rows, fmt, {NN_FC_ROWS_SCONV, 1, 1}};
+        const nn_fc_t fhead[3] = {rows, fmt, {NN_FC_ROWS_SOFTCAP, 1, 1}};
+        PIPE(p->proj[f], "gemv_rows", fproj, 2);
+        PIPE(p->wo[f], "gemv_rows", fwo, 3);
+        PIPE(p->head[f], "gemv_rows", fhead, 3);
+    }
     PIPE(p->router, "router_rows", &rows, 1);
     for (int f = 0; f < 2; f++)
         for (int c = 0; c < rows_moe_classes(R); c++) {
@@ -179,6 +182,9 @@ int nn_rows_pipes_init(nn_rows_pipes_t *p, nn_gpu_t *g, const nn_weights_t *w, i
     PIPE(p->attn_res_norm, "attn_res_T", &fn, 1);
     PIPE(p->msg_down, "msg_gate_down_rows", &rows, 1);
     PIPE(p->msg_out, "msg_gate_out_rows", &rows, 1);
+    const nn_fc_t msgrows = {NN_FC_MSG_ROWS, 1, 1};
+    PIPE(p->msg_down_q, "msg_gate_down_q", &msgrows, 1);
+    PIPE(p->msg_out_q, "msg_gate_out_q", &msgrows, 1);
     PIPE(p->argmax, "argmax_rows", NULL, 0);
 #undef PIPE
     if (bad) {
@@ -190,17 +196,20 @@ int nn_rows_pipes_init(nn_rows_pipes_t *p, nn_gpu_t *g, const nn_weights_t *w, i
 }
 
 const char *nn_rows_unsupported(const nn_weights_t *w) {
-    if (w->unembed.fmt != NN_FMT_BF16) return "the unembedding is not BF16";
+    if (w->embed.fmt != NN_FMT_BF16 && w->embed.fmt != NN_FMT_NVFP4) return "the embedding is not BF16 or NVFP4";
+    if (w->unembed.fmt != NN_FMT_BF16 && w->unembed.fmt != NN_FMT_NVFP4) return "the unembedding is not BF16 or NVFP4";
     if (w->dm.W > NN_AF_MAX_KEYS) return "the local window exceeds the fused attention's keys";
     for (int l = 0; l < NN_LAYERS; l++) {
         const nn_layer_wt_t *L = &w->layer[l];
         const nn_wt_t *t[6] = {&L->uq, &L->wk, &L->wv, &L->wo, &L->k_dyn, &L->v_dyn};
         for (int i = 0; i < (L->global ? 6 : 4); i++)
-            if (t[i]->fmt != NN_FMT_BF16) return "a dense projection is not BF16";
-        for (int c = 0; L->loop && c < 4; c++)
-            if (L->ctl_down[c].fmt != NN_FMT_BF16 || L->ctl_forget[c].fmt != NN_FMT_BF16 ||
-                L->ctl_gain[c].fmt != NN_FMT_BF16)
-                return "a message gate is not BF16";
+            if (t[i]->fmt != NN_FMT_BF16 && t[i]->fmt != NN_FMT_NVFP4) return "a dense projection is not BF16 or NVFP4";
+        if (!L->loop) continue;
+        const int fmt = L->ctl_down[0].fmt;
+        if (fmt != NN_FMT_BF16 && fmt != NN_FMT_NVFP4) return "a message gate is not BF16 or NVFP4";
+        for (int c = 0; c < 4; c++)
+            if (L->ctl_down[c].fmt != fmt || L->ctl_forget[c].fmt != fmt || L->ctl_gain[c].fmt != fmt)
+                return "a layer's message gates are not one format";
     }
     return NULL;
 }
@@ -291,13 +300,34 @@ static void gemv_rows(rx_t *x,
         nn_set_buf(x->e, t->sbuf, t->soff, NN_GEMVR_BUF_S + (NSUInteger)i);
         if (i >= n) continue;
         tiles += (int)nn_cdiv(t->rows, NN_GEMVR_ROWS_PER_TG);
-        a.s[i] = (nn_seg){tiles, (int32_t)t->rows, (int32_t)(in[i].xo / 4), (int32_t)(in[i].yo / 4), {0}};
+        const float factor = t->fmt == NN_FMT_NVFP4 ? t->factor : 1.0f;
+        a.s[i] = (nn_seg){tiles, (int32_t)t->rows, (int32_t)(in[i].xo / 4), (int32_t)(in[i].yo / 4), factor, {0}};
     }
     sx(x, 0, NN_GEMVR_BUF_X);
     sx(x, 0, NN_GEMVR_BUF_Y);
     nn_set_buf(x->e, cap_off && x->rb ? x->rb : x->X, cap_off, NN_GEMVR_BUF_CAP);
     nn_set_bytes(x->e, &a, sizeof a, NN_GEMVR_BUF_ARGS);
     nn_dispatch(x->e, ps, (NSUInteger)tiles, 1, 1, NN_GEMVR_TG);
+}
+
+/* One launch per dense weight format; the outputs are disjoint, so the BF16-first order does not
+ * change them. */
+static void gemv_rows_any(rx_t *x,
+                          id<MTLComputePipelineState> const ps[2],
+                          const gr_in_t *in,
+                          int n,
+                          int64_t K,
+                          float softcap,
+                          int has_base,
+                          uint64_t conv_off,
+                          size_t cap_off) {
+    for (int f = 0; f < 2; f++) {
+        gr_in_t one[NN_SEG_MAX];
+        int ns = 0;
+        for (int i = 0; i < n; i++)
+            if ((in[i].t->fmt == NN_FMT_NVFP4) == f) one[ns++] = in[i];
+        if (ns) gemv_rows(x, ps[f], one, ns, K, softcap, has_base, conv_off, cap_off);
+    }
 }
 
 /* n rows of D in the scratch at xo, one shared gamma */
@@ -337,23 +367,50 @@ static void msg_gate(rx_t *x, size_t xo, size_t x_gs, size_t mo, const nn_layer_
     const NSUInteger down_tg = (NSUInteger)(x->m->rank / NN_MSG_DOWN_ROWS_PER_TG);
     const NSUInteger out_tg = (NSUInteger)(D / NN_MSG_OUT_ROWS_PER_TG);
     const nn_msgr_args ra = {(int32_t)(slot(x) / 4), (int32_t)D, 4 * (int32_t)x->m->rank, 0};
-    const nn_msg_args a = {(int32_t)D,
-                           (int32_t)x->m->rank,
-                           (int32_t)(x_gs / 4),
-                           (int32_t)(L->ctl_stride[0] / 2),
-                           (int32_t)(L->ctl_stride[1] / 2),
-                           x->m->eps};
-    sx(x, xo, NN_MSG_BUF_X);
-    sx(x, mo, NN_MSG_BUF_M);
-    sw(x, dn, NN_MSG_BUF_DOWN);
-    sx(x, x->L.z, NN_MSG_BUF_Z);
-    nn_set_bytes(x->e, &a, sizeof a, NN_MSG_BUF_ARGS);
-    nn_set_bytes(x->e, &ra, sizeof ra, NN_MSG_BUF_ROWS);
-    nn_dispatch(x->e, x->rp->msg_down, down_tg, (NSUInteger)ng, 1, NN_MSG_DOWN_TG);
-    sw(x, fg, NN_MSG_BUF_F);
-    sw(x, gn, NN_MSG_BUF_GN);
-    sx(x, out, NN_MSG_BUF_OUT);
-    nn_dispatch(x->e, x->rp->msg_out, out_tg, (NSUInteger)ng, 1, NN_MSG_TG);
+    if (dn->fmt == NN_FMT_BF16) {
+        const nn_msg_args a = {(int32_t)D,
+                               (int32_t)x->m->rank,
+                               (int32_t)(x_gs / 4),
+                               (int32_t)(L->ctl_stride[0] / 2),
+                               (int32_t)(L->ctl_stride[1] / 2),
+                               x->m->eps};
+        sx(x, xo, NN_MSG_BUF_X);
+        sx(x, mo, NN_MSG_BUF_M);
+        sw(x, dn, NN_MSG_BUF_DOWN);
+        sx(x, x->L.z, NN_MSG_BUF_Z);
+        nn_set_bytes(x->e, &a, sizeof a, NN_MSG_BUF_ARGS);
+        nn_set_bytes(x->e, &ra, sizeof ra, NN_MSG_BUF_ROWS);
+        nn_dispatch(x->e, x->rp->msg_down, down_tg, (NSUInteger)ng, 1, NN_MSG_DOWN_TG);
+        sw(x, fg, NN_MSG_BUF_F);
+        sw(x, gn, NN_MSG_BUF_GN);
+        sx(x, out, NN_MSG_BUF_OUT);
+        nn_dispatch(x->e, x->rp->msg_out, out_tg, (NSUInteger)ng, 1, NN_MSG_TG);
+        return;
+    }
+    nn_msgq_args a = {
+        (int32_t)D, (int32_t)x->m->rank, (int32_t)(x_gs / 4), L->ctl_stride[0], L->ctl_sstride[0], x->m->eps, {0}, {0}};
+    for (int g = 0; g < ng; g++) a.f[g] = dn[g].factor;
+    sx(x, xo, NN_MSGQ_BUF_X);
+    sx(x, mo, NN_MSGQ_BUF_M);
+    sw(x, dn, NN_MSGQ_BUF_W);
+    nn_set_buf(x->e, dn->sbuf, dn->soff, NN_MSGQ_BUF_S);
+    sx(x, x->L.z, NN_MSGQ_BUF_Z);
+    nn_set_bytes(x->e, &a, sizeof a, NN_MSGQ_BUF_ARGS);
+    nn_set_bytes(x->e, &ra, sizeof ra, NN_MSGQ_BUF_ROWS);
+    nn_dispatch(x->e, x->rp->msg_down_q, down_tg, (NSUInteger)ng, (NSUInteger)x->R, NN_MSG_DOWN_TG);
+    a.w_stride = L->ctl_stride[1];
+    a.s_stride = L->ctl_sstride[1];
+    for (int g = 0; g < ng; g++) {
+        a.f[g] = fg[g].factor;
+        a.f2[g] = gn[g].factor;
+    }
+    sw(x, fg, NN_MSGQ_BUF_W);
+    nn_set_buf(x->e, fg->sbuf, fg->soff, NN_MSGQ_BUF_S);
+    sw(x, gn, NN_MSGQ_BUF_W2);
+    nn_set_buf(x->e, gn->sbuf, gn->soff, NN_MSGQ_BUF_S2);
+    sx(x, out, NN_MSGQ_BUF_OUT);
+    nn_set_bytes(x->e, &a, sizeof a, NN_MSGQ_BUF_ARGS);
+    nn_dispatch(x->e, x->rp->msg_out_q, out_tg, (NSUInteger)ng, (NSUInteger)x->R, NN_MSG_TG);
 }
 
 /* The decode split path for every row past attn_fused's keys, batched over rows. */
@@ -414,7 +471,7 @@ static void attention(rx_t *x, const nn_layer_wt_t *L, int v, const size_t u[3],
                            {&L->v_dyn, up[2], P->dv}};
     mark(x, NN_PG_PROJ);
     pack(x, u[0], sl, P->up, m->D, u[1] == u[0] ? 1 : 3);
-    gemv_rows(x, x->rp->proj, in, L->global ? 5 : 3, m->D, 0, 0, 0, 0);
+    gemv_rows_any(x, x->rp->proj, in, L->global ? 5 : 3, m->D, 0, 0, 0, 0);
 
     const int32_t G = (int32_t)m->G, d = (int32_t)m->d, crows = (int32_t)nn_visit_kv_rows(m, v, c0->ctx);
     nn_attnr_args a = {x->R,
@@ -485,8 +542,8 @@ static void attention(rx_t *x, const nn_layer_wt_t *L, int v, const size_t u[3],
     sw(x, &L->attn_sconv, NN_GEMVR_BUF_CW);
     set_rows(x, NN_GEMVR_BUF_ROWS);
     sx(x, S(x, x->nb), NN_GEMVR_BUF_BASE);
-    gemv_rows(x, x->rp->wo, &wo, 1, m->H * m->d, 0, !bd, c0->conv_off[v][NN_CONV_ATTN],
-              x->rb ? nn_rollback_conv_off(m, v, NN_CONV_ATTN) : 0);
+    gemv_rows_any(x, x->rp->wo, &wo, 1, m->H * m->d, 0, !bd, c0->conv_off[v][NN_CONV_ATTN],
+                  x->rb ? nn_rollback_conv_off(m, v, NN_CONV_ATTN) : 0);
 }
 
 /* §3.4 and L10-L11 for every row: logits, selection, one tile per distinct expert, the two expert
@@ -665,14 +722,15 @@ void nn_rows_encode(id<MTLCommandBuffer> cb,
         table = nn_xhop_embed_wt(xhop, eo, R);
         eids = nn_xhop_embed_seq(xhop);
     }
-    const nn_embedt_args ea = {(int32_t)w->dm.D};
+    const nn_embedt_args ea = {(int32_t)w->dm.D, table.factor};
     mark(&x, NN_PG_EMBED);
     sw(&x, &table, NN_EMBEDT_BUF_W);
     nn_set_buf(x.e, table.sbuf, table.soff, NN_EMBEDT_BUF_S);
     sx(&x, P->xa, NN_EMBEDT_BUF_OUT);
     nn_set_bytes(x.e, eids, (NSUInteger)R * 4, NN_EMBEDT_BUF_IDS);
     nn_set_bytes(x.e, &ea, sizeof ea, NN_EMBEDT_BUF_ARGS);
-    nn_dispatch(x.e, p->pf.embed, nn_cdiv(w->dm.D, NN_EMBED_TG), (NSUInteger)R, 1, NN_EMBED_TG);
+    nn_dispatch(x.e, p->pf.embed[table.fmt == NN_FMT_NVFP4 ? NN_EMBED_NVFP4 : NN_EMBED_BF16],
+                nn_cdiv(w->dm.D, NN_EMBED_TG), (NSUInteger)R, 1, NN_EMBED_TG);
     rmsw(&x, P->xa, &w->embed_norm, S(&x, 0), R);
 
     for (int v = 0; v < NN_VISITS; v++) {
@@ -692,7 +750,7 @@ void nn_rows_encode(id<MTLCommandBuffer> cb,
     const gr_in_t head = {&w->unembed, P->yfp, P->logits};
     mark(&x, NN_PG_UNEMBED);
     pack(&x, P->yf, 0, P->yfp, w->dm.D, 1);
-    gemv_rows(&x, rp->head, &head, 1, w->dm.D, w->dm.softcap, 0, 0, 0);
+    gemv_rows_any(&x, rp->head, &head, 1, w->dm.D, w->dm.softcap, 0, 0, 0);
     if (pick) {
         const nn_argmax_args aa = {(int32_t)w->dm.Vu, 0};
         mark(&x, NN_PG_ARGMAX);

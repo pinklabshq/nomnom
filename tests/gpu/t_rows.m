@@ -1,12 +1,12 @@
 /* t_rows - the multi-row decode kernels (docs/multirow.md) against the C references, and the attention
  * ones bit for bit against attn_fused run row by row:
- *   gemv_rows        nn_ref_gemv_bf16 per row (GEMM tolerance); the conv epilogue against nn_ref_sconv_res
+ *   gemv_rows        nn_ref_gemv_q per row (GEMM tolerance); the conv epilogue against nn_ref_sconv_res
  *                    over each run of rows, from the kernel's own projections
  *   router_rows      nn_ref_gemv_bf16 per row, and the router kernel's logits bit for bit
  *   moe_group_rows   the entry lists and size-class tiles computed in C
  *   moe_w13_rows     the expert dots and activation (gq_act_ok) for every tile class
  *   moe_w2_rows      nn_ref_q_dot of the kernel's activations
- *   moe_sum_rows     the weighted sum, MLP conv and residual over each run, in f64
+ *   moe_sum_rows     the weighted sum (f32, in the kernel's order), MLP conv and residual over each run
  *   kv_rows, attn_rows, kv_commit_rows
  *                    attn_fused on each row in order (outputs, cache, conv states bit for bit), and the
  *                    outputs against nn_ref_kv_post, nn_ref_qr_post and the attention references
@@ -101,12 +101,30 @@ static void case_pack(int R, int64_t K, int nb) {
 typedef struct {
     int64_t N;
     id<MTLBuffer> codes, scales;
+    float f;
 } gmat_t;
 
-static gmat_t gmat_new(int64_t N, int64_t K) {
-    gmat_t m = {N, gt_buf(NULL, (size_t)(N * K * 2)), gt_buf(NULL, 16)};
-    gt_fill_bf16(m.codes.contents, N * K, 1.0f);
+static const char *gmat_fmt_name(int fmt) { return fmt == NN_QFMT_NVFP4 ? "nvfp4" : "bf16"; }
+
+static int64_t gmat_code_bytes(int fmt, int64_t N, int64_t K) {
+    return fmt == NN_QFMT_BF16 ? N * K * 2 : gq_code_bytes(fmt, N, K);
+}
+
+static gmat_t gmat_new(int fmt, int64_t N, int64_t K) {
+    gmat_t m = {N, gt_buf(NULL, (size_t)gmat_code_bytes(fmt, N, K)),
+                fmt == NN_QFMT_BF16 ? gt_buf(NULL, 16) : gt_buf(NULL, (size_t)gq_scale_bytes(fmt, N, K)),
+                fmt == NN_QFMT_NVFP4 ? (3.0f + gt_frand()) / 2688.0f : 1.0f};
+    if (fmt == NN_QFMT_BF16) {
+        gt_fill_bf16(m.codes.contents, N * K, 1.0f);
+    } else {
+        gq_fill_codes(fmt, m.codes.contents, gq_code_bytes(fmt, N, K));
+        gq_fill_scales(fmt, m.scales.contents, gq_scale_bytes(fmt, N, K));
+    }
     return m;
+}
+
+static nn_ref_qmat gmat_ref(const gmat_t *m, int fmt, int64_t K) {
+    return (nn_ref_qmat){fmt, m->N, K, m->codes.contents, m->scales.contents, m->f};
 }
 
 /* one gemv_rows launch; with cw, the conv epilogue's bindings */
@@ -142,14 +160,14 @@ static void gemv_launch(id<MTLComputePipelineState> p,
 
 /* gemv_rows over nseg matrices of K columns for R rows: each segment's own rows of x, its rows of y.
  * With conv (one segment), also the attention conv epilogue over runs. */
-static void case_gemv(int R, int64_t K, const int64_t *Ns, int nseg, float softcap, int conv) {
+static void case_gemv(int fmt, int R, int64_t K, const int64_t *Ns, int nseg, float softcap, int conv) {
     gmat_t m[NN_SEG_MAX];
     nn_gemvr_args a = {.K = (int32_t)K, .nseg = nseg, .softcap = softcap};
     int64_t xo = 0, yo = 0, tiles = 0;
     for (int s = 0; s < nseg; s++) {
-        m[s] = gmat_new(Ns[s], K);
+        m[s] = gmat_new(fmt, Ns[s], K);
         tiles += (Ns[s] + NN_GEMVR_ROWS_PER_TG - 1) / NN_GEMVR_ROWS_PER_TG;
-        a.s[s] = (nn_seg){(int32_t)tiles, (int32_t)Ns[s], (int32_t)xo, (int32_t)yo, {0}};
+        a.s[s] = (nn_seg){(int32_t)tiles, (int32_t)Ns[s], (int32_t)xo, (int32_t)yo, m[s].f, {0}};
         xo += R * K;
         yo += R * Ns[s] + 4;
     }
@@ -160,8 +178,9 @@ static void case_gemv(int R, int64_t K, const int64_t *Ns, int nseg, float softc
     id<MTLBuffer> xb = gt_buf(xp, (size_t)(nseg * pr * K) * 4), yb = gt_buf(NULL, (size_t)yo * 4);
     free(xp);
     for (int64_t i = 0; i < yo; i++) ((float *)yb.contents)[i] = 12345.0f;
-    nn_fc_t fc[3] = {{NN_FC_ROWS, 0, R}, {NN_FC_ROWS_SOFTCAP, 1, softcap > 0}, {NN_FC_ROWS_SCONV, 1, 0}};
-    gemv_launch(rows_pipe("gemv_rows", M_GEMV, fc, 3), m, nseg, xb, yb, &a, tiles, nil, NULL, nil, NULL, 0);
+    nn_fc_t fc[4] = {
+        {NN_FC_ROWS, 0, R}, {NN_FC_ROWS_FMT, 0, fmt}, {NN_FC_ROWS_SOFTCAP, 1, softcap > 0}, {NN_FC_ROWS_SCONV, 1, 0}};
+    gemv_launch(rows_pipe("gemv_rows", M_GEMV, fc, 4), m, nseg, xb, yb, &a, tiles, nil, NULL, nil, NULL, 0);
 
     float *v = malloc((size_t)Ns[0] * 4), *vabs = malloc((size_t)Ns[0] * 4);
     for (int s = 0; s < nseg; s++) {
@@ -169,10 +188,15 @@ static void case_gemv(int R, int64_t K, const int64_t *Ns, int nseg, float softc
         v = vs;
         vabs = va;
         for (int t = 0; t < R; t++) {
-            nn_ref_gemv_bf16((const uint16_t *)m[s].codes.contents, x + (s * R + t) * K, Ns[s], K, v, vabs);
+            if (fmt == NN_QFMT_BF16)
+                nn_ref_gemv_bf16((const uint16_t *)m[s].codes.contents, x + (s * R + t) * K, Ns[s], K, v, vabs);
+            else {
+                const nn_ref_qmat q = gmat_ref(&m[s], fmt, K);
+                nn_ref_gemv_q(&q, x + (s * R + t) * K, v, vabs);
+            }
             char nm[128];
-            snprintf(nm, sizeof nm, "gemv_rows bf16 R=%d K=%lld seg %d row %d%s", R, (long long)K, s, t,
-                     softcap > 0 ? " softcap" : "");
+            snprintf(nm, sizeof nm, "gemv_rows %s R=%d K=%lld seg %d row %d%s", gmat_fmt_name(fmt), R, (long long)K, s,
+                     t, softcap > 0 ? " softcap" : "");
             gt_check_dot(nm, (float *)yb.contents + a.s[s].y + t * Ns[s], v, vabs, Ns[s], 1, softcap, GT_GEMM_TOL);
         }
         gt_expect("gemv_rows sentinel after segment", ((float *)yb.contents)[a.s[s].y + R * Ns[s]] == 12345.0f);
@@ -202,8 +226,8 @@ static void case_gemv(int R, int64_t K, const int64_t *Ns, int nseg, float softc
     for (int r = 0; r < R; r++) rs.rows[r].conv = st[rs.run_of[r]].gpuAddress;
     a.has_base = 1;
     a.conv_off = 64;
-    fc[2].value = 1;
-    gemv_launch(rows_pipe("gemv_rows", M_GEMV, fc, 3), m, nseg, xb, rb, &a, tiles, cwb, &rs, base, st, 3);
+    fc[3].value = 1;
+    gemv_launch(rows_pipe("gemv_rows", M_GEMV, fc, 4), m, nseg, xb, rb, &a, tiles, cwb, &rs, base, st, 3);
     float *want = malloc((size_t)C * 4);
     for (int r = 0; r < R; r++) {
         nn_ref_sconv_res((float *)yb.contents + r * C, cw, state[rs.run_of[r]], bv + r * C, C, 0, want);
@@ -223,7 +247,7 @@ static void case_gemv(int R, int64_t K, const int64_t *Ns, int nseg, float softc
 static void case_gemv_head_bf16(void) {
     const int R = 16;
     const int64_t N = 200058, K = 2304;
-    gmat_t m = {N, gt_buf(NULL, (size_t)(N * K * 2)), gt_buf(NULL, 16)};
+    gmat_t m = {N, gt_buf(NULL, (size_t)(N * K * 2)), gt_buf(NULL, 16), 1.0f};
     int64_t rows[72];
     const int64_t edge[] = {0,  1,  7,    8,    15,   16,   23,   24,   31,     32,     33,     63,
                             64, 65, 1023, 1024, 1025, 6551, 6552, 6553, 200031, 200032, 200033, 200057};
@@ -244,9 +268,10 @@ static void case_gemv_head_bf16(void) {
     free(xp);
     for (int64_t i = 0; i < R * N + 1; i++) ((float *)yb.contents)[i] = 12345.0f;
     nn_gemvr_args a = {.K = (int32_t)K, .nseg = 1, .softcap = 30.0f};
-    a.s[0] = (nn_seg){(int32_t)((N + NN_GEMVR_ROWS_PER_TG - 1) / NN_GEMVR_ROWS_PER_TG), (int32_t)N, 0, 0, {0}};
-    const nn_fc_t fc[3] = {{NN_FC_ROWS, 0, R}, {NN_FC_ROWS_SOFTCAP, 1, 1}, {NN_FC_ROWS_SCONV, 1, 0}};
-    gemv_launch(rows_pipe("gemv_rows", M_GEMV, fc, 3), &m, 1, xb, yb, &a, a.s[0].tiles, nil, NULL, nil, NULL, 0);
+    a.s[0] = (nn_seg){(int32_t)((N + NN_GEMVR_ROWS_PER_TG - 1) / NN_GEMVR_ROWS_PER_TG), (int32_t)N, 0, 0, 1.0f, {0}};
+    const nn_fc_t fc[4] = {
+        {NN_FC_ROWS, 0, R}, {NN_FC_ROWS_FMT, 0, NN_QFMT_BF16}, {NN_FC_ROWS_SOFTCAP, 1, 1}, {NN_FC_ROWS_SCONV, 1, 0}};
+    gemv_launch(rows_pipe("gemv_rows", M_GEMV, fc, 4), &m, 1, xb, yb, &a, a.s[0].tiles, nil, NULL, nil, NULL, 0);
 
     float *got = malloc((size_t)nr * 4), *v = malloc((size_t)nr * 4), *va = malloc((size_t)nr * 4);
     const float *y = yb.contents;
@@ -330,6 +355,39 @@ static void case_ring(void) {
     free(orig);
     free(junk);
     free(want);
+}
+
+/* gemv_rows' NVFP4 decode, exhaustively: row r holds code r % 16 in column 0 (zeros elsewhere) under
+ * scale r / 16, and x is one in column 0 and zero elsewhere, so each output is exactly the decoded
+ * weight (bf16 holds every e2m1 * e4m3) and a misplaced code reads a zero */
+static void case_decoders(void) {
+    const int64_t K = 32, N = 256 * 16;
+    const int R = 2;
+    gmat_t m = {N, gt_buf(NULL, (size_t)gq_code_bytes(NN_QFMT_NVFP4, N, K)),
+                gt_buf(NULL, (size_t)gq_scale_bytes(NN_QFMT_NVFP4, N, K)), 1.0f};
+    uint8_t *w = m.codes.contents, *sc = m.scales.contents;
+    for (int64_t r = 0; r < N; r++) {
+        w[r * K / 2] = (uint8_t)(r % 16);
+        sc[r * 2] = (uint8_t)(r / 16);
+        sc[r * 2 + 1] = 0x38;
+    }
+    uint32_t xp[32] = {0x3f803f80u};
+    id<MTLBuffer> xb = gt_buf(xp, sizeof xp), yb = gt_buf(NULL, (size_t)(R * N) * 4);
+    nn_gemvr_args a = {.K = (int32_t)K, .nseg = 1};
+    a.s[0] = (nn_seg){(int32_t)(N / NN_GEMVR_ROWS_PER_TG), (int32_t)N, 0, 0, 1.0f, {0}};
+    const nn_fc_t fc[4] = {
+        {NN_FC_ROWS, 0, R}, {NN_FC_ROWS_FMT, 0, NN_QFMT_NVFP4}, {NN_FC_ROWS_SOFTCAP, 1, 0}, {NN_FC_ROWS_SCONV, 1, 0}};
+    gemv_launch(rows_pipe("gemv_rows", M_GEMV, fc, 4), &m, 1, xb, yb, &a, N / NN_GEMVR_ROWS_PER_TG, nil, NULL, nil,
+                NULL, 0);
+    const float *y = yb.contents;
+    int64_t bad = 0;
+    for (int t = 0; t < R; t++)
+        for (int64_t r = 0; r < N; r++) {
+            const float want = nn_ref_e2m1((uint8_t)(r % 16)) * nn_ref_e4m3((uint8_t)(r / 16)), got = y[t * N + r];
+            if (!gt_same(got, want) && !(want == 0 && got == 0) && bad++ < 4)
+                printf("  row %d scale 0x%02llx code %lld: got %g want %g\n", t, r / 16, r % 16, got, want);
+        }
+    gt_expect("decode gemv_rows nvfp4: 16 codes x 256 e4m3 scales exact, NaN scales NaN", bad == 0);
 }
 
 /* ---- router_rows -------------------------------------------------------------------------------- */
@@ -559,9 +617,9 @@ static void case_moe(int fmt, const char *what, int64_t D, int64_t I, int E, int
     float *m = malloc((size_t)D * 4), *want = malloc((size_t)D * 4);
     for (int r = 0; r < R; r++) {
         for (int64_t c = 0; c < D; c++) {
-            double o = 0;
-            for (int j = 0; j < k; j++) o += (double)rw[r * k + j] * ((float *)dout.contents)[(r * k + j) * D + c];
-            m[c] = nn_ref_bf16_round((float)o);
+            float o = 0;
+            for (int j = 0; j < k; j++) o = fmaf(rw[r * k + j], ((float *)dout.contents)[(r * k + j) * D + c], o);
+            m[c] = nn_ref_bf16_round(o);
         }
         nn_ref_sconv_res(m, cw, state[rs.run_of[r]], base + r * D, D, 1, want);
         snprintf(nm, sizeof nm, "moe_sum_rows %s R=%d row %d (run %d)", what, R, r, rs.run_of[r]);
@@ -1015,6 +1073,13 @@ static int suite(int m) {
     gt_fails = 0;
     mut = m;
     const int64_t real3[3] = {6552, 1024, 1024}, odd[2] = {100, 37}, one[1] = {2304}, tiny[1] = {256};
+    static const int Rs[] = {2, 3, 8, 9, 16};
+    for (int i = 0; i < 5; i++) case_gemv(NN_QFMT_NVFP4, Rs[i], 2304, real3, 3, 0, 0);
+    case_gemv(NN_QFMT_NVFP4, 5, 224, odd, 2, 0, 0);
+    case_gemv(NN_QFMT_NVFP4, 12, 192, tiny, 1, 0, 0);
+    case_gemv(NN_QFMT_NVFP4, 4, 2304, (int64_t[]){500}, 1, 30.0f, 0);
+    case_gemv(NN_QFMT_NVFP4, 7, 3072, one, 1, 0, 1);
+    case_gemv(NN_QFMT_NVFP4, 16, 192, tiny, 1, 0, 1);
     case_router(3, 128, 2304);
     case_router(16, 20, 288);
     for (int fmt = NN_QFMT_NVFP4; fmt <= NN_QFMT_MXFP8; fmt++) {
@@ -1046,12 +1111,13 @@ static int suite(int m) {
     case_pack(7, 3072, 1);
     case_pack(1, 192, 2);
     case_ring();
-    for (int R = 1; R <= NN_ROWS_MAX; R++) case_gemv(R, 224, tiny, 1, 0, 0);
+    case_decoders();
+    for (int R = 1; R <= NN_ROWS_MAX; R++) case_gemv(NN_QFMT_BF16, R, 224, tiny, 1, 0, 0);
     static const int Rbf[] = {1, 8, 16};
-    for (int i = 0; i < 3; i++) case_gemv(Rbf[i], 2304, real3, 3, 0, 0);
-    case_gemv(5, 224, odd, 2, 0, 0);
-    case_gemv(4, 2304, (int64_t[]){500}, 1, 30.0f, 0);
-    case_gemv(7, 3072, one, 1, 0, 1);
+    for (int i = 0; i < 3; i++) case_gemv(NN_QFMT_BF16, Rbf[i], 2304, real3, 3, 0, 0);
+    case_gemv(NN_QFMT_BF16, 5, 224, odd, 2, 0, 0);
+    case_gemv(NN_QFMT_BF16, 4, 2304, (int64_t[]){500}, 1, 30.0f, 0);
+    case_gemv(NN_QFMT_BF16, 7, 3072, one, 1, 0, 1);
     if (m == M_NONE) case_gemv_head_bf16();
     return gt_fails;
 }

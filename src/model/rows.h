@@ -42,18 +42,19 @@ size_t nn_rollback_logits_off(const nn_dims_t *m, int slot);
 
 /* the kernels of the step specialized for one R */
 typedef struct {
-    id<MTLComputePipelineState> pack, proj, wo, head, router, group, ybf, sum, commit, ring;
+    id<MTLComputePipelineState> pack, router, group, ybf, sum, commit, ring;
+    id<MTLComputePipelineState> proj[2], wo[2], head[2];      /* [bf16, nvfp4] */
     id<MTLComputePipelineState> kv[2], attn[2], qk[2], pv[2]; /* [local, global] */
     id<MTLComputePipelineState> qr, out;
     id<MTLComputePipelineState> w13[2][NN_MOE_CLASSES], w2[2][NN_MOE_CLASSES]; /* [NN_QFMT_*][tile class] */
-    id<MTLComputePipelineState> attn_res_norm, msg_down, msg_out, argmax;
+    id<MTLComputePipelineState> attn_res_norm, msg_down, msg_out, msg_down_q, msg_out_q, argmax;
 } nn_rows_pipes_t;
 
 /* NN_OK, or NN_E_GPU naming the kernel that failed to build */
 int nn_rows_pipes_init(nn_rows_pipes_t *p, nn_gpu_t *g, const nn_weights_t *w, int R, char *err, size_t errlen);
 
-/* NULL when the step can run w, else why not: BF16 dense weights, message gates and unembedding;
- * NVFP4 or MXFP8 experts */
+/* NULL when the step can run w, else why not: BF16 or NVFP4 dense weights, message gates and
+ * unembedding; NVFP4 or MXFP8 experts */
 const char *nn_rows_unsupported(const nn_weights_t *w);
 
 /* Encodes ids[r] at the next position of c[r]'s run for r < R (2 <= R <= NN_ROWS_MAX; a context's

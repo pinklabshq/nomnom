@@ -16,20 +16,21 @@ typedef struct nn_xhop nn_xhop_t;
 
 /* the batched prefill kernels (model/prefill.h) */
 typedef struct {
-    id<MTLComputePipelineState> gemm[2][2];    /* [round][softcap] */
+    id<MTLComputePipelineState> gemm[2][2][2]; /* [bf16, nvfp4][round][softcap] */
     id<MTLComputePipelineState> w13[2], w2[2]; /* NN_QFMT_* */
     id<MTLComputePipelineState> route, group, sum, qr, lrel, sconv, attn_res, msg_norm;
     id<MTLComputePipelineState> kv[2], commit[2]; /* [local, global visit] */
     id<MTLComputePipelineState> attn[2];          /* attn_prefill, [NN_FC_APF_STORE] (local visits) */
-    id<MTLComputePipelineState> msg_out, embed;
+    id<MTLComputePipelineState> msg_out[2];       /* bf16, NVFP4 controllers */
+    id<MTLComputePipelineState> embed[2];         /* NN_EMBED_* */
 } nn_pf_pipes_t;
 
 typedef struct {
-    id<MTLComputePipelineState> gemv[2];  /* [softcap], bf16-rounding */
-    id<MTLComputePipelineState> seg[2];   /* gemv_seg_bf16 [sconv epilogue] */
-    id<MTLComputePipelineState> embed[2]; /* [row from the ids slot] */
-    id<MTLComputePipelineState> rmsw, attn_res, attn_res_norm, msg_down, msg_out, qr, kv, qk, pv, out, attn_fused[2],
-        attn_coop[2], router, argmax;
+    id<MTLComputePipelineState> gemv[2][2];  /* [bf16, nvfp4][softcap], all bf16-rounding */
+    id<MTLComputePipelineState> seg[2][2];   /* gemv_seg_[bf16, nvfp4][sconv epilogue] */
+    id<MTLComputePipelineState> embed[2][2]; /* [NN_EMBED_*][row from the ids slot] */
+    id<MTLComputePipelineState> rmsw, attn_res, attn_res_norm, msg_down, msg_out, msg_down_q, msg_out_q, qr, kv, qk, pv,
+        out, attn_fused[2], attn_coop[2], router, argmax;
     id<MTLComputePipelineState> w13[2], w2[2]; /* NN_QFMT_*; w2 with the MLP conv epilogue */
     nn_router_args route;                      /* E, D, k and route_scale */
     nn_pf_pipes_t pf;
