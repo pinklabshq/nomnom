@@ -1,8 +1,7 @@
 /* budget - how many expert bytes to keep in memory: the always-resident dense weights, one context
  * and the fixed scratch have to fit the GPU's working set beside what other processes hold on the GPU
- * and a small margin, and what is left decides between every
- * expert resident and an expert cache streamed from the file. The system RAM other apps hold is not
- * counted: macOS compresses or swaps it to make room, as it does for Full. Pure C. */
+ * and a small margin, and the RAM the running apps leave; what is left decides between every expert
+ * resident and an expert cache streamed from the file. Pure C. */
 #ifndef NN_BUDGET_H
 #define NN_BUDGET_H
 
@@ -19,6 +18,8 @@
 #define NN_WS_HEADROOM_MB 512
 /* a raised wired limit must leave the system at least this much RAM */
 #define NN_OS_RESERVE_MB 3072
+/* RAM the plan leaves free beside the memory held and the half of other apps' memory left after compression */
+#define NN_APP_RESERVE_MB 1536
 /* resident expert layers leave the streamed pool at least this share of the streamed bytes; measured
  * as the point where fewer hops stop paying for the extra reads */
 #define NN_STREAM_SHARE 0.5
@@ -55,6 +56,9 @@ typedef struct {
     uint64_t ws;                      /* the GPU working set (Metal's recommendedMaxWorkingSetSize) */
     uint64_t ram;                     /* physical memory, which bounds how far the wired limit can be raised */
     uint64_t gpu_used;                /* GPU memory other processes hold now; it counts against the same wired limit */
+    uint64_t held;                    /* RAM wired now (kernel, other processes, GPU memory) plus what the
+                                         compressor occupies; none of it can make room */
+    uint64_t apps;                    /* anonymous memory apps hold now; macOS can compress about half of it away */
     uint64_t dense;                   /* resident non-expert weights, the input embedding excluded */
     uint64_t embed;                   /* every input embedding byte in the checkpoint */
     uint64_t experts;                 /* every expert byte in the checkpoint */
@@ -86,7 +90,7 @@ int nn_budget_parse(const char *s, nn_budget_req_t *out);
 
 /* Decides whether the model runs with every expert resident or with an expert cache, and how large
  * that cache is; the tier named by req. NN_OK, or NN_E_UNSUPPORTED with err naming the GB the
- * setting needs and the GB the GPU may use. */
+ * setting needs and the GB left for it: by the GPU, or by the apps running, with how much to close. */
 int nn_budget_plan(const nn_budget_in_t *in, const nn_budget_req_t *req, nn_budget_t *out, char *err, size_t errlen);
 
 /* Splits expert-memory bytes into whole resident layers and the streamed pool. Layers are added in

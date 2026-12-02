@@ -1,6 +1,7 @@
 #include "model/exec.h"
 
 #import <IOKit/IOKitLib.h>
+#include <mach/mach.h>
 
 #include <errno.h>
 #include <stdarg.h>
@@ -114,6 +115,22 @@ static uint64_t gpu_in_use(void) {
     return total;
 }
 
+/* RAM wired or occupied by the compressor now, and the anonymous memory apps hold, from the VM
+ * statistics; both 0 when they are unavailable */
+static void ram_in_use(uint64_t *held, uint64_t *apps) {
+    *held = *apps = 0;
+    vm_statistics64_data_t vs;
+    mach_msg_type_number_t n = HOST_VM_INFO64_COUNT;
+    const mach_port_t host = mach_host_self();
+    const kern_return_t kr = host_statistics64(host, HOST_VM_INFO64, (host_info64_t)&vs, &n);
+    mach_port_deallocate(mach_task_self(), host);
+    if (kr != KERN_SUCCESS) return;
+    const uint64_t page = (uint64_t)vm_kernel_page_size;
+    *held = ((uint64_t)vs.wire_count + vs.compressor_page_count) * page;
+    const uint64_t anon = vs.internal_page_count > vs.purgeable_count ? vs.internal_page_count - vs.purgeable_count : 0;
+    *apps = anon * page;
+}
+
 int nn_exec_model_plan(
     const char *path, int64_t ctx, const nn_budget_req_t *req, nn_budget_t *out, char *err, size_t errlen) {
     nn_weights_t *w = NULL;
@@ -128,12 +145,16 @@ int nn_exec_model_plan(
     const uint64_t rb = nn_rollback_layout(&w->dm, nn_rows_unsupported(w) ? 1 : NN_RB_MAX).total;
     /* the IOKit figure is device-wide: leave out what this process already holds, such as another model */
     const uint64_t used = gpu_in_use(), own = (uint64_t)dev.currentAllocatedSize;
+    uint64_t held, apps;
+    ram_in_use(&held, &apps);
     nn_budget_layer_t xlayers[NN_LAYERS];
     nn_weights_budget_layers(w, xlayers);
     const nn_budget_in_t in = {
         .ws = dev.recommendedMaxWorkingSetSize,
         .ram = (uint64_t)NSProcessInfo.processInfo.physicalMemory,
         .gpu_used = used > own ? used - own : 0,
+        .held = held,
+        .apps = apps,
         .dense = w->bytes,
         .embed = w->embed_bytes,
         .experts = w->expert_bytes,
