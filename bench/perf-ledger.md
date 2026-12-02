@@ -2739,3 +2739,55 @@ Cache mode reads the checkpoint's expert bytes unchanged, so logits are bit-iden
 ### Against other engines
 
 The 4-bit references on this Mac decode at 25.2 tok/s (MLX) and 27.1 tok/s (llama.cpp). The official-precision `auto` at 29.2-36.5 tok/s is 1.16-1.45x MLX and 1.08-1.35x llama.cpp, without raising the GPU limit.
+
+## 2026-12-02: compact precision and the expert-cache add-ons
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 24 GB, 20-core GPU, macOS 27.2; AC power, `powermode 2`, `iogpu.wired_limit_mb` at the default; other user applications open |
+| Commit | `b599948` (compact precision on top of the 2048-token cache-mode chunks) |
+| Model | `~/models/inkling-2-mini` (official safetensors) |
+| Protocol | `nomnom bench --precision <p> --memory <setting> --reps 3`, one process per setting, started once wired memory was back under 4 GB, the checkpoint's pages dropped from the page cache before each cache-mode setting. The decode table uses a build with `NN_SPEC_MIN_ACCEPTED` raised to 1e9, so no step speculates. |
+
+### Decode and prefill by setting, speculation off
+
+| memory | official pool GB | official pp512 | official tg128 | official misses/token | compact pool GB | compact pp512 | compact tg128 | compact misses/token |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 4 | 4.00 | 170.6 | 8.24 | 70.9 | 4.00 | 245.1 | 12.90 | 41.4 |
+| 6 | 6.00 | 173.5 | 11.28 | 36.8 | 6.00 | 282.9 | 28.06 | 12.3 |
+| 8 | 8.00 | 174.2 | 14.50 | 19.9 | 3.99 | 298.3 | 38.42 | 6.6 |
+| 10 | 5.98 | 208.3 | 19.26 | 14.1 | 1.97 | 336.9 | 50.68 | 2.8 |
+| lite | 7.05 | 170.1 | 12.80 | 26.6 | 5.16 | 211.7 | 19.71 | 20.7 |
+| balanced | 5.59 | 195.2 | 13.50 | 13.7 | 4.01 | 244.6 | 28.12 | 9.5 |
+| auto | 4.20 | 216.4 | 22.42 | 8.7 | Full | 586.8 | 64.72 | 0 |
+
+The pool column is the streamed part; the rest of a setting holds whole resident layers. At the same setting compact streams less. Its non-expert weights are about 0.9 GB in NVFP4, embedding included, against 2.29 GB of bf16 plus the 0.92 GB embedding official pages from the checkpoint, and its four requantized expert layers (2.3 GB, 45% smaller than their MXFP8) are always resident and counted with the dense bytes. `lite` and `balanced`, which are shares of the streamed experts, come out smaller. Compact `auto` fit every expert at the default wired limit; official `auto` got a 4.2 GB cache with the apps open at that moment.
+
+### The same sweep with speculation on
+
+`nomnom bench` decodes from a one-token synthetic prompt. At compact precision that greedy output falls into a loop that prompt lookup predicts, accepting 88 of 98 drafts against 17 of 40 at official precision, so compact's speculative tg128 (13.8 at 4 GB, 27.4 at 6, 45.8 at 8, 73.2 at 10, 24.8 at `lite`, 44.2 at `balanced`, 98-100 Full) measures the drafter more than the engine. Use the table above to compare precisions.
+
+### Quality
+
+`nomnom ppl ~/models/inkling-2-mini ~/models/evals/corpus/short.txt --precision compact --ctx 2048 --chunk 512 --kl <ref>`, 27,904 predicted tokens:
+
+| reference | KL mean | p99 | max | same top-1 | NLL ref | NLL compact |
+|---|---:|---:|---:|---:|---:|---:|
+| q4 build of `99b0ca2` | 0 | 0 | 0 | 100.00% | 1.39143 | 1.39143 |
+| official precision (`ref-native-809382e`) | 0.0371 | 0.4266 | 7.6393 | 94.37% | 1.38066 | 1.39143 (+0.78%) |
+
+Compact is bit-identical to the earlier q4 build, and its NLL is within the 1.5% gate. Quantizing at open takes 4.1-4.4 s once the sources are read in 8 MB pieces ahead of the encoder (8.7-12 s before); the first open right after a Full run took 9 s while that run's memory was still being released.
+
+### The add-ons
+
+Each was kept only if it won an on/off A/B beyond run-to-run noise.
+
+| change | measure | off | on | kept |
+|---|---|---:|---:|---|
+| Cross-pass prefetch: at loop passes 0 and 1, read each row's top-24 router experts for the next pass, at most 32 per hop | tg128 at 6 / 8 GB / `lite` | 9.30 / 13.42 / 11.09 | 7.65 / 11.19 / 10.20 | no |
+| The same, top 8 and at most 16 per hop | `run -n 200` at 8 GB, tok/s | 11.6, 12.0 | 12.9, 11.2 | no |
+| Hot-expert preload: grant a pool's worth of the corpus's most-used experts at open | wall time to 64 tokens, cold, `lite` / 6 GB | 10.9, 10.6 / 12.0, 11.3 s | 15.4, 12.0 / 12.5, 12.6 s | no |
+| 2048-token prefill chunks in cache mode (512 before) | pp4096 at `lite` | 148.8, 148.9 | 325.8, 335.1 | yes (#173) |
+| Speculation at `lite`: does it lose to plain decode under misses? | copy / chat workloads, decode tok/s | 10.6 / 10.4-10.8 (off) | 18.6 / 11.2 (on) | no back-off needed |
+
+Prefetch issued 6,727 reads per 200 tokens at 8 GB, of which 2,859 were used and 3,552 evicted unused; misses per token rose from 45.9 to 48.2 at 6 GB and SSD traffic about doubled. The SSD is the bottleneck in cache mode, so speculative reads compete with the reads the GPU is waiting for instead of filling idle time. The preload read 1,359 experts in 1.6 s at `lite` and saved about 350 misses in the first 64 tokens. The 6 and 8 GB prefetch rows were measured on battery and the `lite` row on AC; the on and off runs alternated, so the comparison holds. The prefetch and preload code stays unmerged.

@@ -2,7 +2,7 @@
 
 nomnom's goal is to be the fastest way to run Inkling-2-Mini on a Mac. A claim like that is only worth something if anyone can reproduce the measurement. This document is the protocol: what `nomnom bench` measures, how to run it, how to run llama.cpp and MLX the same way, and how to record a result.
 
-No results at the checkpoint's own precision are published yet. Numbers go into `bench/results/` (section 6) when they come from a recorded run on a stated machine.
+Published numbers go into `bench/results/` (section 6) or `bench/perf-ledger.md` when they come from a recorded run on a stated machine; the README's memory-tier table is the ledger entry "2026-12-02: compact precision and the expert-cache add-ons".
 
 ## 1. What `nomnom bench` measures
 
