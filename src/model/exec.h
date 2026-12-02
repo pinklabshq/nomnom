@@ -8,6 +8,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "model/budget.h"
 #include "nomnom/nomnom.h"
 
 typedef struct nn_exec_model nn_exec_model_t;
@@ -24,6 +25,12 @@ typedef struct {
 /* largest prefill chunk: embed_gather_T's ids go in through setBytes, which takes at most 4 KB */
 #define NN_CHUNK_MAX 512
 
+/* Plans the checkpoint's memory use before any GPU buffer exists: its byte split, the device's working
+ * set, the GPU memory other processes hold, the physical memory, one context of ctx positions and the
+ * fixed scratch, through nn_budget_plan. NN_OK, or NN_E_* with err set. */
+int nn_exec_model_plan(
+    const char *path, int64_t ctx, const nn_budget_req_t *req, nn_budget_t *out, char *err, size_t errlen);
+
 /* Opens the checkpoint directory path with ctx positions for each context; max_chunk bounds each
  * weight buffer (0 = the device limit). xcache is the expert pool's bytes: 0 keeps every expert
  * resident, nonzero runs cache mode. Fails with NN_E_UNSUPPORTED, before mapping any weights, when
@@ -33,6 +40,17 @@ int nn_exec_model_open(
     nn_exec_model_t **out, const char *path, int64_t ctx, size_t max_chunk, uint64_t xcache, char *err, size_t errlen);
 void nn_exec_model_close(nn_exec_model_t *m);
 const nn_exec_info_t *nn_exec_model_info(const nn_exec_model_t *m);
+
+typedef struct {
+    uint64_t pool_bytes;
+    uint64_t expert_bytes; /* every expert tensor byte in the checkpoint */
+    uint64_t hits, misses;
+    uint64_t read_bytes;
+    double read_ms; /* wall time reading expert bytes from SSD */
+    double hop_ms;  /* wall time in expert-cache listener blocks */
+} nn_exec_xcache_stats_t;
+/* model-wide expert-pool counters; zero in Full mode */
+void nn_exec_model_xcache_stats(const nn_exec_model_t *m, nn_exec_xcache_stats_t *out);
 /* A model holds any number of contexts, which share its prefill and multi-row scratch. The first
  * always fits (nn_exec_model_open checked it); each further one must fit the recommended working set
  * with the weights, the other contexts, a full chunk's prefill scratch and the multi-row scratch, or

@@ -45,6 +45,9 @@ struct nn_model {
     uint8_t *tok_blob;
     int chunk;
     double load_ms;
+    nn_budget_t memory;
+    const char *memory_tier;
+    char memory_desc[512];
 };
 
 struct nn_ctx {
@@ -72,9 +75,22 @@ int nn_model_open(const char *path, const nn_open_opts_t *opts, nn_model_t **out
         return NN_E_ARG;
     }
     const double t0 = now_ms();
+    const char *mem = opts && opts->memory ? opts->memory : "auto";
+    nn_budget_req_t req;
+    if (nn_budget_parse(mem, &req) != 0) {
+        snprintf(g_err, sizeof g_err,
+                 "memory '%s' is not auto, full, balanced, lite, or a positive decimal number of GB", mem);
+        return NN_E_ARG;
+    }
     nn_model_t *m = calloc(1, sizeof *m);
     if (!m) return fail(NN_E_IO, "out of memory");
-    const int rc = nn_exec_model_open(&m->x, path, ctx, 0, 0, g_err, sizeof g_err);
+    nn_budget_t plan;
+    int rc = nn_exec_model_plan(path, ctx, &req, &plan, g_err, sizeof g_err);
+    if (rc != NN_OK) {
+        free(m);
+        return rc;
+    }
+    rc = nn_exec_model_open(&m->x, path, ctx, 0, plan.full ? 0 : plan.cache, g_err, sizeof g_err);
     if (rc != NN_OK) {
         free(m);
         return rc;
@@ -92,6 +108,10 @@ int nn_model_open(const char *path, const nn_open_opts_t *opts, nn_model_t **out
     }
     m->chunk = chunk;
     m->load_ms = now_ms() - t0;
+    m->memory = plan;
+    m->memory_tier = nn_budget_tier_name(&plan);
+    if (nn_budget_describe(&plan, m->memory_desc, sizeof m->memory_desc) != 0)
+        snprintf(m->memory_desc, sizeof m->memory_desc, "memory: %s", m->memory_tier);
     *out = m;
     return NN_OK;
 }
@@ -105,6 +125,7 @@ void nn_model_close(nn_model_t *m) {
 }
 
 const char *nn_model_family(const nn_model_t *m) { return m ? "inkling-2-mini" : NULL; }
+const char *nn_model_memory(const nn_model_t *m) { return m ? m->memory_desc : NULL; }
 int64_t nn_model_vocab(const nn_model_t *m) { return m ? nn_exec_model_info(m->x)->vocab : 0; }
 int nn_model_eos(const nn_model_t *m, int32_t id) {
     return m && (id == nn_exec_model_info(m->x)->eos || (m->tok && nn_tok_is_eos(m->tok, id)));
@@ -123,6 +144,9 @@ nn_ctx_t *nn_ctx_new(nn_model_t *m) {
     c->st.load_ms = m->load_ms;
     c->st.weights_bytes = nn_exec_model_info(m->x)->weights_bytes;
     c->st.kv_reserved_bytes = nn_exec_ctx_kv_bytes(c->x);
+    c->st.xcache_tier = m->memory_tier;
+    c->st.xcache_share = m->memory.full ? 0.0 : m->memory.share;
+    c->st.xcache_bytes = m->memory.full ? 0 : (int64_t)m->memory.cache;
     return c;
 }
 
@@ -315,6 +339,16 @@ const float *nn_logits_row(nn_ctx_t *c, size_t row) {
 const nn_stats_t *nn_stats(nn_ctx_t *c) {
     if (!c) return NULL;
     c->st.pos = nn_exec_ctx_pos(c->x);
+    nn_exec_xcache_stats_t xs;
+    nn_exec_model_xcache_stats(c->m->x, &xs);
+    c->st.xcache_bytes = (int64_t)xs.pool_bytes;
+    if (xs.pool_bytes && xs.expert_bytes)
+        c->st.xcache_share = xs.pool_bytes < xs.expert_bytes ? (double)xs.pool_bytes / (double)xs.expert_bytes : 1.0;
+    c->st.xcache_hits = (int64_t)xs.hits;
+    c->st.xcache_misses = (int64_t)xs.misses;
+    c->st.xcache_read_bytes = (int64_t)xs.read_bytes;
+    c->st.xcache_read_ms = xs.read_ms;
+    c->st.xcache_hop_ms = xs.hop_ms;
     return &c->st;
 }
 

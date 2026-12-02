@@ -60,7 +60,7 @@ Plain C, no GPU.
 | `t_http` | The server's request framing, size caps, deadlines and JSON parsing (including `stream_options.include_usage` and an empty `tools` list), and the stream's usage event, over a socketpair, without a model. |
 | `t_spec_plan` | Greedy and sampled speculative verify token accounting: rejection emits the target model's correction or bonus token, full acceptance emits every draft plus the bonus, done ends an accepted sampled run, and sampled rows are requested in order without crossing the first mismatch. |
 | `t_chat_start` | `nomnom chat`'s choice of what a turn's prompt starts from: whichever of the live context and the snapshot holds the longer prefix of the prompt (the live one on a tie), else a reset; empty histories, whole-prompt prefixes and divergent middles included. |
-| `t_budget` | The memory budget plan on realistic Macs: the request parser, Full when the model fits and an expert cache of the room when it does not, the 4 GB floor with its Lite figure, the cap at the checkpoint's expert bytes, and the numbers in every error message. |
+| `t_budget` | The memory budget plan on realistic Macs: the request parser, Full when the model fits and an expert cache of the room when it does not, the 4 GB floor with its Lite figure, the cap at the checkpoint's expert bytes, the byte-split fields and startup description, and the numbers in every error message. |
 
 ### 2.2 Kernel tests (`tests/gpu/t_*.m` against `tests/ref/`)
 

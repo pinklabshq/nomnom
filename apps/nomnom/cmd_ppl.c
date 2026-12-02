@@ -11,8 +11,9 @@
 static void usage(void) {
     fprintf(stderr,
             "usage: nomnom ppl (--model <model> | <checkpoint-dir>) [<text-file>] [--ctx N (2048)] [--chunk N (512)] "
-            "[--ref-fixtures DIR] [--save-ref DIR [--topk K (64)] | --kl DIR] [--json]\n"
+            "[--memory M] [--ref-fixtures DIR] [--save-ref DIR [--topk K (64)] | --kl DIR] [--json]\n"
             "model: inkling-2-mini, an org/repo id, or a checkpoint directory.\n"
+            "memory: auto (default), full, balanced, lite, or cache GB.\n"
             "Perplexity of the text over non-overlapping windows of N tokens, each from an empty context: every row "
             "of a window predicts the next token of that window. --chunk sets the tokens per nn_prefill call. "
             "--ref-fixtures compares the logits of a tools/ref fixture (ids.i32, logits.f32, meta.txt) with the "
@@ -361,7 +362,7 @@ print_kl(const kl_sum_t *o, const dist_t *d, const ref_dist_t *r, const int32_t 
 }
 
 int cmd_ppl(int argc, char **argv) {
-    const char *path = NULL, *model = NULL, *text = NULL, *ref = NULL, *save_dir = NULL, *kl_dir = NULL;
+    const char *path = NULL, *model = NULL, *text = NULL, *ref = NULL, *save_dir = NULL, *kl_dir = NULL, *memory = NULL;
     int ctx = 2048, chunk = 512, topk = 64, json = 0, bad = 0;
     for (int i = 0; i < argc && !bad; i++) {
         const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
@@ -372,6 +373,7 @@ int cmd_ppl(int argc, char **argv) {
         else if (!strcmp(a, "--kl") && v) kl_dir = argv[++i];
         else if (!strcmp(a, "--topk") && v) bad = cli_i32(a, argv[++i], 1, 1024, &topk);
         else if (!strcmp(a, "--json")) json = 1;
+        else if (!strcmp(a, "--memory") && v) memory = argv[++i];
         else if (!strcmp(a, "--model") && v) model = argv[++i];
         else if (a[0] != '-' && !path && !model) path = a;
         else if (a[0] != '-' && !text) text = a;
@@ -411,9 +413,9 @@ int cmd_ppl(int argc, char **argv) {
         if (meta && !meta_i64(meta, "T", &T) && T > open_ctx) open_ctx = T;
         free(meta);
     }
-    const nn_open_opts_t oo = {.ctx = open_ctx, .chunk = chunk};
+    const nn_open_opts_t oo = {.ctx = open_ctx, .chunk = chunk, .memory = memory};
     nn_model_t *m = NULL;
-    if (nn_model_open(path, &oo, &m) != NN_OK) {
+    if (cli_open_model(path, &oo, &m) != NN_OK) {
         fprintf(stderr, "model load failed: %s\n", nn_last_error());
         free(buf);
         return 1;

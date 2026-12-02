@@ -90,5 +90,7 @@ int cmd_list(int argc, char **argv);
 
 /* Resolves a model spec to a checkpoint directory, printing the resolver's error on failure. */
 int cli_resolve_model(const char *spec, char *out, size_t outsz);
+/* nn_model_open plus the memory plan that run, chat and ppl print at open. */
+int cli_open_model(const char *path, const nn_open_opts_t *opts, nn_model_t **out);
 
 #endif

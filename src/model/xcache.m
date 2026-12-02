@@ -57,6 +57,7 @@ void nn_xcache_free(nn_xcache_t *c, nn_gpu_t *g) {
     for (int i = 0; i < HF_MAX_SHARDS; i++)
         if (c->fd[i] >= 0) close(c->fd[i]);
     free(c->slot_of);
+    pthread_mutex_destroy(&c->st_lock);
     free(c);
 }
 
@@ -252,6 +253,7 @@ int nn_xcache_new(nn_xcache_t **out, nn_weights_t *w, nn_gpu_t *g, uint64_t byte
     nn_xcache_t *c = calloc(1, sizeof *c);
     if (!c) return fail(NN_E_IO, err, errlen, "out of memory");
     c->w = w;
+    pthread_mutex_init(&c->st_lock, NULL);
     c->E = (int)w->dm.E;
     for (int i = 0; i < HF_MAX_SHARDS; i++) c->fd[i] = -1;
     for (int q = 0; q < XC_FORMATS; q++) c->fmt[q].free_head = c->fmt[q].lru_head = c->fmt[q].lru_tail = -1;
@@ -276,9 +278,13 @@ int nn_xcache_new(nn_xcache_t **out, nn_weights_t *w, nn_gpu_t *g, uint64_t byte
             c->residency = nn_gpu_residency_new(g, all, err, errlen);
             if (!c->residency) rc = NN_E_GPU;
         }
+        pthread_mutex_lock(&c->st_lock);
         c->st.pool_bytes = pool_bytes;
+        pthread_mutex_unlock(&c->st_lock);
     }
+    pthread_mutex_lock(&c->st_lock);
     for (int q = 0; q < XC_FORMATS; q++) c->st.slots[q] = c->fmt[q].slots;
+    pthread_mutex_unlock(&c->st_lock);
 
 done:
     if (rc != NN_OK) nn_xcache_free(c, g);
@@ -442,8 +448,10 @@ int nn_xcache_grant(nn_xcache_t *c, int layer, const int32_t *ids, int n, char *
                           reads[i].error ? strerror(reads[i].error) : "");
                 goto fail_reads;
             }
+        pthread_mutex_lock(&c->st_lock);
         c->st.read_s += read_s;
         c->st.bytes_read += (uint64_t)nmiss * f->payload;
+        pthread_mutex_unlock(&c->st_lock);
     }
 
     for (int mi = 0; mi < nmiss; mi++) {
@@ -461,9 +469,11 @@ int nn_xcache_grant(nn_xcache_t *c, int layer, const int32_t *ids, int n, char *
         else lru_front(f, s);
         f->pinned[s] = 0;
     }
+    pthread_mutex_lock(&c->st_lock);
     c->st.grants++;
     c->st.hits += (uint64_t)nhit;
     c->st.misses += (uint64_t)nmiss;
+    pthread_mutex_unlock(&c->st_lock);
     free(reads);
     return NN_OK;
 
@@ -476,6 +486,9 @@ fail_alloc:
     return rc;
 }
 
-void nn_xcache_stats(const nn_xcache_t *c, nn_xcache_stats_t *out) {
-    if (c && out) *out = c->st;
+void nn_xcache_stats(nn_xcache_t *c, nn_xcache_stats_t *out) {
+    if (!c || !out) return;
+    pthread_mutex_lock(&c->st_lock);
+    *out = c->st;
+    pthread_mutex_unlock(&c->st_lock);
 }

@@ -23,7 +23,7 @@ WARN       := -Wall -Wextra -Werror -Wshadow -Wstrict-prototypes -Wmissing-proto
 CFLAGS     := $(OPT) $(SAN) -std=c11 $(WARN) -Iinclude -Isrc -MMD -MP
 OBJCFLAGS  := -fobjc-arc
 LDFLAGS    := $(SAN)
-FRAMEWORKS := -framework Metal -framework Foundation
+FRAMEWORKS := -framework Metal -framework Foundation -framework IOKit
 PREFIX     ?= /usr/local
 VERSION    := $(shell awk -F'"' '/NOMNOM_VERSION /{print $$2}' include/nomnom/nomnom.h)
 DIST_DIR   := $(BUILD)/dist

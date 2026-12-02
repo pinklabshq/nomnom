@@ -30,6 +30,8 @@ id<MTLComputeCommandEncoder> nn_xhop_encode(nn_xhop_t *h,
 
 /* The first service or GPU failure recorded on the model, NN_OK while there is none. */
 int nn_xhop_error(nn_xhop_t *h, char *err, size_t errlen);
+/* wall time spent in listener blocks granting experts, nanoseconds */
+uint64_t nn_xhop_service_ns(const nn_xhop_t *h);
 /* Marks the service failed after a GPU command-buffer failure and releases every later wait. */
 void nn_xhop_gpu_failed(nn_xhop_t *h, const char *why);
 

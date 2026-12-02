@@ -117,6 +117,7 @@ int parse_common(cli_t *o, int argc, char **argv, int32_t max_tokens) {
         else if (OPT("--min-p")) rc = cli_f32(a, v, 0, 1, &o->gen.min_p);
         else if (OPT("--seed")) rc = cli_u64(a, v, &o->gen.seed);
         else if (OPT("--ctx")) rc = cli_i64(a, v, 1, INT64_MAX, &o->open.ctx);
+        else if (OPT("--memory")) o->open.memory = v;
         else if (OPT("--stop")) {
             if (o->gen.n_stop == 8) {
                 fprintf(stderr, "at most 8 --stop strings\n");
@@ -150,6 +151,12 @@ int cli_resolve_model(const char *spec, char *out, size_t outsz) {
     return 0;
 }
 
+int cli_open_model(const char *path, const nn_open_opts_t *opts, nn_model_t **out) {
+    const int rc = nn_model_open(path, opts, out);
+    if (rc == NN_OK) fprintf(stderr, "%s\n", nn_model_memory(*out));
+    return rc;
+}
+
 void print_stats(const nn_stats_t *st) {
     const double pf = st->prefill_ms > 0 ? st->prompt_tokens / (st->prefill_ms / 1e3) : 0;
     const double de = st->decode_ms > 0 ? st->gen_tokens / (st->decode_ms / 1e3) : 0;
@@ -158,6 +165,12 @@ void print_stats(const nn_stats_t *st) {
             "kv %.1f MB | weights %.1f MB | load %.1f ms | rss %.0f MB\n",
             (long long)st->prompt_tokens, st->prefill_ms, pf, (long long)st->gen_tokens, st->decode_ms, de, st->ttft_ms,
             st->kv_reserved_bytes / 1e6, st->weights_bytes / 1e6, st->load_ms, rss_mb());
+    if (st->xcache_bytes)
+        fprintf(stderr,
+                "xcache: %s, %.2f GB pool (%.0f%% of experts) | hits %lld | misses %lld | ssd %.2f GB in %.1f ms | "
+                "hops %.1f ms\n",
+                st->xcache_tier, st->xcache_bytes / 1e9, st->xcache_share * 100.0, (long long)st->xcache_hits,
+                (long long)st->xcache_misses, st->xcache_read_bytes / 1e9, st->xcache_read_ms, st->xcache_hop_ms);
     if (st->spec_steps || st->spec_plain) {
         const double acc = st->spec_drafted ? 100.0 * st->spec_accepted / st->spec_drafted : 0;
         fprintf(stderr, "spec: %lld verify steps, %lld/%lld drafts accepted (%.1f%%), %lld plain steps\n",

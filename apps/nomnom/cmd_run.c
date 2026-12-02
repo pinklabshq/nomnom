@@ -8,8 +8,9 @@ static void usage(void) {
     fprintf(stderr, "usage: nomnom run (--model <model> | <checkpoint-dir>) --prompt <text>\n"
                     "                  [--chat [--system <text>] [--effort <level>]]\n"
                     "                  [-n N (256; 0 = until EOS)] [--temp T] [--top-k K] [--top-p P] [--min-p M]\n"
-                    "                  [--seed S] [--stop <text>]... [--ctx C] [--stats]\n"
+                    "                  [--seed S] [--stop <text>]... [--ctx C] [--memory M] [--stats]\n"
                     "model: inkling-2-mini, an org/repo id, or a checkpoint directory.\n"
+                    "memory: auto (default), full, balanced, lite, or cache GB.\n"
                     "--chat renders the prompt as one user turn and prints only the answer; on a terminal the\n"
                     "reasoning is shown dimmed.\n");
 }
@@ -26,7 +27,7 @@ int cmd_run(int argc, char **argv) {
     if (cli_resolve_model(o.model, model_path, sizeof model_path) != 0) return 1;
     o.model = model_path;
     nn_model_t *m = NULL;
-    if (nn_model_open(o.model, &o.open, &m) != NN_OK) {
+    if (cli_open_model(o.model, &o.open, &m) != NN_OK) {
         fprintf(stderr, "model load failed: %s\n", nn_last_error());
         return 1;
     }

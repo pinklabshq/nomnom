@@ -1292,8 +1292,8 @@ int nn_serve(const nn_serve_opts_t *o, char *err, size_t errsz) {
         snprintf(err, errsz, "host %s is not an IPv4 address", o->host);
         return -1;
     }
-    const nn_open_opts_t oo = {.ctx = o->ctx};
-    if (nn_model_open(o->artifact, &oo, &s.m) != NN_OK) {
+    const nn_open_opts_t oo = {.ctx = o->ctx, .memory = o->memory};
+    if (cli_open_model(o->artifact, &oo, &s.m) != NN_OK) {
         snprintf(err, errsz, "%s", nn_last_error());
         return -1;
     }

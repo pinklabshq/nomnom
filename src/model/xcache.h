@@ -1,10 +1,12 @@
 /* xcache - a fixed pool of expert slots in shared Metal memory. Slots hold one expert's four parts
  * read straight from the checkpoint shards, per format, with one LRU list per format. ObjC (ARC).
- * Not thread-safe: one service thread owns every call. */
+ * Not thread-safe: one service thread owns every call except nn_xcache_stats, which copies the
+ * counters under their lock. */
 #ifndef NN_XCACHE_H
 #define NN_XCACHE_H
 
 #import <Metal/Metal.h>
+#include <pthread.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -38,6 +40,7 @@ typedef struct nn_xcache {
     int16_t *slot_of; /* [NN_LAYERS][E], per layer; -1 when absent */
     nn_xcache_fmt_t fmt[2];
     id residency;
+    pthread_mutex_t st_lock; /* counters only; the listener still owns the pool itself */
     nn_xcache_stats_t st;
 } nn_xcache_t;
 
@@ -54,6 +57,6 @@ void nn_xcache_free(nn_xcache_t *c, nn_gpu_t *g);
  * free slots first, then the least recently used expert of the same format that the grant itself does
  * not need. NN_OK, or NN_E_* with err set. */
 int nn_xcache_grant(nn_xcache_t *c, int layer, const int32_t *ids, int n, char *err, size_t errlen);
-void nn_xcache_stats(const nn_xcache_t *c, nn_xcache_stats_t *out);
+void nn_xcache_stats(nn_xcache_t *c, nn_xcache_stats_t *out);
 
 #endif /* NN_XCACHE_H */

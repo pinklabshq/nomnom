@@ -93,8 +93,9 @@ typedef struct nn_weights {
     id<MTLBuffer> own;  /* tensors the checkpoint splits or misaligns, and the expert factors */
     id<MTLBuffer> xtab; /* u64 [NN_LAYERS][NN_XPARTS][E]: expert part GPU addresses */
     int binding;
-    int xcached;        /* experts stay out of the residency set for the pool */
-    id<MTLBuffer> msgq; /* f32 [NN_LOOP_LAYERS][4][D]: q, k, v, mlp message queries (§2.1, ambiguity 11) */
+    int xcached;           /* experts stay out of the residency set for the pool */
+    uint64_t expert_bytes; /* every expert tensor byte in the checkpoint */
+    id<MTLBuffer> msgq;    /* f32 [NN_LOOP_LAYERS][4][D]: q, k, v, mlp message queries (§2.1, ambiguity 11) */
     id residency;
     size_t bytes; /* resident weight bytes */
     nn_wt_t embed, embed_norm, norm, unembed, out_query;

@@ -1,12 +1,8 @@
 /* budget - the expert-cache decision and its request parser. */
 #include "model/budget.h"
 
-#include <mach/mach.h>
-#include <mach/vm_page_size.h>
 #include <stdio.h>
 #include <string.h>
-
-#define NN_WS_HEADROOM_MB 512
 
 /* bytes from a decimal GB string: "7.5" is 7500000000; digits past the ninth fractional one must be 0,
  * so the value is exact */
@@ -61,36 +57,55 @@ int nn_budget_parse(const char *s, nn_budget_req_t *out) {
     return 0;
 }
 
+/* the wired limit that fits need, or 0 when it would leave the system less than NN_OS_RESERVE_MB */
+static uint64_t raise_mb(const nn_budget_in_t *in, uint64_t need) {
+    const uint64_t mib = 1ull << 20;
+    const uint64_t want = ((need + in->gpu_used) / mib + NN_WS_HEADROOM_MB + 511) / 512 * 512;
+    return want + NN_OS_RESERVE_MB <= in->ram / mib ? want : 0;
+}
+
+/* the working set left for the model beside other GPU users and the margin */
+static uint64_t gpu_limit(const nn_budget_in_t *in) {
+    const uint64_t taken = in->gpu_used + ((uint64_t)NN_WS_HEADROOM_MB << 20);
+    return in->ws > taken ? in->ws - taken : 0;
+}
+
+static void fill_split(const nn_budget_in_t *in, nn_budget_t *out) {
+    out->dense = in->dense;
+    out->weight_bytes = in->dense + in->experts;
+    out->full_bytes = out->weight_bytes + in->ctx + in->scratch;
+    out->raise_mb = !out->full && out->full_bytes > gpu_limit(in) ? raise_mb(in, out->full_bytes) : 0;
+}
+
 static void set_full(const nn_budget_in_t *in, nn_budget_tier_t tier, nn_budget_t *out) {
     *out = (nn_budget_t){.full = 1, .cache = in->experts, .tier = tier, .share = 1.0};
+    fill_split(in, out);
 }
 
 int nn_budget_plan(const nn_budget_in_t *in, const nn_budget_req_t *req, nn_budget_t *out, char *err, size_t errlen) {
-    const uint64_t tight = in->avail > in->reserve ? in->avail - in->reserve : 0;
-    const uint64_t limit = in->ws < tight ? in->ws : tight;
+    const uint64_t limit = gpu_limit(in);
     const uint64_t fixed = in->dense + in->ctx + in->scratch;
-    const uint64_t need_full = fixed + in->embed + in->experts;
+    const uint64_t need_full = fixed + in->experts;
     const int full_fits = need_full <= limit;
     const uint64_t room = limit > fixed ? limit - fixed : 0;
-    const uint64_t lite = (uint64_t)(0.45 * (double)in->experts);
 
     uint64_t want = 0;
     switch (req->tier) {
     case NN_BUDGET_FULL:
         if (!full_fits) {
-            if (in->ws < need_full) {
-                const uint64_t mib = 1ull << 20;
-                const uint64_t want_mb = (need_full / mib + NN_WS_HEADROOM_MB + 511) / 512 * 512;
+            const uint64_t mb = raise_mb(in, need_full);
+            if (mb)
                 snprintf(err, errlen,
-                         "full keeps every expert resident and needs %.2f GB of GPU memory, but macOS lets the GPU "
-                         "use %.2f GB; use auto, balanced or lite, or raise the limit until the next reboot with:\n"
+                         "full keeps every expert resident and needs %.2f GB of GPU memory, but %.2f GB is left "
+                         "for it; use auto, balanced or lite, or raise the limit until the next reboot with:\n"
                          "  sudo sysctl iogpu.wired_limit_mb=%llu",
-                         (double)need_full / 1e9, (double)in->ws / 1e9, (unsigned long long)want_mb);
-            } else
+                         (double)need_full / 1e9, (double)limit / 1e9, (unsigned long long)mb);
+            else
                 snprintf(err, errlen,
-                         "full keeps every expert resident and needs %.2f GB, but only %.2f GB is free; use auto, "
-                         "balanced or lite, or close other apps",
-                         (double)need_full / 1e9, (double)limit / 1e9);
+                         "full keeps every expert resident and needs %.2f GB of GPU memory, more than this %.0f GB "
+                         "Mac can give the GPU%s; use auto, balanced or lite",
+                         (double)need_full / 1e9, (double)in->ram / (1ull << 30),
+                         in->gpu_used ? " beside what other apps hold there" : "");
             return NN_E_UNSUPPORTED;
         }
         set_full(in, req->tier, out);
@@ -103,7 +118,7 @@ int nn_budget_plan(const nn_budget_in_t *in, const nn_budget_req_t *req, nn_budg
         want = room;
         break;
     case NN_BUDGET_BALANCED: want = (uint64_t)(0.65 * (double)in->experts); break;
-    case NN_BUDGET_LITE: want = lite; break;
+    case NN_BUDGET_LITE: want = (uint64_t)(0.45 * (double)in->experts); break;
     case NN_BUDGET_GB: want = req->bytes; break;
     }
 
@@ -111,37 +126,68 @@ int nn_budget_plan(const nn_budget_in_t *in, const nn_budget_req_t *req, nn_budg
         set_full(in, req->tier, out);
         return NN_OK;
     }
+    if (want < NN_BUDGET_FLOOR && req->tier == NN_BUDGET_GB) {
+        snprintf(err, errlen,
+                 "a %.2f GB expert cache is below the 4.00 GB minimum, which keeps SSD reads per token in "
+                 "bounds; ask for 4 or more",
+                 (double)want / 1e9);
+        return NN_E_UNSUPPORTED;
+    }
     if (req->tier != NN_BUDGET_AUTO && want > room) {
         snprintf(err, errlen,
                  "a %.2f GB expert cache needs %.2f GB of GPU memory with the dense weights, one context and the "
-                 "prefill scratch, but only %.2f GB is available; lower it or close other apps",
+                 "fixed scratch, but %.2f GB is left for it; use auto, which takes the largest cache that fits",
                  (double)want / 1e9, (double)(fixed + want) / 1e9, (double)limit / 1e9);
         return NN_E_UNSUPPORTED;
     }
-    if (want > in->experts) want = in->experts;
     if (want < NN_BUDGET_FLOOR) {
-        if (in->ws < fixed + NN_BUDGET_FLOOR)
-            snprintf(err, errlen,
-                     "macOS lets the GPU use %.2f GB on this Mac, less than the %.2f GB the smallest expert cache "
-                     "(4.00 GB) needs",
-                     (double)in->ws / 1e9, (double)(fixed + NN_BUDGET_FLOOR) / 1e9);
-        else
-            snprintf(err, errlen,
-                     "%.2f GB of memory is free; the smallest expert cache (4.00 GB) needs %.2f GB free and lite "
-                     "%.2f GB; close other apps and try again",
-                     (double)in->avail / 1e9, (double)(fixed + NN_BUDGET_FLOOR + in->reserve) / 1e9,
-                     (double)(fixed + lite + in->reserve) / 1e9);
+        snprintf(err, errlen,
+                 "%.2f GB of GPU memory is left for the model on this Mac, less than the %.2f GB the smallest "
+                 "expert cache (4.00 GB) needs with the dense weights, one context and the fixed scratch",
+                 (double)limit / 1e9, (double)(fixed + NN_BUDGET_FLOOR) / 1e9);
         return NN_E_UNSUPPORTED;
     }
     *out = (nn_budget_t){
         .full = 0, .cache = want, .tier = req->tier, .share = in->experts ? (double)want / (double)in->experts : 1.0};
+    fill_split(in, out);
     return NN_OK;
 }
 
-uint64_t nn_mem_available(void) {
-    vm_statistics64_data_t st;
-    mach_msg_type_number_t n = HOST_VM_INFO64_COUNT;
-    if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&st, &n) != KERN_SUCCESS) return 0;
-    const uint64_t pages = (uint64_t)st.free_count + st.inactive_count + st.purgeable_count + st.speculative_count;
-    return pages * (uint64_t)vm_kernel_page_size;
+const char *nn_budget_tier_name(const nn_budget_t *b) {
+    if (b->full) return "full";
+    switch (b->tier) {
+    case NN_BUDGET_AUTO: return "auto";
+    case NN_BUDGET_FULL: return "full";
+    case NN_BUDGET_BALANCED: return "balanced";
+    case NN_BUDGET_LITE: return "lite";
+    case NN_BUDGET_GB: break;
+    }
+    return "custom";
+}
+
+int nn_budget_describe(const nn_budget_t *b, char *out, size_t n) {
+    if (!b || !out || !n) return -1;
+    int k;
+    if (b->full) {
+        k = snprintf(out, n, "memory: full, all experts resident (%.2f GB)", (double)b->weight_bytes / 1e9);
+    } else if (b->tier == NN_BUDGET_GB) {
+        k = snprintf(out, n, "memory: %.2f GB expert cache (%.0f%% of experts), %.2f GB dense", (double)b->cache / 1e9,
+                     b->share * 100.0, (double)b->dense / 1e9);
+    } else {
+        k = snprintf(out, n, "memory: %s, %.2f GB expert cache (%.0f%% of experts), %.2f GB dense",
+                     nn_budget_tier_name(b), (double)b->cache / 1e9, b->share * 100.0, (double)b->dense / 1e9);
+    }
+    if (k < 0 || (size_t)k >= n) {
+        if (n) out[0] = 0;
+        return -1;
+    }
+    if (!b->raise_mb) return 0;
+    const int r = snprintf(out + k, n - (size_t)k,
+                           "\na raised GPU limit runs every expert resident: sudo sysctl iogpu.wired_limit_mb=%llu",
+                           (unsigned long long)b->raise_mb);
+    if (r < 0 || (size_t)r >= n - (size_t)k) {
+        out[0] = 0;
+        return -1;
+    }
+    return 0;
 }
