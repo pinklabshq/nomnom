@@ -36,6 +36,74 @@ static int parse_gb(const char *s, uint64_t *out) {
     return 0;
 }
 
+static uint64_t pool_slots_bytes(uint64_t slots, uint64_t slot_bytes) {
+    const uint64_t seg = 256ull << 20;
+    if (!slot_bytes || slot_bytes > seg) return UINT64_MAX;
+    const uint64_t per = seg / slot_bytes;
+    const uint64_t full = slots / per, rem = slots % per;
+    if (full > (UINT64_MAX - (rem ? rem * slot_bytes : 0)) / seg) return UINT64_MAX;
+    return full * seg + (rem ? rem * slot_bytes : 0);
+}
+
+typedef struct {
+    uint64_t streamed, floor;
+} split_rest_t;
+
+/* the bytes still streamed and the floor of their formats with resident marked, except also skipped */
+static split_rest_t
+split_rest(const nn_budget_layer_t *layers, int n, const uint8_t *resident, int except, uint64_t E) {
+    split_rest_t r = {0, 0};
+    uint64_t slot[2] = {0, 0};
+    for (int i = 0; i < n; i++) {
+        if (resident[i] || i == except) continue;
+        if (layers[i].bytes > UINT64_MAX - r.streamed) {
+            r.streamed = UINT64_MAX;
+        } else r.streamed += layers[i].bytes;
+        const int q = layers[i].xfmt;
+        if ((q == NN_QFMT_NVFP4 || q == NN_QFMT_MXFP8) && !slot[q]) {
+            slot[q] = layers[i].slot_bytes;
+            const uint64_t need = pool_slots_bytes(E, layers[i].slot_bytes);
+            r.floor = need > UINT64_MAX - r.floor ? UINT64_MAX : r.floor + need;
+        }
+    }
+    return r;
+}
+
+void nn_budget_resident_layers(const nn_budget_layer_t *layers,
+                               int n,
+                               int loop_start,
+                               int loop_end,
+                               uint64_t E,
+                               uint64_t bytes,
+                               uint8_t *resident,
+                               nn_budget_split_t *out) {
+    memset(resident, 0, (size_t)n);
+    uint64_t res = 0;
+    for (int pass = 0; pass < 3; pass++) {
+        for (int l = 0; l < n; l++) {
+            const int loop = l >= loop_start && l < loop_end;
+            const int q = layers[l].xfmt;
+            const int take = pass == 0 ? loop : pass == 1 ? !loop && q == NN_QFMT_NVFP4 : !loop && q == NN_QFMT_MXFP8;
+            if (!take) continue;
+            if (layers[l].bytes > bytes - res) goto done;
+            const uint64_t next = res + layers[l].bytes, pool = bytes - next;
+            const split_rest_t rest = split_rest(layers, n, resident, l, E);
+            if ((long double)pool < (long double)rest.streamed * NN_STREAM_SHARE || pool < rest.floor) goto done;
+            resident[l] = 1;
+            res = next;
+        }
+    }
+
+done:;
+    const split_rest_t rest = split_rest(layers, n, resident, -1, E);
+    *out = (nn_budget_split_t){.nresident = 0,
+                               .resident_bytes = res,
+                               .pool_bytes = rest.streamed ? bytes - res : 0,
+                               .streamed_bytes = rest.streamed,
+                               .floor_bytes = rest.floor};
+    for (int i = 0; i < n; i++) out->nresident += resident[i] != 0;
+}
+
 int nn_budget_parse(const char *s, nn_budget_req_t *out) {
     static const struct {
         const char *name;
@@ -150,6 +218,14 @@ int nn_budget_plan(const nn_budget_in_t *in, const nn_budget_req_t *req, nn_budg
     }
     *out = (nn_budget_t){
         .full = 0, .cache = want, .tier = req->tier, .share = in->experts ? (double)want / (double)in->experts : 1.0};
+    if (in->xlayers && in->n_xlayers > 0 && in->xE) {
+        uint8_t resident[256];
+        if (in->n_xlayers <= (int)(sizeof resident / sizeof *resident)) {
+            nn_budget_resident_layers(in->xlayers, in->n_xlayers, in->loop_start, in->loop_end, in->xE, want, resident,
+                                      &out->x);
+            out->xsplit = 1;
+        }
+    }
     fill_split(in, out);
     return NN_OK;
 }
@@ -171,6 +247,14 @@ int nn_budget_describe(const nn_budget_t *b, char *out, size_t n) {
     int k;
     if (b->full) {
         k = snprintf(out, n, "memory: full, all experts resident (%.2f GB)", (double)b->weight_bytes / 1e9);
+    } else if (b->xsplit) {
+        if (b->tier == NN_BUDGET_GB)
+            k = snprintf(out, n, "memory: %.2f GB of experts: %d layers resident, %.2f GB pool, %.2f GB dense",
+                         (double)b->cache / 1e9, b->x.nresident, (double)b->x.pool_bytes / 1e9, (double)b->dense / 1e9);
+        else
+            k = snprintf(out, n, "memory: %s, %.2f GB of experts: %d layers resident, %.2f GB pool, %.2f GB dense",
+                         nn_budget_tier_name(b), (double)b->cache / 1e9, b->x.nresident, (double)b->x.pool_bytes / 1e9,
+                         (double)b->dense / 1e9);
     } else if (b->tier == NN_BUDGET_GB) {
         k = snprintf(out, n, "memory: %.2f GB expert cache (%.0f%% of experts), %.2f GB dense", (double)b->cache / 1e9,
                      b->share * 100.0, (double)b->dense / 1e9);

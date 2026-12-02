@@ -165,12 +165,14 @@ void print_stats(const nn_stats_t *st) {
             "kv %.1f MB | weights %.1f MB | load %.1f ms | rss %.0f MB\n",
             (long long)st->prompt_tokens, st->prefill_ms, pf, (long long)st->gen_tokens, st->decode_ms, de, st->ttft_ms,
             st->kv_reserved_bytes / 1e6, st->weights_bytes / 1e6, st->load_ms, rss_mb());
-    if (st->xcache_bytes)
+    if (st->xcache_bytes || st->xcache_resident_layers)
         fprintf(stderr,
-                "xcache: %s, %.2f GB pool (%.0f%% of experts) | hits %lld | misses %lld | ssd %.2f GB in %.1f ms | "
+                "xcache: %s, %.2f GB pool (%.0f%% of experts), %lld layers resident | hits %lld | misses %lld | ssd "
+                "%.2f GB in %.1f ms | "
                 "hops %.1f ms\n",
-                st->xcache_tier, st->xcache_bytes / 1e9, st->xcache_share * 100.0, (long long)st->xcache_hits,
-                (long long)st->xcache_misses, st->xcache_read_bytes / 1e9, st->xcache_read_ms, st->xcache_hop_ms);
+                st->xcache_tier, st->xcache_bytes / 1e9, st->xcache_share * 100.0,
+                (long long)st->xcache_resident_layers, (long long)st->xcache_hits, (long long)st->xcache_misses,
+                st->xcache_read_bytes / 1e9, st->xcache_read_ms, st->xcache_hop_ms);
     if (st->spec_steps || st->spec_plain) {
         const double acc = st->spec_drafted ? 100.0 * st->spec_accepted / st->spec_drafted : 0;
         fprintf(stderr, "spec: %lld verify steps, %lld/%lld drafts accepted (%.1f%%), %lld plain steps\n",

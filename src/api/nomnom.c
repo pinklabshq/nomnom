@@ -145,8 +145,13 @@ nn_ctx_t *nn_ctx_new(nn_model_t *m) {
     c->st.weights_bytes = nn_exec_model_info(m->x)->weights_bytes;
     c->st.kv_reserved_bytes = nn_exec_ctx_kv_bytes(c->x);
     c->st.xcache_tier = m->memory_tier;
-    c->st.xcache_share = m->memory.full ? 0.0 : m->memory.share;
-    c->st.xcache_bytes = m->memory.full ? 0 : (int64_t)m->memory.cache;
+    if (!m->memory.full) {
+        const uint64_t pool = m->memory.xsplit ? m->memory.x.pool_bytes : m->memory.cache;
+        const uint64_t experts = m->memory.x.resident_bytes + m->memory.x.streamed_bytes;
+        c->st.xcache_share = m->memory.xsplit && experts ? (double)pool / (double)experts : m->memory.share;
+        c->st.xcache_bytes = (int64_t)pool;
+        c->st.xcache_resident_layers = m->memory.xsplit ? m->memory.x.nresident : 0;
+    }
     return c;
 }
 
@@ -342,6 +347,7 @@ const nn_stats_t *nn_stats(nn_ctx_t *c) {
     nn_exec_xcache_stats_t xs;
     nn_exec_model_xcache_stats(c->m->x, &xs);
     c->st.xcache_bytes = (int64_t)xs.pool_bytes;
+    c->st.xcache_resident_layers = xs.resident_layers;
     if (xs.pool_bytes && xs.expert_bytes)
         c->st.xcache_share = xs.pool_bytes < xs.expert_bytes ? (double)xs.pool_bytes / (double)xs.expert_bytes : 1.0;
     c->st.xcache_hits = (int64_t)xs.hits;

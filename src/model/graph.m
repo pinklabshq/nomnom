@@ -380,7 +380,7 @@ static void moe(gx_t *x, const nn_layer_wt_t *L, int l, int v) {
     arg_a(x, ar->route, NN_ROUTER_BUF_ROUTE);
     nn_set_bytes(x->e, &ra, sizeof ra, NN_ROUTER_BUF_ARGS);
     nn_dispatch(x->e, x->p->router, nn_cdiv(m->E, NN_ROUTER_ROWS_PER_TG), 1, 1, NN_ROUTER_TG);
-    if (x->xhop) {
+    if (x->xhop && !L->xresident) {
         const int32_t *ids = (const int32_t *)((const uint8_t *)x->A.contents + ar->route + offsetof(nn_route, ids));
         x->e = nn_xhop_encode(x->xhop, x->cb, x->e, l, ids, 1, (int)m->k);
     }

@@ -87,6 +87,7 @@ static int scan_formats(nn_xcache_t *c, uint64_t *weight, uint64_t *min_bytes, c
     memset(min_bytes, 0, XC_FORMATS * sizeof *min_bytes);
     for (int l = 0; l < NN_LAYERS; l++) {
         const nn_layer_wt_t *L = &w->layer[l];
+        if (L->xresident) continue;
         if (L->xfmt != NN_QFMT_NVFP4 && L->xfmt != NN_QFMT_MXFP8)
             return fail(NN_E_UNSUPPORTED, err, errlen, "layer %d expert format %d has no pool", l, L->xfmt);
         nn_xcache_fmt_t *f = &c->fmt[L->xfmt];
@@ -127,7 +128,7 @@ uint64_t nn_xcache_floor_bytes(const nn_weights_t *w) {
     uint64_t slot[XC_FORMATS] = {0}, total = 0;
     for (int l = 0; l < NN_LAYERS; l++) {
         const nn_layer_wt_t *L = &w->layer[l];
-        if ((L->xfmt != NN_QFMT_NVFP4 && L->xfmt != NN_QFMT_MXFP8) || slot[L->xfmt]) continue;
+        if (L->xresident || (L->xfmt != NN_QFMT_NVFP4 && L->xfmt != NN_QFMT_MXFP8) || slot[L->xfmt]) continue;
         for (int p = 0; p < NN_XPARTS; p++) slot[L->xfmt] += align16(L->xsrc[p].raw);
     }
     for (int q = 0; q < XC_FORMATS; q++)
@@ -144,7 +145,7 @@ static int split_budget(
         min_sum += min_bytes[q];
         weight_sum += weight[q];
     }
-    if (!weight_sum) return fail(NN_E_UNSUPPORTED, err, errlen, "no quantized expert layers");
+    if (!weight_sum) return NN_OK;
     if (bytes < min_sum)
         return fail(NN_E_UNSUPPORTED, err, errlen,
                     "expert pool of %llu bytes cannot hold %d slots of each format (%llu needed)",
@@ -274,7 +275,7 @@ int nn_xcache_new(nn_xcache_t **out, nn_weights_t *w, nn_gpu_t *g, uint64_t byte
         uint64_t pool_bytes = 0;
         for (int q = 0; rc == NN_OK && q < XC_FORMATS; q++)
             if (c->fmt[q].present) rc = fmt_alloc(&c->fmt[q], g, all, &pool_bytes, err, errlen);
-        if (rc == NN_OK) {
+        if (rc == NN_OK && all.count) {
             c->residency = nn_gpu_residency_new(g, all, err, errlen);
             if (!c->residency) rc = NN_E_GPU;
         }

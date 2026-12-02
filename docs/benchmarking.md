@@ -91,7 +91,7 @@ The table's columns:
 |---|---|
 | `memory` | the setting, as given |
 | `tier` | the plan it opened with: `full`, `auto`, `balanced`, `lite` or `custom` (a GB number) |
-| `pool GB` | the expert pool the plan chose; 0 in Full mode |
+| `pool GB` | the streamed expert pool after the resident-layer split; 0 in Full mode |
 | `pp tok/s`, `tg tok/s`, `ttft ms` | the medians of section 1 |
 | `miss/tok` | expert-pool misses during the decode run, per generated token |
 | `SSD MB/s` | expert bytes read during the decode run divided by the time spent reading them |

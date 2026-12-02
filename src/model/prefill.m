@@ -329,7 +329,7 @@ static void moe(px_t *x, const nn_layer_wt_t *L, int l, int v, size_t yo) {
     sx(x, P->tiles, NN_MGRP_BUF_TILES);
     nn_set_bytes(x->e, &ga, sizeof ga, NN_MGRP_BUF_ARGS);
     nn_dispatch(x->e, x->pp->group, 1, 1, 1, NN_MGRP_TG);
-    if (x->xhop) {
+    if (x->xhop && !L->xresident) {
         const int32_t *ids = (const int32_t *)((const uint8_t *)x->X.contents + P->rids);
         x->e = nn_xhop_encode(x->xhop, x->cb, x->e, l, ids, T, k);
     }

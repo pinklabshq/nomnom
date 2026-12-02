@@ -40,15 +40,15 @@ typedef struct nn_xcache {
     int16_t *slot_of; /* [NN_LAYERS][E], per layer; -1 when absent */
     nn_xcache_fmt_t fmt[2];
     id residency;
-    pthread_mutex_t st_lock; /* counters only; the listener still owns the pool itself */
+    pthread_mutex_t st_lock; /* counters only; the service thread still owns the pool itself */
     nn_xcache_stats_t st;
 } nn_xcache_t;
 
-/* Creates a pool of bytes shared between the expert formats in proportion to their checkpoint bytes.
- * Every format present gets at least E slots or the open fails with NN_E_UNSUPPORTED. Nothing is
- * preloaded. NN_OK, or NN_E_* with err set. */
+/* Creates a pool of bytes shared between the streamed layers' expert formats in proportion to their
+ * checkpoint bytes. Every streamed format gets at least E slots or the open fails with NN_E_UNSUPPORTED.
+ * Nothing is preloaded. NN_OK, or NN_E_* with err set. */
 int nn_xcache_new(nn_xcache_t **out, nn_weights_t *w, nn_gpu_t *g, uint64_t bytes, char *err, size_t errlen);
-/* the smallest pool that holds E slots of every format w has */
+/* the smallest pool that holds E slots of every streamed format w has */
 uint64_t nn_xcache_floor_bytes(const nn_weights_t *w);
 void nn_xcache_free(nn_xcache_t *c, nn_gpu_t *g);
 

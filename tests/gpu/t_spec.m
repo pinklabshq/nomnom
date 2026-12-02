@@ -741,7 +741,7 @@ static uint64_t cache_floor_bytes(const char *ckpt) {
     char err[512];
     nn_weights_t *w = NULL;
     uint64_t bytes = 0;
-    if (nn_weights_open(&w, ckpt, 1, err, sizeof err) == NN_OK) bytes = nn_xcache_floor_bytes(w);
+    if (nn_weights_open(&w, ckpt, 1, 0, err, sizeof err) == NN_OK) bytes = nn_xcache_floor_bytes(w);
     nn_weights_free(w, NULL);
     /* 1 byte fails the cached open instead of silently opening Full */
     return bytes ? bytes : 1;

@@ -25,6 +25,9 @@ typedef struct {
 /* largest prefill chunk: embed_gather_T's ids go in through setBytes, which takes at most 4 KB */
 #define NN_CHUNK_MAX 512
 
+/* token-by-token prompt command buffers allowed before the encoder waits for the oldest */
+#define NN_INFLIGHT 8
+
 /* Plans the checkpoint's memory use before any GPU buffer exists: its byte split, the device's working
  * set, the GPU memory other processes hold, the physical memory, one context of ctx positions and the
  * fixed scratch, through nn_budget_plan. NN_OK, or NN_E_* with err set. */
@@ -32,10 +35,11 @@ int nn_exec_model_plan(
     const char *path, int64_t ctx, const nn_budget_req_t *req, nn_budget_t *out, char *err, size_t errlen);
 
 /* Opens the checkpoint directory path with ctx positions for each context; max_chunk bounds each
- * weight buffer (0 = the device limit). xcache is the expert pool's bytes: 0 keeps every expert
- * resident, nonzero runs cache mode. Fails with NN_E_UNSUPPORTED, before mapping any weights, when
- * the weights (without the cached experts and paged embedding), the pool and a context exceed the device's
- * recommended working set (err names the sysctl that raises it). NN_OK, or NN_E_* with err set. */
+ * weight buffer (0 = the device limit). xcache is the expert-memory budget: 0 keeps every expert
+ * resident, nonzero runs cache mode and splits it into whole resident layers and the streamed pool. Fails with
+ * NN_E_UNSUPPORTED, before mapping any weights, when the weights (without the cached experts and paged embedding), the
+ * pool and a context exceed the device's recommended working set (err names the sysctl that raises it). NN_OK, or
+ * NN_E_* with err set. */
 int nn_exec_model_open(
     nn_exec_model_t **out, const char *path, int64_t ctx, size_t max_chunk, uint64_t xcache, char *err, size_t errlen);
 void nn_exec_model_close(nn_exec_model_t *m);
@@ -44,10 +48,11 @@ const nn_exec_info_t *nn_exec_model_info(const nn_exec_model_t *m);
 typedef struct {
     uint64_t pool_bytes;
     uint64_t expert_bytes; /* every expert tensor byte in the checkpoint */
+    int resident_layers;   /* expert layers held outside the pool */
     uint64_t hits, misses;
     uint64_t read_bytes;
     double read_ms; /* wall time reading expert bytes from SSD */
-    double hop_ms;  /* wall time in cache-mode listener blocks */
+    double hop_ms;  /* wall time in cache-mode service thread work */
 } nn_exec_xcache_stats_t;
 /* model-wide expert-pool counters; zero in Full mode */
 void nn_exec_model_xcache_stats(const nn_exec_model_t *m, nn_exec_xcache_stats_t *out);
