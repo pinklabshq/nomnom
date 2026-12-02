@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "gpu/device.h"
 #include "nomnom/nomnom.h"
@@ -15,6 +16,7 @@ struct nn_xhop {
     id<MTLSharedEvent> ev;
     MTLSharedEventListener *listener;
     _Atomic uint64_t n;
+    _Atomic uint64_t service_ns;
     pthread_mutex_t lock;
     int err;
     char msg[512];
@@ -89,6 +91,8 @@ id<MTLComputeCommandEncoder> nn_xhop_encode(nn_xhop_t *h,
                          if (ev.signaledValue < wait) ev.signaledValue = wait;
                          return;
                      }
+                     struct timespec ts0;
+                     clock_gettime(CLOCK_MONOTONIC, &ts0);
                      uint8_t seen[NN_ROUTER_MAX_E] = {0};
                      int32_t uniq[NN_ROUTER_MAX_E];
                      int nu = 0, bad = 0, bad_id = 0;
@@ -113,10 +117,17 @@ id<MTLComputeCommandEncoder> nn_xhop_encode(nn_xhop_t *h,
                          const int rc = nn_xcache_grant(xc, layer, uniq, nu, msg, sizeof msg);
                          if (rc != NN_OK) note(h, NN_E_IO, msg);
                      }
+                     struct timespec ts1;
+                     clock_gettime(CLOCK_MONOTONIC, &ts1);
+                     const uint64_t ns = (uint64_t)(ts1.tv_sec - ts0.tv_sec) * 1000000000ull +
+                                         (uint64_t)(ts1.tv_nsec - ts0.tv_nsec);
+                     atomic_fetch_add(&h->service_ns, ns);
                      if (ev.signaledValue < wait) ev.signaledValue = wait;
                  }];
     return [cb computeCommandEncoder];
 }
+
+uint64_t nn_xhop_service_ns(const nn_xhop_t *h) { return h ? atomic_load(&h->service_ns) : 0; }
 
 int nn_xhop_error(nn_xhop_t *h, char *err, size_t errlen) {
     if (!h) return NN_OK;

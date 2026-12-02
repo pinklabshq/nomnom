@@ -246,7 +246,7 @@ int cmd_bench(int argc, char **argv) {
     if (sysctlbyname("hw.memsize", &mem, &mem_len, NULL, 0) != 0) mem = 0;
     power_source(power, sizeof power);
 
-    const nn_open_opts_t oo = {.ctx = nn ? pp + tg + 16 : (pp > tg ? pp : tg) + 16};
+    const nn_open_opts_t oo = {.ctx = nn ? pp + tg + 16 : (pp > tg ? pp : tg) + 16, .memory = "full"};
     nn_model_t *m = NULL;
     if (nn_model_open(path, &oo, &m) != NN_OK) {
         fprintf(stderr, "model load failed: %s\n", nn_last_error());

@@ -120,8 +120,9 @@ int cmd_chat(int argc, char **argv) {
     if (bad) {
         fprintf(stderr, "usage: nomnom chat (--model <model> | <checkpoint-dir>) [--system <text>] [--effort <level>]\n"
                         "                   [-n N (0 = until EOS)] [--temp T] [--top-k K] [--top-p P] [--min-p M]\n"
-                        "                   [--seed S] [--stop <text>]... [--ctx C] [--stats]\n"
+                        "                   [--seed S] [--stop <text>]... [--ctx C] [--memory M] [--stats]\n"
                         "model: inkling-2-mini, an org/repo id, or a checkpoint directory.\n"
+                        "memory: auto (default), full, balanced, lite, or cache GB.\n"
                         "Reads one user turn per line; /quit or end of input leaves.\n");
         return 2;
     }
@@ -129,7 +130,7 @@ int cmd_chat(int argc, char **argv) {
     if (cli_resolve_model(o.model, model_path, sizeof model_path) != 0) return 1;
     o.model = model_path;
     nn_model_t *m = NULL;
-    if (nn_model_open(o.model, &o.open, &m) != NN_OK) {
+    if (cli_open_model(o.model, &o.open, &m) != NN_OK) {
         fprintf(stderr, "model load failed: %s\n", nn_last_error());
         return 1;
     }

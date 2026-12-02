@@ -473,6 +473,7 @@ static int load_experts(nn_weights_t *w, nn_layer_wt_t *L, int l, char *err, siz
         if (t[k]->nbytes % (uint64_t)E)
             return fail(NN_E_FORMAT, err, errlen, "tensor %s does not split into whole experts", t[k]->name);
         L->xsrc[k] = (nn_xsrc_t){.shard = t[k]->shard_index, .off = t[k]->offset, .raw = t[k]->nbytes / (uint64_t)E};
+        w->expert_bytes += t[k]->nbytes;
     }
     L->xfmt = nv ? NN_QFMT_NVFP4 : NN_QFMT_MXFP8;
     __unsafe_unretained id<MTLBuffer> buf[NN_XPARTS] = {nil};
@@ -623,6 +624,7 @@ static int load_layer(nn_weights_t *w, int l, char *err, size_t errlen) {
 static int walk(nn_weights_t *w, char *err, size_t errlen) {
     const int64_t D = w->dm.D;
     w->own_at = 0;
+    w->expert_bytes = 0;
     int rc = resolve(w, &w->embed, F_BF16, 2, w->dm.V, D, 0, err, errlen, "embed.weight");
     if (rc == NN_OK) rc = resolve(w, &w->embed_norm, F_BF16, 1, D, 0, 0, err, errlen, "embed_norm.weight");
     if (rc == NN_OK) rc = resolve(w, &w->norm, F_BF16, 1, D, 0, 0, err, errlen, "norm.weight");

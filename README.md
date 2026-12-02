@@ -29,13 +29,19 @@ Homebrew installs a prebuilt macOS arm64 binary; no compiler is needed. To insta
 
 Upgrade with `brew upgrade nomnom`.
 
-Requirements: Apple Silicon, macOS 15 or later, and at least 24 GB of memory. The checkpoint's tensors hold 18.9 GB on the GPU, and a context adds up to 1.25 GB more. On a 24 GB Mac that is above Metal's default 19.07 GB working set, so the first open fails and prints the command that raises the limit until the next reboot:
+Requirements: Apple Silicon, macOS 15 or later, and 24 GB of memory or more recommended; smaller Macs run with a smaller expert cache. By default `auto` opens the model with every expert resident when that fits memory, and otherwise with as large an expert cache as memory leaves; the rest stream from the checkpoint. A 24 GB Mac can run without changing the GPU wired limit.
+
+`run`, `chat`, `serve` and `ppl` accept `--memory`:
+
+- `auto` (the default): Full when it fits, otherwise the largest expert cache memory leaves
+- `full`: every expert resident; when it does not fit, the error names the `sudo sysctl iogpu.wired_limit_mb=<N>` value that would make room until the next reboot
+- `balanced`: about 65% of the expert bytes in the cache
+- `lite`: about 45%
+- a number: cache size in GB, 4 or more, such as `--memory 7.5`
 
 ```bash
-sudo sysctl iogpu.wired_limit_mb=<N>
+nomnom serve --model inkling-2-mini --memory balanced
 ```
-
-Run it once per boot; use the value the error prints.
 
 ## Run
 
@@ -90,7 +96,7 @@ The default bind is localhost. `--host 0.0.0.0` exposes the server to your netwo
 
 ## Why it is fast
 
-- **The checkpoint's own precision.** Dense tensors and the unembedding stay bf16, the experts keep their NVFP4 and MXFP8 encodings, and only the tensors the graph reads are made resident. The weights stay on the GPU at 18.9 GB, which is why a 24 GB Mac needs the wired-limit setting above.
+- **The checkpoint's own precision.** Dense tensors and the unembedding stay bf16, and the experts keep their NVFP4 and MXFP8 encodings. When every expert does not fit, a bounded resident pool holds recently used experts and the rest stream straight from the checkpoint.
 - **Batched prefill.** Prompt chunks of up to 512 tokens run as one command buffer with batched GEMM and attention kernels.
 - **Speculative decode.** Prompt-lookup drafting is always on: one multi-row step verifies the drafts and the target's own next token.
 - **Continuous batching.** Up to 16 requests decode in one pass over the weights; new requests join between steps.
@@ -98,7 +104,7 @@ The default bind is localhost. `--host 0.0.0.0` exposes the server to your netwo
 
 ## Benchmarks
 
-Inkling-2-Mini, Apple M4 Pro 24 GB, macOS 27.2, AC power, 2K context, 256 greedy output tokens, real prose prompts, each engine's speculative path enabled. nomnom runs the official checkpoint at its own precision (18.9 GB resident, measured 2026-12-01); the other engines are the 4-bit builds of the 2026-11-28 comparison, so the rows differ in precision as well as engine. Higher is better.
+Inkling-2-Mini, Apple M4 Pro 24 GB, macOS 27.2, AC power, 2K context, 256 greedy output tokens, real prose prompts, each engine's speculative path enabled. nomnom runs the official checkpoint at its own precision in Full mode (18.9 GB resident, measured 2026-12-01); the other engines are the 4-bit builds of the 2026-11-28 comparison, so the rows differ in precision as well as engine. Higher is better.
 
 | Engine | Weights | Single stream (tok/s) | Four streams (tok/s) |
 |---|---|---:|---:|
@@ -108,7 +114,7 @@ Inkling-2-Mini, Apple M4 Pro 24 GB, macOS 27.2, AC power, 2K context, 256 greedy
 | llama.cpp `1f8baae` | IQ4_NL, 17.63 GB | 25.5 | 46.6 |
 | MLX-LM 0.32.3 | affine 4-bit, 17.33 GB | 24.4 | 19.5 |
 
-The four-stream figure is wall-clock throughput including prefill. With 18.9 GB of weights resident, a 24 GB Mac has about 5 GB left for everything else, and four 700-900-token prompts queued at once took up to 26 s to first token. Measured without the prefill, the decode steps of four streams run at 78.4 tok/s in total (`nomnom bench --streams 4`).
+The four-stream figure is wall-clock throughput including prefill, measured in Full mode. With 18.9 GB of weights resident, a 24 GB Mac has about 5 GB left for everything else, and four 700-900-token prompts queued at once took up to 26 s to first token. Measured without the prefill, the decode steps of four streams run at 78.4 tok/s in total (`nomnom bench --streams 4`).
 
 On the synthetic protocol, `nomnom bench` measures `pp512` 579.2 and 558.0 tok/s and `tg128` 41.0 and 39.6 tok/s in two runs. Decoding always speculates, and on random token ids it accepts 17 of 40 drafts. On a prompt that asks for a passage to be copied, the drafter's acceptance rises to 90% and decoding reaches 58.8 tok/s. Logits match the former container build of the same official weights exactly: KL 0 and identical NLL over 27,904 positions.
 
@@ -135,7 +141,7 @@ Protocol, per-run spread, memory flags, failed loads and raw records: [bench/res
 
 ## C API
 
-The CLI is built on `build/libnomnom.a`, whose API is declared in [`include/nomnom/nomnom.h`](include/nomnom/nomnom.h). `nn_model_open` opens a checkpoint directory, `nn_ctx_new` creates a sequence, and `nn_generate` streams tokens through a callback. Link with `-framework Metal -framework Foundation`.
+The CLI is built on `build/libnomnom.a`, whose API is declared in [`include/nomnom/nomnom.h`](include/nomnom/nomnom.h). `nn_model_open` opens a checkpoint directory, `nn_ctx_new` creates a sequence, and `nn_generate` streams tokens through a callback. Link with `-framework Metal -framework Foundation -framework IOKit`.
 
 ## Development
 

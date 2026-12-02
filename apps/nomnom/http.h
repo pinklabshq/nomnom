@@ -16,6 +16,7 @@ typedef struct {
     const char *host;
     int port;
     int64_t ctx;
+    const char *memory;
     int parallel;     /* contexts, 1..NN_BATCH_MAX */
     int ignore_tools; /* accept requests with tool definitions and drop them */
     const char *prefix_cache;

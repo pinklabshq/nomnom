@@ -88,7 +88,7 @@ static void report(const char *name, const score_t *s, int ties) {
 
 /* greedy generation of N_GEN_LONG tokens after the prompt with the given prefill chunk; 0 on success */
 static int generate(const char *model, int chunk, const int32_t *ids, int T, int32_t *out) {
-    const nn_open_opts_t oo = {.ctx = MAX_T, .chunk = chunk};
+    const nn_open_opts_t oo = {.ctx = MAX_T, .chunk = chunk, .memory = "full"};
     const nn_gen_params_t gp = {.max_tokens = N_GEN_LONG, .ignore_eos = 1};
     nn_model_t *m = NULL;
     if (nn_model_open(model, &oo, &m) != NN_OK) return -1;
@@ -200,7 +200,7 @@ int main(void) {
     if (!ids || !want) return 1;
 
     nn_model_t *m = NULL;
-    const nn_open_opts_t oo = {.ctx = MAX_T};
+    const nn_open_opts_t oo = {.ctx = MAX_T, .memory = "full"};
     const int orc = nn_model_open(model, &oo, &m);
     if (orc == NN_E_UNSUPPORTED) {
         printf("full model does not fit (%s); running the internal checks in cache mode\n", nn_last_error());

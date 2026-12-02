@@ -1,5 +1,7 @@
 #include "model/exec.h"
 
+#import <IOKit/IOKitLib.h>
+
 #include <errno.h>
 #include <stdarg.h>
 #include <fcntl.h>
@@ -68,8 +70,6 @@ static uint64_t resident_bytes(const nn_exec_model_t *m, int n) {
 
 /* Weights, one context and a full prefill chunk's scratch must fit the GPU working set before anything
  * is mapped. The fix names a wired limit that leaves the system NN_OS_RESERVE_MB. */
-#define NN_OS_RESERVE_MB 3072
-#define NN_WS_HEADROOM_MB 512
 static int fits(const nn_exec_model_t *m, char *err, size_t errlen) {
     const uint64_t need = resident_bytes(m, 1) + nn_pf_layout(&m->w->dm, NN_CHUNK_MAX).total;
     const uint64_t have = m->gpu->dev.recommendedMaxWorkingSetSize;
@@ -92,18 +92,70 @@ static int fits(const nn_exec_model_t *m, char *err, size_t errlen) {
     return NN_E_UNSUPPORTED;
 }
 
-int nn_exec_model_open(
-    nn_exec_model_t **out, const char *path, int64_t ctx, size_t max_chunk, uint64_t xcache, char *err, size_t errlen) {
+/* GPU memory in use by every process, from the accelerators' PerformanceStatistics; 0 when IOKit
+ * does not say. It counts against the same wired limit as this model's buffers. */
+static uint64_t gpu_in_use(void) {
+    io_iterator_t it;
+    if (IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOAccelerator"), &it) != KERN_SUCCESS)
+        return 0;
+    uint64_t total = 0;
+    for (io_object_t s; (s = IOIteratorNext(it)); IOObjectRelease(s)) {
+        CFTypeRef ps = IORegistryEntryCreateCFProperty(s, CFSTR("PerformanceStatistics"), kCFAllocatorDefault, 0);
+        if (!ps) continue;
+        if (CFGetTypeID(ps) == CFDictionaryGetTypeID()) {
+            CFTypeRef n = CFDictionaryGetValue((CFDictionaryRef)ps, CFSTR("In use system memory"));
+            int64_t v = 0;
+            if (n && CFGetTypeID(n) == CFNumberGetTypeID() &&
+                CFNumberGetValue((CFNumberRef)n, kCFNumberSInt64Type, &v) && v > 0)
+                total += (uint64_t)v;
+        }
+        CFRelease(ps);
+    }
+    IOObjectRelease(it);
+    return total;
+}
+
+int nn_exec_model_plan(
+    const char *path, int64_t ctx, const nn_budget_req_t *req, nn_budget_t *out, char *err, size_t errlen) {
+    nn_weights_t *w = NULL;
+    int rc = nn_weights_open(&w, path, 1, err, errlen);
+    if (rc != NN_OK) return rc;
+    id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+    if (!dev) {
+        snprintf(err, errlen, "no Metal device");
+        nn_weights_free(w, NULL);
+        return NN_E_GPU;
+    }
+    const uint64_t rb = nn_rollback_layout(&w->dm, nn_rows_unsupported(w) ? 1 : NN_RB_MAX).total;
+    /* the IOKit figure is device-wide: leave out what this process already holds, such as another model */
+    const uint64_t used = gpu_in_use(), own = (uint64_t)dev.currentAllocatedSize;
+    const nn_budget_in_t in = {
+        .ws = dev.recommendedMaxWorkingSetSize,
+        .ram = (uint64_t)NSProcessInfo.processInfo.physicalMemory,
+        .gpu_used = used > own ? used - own : 0,
+        .dense = w->bytes,
+        .experts = w->expert_bytes,
+        .ctx = nn_ctx_bytes(&w->dm, ctx),
+        .scratch = nn_pf_layout(&w->dm, NN_CHUNK_MAX).total + rb,
+    };
+    rc = nn_budget_plan(&in, req, out, err, errlen);
+    nn_weights_free(w, NULL);
+    return rc;
+}
+
+static int open_with_weights(
+    nn_exec_model_t **out, nn_weights_t *w, int64_t ctx, size_t max_chunk, uint64_t xcache, char *err, size_t errlen) {
     *out = NULL;
     nn_exec_model_t *m = calloc(1, sizeof *m);
     if (!m) {
+        nn_weights_free(w, NULL);
         snprintf(err, errlen, "out of memory");
         return NN_E_IO;
     }
     m->ctx = ctx;
     m->xcache_bytes = xcache;
-    int rc = nn_weights_open(&m->w, path, xcache != 0, err, errlen);
-    if (rc == NN_OK) rc = nn_gpu_init(&m->gpu, err, errlen) == 0 ? NN_OK : NN_E_GPU;
+    m->w = w;
+    int rc = nn_gpu_init(&m->gpu, err, errlen) == 0 ? NN_OK : NN_E_GPU;
     if (rc == NN_OK) rc = fits(m, err, errlen);
     if (rc == NN_OK) rc = nn_weights_load(m->w, m->gpu, max_chunk, xcache != 0, err, errlen);
     if (rc == NN_OK && xcache) rc = nn_xcache_new(&m->xc, m->w, m->gpu, xcache, err, errlen);
@@ -122,6 +174,14 @@ int nn_exec_model_open(
     return NN_OK;
 }
 
+int nn_exec_model_open(
+    nn_exec_model_t **out, const char *path, int64_t ctx, size_t max_chunk, uint64_t xcache, char *err, size_t errlen) {
+    nn_weights_t *w = NULL;
+    const int rc = nn_weights_open(&w, path, xcache != 0, err, errlen);
+    if (rc != NN_OK) return rc;
+    return open_with_weights(out, w, ctx, max_chunk, xcache, err, errlen);
+}
+
 void nn_exec_model_close(nn_exec_model_t *m) {
     if (!m) return;
     for (int r = 0; r <= NN_ROWS_MAX; r++) m->rows[r] = (nn_rows_pipes_t){0};
@@ -138,6 +198,21 @@ void nn_exec_model_close(nn_exec_model_t *m) {
 }
 
 const nn_exec_info_t *nn_exec_model_info(const nn_exec_model_t *m) { return &m->info; }
+
+void nn_exec_model_xcache_stats(const nn_exec_model_t *m, nn_exec_xcache_stats_t *out) {
+    if (!out) return;
+    memset(out, 0, sizeof *out);
+    if (!m || !m->xc) return;
+    nn_xcache_stats_t st;
+    nn_xcache_stats(m->xc, &st);
+    out->pool_bytes = st.pool_bytes;
+    out->expert_bytes = m->w->expert_bytes;
+    out->hits = st.hits;
+    out->misses = st.misses;
+    out->read_bytes = st.bytes_read;
+    out->read_ms = st.read_s * 1000.0;
+    out->hop_ms = (double)nn_xhop_service_ns(m->xhop) / 1e6;
+}
 
 /* a context beyond the first must also leave room for a full prefill chunk's scratch */
 static int ctx_room(const nn_exec_model_t *m, char *err, size_t errlen) {
