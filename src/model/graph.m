@@ -490,14 +490,26 @@ void nn_graph_encode(id<MTLCommandBuffer> cb,
     x.e = [cb computeCommandEncoder];
 
     /* T1 */
-    const nn_embed_args ea = {(int32_t)w->dm.D, id < 0 ? 0 : id};
+    nn_wt_t table = w->embed;
+    int row = id, byid = id < 0;
+    if (xhop) {
+        const size_t eo = nn_xhop_embed_decode_off(xhop, c->pos);
+        table = nn_xhop_embed_wt(xhop, eo, 1);
+        /* contexts share this ring and their pipelined steps need not be 16 positions apart, so even a
+         * known id goes through the hop: its copy is ordered behind the earlier command buffer */
+        const int32_t *picked =
+            id < 0 ? (const int32_t *)((const uint8_t *)c->arena.contents + ar->ids + prev * 4) : NULL;
+        x.e = nn_xhop_embed_encode(xhop, cb, x.e, picked, id, eo);
+        row = byid = 0;
+    }
+    const nn_embed_args ea = {(int32_t)w->dm.D, row};
     PROF(&x, NN_PG_EMBED);
-    arg_w(&x, &w->embed, NN_EMBED_BUF_W);
-    nn_set_buf(x.e, w->embed.sbuf, w->embed.soff, NN_EMBED_BUF_S);
+    arg_w(&x, &table, NN_EMBED_BUF_W);
+    nn_set_buf(x.e, table.sbuf, table.soff, NN_EMBED_BUF_S);
     arg_a(&x, ar->emb, NN_EMBED_BUF_OUT);
     nn_set_bytes(x.e, &ea, sizeof ea, NN_EMBED_BUF_ARGS);
-    if (id < 0) arg_a(&x, ar->ids + prev * 4, NN_EMBED_BUF_ID);
-    nn_dispatch(x.e, p->embed[id < 0], nn_cdiv(w->dm.D, NN_EMBED_TG), 1, 1, NN_EMBED_TG);
+    if (byid) arg_a(&x, ar->ids + prev * 4, NN_EMBED_BUF_ID);
+    nn_dispatch(x.e, p->embed[byid], nn_cdiv(w->dm.D, NN_EMBED_TG), 1, 1, NN_EMBED_TG);
     rmsw(&x, ar->emb, &w->embed_norm, S(&x, 0), 1);
 
     for (int v = 0; v < NN_VISITS; v++) {

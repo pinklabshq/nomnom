@@ -289,6 +289,22 @@ resolve_rows(nn_weights_t *w, nn_wt_t *o, int64_t rows, int64_t cols, char *err,
     return bind(w, o, t, (uint64_t)rows * (uint64_t)cols * 2, err, errlen);
 }
 
+/* The input embedding. Cache mode keeps it in the shard map instead: embed_src locates its rows,
+ * and no span or owned copy is planned. */
+static int resolve_embed(nn_weights_t *w, char *err, size_t errlen) {
+    const hf_tensor_t *t = tensor(w, "embed.weight");
+    if (!t) return fail(NN_E_FORMAT, err, errlen, "tensor embed.weight is missing");
+    if (t->dtype != ST_BF16 || t->ndim != 2 || t->shape[0] != w->dm.V || t->shape[1] != w->dm.D)
+        return fail(NN_E_FORMAT, err, errlen, "tensor %s: expected bf16 [%lld, %lld]", t->name,
+                    (long long)w->dm.V, (long long)w->dm.D);
+    const uint64_t row = (uint64_t)w->dm.D * 2;
+    w->embed = (nn_wt_t){.fmt = NN_FMT_BF16, .rows = w->dm.V, .cols = w->dm.D};
+    w->embed_src = (nn_embed_src_t){.shard = t->shard_index, .off = t->offset, .row = row};
+    w->embed_bytes = row * (uint64_t)w->dm.V;
+    if (w->xcached) return 0;
+    return bind(w, &w->embed, t, w->embed_bytes, err, errlen);
+}
+
 /* Copies the BF16 tensors parts[0..n) of layer l, each [rows_i, cols], one after another into the owned
  * buffer as one [sum rows_i, cols] tensor. */
 static int concat_bf16(nn_weights_t *w,
@@ -625,7 +641,7 @@ static int walk(nn_weights_t *w, char *err, size_t errlen) {
     const int64_t D = w->dm.D;
     w->own_at = 0;
     w->expert_bytes = 0;
-    int rc = resolve(w, &w->embed, F_BF16, 2, w->dm.V, D, 0, err, errlen, "embed.weight");
+    int rc = resolve_embed(w, err, errlen);
     if (rc == NN_OK) rc = resolve(w, &w->embed_norm, F_BF16, 1, D, 0, 0, err, errlen, "embed_norm.weight");
     if (rc == NN_OK) rc = resolve(w, &w->norm, F_BF16, 1, D, 0, 0, err, errlen, "norm.weight");
     /* only the first unpadded_vocab_size rows reach the logits (ambiguity 22) */
@@ -700,8 +716,13 @@ static int wrap_spans(nn_weights_t *w, nn_gpu_t *g, size_t max_chunk, char *err,
                         (unsigned long long)(end - start), (unsigned long long)dev_max);
         for (i++; i < w->n_spans && w->spans[i].shard == shard && w->spans[i].lo - end <= NN_WT_GAP &&
                   align_up(w->spans[i].hi, page) - start <= max_chunk;
-             i++)
+             i++) {
+            /* a small embedding would otherwise ride in a gap the filler spans did not need */
+            const nn_embed_src_t es = w->embed_src;
+            if (w->xcached && shard == es.shard && end <= es.off && w->spans[i].lo >= es.off + w->embed_bytes)
+                break;
             end = w->spans[i].hi;
+        }
         const hf_shard_t *s = &w->hf->shards[shard];
         id<MTLBuffer> b = nn_gpu_wrap(g, s->map + start, (size_t)(end - start));
         if (!b)

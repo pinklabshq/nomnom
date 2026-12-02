@@ -64,7 +64,8 @@ struct nn_exec_ctx {
 static uint64_t resident_bytes(const nn_exec_model_t *m, int n) {
     const nn_dims_t *dm = &m->w->dm;
     const uint64_t rb = nn_rollback_layout(dm, nn_rows_unsupported(m->w) ? 1 : NN_RB_MAX).total;
-    return (uint64_t)m->w->bytes + m->xcache_bytes + (uint64_t)n * nn_ctx_bytes(dm, m->ctx) + rb +
+    const uint64_t stage = m->xcache_bytes ? nn_xhop_embed_stage_bytes(dm) : 0;
+    return (uint64_t)m->w->bytes + m->xcache_bytes + stage + (uint64_t)n * nn_ctx_bytes(dm, m->ctx) + rb +
            (n > 1 ? nn_rows_layout(dm, NN_ROWS_MAX, m->ctx).total : 0);
 }
 
@@ -134,9 +135,11 @@ int nn_exec_model_plan(
         .ram = (uint64_t)NSProcessInfo.processInfo.physicalMemory,
         .gpu_used = used > own ? used - own : 0,
         .dense = w->bytes,
+        .embed = w->embed_bytes,
         .experts = w->expert_bytes,
         .ctx = nn_ctx_bytes(&w->dm, ctx),
         .scratch = nn_pf_layout(&w->dm, NN_CHUNK_MAX).total + rb,
+        .embed_stage = nn_xhop_embed_stage_bytes(&w->dm),
     };
     rc = nn_budget_plan(&in, req, out, err, errlen);
     nn_weights_free(w, NULL);
@@ -960,24 +963,33 @@ int nn_exec_prefill(nn_exec_ctx_t *c, const int32_t *ids, size_t n, int chunk, f
     for (size_t i = 0, k = 0; i < n && rc == NN_OK; k++) {
         const int T = n - i < (size_t)m->pf_T ? (int)(n - i) : m->pf_T;
         @autoreleasepool {
-            /* every buffer the encoder binds is owned by the model or the context and outlives the wait */
-            id<MTLCommandBuffer> cb = [m->gpu->queue commandBufferWithUnretainedReferences];
-            nn_pf_encode(cb, &m->pipes, m->w, &c->b, m->pf, ids + i, T,
-                         rows                 ? NN_PF_ROWS
-                         : i + (size_t)T == n ? NN_PF_LOGITS
-                                              : 0,
-                         m->xhop);
-            for (int t = 0; t < T; t++) hist_push(c, ids[i + (size_t)t]);
-            [cb commit];
-            if (fly[k % 2]) rc = check_cb(c, fly[k % 2], err, errlen);
-            fly[k % 2] = cb;
-            for (int r0 = 0; rows && rc == NN_OK && r0 < T; r0 += NN_PF_HEAD_ROWS) {
-                const int nr = T - r0 < NN_PF_HEAD_ROWS ? T - r0 : NN_PF_HEAD_ROWS;
-                id<MTLCommandBuffer> hb = [m->gpu->queue commandBufferWithUnretainedReferences];
-                nn_pf_encode_rows(hb, &m->pipes, m->w, m->pf, T, r0, nr, m->head);
-                [hb commit];
-                if ((rc = check_cb(c, hb, err, errlen)) == NN_OK)
-                    memcpy(rows + (i + (size_t)r0) * V, m->head.contents, (size_t)nr * V * 4);
+            const size_t slot = k % 2;
+            /* in cache mode the chunk being encoded copies its embedding rows into this slot on the CPU, so
+             * the slot's previous chunk must be done before encoding, not only before the next commit */
+            if (m->xhop && fly[slot]) {
+                rc = check_cb(c, fly[slot], err, errlen);
+                fly[slot] = nil;
+            }
+            if (rc == NN_OK) {
+                /* every buffer the encoder binds is owned by the model or the context and outlives the wait */
+                id<MTLCommandBuffer> cb = [m->gpu->queue commandBufferWithUnretainedReferences];
+                nn_pf_encode(cb, &m->pipes, m->w, &c->b, m->pf, ids + i, T, (int)slot,
+                             rows                 ? NN_PF_ROWS
+                             : i + (size_t)T == n ? NN_PF_LOGITS
+                                                  : 0,
+                             m->xhop);
+                for (int t = 0; t < T; t++) hist_push(c, ids[i + (size_t)t]);
+                [cb commit];
+                if (fly[slot]) rc = check_cb(c, fly[slot], err, errlen);
+                fly[slot] = cb;
+                for (int r0 = 0; rows && rc == NN_OK && r0 < T; r0 += NN_PF_HEAD_ROWS) {
+                    const int nr = T - r0 < NN_PF_HEAD_ROWS ? T - r0 : NN_PF_HEAD_ROWS;
+                    id<MTLCommandBuffer> hb = [m->gpu->queue commandBufferWithUnretainedReferences];
+                    nn_pf_encode_rows(hb, &m->pipes, m->w, m->pf, T, r0, nr, m->head);
+                    [hb commit];
+                    if ((rc = check_cb(c, hb, err, errlen)) == NN_OK)
+                        memcpy(rows + (i + (size_t)r0) * V, m->head.contents, (size_t)nr * V * 4);
+                }
             }
         }
         i += (size_t)T;

@@ -72,7 +72,7 @@ static uint64_t gpu_limit(const nn_budget_in_t *in) {
 
 static void fill_split(const nn_budget_in_t *in, nn_budget_t *out) {
     out->dense = in->dense;
-    out->weight_bytes = in->dense + in->experts;
+    out->weight_bytes = in->dense + in->embed + in->experts;
     out->full_bytes = out->weight_bytes + in->ctx + in->scratch;
     out->raise_mb = !out->full && out->full_bytes > gpu_limit(in) ? raise_mb(in, out->full_bytes) : 0;
 }
@@ -85,9 +85,10 @@ static void set_full(const nn_budget_in_t *in, nn_budget_tier_t tier, nn_budget_
 int nn_budget_plan(const nn_budget_in_t *in, const nn_budget_req_t *req, nn_budget_t *out, char *err, size_t errlen) {
     const uint64_t limit = gpu_limit(in);
     const uint64_t fixed = in->dense + in->ctx + in->scratch;
-    const uint64_t need_full = fixed + in->experts;
+    const uint64_t cache_fixed = fixed + in->embed_stage;
+    const uint64_t need_full = fixed + in->embed + in->experts;
     const int full_fits = need_full <= limit;
-    const uint64_t room = limit > fixed ? limit - fixed : 0;
+    const uint64_t room = limit > cache_fixed ? limit - cache_fixed : 0;
 
     uint64_t want = 0;
     switch (req->tier) {
@@ -137,14 +138,14 @@ int nn_budget_plan(const nn_budget_in_t *in, const nn_budget_req_t *req, nn_budg
         snprintf(err, errlen,
                  "a %.2f GB expert cache needs %.2f GB of GPU memory with the dense weights, one context and the "
                  "fixed scratch, but %.2f GB is left for it; use auto, which takes the largest cache that fits",
-                 (double)want / 1e9, (double)(fixed + want) / 1e9, (double)limit / 1e9);
+                 (double)want / 1e9, (double)(cache_fixed + want) / 1e9, (double)limit / 1e9);
         return NN_E_UNSUPPORTED;
     }
     if (want < NN_BUDGET_FLOOR) {
         snprintf(err, errlen,
                  "%.2f GB of GPU memory is left for the model on this Mac, less than the %.2f GB the smallest "
                  "expert cache (4.00 GB) needs with the dense weights, one context and the fixed scratch",
-                 (double)limit / 1e9, (double)(fixed + NN_BUDGET_FLOOR) / 1e9);
+                 (double)limit / 1e9, (double)(cache_fixed + NN_BUDGET_FLOOR) / 1e9);
         return NN_E_UNSUPPORTED;
     }
     *out = (nn_budget_t){
