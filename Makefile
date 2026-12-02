@@ -133,6 +133,9 @@ $(BUILD)/tests/t_model: $(OBJ)/tests/unit/t_model.o $(OBJ)/apps/nomnom/model.o $
 	@mkdir -p $(dir $@)
 	$(CC) $(LDFLAGS) $^ $(FRAMEWORKS) -o $@
 
+# the eviction helper is in apps/nomnom, not the library
+$(BUILD)/tests/t_evict: $(OBJ)/apps/nomnom/evict.o
+
 $(GPU_BINS): $(BUILD)/tests/%: $(OBJ)/tests/gpu/%.o $(REF) $(LIB)
 	@mkdir -p $(dir $@)
 	$(CC) $(LDFLAGS) $^ $(FRAMEWORKS) -o $@

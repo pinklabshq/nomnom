@@ -8,9 +8,10 @@ No results at the checkpoint's own precision are published yet. Numbers go into 
 
 ```
 nomnom bench <model> [--prompt-tokens N (512)] [--decode N (128)] [--reps R (3, at most 50)] [--json]
+             [--memory SETTING[,SETTING...] (full)]
 ```
 
-The implementation is `apps/nomnom/cmd_bench.c`. It opens the model with a context of `max(N_prompt, N_decode) + 16` positions and one context, then runs `R + 1` repetitions. Repetition 0 is a warm-up and is reported but excluded. The results are the **median** of repetitions 1..R.
+The implementation is `apps/nomnom/cmd_bench.c`. It opens the model with a context of `max(N_prompt, N_decode) + 16` positions and one context, then runs `R + 1` repetitions; with `--memory` it does that once per setting (§1.4). Repetition 0 is a warm-up and is reported but excluded. The results are the **median** of repetitions 1..R.
 
 Each repetition does two runs, each from an empty context (`nn_ctx_reset`):
 
@@ -36,9 +37,12 @@ Output, text form:
 rep 0 (warm-up): pp512 ... tok/s | tg128 ... tok/s | ttft ... ms
 rep 1: ...
 median of 3: pp512 ... tok/s | tg128 ... tok/s | ttft ... ms | load ... s
+memory summary:
+memory | tier | pool GB | pp tok/s | tg tok/s | ttft ms | miss/tok | SSD MB/s | cache? | resident
+full   | full |    0.00 |      ... |      ... |     ... |        - |        - |      - |        -
 ```
 
-With `--json`, one line with the fields listed in section 6.
+With `--json`, one line per setting with the fields listed in section 6.
 
 ### 1.1 Concurrent streams (`--streams`)
 
@@ -71,6 +75,33 @@ A tg run is a chain of synchronous steps; sampled streams verify rows through th
 bench/scoreboard.sh [<checkpoint-dir>] [--quick] [--dry-run]
 ```
 
+### 1.4 Memory settings: `--memory`
+
+```
+nomnom bench <model> --memory full,balanced,lite,8
+```
+
+`--memory` runs the measurement once per setting, in order: it opens the model with that `--memory` value (the setting `README.md` lists for `run`, `chat`, `serve` and `ppl`: `auto`, `full`, `balanced`, `lite` or an expert-cache GB), measures exactly what section 1 (or 1.1 with `--streams`) describes, closes the model, and reports one row per setting. The default is `full` alone, which measures and prints as a plain run plus the one-row table.
+
+Before every setting but `full`, the checkpoint's shard pages are dropped from the page cache: each shard is mapped read-only, `msync(MS_INVALIDATE)` invalidates its pages, and `mincore` counts how many are still resident. Pages an earlier run left behind — Full mode's resident experts above all — are otherwise served from memory, and a cache row's SSD numbers would look better than they are. The `resident` column is the fraction still in the cache after the eviction and before the model opens; only a `full` setting is not evicted and shows `-`.
+
+The table's columns:
+
+| Column | Meaning |
+|---|---|
+| `memory` | the setting, as given |
+| `tier` | the plan it opened with: `full`, `auto`, `balanced`, `lite` or `custom` (a GB number) |
+| `pool GB` | the expert pool the plan chose; 0 in Full mode |
+| `pp tok/s`, `tg tok/s`, `ttft ms` | the medians of section 1 |
+| `miss/tok` | expert-pool misses during the decode run, per generated token |
+| `SSD MB/s` | expert bytes read during the decode run divided by the time spent reading them |
+| `cache?` | `yes` when `SSD MB/s` exceeds 6000, meaning those reads were served from memory |
+| `resident` | the fraction of shard pages still in the page cache after the eviction |
+
+With `--streams` there is one row per setting and stream count: the same `memory`, `tier`, `pool GB`, `miss/tok`, `SSD MB/s`, `cache?` and `resident` columns around the table of section 1.1. A cache figure covers the runs of that setting; with `--json`, each setting is one object per line with the fields of section 6.
+
+A sweep simulates a smaller Mac on this one only in part. An explicit GB, `balanced` or `lite` setting gives the pool such a Mac would have, and its expert reads are real SSD reads; `auto` still sizes the pool by this Mac's room. Memory bandwidth, the GPU, the page cache and the SSD are this Mac's. Compare settings on one machine with it; do not read another Mac's absolute numbers out of the rows.
+
 ## 2. Conditions
 
 Apple Silicon throughput depends on power state and temperature. Control these, and record them:
@@ -78,7 +109,7 @@ Apple Silicon throughput depends on power state and temperature. Control these, 
 1. **Power.** Run on AC power. `nomnom bench` reads the first line of `pmset -g batt` and prints the source (`AC Power` or `Battery Power`). Save the full output of `pmset -g batt` with the result. Turn Low Power Mode off (`pmset -g | grep lowpowermode` should show 0).
 2. **Thermals.** A laptop under sustained load reduces clocks. Start from an idle, cool machine. Save `pmset -g therm` before and after; a nonzero speed limit or a thermal warning invalidates the run. For long sweeps, pause between engines.
 3. **An idle GPU.** Quit apps that use the GPU (browsers with video, other inference engines, screen recorders). The model uses most of the GPU's working set; another process can also force paging. Check Activity Monitor's GPU History, or `sudo powermetrics --samplers gpu_power -n 1`, before starting.
-4. **Warm page cache.** Run the benchmark once and discard it, or reboot and record a cold run explicitly. Do the same for every engine.
+4. **Warm page cache.** Run the benchmark once and discard it, or reboot and record a cold run explicitly. Do the same for every engine. A cache-mode `--memory` row evicts the shards first (§1.4), so it does not depend on the warm-up run; Full rows and plain runs do.
 5. **Same machine, same session.** Compare engines back to back on one machine. Numbers from different machines or different days are not comparable.
 
 ## 3. Comparing with llama.cpp and MLX
@@ -177,7 +208,7 @@ GPU kernel tests accept `--bench` (`tests/gpu/gpu_test.h`) and print kernel time
 
 Store one JSON file per engine per run in `bench/results/`. `bench/results/README.md` defines the file name and the record fields: engine, version, weights, machine, macOS version, power source, Low Power Mode, `pp512`, `tg128`, `ttft_ms`, date, and the exact command and raw output.
 
-For nomnom, start from the `--json` line of `nomnom bench`:
+For nomnom, start from a `--json` line of `nomnom bench` (one per setting with `--memory`):
 
 | Field | Meaning |
 |---|---|
@@ -190,6 +221,13 @@ For nomnom, start from the `--json` line of `nomnom bench`:
 | `prefill_tps`, `decode_tps` | medians, tokens per second |
 | `ttft_ms` | median time to first token |
 | `load_ms` | `nn_model_open` time |
+| `memory` | the `--memory` setting the row measured |
+| `tier` | the plan that setting chose |
+| `pool_gb` | expert-pool bytes the plan allocated, 0 in Full mode |
+| `miss_per_token` | pool misses during the decode run per generated token; `null` in Full mode |
+| `ssd_mbps` | expert bytes read during the decode run per second of reading; `null` in Full mode |
+| `cache_reads` | `true` when `ssd_mbps` exceeds 6000: those reads came from memory |
+| `resident_frac` | shard pages still in the page cache after the eviction, measured before the open; `null` for a row that was not evicted |
 | `spec_steps` | speculative verify steps of each measured rep, as an array |
 | `spec_drafted` | drafted tokens of each measured rep, as an array |
 | `spec_accepted` | accepted draft tokens of each measured rep, as an array |

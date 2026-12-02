@@ -42,7 +42,7 @@ nomnom runs one model, Inkling-2-Mini (`docs/inkling2.md`), on the GPU of an App
 | `nomnom list` | `cmd_models.c` | Cached models with their sizes and snapshot paths. |
 | `nomnom run <model> --prompt <text> [...]` | `cmd_run.c` | One generation. `--chat` renders the prompt as a user turn and prints only the answer. |
 | `nomnom chat <model> [...]` | `cmd_chat.c` | Interactive chat, one user turn per input line. |
-| `nomnom bench <model> [...]` | `cmd_bench.c` | Prefill, TTFT and decode throughput (`docs/benchmarking.md`). |
+| `nomnom bench <model> [...]` | `cmd_bench.c`, `evict.c` | Prefill, TTFT and decode throughput, and the `--memory` sweep with its page-cache eviction (`docs/benchmarking.md`). |
 | `nomnom ppl <model> [<text-file>] [...]` | `cmd_ppl.c` | Perplexity and top-1 accuracy over a text, and logit agreement with `tools/ref` fixtures (`docs/benchmarking.md` §7). |
 | `nomnom serve <model> [--host] [--port] [--ctx] [--parallel]` | `cmd_serve.c`, `serve.c`, `http.c` | OpenAI-compatible HTTP server: `POST /v1/chat/completions`, `POST /v1/completions` (streaming or not), `GET /v1/models`, `GET /health`. Requests run together in batched decode steps (section 5). |
 

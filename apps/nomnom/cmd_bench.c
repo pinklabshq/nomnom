@@ -4,10 +4,17 @@
 #include <sys/sysctl.h>
 
 #include "cli.h"
+#include "evict.h"
+#include "model/budget.h"
 
 #define MAX_REPS 50
 #define MAX_LIST 8
 #define MAX_TEXTS 8
+#define MAX_MEM 8
+#define MEM_LEN 32
+
+/* observed expert reads above this rate were served from memory, not the SSD */
+#define SSD_TOO_FAST 6000.0
 
 static double median(double *v, int n) {
     for (int i = 1; i < n; i++)
@@ -50,9 +57,13 @@ static void power_source(char *out, size_t n) {
 static void usage(void) {
     fprintf(stderr,
             "usage: nomnom bench (--model <model> | <checkpoint-dir>) [--prompt-tokens N (512)] [--decode N (128)]\n"
-            "                    [--reps R (3, at most %d)] [--json]\n"
+            "                    [--reps R (3, at most %d)] [--memory SETTING[,SETTING...] (full)] [--json]\n"
             "                    [--streams N,N,... [--text FILE]...]\n"
             "model: inkling-2-mini, an org/repo id, or a checkpoint directory.\n"
+            "--memory measures once per setting in order: auto, full, balanced, lite, or an expert-cache GB. It "
+            "opens\nthe model, measures it and closes it per setting; before every setting but full the "
+            "checkpoint's pages\nare dropped from the page cache, so a cache-mode row's expert reads are SSD "
+            "reads.\n"
             "Prefill and TTFT run an N-token prompt in an empty context; decode generates from a one-token "
             "prompt. One warm-up rep, then the median of R reps; token ids are synthetic.\n"
             "--streams runs each N (1..%d) concurrent greedy streams instead: N prompts of --prompt-tokens "
@@ -78,9 +89,52 @@ static int parse_list(const char *opt, const char *s, int *v, int *n) {
     return *n ? 0 : -1;
 }
 
+/* "full,8,lite" into v, each a setting nn_model_open accepts; 0, or -1 after printing why not */
+static int parse_mem(const char *s, char v[MAX_MEM][MEM_LEN], int *n) {
+    *n = 0;
+    for (const char *p = s;;) {
+        const char *comma = strchr(p, ',');
+        const size_t len = comma ? (size_t)(comma - p) : strlen(p);
+        nn_budget_req_t req;
+        if (!len || len >= MEM_LEN || *n == MAX_MEM) {
+            fprintf(stderr,
+                    "--memory expects up to %d comma-separated settings (auto, full, balanced, lite, or an "
+                    "expert-cache GB), got '%s'\n",
+                    MAX_MEM, s);
+            return -1;
+        }
+        memcpy(v[*n], p, len);
+        v[*n][len] = 0;
+        if (nn_budget_parse(v[*n], &req) != 0) {
+            fprintf(stderr, "--memory: '%s' is not auto, full, balanced, lite, or a positive number of GB\n", v[*n]);
+            return -1;
+        }
+        (*n)++;
+        if (!comma) break;
+        p = comma + 1;
+    }
+    return 0;
+}
+
+/* one measured setting: the plan it opened with and its decode-run cache traffic */
+typedef struct {
+    const char *setting;
+    char tier[16];
+    double pool_gb, resident; /* resident is -1 when the setting was not evicted */
+    double pp, tg, ttft, load_ms;
+    double miss_per_token, ssd_mbps; /* -1 when the plan keeps every expert resident */
+    int cache_reads;
+} row_t;
+
 typedef struct {
     double agg, stream, ttft_mean, ttft_max, step_ms;
+    int64_t misses, gen_tokens, read_bytes;
+    double read_ms;
 } streams_rep_t;
+
+typedef struct {
+    streams_rep_t rep[MAX_LIST];
+} streams_res_t;
 
 /* N streams of pp prompt tokens each: prefilled in turn, then tg batched greedy steps of all of them */
 static int streams_rep(nn_model_t *m, nn_ctx_t **c, int32_t *const *prompts, int N, int pp, int tg, streams_rep_t *r) {
@@ -95,13 +149,25 @@ static int streams_rep(nn_model_t *m, nn_ctx_t **c, int32_t *const *prompts, int
         ttft_sum += t;
         ttft_max = t > ttft_max ? t : ttft_max;
     }
+    const nn_stats_t *s0 = nn_stats(c[0]);
+    const int64_t miss0 = s0->xcache_misses, bytes0 = s0->xcache_read_bytes;
+    const double ms0 = s0->xcache_read_ms;
     const double t1 = now_s();
     for (int s = 0; s < tg; s++) {
         if (nn_step_batch(m, c, tok, N, next) != NN_OK) return -1;
         memcpy(tok, next, (size_t)N * sizeof *tok);
     }
     const double dt = now_s() - t1;
-    *r = (streams_rep_t){N * tg / dt, tg / dt, ttft_sum / N * 1e3, ttft_max * 1e3, dt / tg * 1e3};
+    const nn_stats_t *s1 = nn_stats(c[0]);
+    *r = (streams_rep_t){N * tg / dt,
+                         tg / dt,
+                         ttft_sum / N * 1e3,
+                         ttft_max * 1e3,
+                         dt / tg * 1e3,
+                         s1->xcache_misses - miss0,
+                         (int64_t)N * tg,
+                         s1->xcache_read_bytes - bytes0,
+                         s1->xcache_read_ms - ms0};
     return 0;
 }
 
@@ -133,6 +199,156 @@ static int stream_prompts(nn_model_t *m, const char *const *texts, int nt, int n
     return rc;
 }
 
+/* the plan a measured model ran with, and the cache traffic of its measured decode reps */
+static void row_plan(row_t *r, const nn_stats_t *st) {
+    snprintf(r->tier, sizeof r->tier, "%s", st->xcache_tier ? st->xcache_tier : "unknown");
+    r->pool_gb = (double)st->xcache_bytes / 1e9;
+    r->load_ms = st->load_ms;
+}
+
+static void row_rates(row_t *r, int cache, int64_t misses, int64_t tokens, int64_t bytes, double read_ms) {
+    r->miss_per_token = r->ssd_mbps = -1;
+    if (!cache) return;
+    r->miss_per_token = tokens ? (double)misses / (double)tokens : 0.0;
+    r->ssd_mbps = read_ms > 0 ? (double)bytes / (read_ms * 1e3) : 0.0;
+    r->cache_reads = r->ssd_mbps > SSD_TOO_FAST;
+}
+
+/* the sweep fields of one setting, as a JSON fragment */
+static void json_memory(char *out, size_t n, const row_t *r) {
+    char miss[32] = "null", ssd[32] = "null", res[32] = "null";
+    if (r->miss_per_token >= 0) snprintf(miss, sizeof miss, "%.3f", r->miss_per_token);
+    if (r->ssd_mbps >= 0) snprintf(ssd, sizeof ssd, "%.1f", r->ssd_mbps);
+    if (r->resident >= 0) snprintf(res, sizeof res, "%.3f", r->resident);
+    snprintf(out, n,
+             "\"memory\":\"%s\",\"tier\":\"%s\",\"pool_gb\":%.2f,\"miss_per_token\":%s,\"ssd_mbps\":%s,"
+             "\"cache_reads\":%s,\"resident_frac\":%s",
+             r->setting, r->tier, r->pool_gb, miss, ssd, r->cache_reads ? "true" : "false", res);
+}
+
+static const char *dash(double v, char *buf, size_t n, const char *fmt) {
+    if (v < 0) return "-";
+    snprintf(buf, n, fmt, v);
+    return buf;
+}
+
+static void print_plain_table(const row_t *rows, int n) {
+    printf("memory summary:\n");
+    printf("%-9s | %-8s | %7s | %9s | %9s | %8s | %8s | %8s | %6s | %8s\n", "memory", "tier", "pool GB", "pp tok/s",
+           "tg tok/s", "ttft ms", "miss/tok", "SSD MB/s", "cache?", "resident");
+    for (int i = 0; i < n; i++) {
+        const row_t *r = &rows[i];
+        if (!r->tier[0]) continue;
+        char a[24], b[24], c[24];
+        printf("%-9s | %-8s | %7.2f | %9.1f | %9.2f | %8.1f | %8s | %8s | %6s | %8s\n", r->setting, r->tier, r->pool_gb,
+               r->pp, r->tg, r->ttft, dash(r->miss_per_token, a, sizeof a, "%.2f"),
+               dash(r->ssd_mbps, b, sizeof b, "%.0f"), r->cache_reads ? "yes" : "-",
+               dash(r->resident, c, sizeof c, "%.3f"));
+    }
+}
+
+static void print_streams_table(const row_t *rows, int n, const streams_res_t *res, const int *ns, int nn, int reps) {
+    printf("median of %d:\n", reps);
+    printf("%-9s | %-8s | %7s | %7s | %15s | %16s | %8s | %15s | %14s | %8s | %8s | %6s | %8s\n", "memory", "tier",
+           "pool GB", "streams", "aggregate tok/s", "per-stream tok/s", "step ms", "TTFT mean ms", "TTFT max ms",
+           "miss/tok", "SSD MB/s", "cache?", "resident");
+    for (int i = 0; i < n; i++) {
+        const row_t *r = &rows[i];
+        if (!r->tier[0]) continue;
+        char a[24], b[24], c[24];
+        const char *miss = dash(r->miss_per_token, a, sizeof a, "%.2f");
+        const char *ssd = dash(r->ssd_mbps, b, sizeof b, "%.0f");
+        const char *resident = dash(r->resident, c, sizeof c, "%.3f");
+        for (int k = 0; k < nn; k++)
+            printf("%-9s | %-8s | %7.2f | %7d | %15.1f | %16.2f | %8.1f | %15.0f | %14.0f | %8s | %8s | %6s | %8s\n",
+                   r->setting, r->tier, r->pool_gb, ns[k], res[i].rep[k].agg, res[i].rep[k].stream,
+                   res[i].rep[k].step_ms, res[i].rep[k].ttft_mean, res[i].rep[k].ttft_max, miss, ssd,
+                   r->cache_reads ? "yes" : "-", resident);
+    }
+}
+
+/* the pp/tg/TTFT measurement on an open model; prints its reps and row, fills r */
+static int bench_plain(nn_model_t *m, int pp, int tg, int reps, int json, const char *head, const char *tag, row_t *r) {
+    nn_ctx_t *c = nn_ctx_new(m);
+    int32_t *ids = malloc((size_t)pp * sizeof *ids);
+    if (!c || !ids) {
+        fprintf(stderr, "bench: context: %s\n", c ? "out of memory" : nn_last_error());
+        free(ids);
+        nn_ctx_free(c);
+        return 1;
+    }
+    synth_ids(ids, pp, nn_model_vocab(m), 0);
+    double pf[MAX_REPS + 1], de[MAX_REPS + 1], ttft[MAX_REPS + 1];
+    int64_t spec_steps[MAX_REPS + 1] = {0}, spec_drafted[MAX_REPS + 1] = {0};
+    int64_t spec_accepted[MAX_REPS + 1] = {0}, spec_plain[MAX_REPS + 1] = {0};
+    int64_t misses = 0, gen = 0, bytes = 0;
+    double read_ms = 0;
+    nn_gen_params_t gp = {.ignore_eos = 1};
+    int ret = 0;
+    for (int rep = 0; rep <= reps && !ret; rep++) {
+        nn_ctx_reset(c);
+        nn_stats_t b = *nn_stats(c);
+        gp.max_tokens = 1;
+        if (nn_generate(c, ids, (size_t)pp, &gp, NULL, NULL) != NN_OK) ret = 1;
+        const nn_stats_t *st = nn_stats(c);
+        pf[rep] = pp / ((st->prefill_ms - b.prefill_ms) / 1e3);
+        ttft[rep] = st->ttft_ms;
+
+        /* the one-token prompt runs first so the cache counters cover decode steps only */
+        nn_ctx_reset(c);
+        if (!ret && nn_prefill(c, ids, 1, 0) != NN_OK) ret = 1;
+        b = *nn_stats(c);
+        gp.max_tokens = tg + 1;
+        if (!ret && nn_generate(c, NULL, 0, &gp, NULL, NULL) != NN_OK) ret = 1;
+        st = nn_stats(c);
+        de[rep] = (double)(st->gen_tokens - b.gen_tokens) / ((st->decode_ms - b.decode_ms) / 1e3);
+        spec_steps[rep] = st->spec_steps - b.spec_steps;
+        spec_drafted[rep] = st->spec_drafted - b.spec_drafted;
+        spec_accepted[rep] = st->spec_accepted - b.spec_accepted;
+        spec_plain[rep] = st->spec_plain - b.spec_plain;
+        if (rep && !ret) {
+            misses += st->xcache_misses - b.xcache_misses;
+            gen += st->gen_tokens - b.gen_tokens;
+            bytes += st->xcache_read_bytes - b.xcache_read_bytes;
+            read_ms += st->xcache_read_ms - b.xcache_read_ms;
+        }
+        if (!ret && !json)
+            printf("%srep %d%s: pp%d %.1f tok/s | tg%d %.2f tok/s | ttft %.1f ms\n", tag, rep, rep ? "" : " (warm-up)",
+                   pp, pf[rep], tg, de[rep], ttft[rep]);
+    }
+    if (ret) fprintf(stderr, "bench: %s\n", nn_last_error());
+    if (!ret) {
+        const nn_stats_t *st = nn_stats(c);
+        row_plan(r, st);
+        r->pp = median(pf + 1, reps);
+        r->tg = median(de + 1, reps);
+        r->ttft = median(ttft + 1, reps);
+        row_rates(r, st->xcache_bytes > 0, misses, gen, bytes, read_ms);
+        if (json) {
+            char memfrag[512];
+            json_memory(memfrag, sizeof memfrag, r);
+            printf("{%s,%s,\"prompt_tokens\":%d,\"decode_tokens\":%d,\"reps\":%d,\"prefill_tps\":%.2f,"
+                   "\"decode_tps\":%.2f,\"ttft_ms\":%.2f,\"load_ms\":%.1f",
+                   head, memfrag, pp, tg, reps, r->pp, r->tg, r->ttft, r->load_ms);
+            const int64_t *v[4] = {spec_steps, spec_drafted, spec_accepted, spec_plain};
+            const char *key[4] = {"spec_steps", "spec_drafted", "spec_accepted", "spec_plain_steps"};
+            for (int k = 0; k < 4; k++) {
+                printf(",\"%s\":[", key[k]);
+                for (int rep = 1; rep <= reps; rep++) printf("%s%lld", rep == 1 ? "" : ",", (long long)v[k][rep]);
+                printf("]");
+            }
+            printf("}\n");
+        } else {
+            printf("%smedian of %d: pp%d %.1f tok/s | tg%d %.2f tok/s | ttft %.1f ms | load %.1f s\n", tag, reps, pp,
+                   r->pp, tg, r->tg, r->ttft, r->load_ms / 1e3);
+        }
+    }
+    free(ids);
+    nn_ctx_free(c);
+    return ret;
+}
+
+/* the --streams measurement on an open model; prints its reps (and JSON), fills res and r */
 static int run_streams(nn_model_t *m,
                        const int *ns,
                        int nn,
@@ -142,7 +358,10 @@ static int run_streams(nn_model_t *m,
                        int tg,
                        int reps,
                        int json,
-                       const char *head) {
+                       const char *head,
+                       const char *tag,
+                       row_t *r,
+                       streams_res_t *res) {
     int nmax = 0;
     for (int k = 0; k < nn; k++) nmax = ns[k] > nmax ? ns[k] : nmax;
     nn_ctx_t *c[NN_BATCH_MAX] = {0};
@@ -155,16 +374,15 @@ static int run_streams(nn_model_t *m,
     } else if (stream_prompts(m, texts, nt, nmax, pp, prompts) != 0) {
         ret = 1;
     }
-    if (!ret && !json) {
-        printf("%s\n", head);
+    if (!ret && !json)
         printf(
-            "streams: prompts of %d tokens (%s), %d batched greedy steps; contexts of %lld positions, %.3f GB each\n",
-            pp, nt ? "text" : "synthetic", tg, (long long)(pp + tg + 16), nn_stats(c[0])->kv_reserved_bytes / 1e9);
-    }
-    streams_rep_t res[MAX_LIST];
+            "%sstreams: prompts of %d tokens (%s), %d batched greedy steps; contexts of %lld positions, %.3f GB each\n",
+            tag, pp, nt ? "text" : "synthetic", tg, (long long)(pp + tg + 16), nn_stats(c[0])->kv_reserved_bytes / 1e9);
+    int64_t misses = 0, gen = 0, bytes = 0;
+    double read_ms = 0;
     for (int k = 0; k < nn && !ret; k++) {
         double v[5][MAX_REPS];
-        for (int r = 0; r <= reps && !ret; r++) {
+        for (int rep = 0; rep <= reps && !ret; rep++) {
             streams_rep_t x;
             if (streams_rep(m, c, prompts, ns[k], pp, tg, &x) != 0) {
                 fprintf(stderr, "bench: %s\n", nn_last_error());
@@ -172,30 +390,41 @@ static int run_streams(nn_model_t *m,
                 break;
             }
             if (!json)
-                printf("N=%d rep %d%s: %.1f tok/s aggregate | %.2f tok/s per stream | step %.1f ms | ttft mean %.0f "
+                printf("%sN=%d rep %d%s: %.1f tok/s aggregate | %.2f tok/s per stream | step %.1f ms | ttft mean %.0f "
                        "ms, max %.0f ms\n",
-                       ns[k], r, r ? "" : " (warm-up)", x.agg, x.stream, x.step_ms, x.ttft_mean, x.ttft_max);
-            if (!r) continue;
-            v[0][r - 1] = x.agg, v[1][r - 1] = x.stream, v[2][r - 1] = x.ttft_mean, v[3][r - 1] = x.ttft_max;
-            v[4][r - 1] = x.step_ms;
+                       tag, ns[k], rep, rep ? "" : " (warm-up)", x.agg, x.stream, x.step_ms, x.ttft_mean, x.ttft_max);
+            if (!rep) continue;
+            v[0][rep - 1] = x.agg, v[1][rep - 1] = x.stream, v[2][rep - 1] = x.ttft_mean, v[3][rep - 1] = x.ttft_max;
+            v[4][rep - 1] = x.step_ms;
+            misses += x.misses, gen += x.gen_tokens, bytes += x.read_bytes, read_ms += x.read_ms;
         }
         if (!ret)
-            res[k] = (streams_rep_t){median(v[0], reps), median(v[1], reps), median(v[2], reps), median(v[3], reps),
-                                     median(v[4], reps)};
+            res->rep[k] = (streams_rep_t){median(v[0], reps),
+                                          median(v[1], reps),
+                                          median(v[2], reps),
+                                          median(v[3], reps),
+                                          median(v[4], reps),
+                                          0,
+                                          0,
+                                          0,
+                                          0};
     }
-    if (!ret && json) {
-        printf("{%s,\"prompt_tokens\":%d,\"decode_tokens\":%d,\"reps\":%d,\"streams\":[", head, pp, tg, reps);
-        for (int k = 0; k < nn; k++)
-            printf("%s{\"n\":%d,\"aggregate_tps\":%.2f,\"stream_tps\":%.2f,\"step_ms\":%.2f,\"ttft_mean_ms\":%.1f,"
-                   "\"ttft_max_ms\":%.1f}",
-                   k ? "," : "", ns[k], res[k].agg, res[k].stream, res[k].step_ms, res[k].ttft_mean, res[k].ttft_max);
-        printf("]}\n");
-    } else if (!ret) {
-        printf("median of %d:\n%9s | %15s | %16s | %8s | %15s | %14s\n", reps, "streams", "aggregate tok/s",
-               "per-stream tok/s", "step ms", "TTFT mean ms", "TTFT max ms");
-        for (int k = 0; k < nn; k++)
-            printf("%9d | %15.1f | %16.2f | %8.1f | %15.0f | %14.0f\n", ns[k], res[k].agg, res[k].stream,
-                   res[k].step_ms, res[k].ttft_mean, res[k].ttft_max);
+    if (!ret) {
+        const nn_stats_t *st = nn_stats(c[0]);
+        row_plan(r, st);
+        row_rates(r, st->xcache_bytes > 0, misses, gen, bytes, read_ms);
+        if (json) {
+            char memfrag[512];
+            json_memory(memfrag, sizeof memfrag, r);
+            printf("{%s,%s,\"prompt_tokens\":%d,\"decode_tokens\":%d,\"reps\":%d,\"streams\":[", head, memfrag, pp, tg,
+                   reps);
+            for (int k = 0; k < nn; k++)
+                printf("%s{\"n\":%d,\"aggregate_tps\":%.2f,\"stream_tps\":%.2f,\"step_ms\":%.2f,\"ttft_mean_ms\":%.1f,"
+                       "\"ttft_max_ms\":%.1f}",
+                       k ? "," : "", ns[k], res->rep[k].agg, res->rep[k].stream, res->rep[k].step_ms,
+                       res->rep[k].ttft_mean, res->rep[k].ttft_max);
+            printf("]}\n");
+        }
     }
     for (int i = 0; i < nmax; i++) {
         free(prompts[i]);
@@ -206,7 +435,8 @@ static int run_streams(nn_model_t *m,
 
 int cmd_bench(int argc, char **argv) {
     const char *path = NULL, *model = NULL, *texts[MAX_TEXTS];
-    int pp = 0, tg = 128, reps = 3, json = 0, ns[MAX_LIST], nn = 0, nt = 0;
+    char mem[MAX_MEM][MEM_LEN];
+    int pp = 0, tg = 128, reps = 3, json = 0, ns[MAX_LIST], nn = 0, nt = 0, nmem = 0;
     int bad = 0;
     for (int i = 0; i < argc && !bad; i++) {
         const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
@@ -214,6 +444,7 @@ int cmd_bench(int argc, char **argv) {
         else if (!strcmp(a, "--decode") && v) bad = cli_i32(a, argv[++i], 1, INT32_MAX - 16, &tg);
         else if (!strcmp(a, "--reps") && v) bad = cli_i32(a, argv[++i], 1, MAX_REPS, &reps);
         else if (!strcmp(a, "--json")) json = 1;
+        else if (!strcmp(a, "--memory") && v) bad = parse_mem(argv[++i], mem, &nmem);
         else if (!strcmp(a, "--streams") && v) bad = parse_list(a, argv[++i], ns, &nn);
         else if (!strcmp(a, "--text") && v && nt < MAX_TEXTS) texts[nt++] = argv[++i];
         else if (!strcmp(a, "--model") && v) model = argv[++i];
@@ -234,101 +465,66 @@ int cmd_bench(int argc, char **argv) {
         usage();
         return 2;
     }
+    if (!nmem) {
+        snprintf(mem[0], MEM_LEN, "full");
+        nmem = 1;
+    }
     char model_path[NN_MODEL_PATH_MAX];
     if (cli_resolve_model(path, model_path, sizeof model_path) != 0) return 1;
     path = model_path;
     if (!pp) pp = nn ? 32 : 512;
     char chip[128], os[64], power[64];
-    uint64_t mem = 0;
-    size_t mem_len = sizeof mem;
+    uint64_t mem_bytes = 0;
+    size_t mem_len = sizeof mem_bytes;
     sysctl_str("machdep.cpu.brand_string", chip, sizeof chip);
     sysctl_str("kern.osproductversion", os, sizeof os);
-    if (sysctlbyname("hw.memsize", &mem, &mem_len, NULL, 0) != 0) mem = 0;
+    if (sysctlbyname("hw.memsize", &mem_bytes, &mem_len, NULL, 0) != 0) mem_bytes = 0;
     power_source(power, sizeof power);
 
-    const nn_open_opts_t oo = {.ctx = nn ? pp + tg + 16 : (pp > tg ? pp : tg) + 16, .memory = "full"};
-    nn_model_t *m = NULL;
-    if (nn_model_open(path, &oo, &m) != NN_OK) {
-        fprintf(stderr, "model load failed: %s\n", nn_last_error());
-        return 1;
-    }
-    if (nn) {
-        char head[512];
-        if (json)
+    char head[512] = "";
+    if (!json) printf("%s | %s | %.0f GB | macOS %s | %s\n", path, chip, mem_bytes / 1073741824.0, os, power);
+
+    row_t rows[MAX_MEM];
+    streams_res_t sres[MAX_MEM];
+    memset(rows, 0, sizeof rows);
+    memset(sres, 0, sizeof sres);
+    int rc = 0;
+    for (int k = 0; k < nmem; k++) {
+        row_t *r = &rows[k];
+        char tag[64] = "";
+        r->setting = mem[k];
+        r->resident = -1;
+        r->miss_per_token = r->ssd_mbps = -1;
+        if (nmem > 1) snprintf(tag, sizeof tag, "memory %s ", mem[k]);
+        nn_budget_req_t req;
+        if (nn_budget_parse(mem[k], &req) == 0 && req.tier != NN_BUDGET_FULL) {
+            cli_evict_t ev;
+            char err[512];
+            if (cli_evict_checkpoint(path, &ev, err, sizeof err) != 0) {
+                fprintf(stderr, "bench: memory %s: eviction: %s\n", mem[k], err);
+            } else if (ev.pages) {
+                r->resident = (double)ev.resident / (double)ev.pages;
+                if (!json) printf("%seviction: %.3f of %zu pages still resident\n", tag, r->resident, ev.pages);
+            }
+        }
+        const nn_open_opts_t oo = {.ctx = nn ? pp + tg + 16 : (pp > tg ? pp : tg) + 16, .memory = mem[k]};
+        nn_model_t *m = NULL;
+        if (nn_model_open(path, &oo, &m) != NN_OK) {
+            fprintf(stderr, "bench: memory %s: %s\n", mem[k], nn_last_error());
+            rc = 1;
+            continue;
+        }
+        if (!head[0])
             snprintf(head, sizeof head,
                      "\"model\":\"%s\",\"chip\":\"%s\",\"mem_gb\":%.0f,\"macos\":\"%s\",\"power\":\"%s\"",
-                     nn_model_family(m), chip, mem / 1073741824.0, os, power);
-        else
-            snprintf(head, sizeof head, "%s | %s | %.0f GB | macOS %s | %s", path, chip, mem / 1073741824.0, os, power);
-        const int ret = run_streams(m, ns, nn, texts, nt, pp, tg, reps, json, head);
+                     nn_model_family(m), chip, mem_bytes / 1073741824.0, os, power);
+        if (nn) rc |= run_streams(m, ns, nn, texts, nt, pp, tg, reps, json, head, tag, r, &sres[k]);
+        else rc |= bench_plain(m, pp, tg, reps, json, head, tag, r);
         nn_model_close(m);
-        return ret;
     }
-    nn_ctx_t *c = nn_ctx_new(m);
-    int32_t *ids = malloc((size_t)pp * sizeof *ids);
-    if (!c || !ids) {
-        fprintf(stderr, "context: %s\n", c ? "out of memory" : nn_last_error());
-        free(ids);
-        nn_ctx_free(c);
-        nn_model_close(m);
-        return 1;
+    if (!json) {
+        if (nn) print_streams_table(rows, nmem, sres, ns, nn, reps);
+        else print_plain_table(rows, nmem);
     }
-    synth_ids(ids, pp, nn_model_vocab(m), 0);
-    if (!json) printf("%s | %s | %.0f GB | macOS %s | %s\n", path, chip, mem / 1073741824.0, os, power);
-
-    double pf[MAX_REPS + 1], de[MAX_REPS + 1], ttft[MAX_REPS + 1];
-    int64_t spec_steps[MAX_REPS + 1] = {0}, spec_drafted[MAX_REPS + 1] = {0};
-    int64_t spec_accepted[MAX_REPS + 1] = {0}, spec_plain[MAX_REPS + 1] = {0};
-    nn_gen_params_t gp = {.ignore_eos = 1};
-    int ret = 0;
-    for (int r = 0; r <= reps && !ret; r++) {
-        nn_ctx_reset(c);
-        nn_stats_t b = *nn_stats(c);
-        gp.max_tokens = 1;
-        if (nn_generate(c, ids, (size_t)pp, &gp, NULL, NULL) != NN_OK) ret = 1;
-        const nn_stats_t *st = nn_stats(c);
-        pf[r] = pp / ((st->prefill_ms - b.prefill_ms) / 1e3);
-        ttft[r] = st->ttft_ms;
-
-        nn_ctx_reset(c);
-        b = *nn_stats(c);
-        gp.max_tokens = tg + 1;
-        if (!ret && nn_generate(c, ids, 1, &gp, NULL, NULL) != NN_OK) ret = 1;
-        st = nn_stats(c);
-        de[r] = (double)(st->gen_tokens - b.gen_tokens) / ((st->decode_ms - b.decode_ms) / 1e3);
-        spec_steps[r] = st->spec_steps - b.spec_steps;
-        spec_drafted[r] = st->spec_drafted - b.spec_drafted;
-        spec_accepted[r] = st->spec_accepted - b.spec_accepted;
-        spec_plain[r] = st->spec_plain - b.spec_plain;
-        if (!ret && !json)
-            printf("rep %d%s: pp%d %.1f tok/s | tg%d %.2f tok/s | ttft %.1f ms\n", r, r ? "" : " (warm-up)", pp, pf[r],
-                   tg, de[r], ttft[r]);
-    }
-    if (ret) {
-        fprintf(stderr, "bench: %s\n", nn_last_error());
-    } else {
-        const nn_stats_t *st = nn_stats(c);
-        const double load_ms = st->load_ms;
-        const double mpf = median(pf + 1, reps), mde = median(de + 1, reps), mtt = median(ttft + 1, reps);
-        if (json) {
-            printf("{\"model\":\"%s\",\"chip\":\"%s\",\"mem_gb\":%.0f,\"macos\":\"%s\",\"power\":\"%s\","
-                   "\"prompt_tokens\":%d,\"decode_tokens\":%d,\"reps\":%d,\"prefill_tps\":%.2f,\"decode_tps\":%.2f,"
-                   "\"ttft_ms\":%.2f,\"load_ms\":%.1f",
-                   nn_model_family(m), chip, mem / 1073741824.0, os, power, pp, tg, reps, mpf, mde, mtt, load_ms);
-            const int64_t *v[4] = {spec_steps, spec_drafted, spec_accepted, spec_plain};
-            const char *key[4] = {"spec_steps", "spec_drafted", "spec_accepted", "spec_plain_steps"};
-            for (int k = 0; k < 4; k++) {
-                printf(",\"%s\":[", key[k]);
-                for (int r = 1; r <= reps; r++) printf("%s%lld", r == 1 ? "" : ",", (long long)v[k][r]);
-                printf("]");
-            }
-            printf("}\n");
-        } else
-            printf("median of %d: pp%d %.1f tok/s | tg%d %.2f tok/s | ttft %.1f ms | load %.1f s\n", reps, pp, mpf, tg,
-                   mde, mtt, load_ms / 1e3);
-    }
-    free(ids);
-    nn_ctx_free(c);
-    nn_model_close(m);
-    return ret;
+    return rc;
 }
