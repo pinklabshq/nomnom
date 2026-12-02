@@ -57,7 +57,8 @@ static void power_source(char *out, size_t n) {
 static void usage(void) {
     fprintf(stderr,
             "usage: nomnom bench (--model <model> | <checkpoint-dir>) [--prompt-tokens N (512)] [--decode N (128)]\n"
-            "                    [--reps R (3, at most %d)] [--memory SETTING[,SETTING...] (full)] [--json]\n"
+            "                    [--reps R (3, at most %d)] [--memory SETTING[,SETTING...] (full)]\n"
+            "                    [--precision official|compact] [--json]\n"
             "                    [--streams N,N,... [--text FILE]...]\n"
             "model: inkling-2-mini, an org/repo id, or a checkpoint directory.\n"
             "--memory measures once per setting in order: auto, full, balanced, lite, or an expert-cache GB. It "
@@ -120,6 +121,7 @@ static int parse_mem(const char *s, char v[MAX_MEM][MEM_LEN], int *n) {
 typedef struct {
     const char *setting;
     char tier[16];
+    char precision[16];
     double pool_gb, resident; /* resident is -1 when the setting was not evicted */
     double pp, tg, ttft, load_ms;
     double miss_per_token, ssd_mbps; /* -1 when the plan keeps every expert resident */
@@ -202,6 +204,7 @@ static int stream_prompts(nn_model_t *m, const char *const *texts, int nt, int n
 /* the plan a measured model ran with, and the cache traffic of its measured decode reps */
 static void row_plan(row_t *r, const nn_stats_t *st) {
     snprintf(r->tier, sizeof r->tier, "%s", st->xcache_tier ? st->xcache_tier : "unknown");
+    snprintf(r->precision, sizeof r->precision, "%s", st->precision ? st->precision : "official");
     r->pool_gb = (double)st->xcache_bytes / 1e9;
     r->load_ms = st->load_ms;
 }
@@ -221,9 +224,9 @@ static void json_memory(char *out, size_t n, const row_t *r) {
     if (r->ssd_mbps >= 0) snprintf(ssd, sizeof ssd, "%.1f", r->ssd_mbps);
     if (r->resident >= 0) snprintf(res, sizeof res, "%.3f", r->resident);
     snprintf(out, n,
-             "\"memory\":\"%s\",\"tier\":\"%s\",\"pool_gb\":%.2f,\"miss_per_token\":%s,\"ssd_mbps\":%s,"
-             "\"cache_reads\":%s,\"resident_frac\":%s",
-             r->setting, r->tier, r->pool_gb, miss, ssd, r->cache_reads ? "true" : "false", res);
+             "\"memory\":\"%s\",\"tier\":\"%s\",\"precision\":\"%s\",\"pool_gb\":%.2f,\"miss_per_token\":%s,"
+             "\"ssd_mbps\":%s,\"cache_reads\":%s,\"resident_frac\":%s",
+             r->setting, r->tier, r->precision, r->pool_gb, miss, ssd, r->cache_reads ? "true" : "false", res);
 }
 
 static const char *dash(double v, char *buf, size_t n, const char *fmt) {
@@ -234,14 +237,14 @@ static const char *dash(double v, char *buf, size_t n, const char *fmt) {
 
 static void print_plain_table(const row_t *rows, int n) {
     printf("memory summary:\n");
-    printf("%-9s | %-8s | %7s | %9s | %9s | %8s | %8s | %8s | %6s | %8s\n", "memory", "tier", "pool GB", "pp tok/s",
-           "tg tok/s", "ttft ms", "miss/tok", "SSD MB/s", "cache?", "resident");
+    printf("%-9s | %-8s | %-8s | %7s | %9s | %9s | %8s | %8s | %8s | %6s | %8s\n", "memory", "tier", "precision",
+           "pool GB", "pp tok/s", "tg tok/s", "ttft ms", "miss/tok", "SSD MB/s", "cache?", "resident");
     for (int i = 0; i < n; i++) {
         const row_t *r = &rows[i];
         if (!r->tier[0]) continue;
         char a[24], b[24], c[24];
-        printf("%-9s | %-8s | %7.2f | %9.1f | %9.2f | %8.1f | %8s | %8s | %6s | %8s\n", r->setting, r->tier, r->pool_gb,
-               r->pp, r->tg, r->ttft, dash(r->miss_per_token, a, sizeof a, "%.2f"),
+        printf("%-9s | %-8s | %-8s | %7.2f | %9.1f | %9.2f | %8.1f | %8s | %8s | %6s | %8s\n", r->setting, r->tier,
+               r->precision, r->pool_gb, r->pp, r->tg, r->ttft, dash(r->miss_per_token, a, sizeof a, "%.2f"),
                dash(r->ssd_mbps, b, sizeof b, "%.0f"), r->cache_reads ? "yes" : "-",
                dash(r->resident, c, sizeof c, "%.3f"));
     }
@@ -249,9 +252,9 @@ static void print_plain_table(const row_t *rows, int n) {
 
 static void print_streams_table(const row_t *rows, int n, const streams_res_t *res, const int *ns, int nn, int reps) {
     printf("median of %d:\n", reps);
-    printf("%-9s | %-8s | %7s | %7s | %15s | %16s | %8s | %15s | %14s | %8s | %8s | %6s | %8s\n", "memory", "tier",
-           "pool GB", "streams", "aggregate tok/s", "per-stream tok/s", "step ms", "TTFT mean ms", "TTFT max ms",
-           "miss/tok", "SSD MB/s", "cache?", "resident");
+    printf("%-9s | %-8s | %-8s | %7s | %7s | %15s | %16s | %8s | %15s | %14s | %8s | %8s | %6s | %8s\n", "memory",
+           "tier", "precision", "pool GB", "streams", "aggregate tok/s", "per-stream tok/s", "step ms", "TTFT mean ms",
+           "TTFT max ms", "miss/tok", "SSD MB/s", "cache?", "resident");
     for (int i = 0; i < n; i++) {
         const row_t *r = &rows[i];
         if (!r->tier[0]) continue;
@@ -260,8 +263,9 @@ static void print_streams_table(const row_t *rows, int n, const streams_res_t *r
         const char *ssd = dash(r->ssd_mbps, b, sizeof b, "%.0f");
         const char *resident = dash(r->resident, c, sizeof c, "%.3f");
         for (int k = 0; k < nn; k++)
-            printf("%-9s | %-8s | %7.2f | %7d | %15.1f | %16.2f | %8.1f | %15.0f | %14.0f | %8s | %8s | %6s | %8s\n",
-                   r->setting, r->tier, r->pool_gb, ns[k], res[i].rep[k].agg, res[i].rep[k].stream,
+            printf("%-9s | %-8s | %-8s | %7.2f | %7d | %15.1f | %16.2f | %8.1f | %15.0f | %14.0f | %8s | %8s | "
+                   "%6s | %8s\n",
+                   r->setting, r->tier, r->precision, r->pool_gb, ns[k], res[i].rep[k].agg, res[i].rep[k].stream,
                    res[i].rep[k].step_ms, res[i].rep[k].ttft_mean, res[i].rep[k].ttft_max, miss, ssd,
                    r->cache_reads ? "yes" : "-", resident);
     }
@@ -437,7 +441,7 @@ int cmd_bench(int argc, char **argv) {
     const char *path = NULL, *model = NULL, *texts[MAX_TEXTS];
     char mem[MAX_MEM][MEM_LEN];
     int pp = 0, tg = 128, reps = 3, json = 0, ns[MAX_LIST], nn = 0, nt = 0, nmem = 0;
-    int bad = 0;
+    int precision = NN_PRECISION_OFFICIAL, bad = 0;
     for (int i = 0; i < argc && !bad; i++) {
         const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
         if (!strcmp(a, "--prompt-tokens") && v) bad = cli_i32(a, argv[++i], 1, INT32_MAX - 16, &pp);
@@ -445,6 +449,7 @@ int cmd_bench(int argc, char **argv) {
         else if (!strcmp(a, "--reps") && v) bad = cli_i32(a, argv[++i], 1, MAX_REPS, &reps);
         else if (!strcmp(a, "--json")) json = 1;
         else if (!strcmp(a, "--memory") && v) bad = parse_mem(argv[++i], mem, &nmem);
+        else if (!strcmp(a, "--precision") && v) bad = cli_precision(argv[++i], &precision);
         else if (!strcmp(a, "--streams") && v) bad = parse_list(a, argv[++i], ns, &nn);
         else if (!strcmp(a, "--text") && v && nt < MAX_TEXTS) texts[nt++] = argv[++i];
         else if (!strcmp(a, "--model") && v) model = argv[++i];
@@ -507,7 +512,8 @@ int cmd_bench(int argc, char **argv) {
                 if (!json) printf("%seviction: %.3f of %zu pages still resident\n", tag, r->resident, ev.pages);
             }
         }
-        const nn_open_opts_t oo = {.ctx = nn ? pp + tg + 16 : (pp > tg ? pp : tg) + 16, .memory = mem[k]};
+        const nn_open_opts_t oo = {
+            .ctx = nn ? pp + tg + 16 : (pp > tg ? pp : tg) + 16, .memory = mem[k], .precision = precision};
         nn_model_t *m = NULL;
         if (nn_model_open(path, &oo, &m) != NN_OK) {
             fprintf(stderr, "bench: memory %s: %s\n", mem[k], nn_last_error());

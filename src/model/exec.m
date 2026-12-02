@@ -64,7 +64,7 @@ struct nn_exec_ctx {
 static uint64_t resident_bytes(const nn_exec_model_t *m, int n) {
     const nn_dims_t *dm = &m->w->dm;
     const uint64_t rb = nn_rollback_layout(dm, nn_rows_unsupported(m->w) ? 1 : NN_RB_MAX).total;
-    const uint64_t stage = m->xmode ? nn_xhop_embed_stage_bytes(dm, m->chunk_max) : 0;
+    const uint64_t stage = m->xmode && m->w->embed_src.row ? nn_xhop_embed_stage_bytes(dm, m->chunk_max) : 0;
     return (uint64_t)m->w->bytes + m->xcache_bytes + stage + (uint64_t)n * nn_ctx_bytes(dm, m->ctx) + rb +
            (n > 1 ? nn_rows_layout(dm, NN_ROWS_MAX, m->ctx).total : 0);
 }
@@ -132,10 +132,15 @@ static void ram_in_use(uint64_t *held, uint64_t *apps) {
     *apps = anon * page;
 }
 
-int nn_exec_model_plan(
-    const char *path, int64_t ctx, const nn_budget_req_t *req, nn_budget_t *out, char *err, size_t errlen) {
+int nn_exec_model_plan(const char *path,
+                       int64_t ctx,
+                       const nn_budget_req_t *req,
+                       int precision,
+                       nn_budget_t *out,
+                       char *err,
+                       size_t errlen) {
     nn_weights_t *w = NULL;
-    int rc = nn_weights_open(&w, path, 1, 0, err, errlen);
+    int rc = nn_weights_open(&w, path, 1, 0, precision, err, errlen);
     if (rc != NN_OK) return rc;
     id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
     if (!dev) {
@@ -159,17 +164,20 @@ int nn_exec_model_plan(
         .held = held,
         .apps = apps,
         .dense = w->bytes,
-        .embed = w->embed_bytes,
+        /* compact keeps the embedding quantized and resident, and quantizes the MXFP8 expert layers
+         * into dense bytes: neither is paged or streamed any more */
+        .embed = w->compact ? 0 : w->embed_bytes,
         .experts = w->expert_bytes,
         .ctx = nn_ctx_bytes(&w->dm, ctx),
         .scratch = nn_pf_layout(&w->dm, NN_CHUNK_MAX).total + rb,
         .scratch_cached = scratch_cached,
-        .embed_stage = nn_xhop_embed_stage_bytes(&w->dm, NN_CHUNK_MAX_CACHED),
+        .embed_stage = w->compact ? 0 : nn_xhop_embed_stage_bytes(&w->dm, NN_CHUNK_MAX_CACHED),
         .xlayers = xlayers,
         .n_xlayers = NN_LAYERS,
         .loop_start = NN_LOOP_START,
         .loop_end = NN_LOOP_END,
         .xE = (uint64_t)w->dm.E,
+        .compact_saving = w->compact_saving,
     };
     rc = nn_budget_plan(&in, req, out, err, errlen);
     nn_weights_free(w, NULL);
@@ -199,7 +207,14 @@ static int open_with_weights(
     if (rc == NN_OK) {
         const nn_dims_t *dm = &m->w->dm;
         m->info = (nn_exec_info_t){
-            .vocab = dm->Vu, .n_embed = dm->V, .eos = dm->eos, .hidden = dm->D, .weights_bytes = (int64_t)m->w->bytes};
+            .vocab = dm->Vu,
+            .n_embed = dm->V,
+            .eos = dm->eos,
+            .hidden = dm->D,
+            .weights_bytes = (int64_t)m->w->bytes,
+            .precision = m->w->compact ? NN_PRECISION_COMPACT : NN_PRECISION_OFFICIAL,
+            .quant_s = m->w->quant_s,
+        };
     }
     if (rc != NN_OK) {
         nn_exec_model_close(m);
@@ -209,10 +224,16 @@ static int open_with_weights(
     return NN_OK;
 }
 
-int nn_exec_model_open(
-    nn_exec_model_t **out, const char *path, int64_t ctx, size_t max_chunk, uint64_t xcache, char *err, size_t errlen) {
+int nn_exec_model_open(nn_exec_model_t **out,
+                       const char *path,
+                       int64_t ctx,
+                       size_t max_chunk,
+                       uint64_t xcache,
+                       int precision,
+                       char *err,
+                       size_t errlen) {
     nn_weights_t *w = NULL;
-    const int rc = nn_weights_open(&w, path, xcache != 0, xcache, err, errlen);
+    const int rc = nn_weights_open(&w, path, xcache != 0, xcache, precision, err, errlen);
     if (rc != NN_OK) return rc;
     return open_with_weights(out, w, ctx, max_chunk, xcache, err, errlen);
 }
@@ -509,7 +530,8 @@ const int32_t *nn_exec_ctx_tokens(nn_exec_ctx_t *c, size_t *n, char *err, size_t
 }
 
 #define SNAP_MAGIC "NNCTXSP1"
-#define SNAP_VERSION 2
+#define SNAP_VERSION 3
+#define SNAP_VERSION_LEGACY 2 /* no precision field: an official-precision model only */
 #define SNAP_HDR 128
 #define SNAP_STAGE_MAX (64u << 20)
 
@@ -525,7 +547,8 @@ enum {
     SH_LOGITS = 88,
     SH_POS = 96,
     SH_NIDS = 104,
-    SH_LSLOT = 112
+    SH_LSLOT = 112,
+    SH_PRECISION = 116 /* version 3: NN_PRECISION_* of the model that saved it */
 };
 
 static void put32le(uint8_t *p, uint32_t x) {
@@ -597,6 +620,7 @@ static void snap_header(const nn_exec_ctx_t *c, uint64_t kv, uint8_t h[SNAP_HDR]
     put64le(h + SH_POS, (uint64_t)c->b.pos);
     put64le(h + SH_NIDS, c->n_hist);
     put32le(h + SH_LSLOT, (uint32_t)c->lslot);
+    put32le(h + SH_PRECISION, c->m->w->compact ? NN_PRECISION_COMPACT : NN_PRECISION_OFFICIAL);
 }
 
 static int sync_parent(const char *path, char *err, size_t errlen) {
@@ -744,12 +768,16 @@ int nn_exec_ctx_load(
     id<MTLBuffer> stage = nil;
     struct stat st;
     if ((rc = snap_read(fd, h, sizeof h, "the header", path, err, errlen)) != NN_OK) goto done;
-    if (memcmp(h, SNAP_MAGIC, 8) != 0 || get32le(h + SH_VERSION) != SNAP_VERSION || get32le(h + SH_HDR) != SNAP_HDR) {
+    const uint32_t version = get32le(h + SH_VERSION);
+    if (memcmp(h, SNAP_MAGIC, 8) != 0 || (version != SNAP_VERSION && version != SNAP_VERSION_LEGACY) ||
+        get32le(h + SH_HDR) != SNAP_HDR) {
         rc = snap_fail(NN_E_FORMAT, err, errlen, "%s: not a version %d context snapshot", path, SNAP_VERSION);
         goto done;
     }
     const hf_model_t *f = c->m->w->hf;
-    if (memcmp(h + SH_MODEL, f->identity, 32) != 0 || get64le(h + SH_SIZE) != f->total_bytes) {
+    const int precision = version >= SNAP_VERSION ? (int)get32le(h + SH_PRECISION) : NN_PRECISION_OFFICIAL;
+    if (memcmp(h + SH_MODEL, f->identity, 32) != 0 || get64le(h + SH_SIZE) != f->total_bytes ||
+        precision != (c->m->w->compact ? NN_PRECISION_COMPACT : NN_PRECISION_OFFICIAL)) {
         rc = snap_fail(NN_E_FORMAT, err, errlen, "%s: snapshot is for a different model", path);
         goto done;
     }

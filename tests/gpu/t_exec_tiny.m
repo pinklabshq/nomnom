@@ -619,7 +619,7 @@ static void run_chunked(const char *ckpt, const fixture_t *fx, const float *ref)
     char err[512];
     nn_exec_model_t *m;
     nn_exec_ctx_t *c;
-    int rc = nn_exec_model_open(&m, ckpt, 64, 1, 0, err, sizeof err);
+    int rc = nn_exec_model_open(&m, ckpt, 64, 1, 0, NN_PRECISION_OFFICIAL, err, sizeof err);
     if (rc != NN_OK) {
         expect("chunked open", 0, "%s", err);
         return;
@@ -733,7 +733,7 @@ static void run_rows(const char *ckpt, const fixture_t *fx, const float *ref) {
     const int T = fx->T, Vu = fx->Vu;
     nn_exec_model_t *m = NULL;
     nn_exec_ctx_t *c[NN_ROWS_MAX] = {0};
-    int rc = nn_exec_model_open(&m, ckpt, 64, 0, 0, err, sizeof err);
+    int rc = nn_exec_model_open(&m, ckpt, 64, 0, 0, NN_PRECISION_OFFICIAL, err, sizeof err);
     for (int i = 0; rc == NN_OK && i < NN_ROWS_MAX; i++) rc = nn_exec_ctx_new(&c[i], m, err, sizeof err);
     if (rc != NN_OK) {
         expect("rows: open", 0, "%s", err);
@@ -983,11 +983,11 @@ static void run_batch(const char *ckpt, const fixture_t *fx) {
 }
 
 /* the smallest cache-mode expert memory for this checkpoint: exactly E slots of every expert format */
-static uint64_t cache_floor_bytes(const char *ckpt) {
+static uint64_t cache_floor_bytes(const char *ckpt, int precision) {
     char err[512];
     nn_weights_t *w = NULL;
     uint64_t bytes = 0;
-    if (nn_weights_open(&w, ckpt, 1, 0, err, sizeof err) == NN_OK) bytes = nn_xcache_floor_bytes(w);
+    if (nn_weights_open(&w, ckpt, 1, 0, precision, err, sizeof err) == NN_OK) bytes = nn_xcache_floor_bytes(w);
     nn_weights_free(w, NULL);
     /* 1 byte fails the cached open instead of silently opening Full */
     return bytes ? bytes : 1;
@@ -995,8 +995,8 @@ static uint64_t cache_floor_bytes(const char *ckpt) {
 
 static int cache_pair_open(
     const char *ckpt, uint64_t bytes, nn_exec_model_t **full, nn_exec_model_t **cached, char *err, size_t errlen) {
-    int rc = nn_exec_model_open(full, ckpt, 64, 0, 0, err, errlen);
-    if (rc == NN_OK) rc = nn_exec_model_open(cached, ckpt, 64, 0, bytes, err, errlen);
+    int rc = nn_exec_model_open(full, ckpt, 64, 0, 0, NN_PRECISION_OFFICIAL, err, errlen);
+    if (rc == NN_OK) rc = nn_exec_model_open(cached, ckpt, 64, 0, bytes, NN_PRECISION_OFFICIAL, err, errlen);
     return rc;
 }
 
@@ -1194,8 +1194,8 @@ done_models:
         /* a shard read failure must reach the owning step as NN_E_IO and poison later steps, not hang */
         nn_exec_model_t *bm = NULL;
         nn_exec_ctx_t *bc = NULL;
-        const uint64_t floor = cache_floor_bytes(ckpt);
-        rc = nn_exec_model_open(&bm, ckpt, 64, 0, floor, err, sizeof err);
+        const uint64_t floor = cache_floor_bytes(ckpt, NN_PRECISION_OFFICIAL);
+        rc = nn_exec_model_open(&bm, ckpt, 64, 0, floor, NN_PRECISION_OFFICIAL, err, sizeof err);
         if (rc == NN_OK) rc = nn_exec_ctx_new(&bc, bm, err, sizeof err);
         if (rc == NN_OK) {
             nn_xcache_t *pool = (nn_xcache_t *)nn_exec_model_xcache(bm);
@@ -1221,7 +1221,7 @@ static uint64_t cache_split_bytes(const char *ckpt, int all) {
     char err[512];
     nn_weights_t *w = NULL;
     uint64_t bytes = 0;
-    if (nn_weights_open(&w, ckpt, 1, 0, err, sizeof err) == NN_OK) {
+    if (nn_weights_open(&w, ckpt, 1, 0, NN_PRECISION_OFFICIAL, err, sizeof err) == NN_OK) {
         nn_budget_layer_t x[NN_LAYERS];
         nn_weights_budget_layers(w, x);
         uint64_t total = 0;
@@ -1249,20 +1249,22 @@ static uint64_t cache_split_bytes(const char *ckpt, int all) {
 }
 
 static void run_cache(const char *ckpt, const fixture_t *fx) {
-    run_cache_one(ckpt, fx, cache_floor_bytes(ckpt), CACHE_STREAMED, 1);
+    run_cache_one(ckpt, fx, cache_floor_bytes(ckpt, NN_PRECISION_OFFICIAL), CACHE_STREAMED, 1);
     const uint64_t mixed = cache_split_bytes(ckpt, 0);
     expect("cache: a mixed resident/streamed budget exists", mixed != 0, " ");
     if (mixed) run_cache_one(ckpt, fx, mixed, CACHE_MIXED, 0);
     run_cache_one(ckpt, fx, cache_split_bytes(ckpt, 1), CACHE_ALL, 0);
 }
 
-static void run_cache_chunk(const char *ckpt, const fixture_t *fx) {
+/* precision's cache mode takes a 640-token chunk where Full takes 512 + 128, with the same logits */
+static void run_cache_chunk(const char *ckpt, const fixture_t *fx, int precision) {
     enum { CTX = 768, N = 640 };
     char err[512], xerr[512];
     nn_exec_model_t *fm = NULL, *xm = NULL;
     nn_exec_ctx_t *fc = NULL, *xc = NULL;
-    int rc = nn_exec_model_open(&fm, ckpt, CTX, 0, 0, err, sizeof err);
-    if (rc == NN_OK) rc = nn_exec_model_open(&xm, ckpt, CTX, 0, cache_floor_bytes(ckpt), err, sizeof err);
+    int rc = nn_exec_model_open(&fm, ckpt, CTX, 0, 0, precision, err, sizeof err);
+    if (rc == NN_OK)
+        rc = nn_exec_model_open(&xm, ckpt, CTX, 0, cache_floor_bytes(ckpt, precision), precision, err, sizeof err);
     expect("cache chunk: Full and cache models open at ctx 768", rc == NN_OK, "%s", rc == NN_OK ? " " : err);
     if (rc != NN_OK) goto done_models;
     expect("cache chunk: Full takes 512-token chunks, cache mode 2048",
@@ -1293,6 +1295,80 @@ done_ctx:
 done_models:
     nn_exec_model_close(fm);
     nn_exec_model_close(xm);
+}
+
+/* Compact precision opens the same checkpoint quantized: cache mode must reproduce Full bit for bit,
+ * and the quantization must change the logits against official precision. */
+static void run_compact(const char *ckpt, const fixture_t *fx) {
+    char err[512], xerr[512];
+    nn_exec_model_t *fm = NULL, *om = NULL, *xm = NULL;
+    nn_exec_ctx_t *fc = NULL, *oc = NULL, *xc = NULL;
+    int rc = nn_exec_model_open(&fm, ckpt, 64, 0, 0, NN_PRECISION_COMPACT, err, sizeof err);
+    int orc = rc == NN_OK ? nn_exec_model_open(&om, ckpt, 64, 0, 0, NN_PRECISION_OFFICIAL, xerr, sizeof xerr) : rc;
+    expect("compact: Full opens beside official", rc == NN_OK && orc == NN_OK, "%s",
+           rc == NN_OK && orc == NN_OK ? "" : err);
+    if (rc != NN_OK || orc != NN_OK) goto done;
+    {
+        const nn_exec_info_t *fi = nn_exec_model_info(fm), *oi = nn_exec_model_info(om);
+        expect("compact: info names the precision and the quantization time",
+               fi->precision == NN_PRECISION_COMPACT && fi->quant_s > 0 && oi->precision == NN_PRECISION_OFFICIAL &&
+                   oi->quant_s == 0,
+               "quantized in %.3f s", fi->quant_s);
+        rc = nn_exec_ctx_new(&fc, fm, err, sizeof err);
+        if (rc == NN_OK) rc = nn_exec_ctx_new(&oc, om, xerr, sizeof xerr);
+        const int n = 6;
+        for (int t = 0; rc == NN_OK && t < n; t++) {
+            rc = nn_exec_run(fc, fx->ids + t, 1, NULL, err, sizeof err);
+            if (rc == NN_OK) rc = nn_exec_run(oc, fx->ids + t, 1, NULL, xerr, sizeof xerr);
+        }
+        const int differ = rc == NN_OK && memcmp(nn_exec_logits(fc), nn_exec_logits(oc), (size_t)fx->Vu * 4) != 0;
+        expect("compact: decode logits differ from official", differ, "rc %d", rc);
+        if (rc != NN_OK) goto done;
+    }
+
+    /* the smallest compact cache: every streamed expert slot of the NVFP4 layers, the four quantized
+     * MXFP8 layers resident outside it */
+    uint64_t floor = 1;
+    nn_weights_t *w = NULL;
+    if (nn_weights_open(&w, ckpt, 1, 0, NN_PRECISION_COMPACT, xerr, sizeof xerr) == NN_OK)
+        floor = nn_xcache_floor_bytes(w);
+    nn_weights_free(w, NULL);
+    if (!floor) floor = 1; /* 1 byte fails the cached open instead of silently opening Full */
+    int xr = nn_exec_model_open(&xm, ckpt, 64, 0, floor, NN_PRECISION_COMPACT, xerr, sizeof xerr);
+    expect("compact: cache mode opens at the floor", xr == NN_OK, "%s", xr == NN_OK ? " " : xerr);
+    if (xr != NN_OK) goto done;
+    {
+        const nn_xcache_t *pool = (const nn_xcache_t *)nn_exec_model_xcache(xm);
+        const nn_weights_t *xw = pool ? pool->w : NULL;
+        int fixed = xw != NULL;
+        for (int l = 20; fixed && l < NN_LAYERS; l++) fixed = xw->layer[l].xresident && xw->layer[l].xowned;
+        expect("compact: layers 20-23 are resident owned NVFP4", fixed, "pool %p", (const void *)pool);
+        if (!fixed) goto done;
+        expect("compact: cache mode still streams expert layers", xw->xsplit.nresident < NN_LAYERS, "%d resident",
+               xw->xsplit.nresident);
+    }
+    xr = nn_exec_ctx_new(&xc, xm, xerr, sizeof xerr);
+    expect("compact: cache-mode context opens", xr == NN_OK, "%s", xr == NN_OK ? " " : xerr);
+    if (xr != NN_OK) goto done;
+    nn_exec_ctx_reset(fc);
+    {
+        const int n = 6;
+        float *fl = malloc((size_t)n * (size_t)fx->Vu * 4), *xl = malloc((size_t)n * (size_t)fx->Vu * 4);
+        rc = fl && xl ? nn_exec_prefill(fc, fx->ids, (size_t)n, 1, fl, err, sizeof err) : NN_E_IO;
+        xr = fl && xl ? nn_exec_prefill(xc, fx->ids, (size_t)n, 1, xl, xerr, sizeof xerr) : NN_E_IO;
+        expect("compact: cache-mode logits are bit-identical to Full",
+               rc == NN_OK && xr == NN_OK && !memcmp(fl, xl, (size_t)n * (size_t)fx->Vu * 4), "rc %d/%d", rc, xr);
+        free(fl);
+        free(xl);
+    }
+
+done:
+    nn_exec_ctx_free(xc);
+    nn_exec_ctx_free(oc);
+    nn_exec_ctx_free(fc);
+    nn_exec_model_close(xm);
+    nn_exec_model_close(om);
+    nn_exec_model_close(fm);
 }
 
 static void free_fixture(fixture_t *fx) {
@@ -1328,7 +1404,9 @@ static void run_file(const char *ckpt, const char *fxdir, int bench) {
         run_api(m, &fx, logits);
         run_chunked(ckpt, &fx, logits);
         run_cache(ckpt, &fx);
-        run_cache_chunk(ckpt, &fx);
+        run_cache_chunk(ckpt, &fx, NN_PRECISION_OFFICIAL);
+        run_cache_chunk(ckpt, &fx, NN_PRECISION_COMPACT);
+        run_compact(ckpt, &fx);
         run_short_ctx(ckpt, &fx, logits);
         static const int chunks[2] = {512, 7};
         for (int i = 0; i < 2; i++) {

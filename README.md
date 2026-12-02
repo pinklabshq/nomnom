@@ -43,6 +43,12 @@ Requirements: Apple Silicon, macOS 15 or later, and 24 GB of memory or more reco
 nomnom serve --model inkling-2-mini --memory balanced
 ```
 
+`run`, `chat`, `serve`, `ppl` and `bench` also accept `--precision official|compact`. `official` (the default) runs the checkpoint's own encodings. `compact` quantizes the dense GEMV weights, the embedding, the unembedding and the MXFP8 expert layers to NVFP4 on the CPU while the model opens, which takes a few seconds and keeps fewer weight bytes: a smaller Mac fits more experts resident or a larger cache, and the four requantized expert layers are always resident. Inference runs NVFP4 kernels throughout; the quality difference is measured separately.
+
+```bash
+nomnom run --model inkling-2-mini --memory lite --precision compact --prompt "Hello"
+```
+
 ## Run
 
 ```bash

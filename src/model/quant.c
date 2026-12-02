@@ -53,11 +53,18 @@ uint8_t nn_nvfp4_block(const double *w, float f, uint8_t *codes) {
         if (s == 0) s = 1;
         if (k == 1 && s == best_s) break;
         const double S = nn_e4m3_decode(s) * (double)f;
+        /* nn_e2m1_encode(w / S) without dividing: a midpoint has at most 3 significant bits and S at most
+         * 28, so m * S is exact, and a weight (at most 24 bits) lies on the same side of it as w / S does
+         * of m, ties included */
+        const double t1 = 0.25 * S, t2 = 0.75 * S, t3 = 1.25 * S, t4 = 1.75 * S, t5 = 2.5 * S, t6 = 3.5 * S, t7 = 5 * S;
+        static const double lut[8] = {0, 0.5, 1, 1.5, 2, 3, 4, 6};
         double err = 0;
         memset(c, 0, sizeof c);
         for (int i = 0; i < 16; i++) {
-            const uint8_t q = nn_e2m1_encode(w[i] / S);
-            err += fabs(w[i] - nn_e2m1_decode(q) * S);
+            const double a = fabs(w[i]);
+            const int m = (a > t1) + (a >= t2) + (a > t3) + (a >= t4) + (a > t5) + (a >= t6) + (a > t7);
+            const uint8_t q = (uint8_t)(m | (signbit(w[i]) ? 8 : 0));
+            err += fabs(a - lut[m] * S);
             c[i / 2] |= (uint8_t)(i & 1 ? q << 4 : q);
         }
         if (err < best) {
@@ -84,6 +91,17 @@ static double f32_at(const uint8_t *p, int64_t i) {
     return v;
 }
 
+/* the e4m3 values and ue8m0 block scales as doubles, exactly as nn_e4m3_decode and ldexp give them */
+static double g_e4m3[256], g_ue8m0[256];
+static pthread_once_t g_tables = PTHREAD_ONCE_INIT;
+
+static void tables_init(void) {
+    for (int i = 0; i < 256; i++) {
+        g_e4m3[i] = nn_e4m3_decode((uint8_t)i);
+        g_ue8m0[i] = ldexp(1, i - 127);
+    }
+}
+
 void nn_qmat_row(const nn_qmat_t *m, int64_t r, double *out) {
     const nn_qsrc_t *s = m->piece;
     while (r >= s->rows) r -= s->rows, s++;
@@ -93,11 +111,13 @@ void nn_qmat_row(const nn_qmat_t *m, int64_t r, double *out) {
         for (int64_t c = 0; c < K; c++) out[c] = bf16_at(p, base + c);
     else if (s->fmt == NN_QSRC_F32)
         for (int64_t c = 0; c < K; c++) out[c] = f32_at(p, base + c);
-    else
+    else {
+        pthread_once(&g_tables, tables_init);
         for (int64_t c = 0; c < K; c += 32) {
-            const double scale = ldexp(1, (int)s->scales[(base + c) / 32] - 127);
-            for (int i = 0; i < 32; i++) out[c + i] = nn_e4m3_decode(p[base + c + i]) * scale;
+            const double scale = g_ue8m0[s->scales[(base + c) / 32]];
+            for (int i = 0; i < 32; i++) out[c + i] = g_e4m3[p[base + c + i]] * scale;
         }
+    }
 }
 
 double nn_qmat_amax(const nn_qmat_t *m, int64_t r0, int64_t r1) {

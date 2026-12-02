@@ -42,6 +42,7 @@ typedef struct {
     int xfmt; /* NN_QFMT_NVFP4 or NN_QFMT_MXFP8 */
     uint64_t bytes;
     uint64_t slot_bytes;
+    int fixed; /* resident by construction at compact precision: never streamed, its bytes are in dense */
 } nn_budget_layer_t;
 
 typedef struct {
@@ -69,6 +70,7 @@ typedef struct {
     const nn_budget_layer_t *xlayers; /* NULL: no resident-layer split */
     int n_xlayers, loop_start, loop_end;
     uint64_t xE;
+    uint64_t compact_saving; /* checkpoint bytes a compact open does not keep; 0 at official precision */
 } nn_budget_in_t;
 
 typedef struct {
@@ -79,6 +81,8 @@ typedef struct {
     uint64_t dense;        /* resident non-expert bytes */
     uint64_t weight_bytes; /* dense + embed + experts: the weights Full keeps resident */
     uint64_t full_bytes;   /* weight_bytes + one context and the fixed scratch */
+    uint64_t experts;      /* every streamable expert byte the request plans over */
+    uint64_t compact_saving; /* checkpoint bytes compact precision would not keep */
     uint64_t raise_mb;     /* the wired limit that would run Full when the working set kept it from Full and
                               this Mac can give the GPU that much; 0 otherwise */
     int xsplit;            /* x is a resident/streamed split of cache */
@@ -95,8 +99,9 @@ int nn_budget_parse(const char *s, nn_budget_req_t *out);
 int nn_budget_plan(const nn_budget_in_t *in, const nn_budget_req_t *req, nn_budget_t *out, char *err, size_t errlen);
 
 /* Splits expert-memory bytes into whole resident layers and the streamed pool. Layers are added in
- * layer order: the loop range first, then the other NVFP4 layers, then MXFP8. resident has n entries.
- * Pure C, no allocation. */
+ * layer order: the loop range first, then the other NVFP4 layers, then MXFP8. A fixed layer is
+ * resident by construction, is never taken from bytes, and counts in resident_bytes. resident has n
+ * entries. Pure C, no allocation. */
 void nn_budget_resident_layers(const nn_budget_layer_t *layers,
                                int n,
                                int loop_start,

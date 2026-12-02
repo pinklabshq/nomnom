@@ -20,6 +20,8 @@ typedef struct {
     int64_t eos;
     int64_t hidden;
     int64_t weights_bytes; /* file bytes wrapped into GPU buffers */
+    int precision;         /* NN_PRECISION_OFFICIAL or NN_PRECISION_COMPACT */
+    double quant_s;        /* wall time the compact quantization took at open; 0 at official precision */
 } nn_exec_info_t;
 
 /* largest prefill chunk in Full mode: embed_gather_T's ids go in through setBytes, which takes at most 4 KB */
@@ -35,17 +37,29 @@ typedef struct {
 /* Plans the checkpoint's memory use before any GPU buffer exists: its byte split, the device's working
  * set, the GPU memory other processes hold, the physical memory, the RAM held and the app memory now,
  * one context of ctx positions and the fixed scratch, through nn_budget_plan. NN_OK, or NN_E_* with err set. */
-int nn_exec_model_plan(
-    const char *path, int64_t ctx, const nn_budget_req_t *req, nn_budget_t *out, char *err, size_t errlen);
+int nn_exec_model_plan(const char *path,
+                       int64_t ctx,
+                       const nn_budget_req_t *req,
+                       int precision,
+                       nn_budget_t *out,
+                       char *err,
+                       size_t errlen);
 
 /* Opens the checkpoint directory path with ctx positions for each context; max_chunk bounds each
  * weight buffer (0 = the device limit). xcache is the expert-memory budget: 0 keeps every expert
- * resident, nonzero runs cache mode and splits it into whole resident layers and the streamed pool. Fails with
+ * resident, nonzero runs cache mode and splits it into whole resident layers and the streamed pool.
+ * precision quantizes the compact set at open (NN_PRECISION_COMPACT), which takes seconds. Fails with
  * NN_E_UNSUPPORTED, before mapping any weights, when the weights (without the cached experts and paged embedding), the
  * pool and a context exceed the device's recommended working set (err names the sysctl that raises it). NN_OK, or
  * NN_E_* with err set. */
-int nn_exec_model_open(
-    nn_exec_model_t **out, const char *path, int64_t ctx, size_t max_chunk, uint64_t xcache, char *err, size_t errlen);
+int nn_exec_model_open(nn_exec_model_t **out,
+                       const char *path,
+                       int64_t ctx,
+                       size_t max_chunk,
+                       uint64_t xcache,
+                       int precision,
+                       char *err,
+                       size_t errlen);
 void nn_exec_model_close(nn_exec_model_t *m);
 const nn_exec_info_t *nn_exec_model_info(const nn_exec_model_t *m);
 /* largest prefill chunk nn_exec_prefill takes: NN_CHUNK_MAX, or NN_CHUNK_MAX_CACHED when any expert
@@ -86,7 +100,7 @@ int nn_exec_ctx_copy(nn_exec_ctx_t *dst, nn_exec_ctx_t *src, char *err, size_t e
  * n is their count. NULL with err set when the context failed or its history is incomplete. The
  * pointer is the context's and stays valid until the next call that changes it. */
 const int32_t *nn_exec_ctx_tokens(nn_exec_ctx_t *c, size_t *n, char *err, size_t errlen);
-/* Captures the context's whole state and token history into host memory as a version 2 snapshot:
+/* Captures the context's whole state and token history into host memory as a version 3 snapshot:
  * the KV rows in use, conv states, logits, position and ids. nn_exec_snap_write writes it to path
  * atomically without touching the GPU or the context. nn_exec_ctx_load reads it back after checking
  * the model file, context size and state sizes; with want_ids it also checks those are the

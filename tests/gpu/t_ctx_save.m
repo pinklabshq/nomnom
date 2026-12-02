@@ -280,7 +280,7 @@ static void check_case(nn_model_t *m, const int32_t *ids, int n, const char *tag
         const int copied = copy_file(savep, badp);
         const int patched = copied == 0 ? patch_byte(badp, 8, 1) : -1;
         const int v1 = patched == 0 ? nn_ctx_load(victim, badp) : NN_OK;
-        CHECK(copied == 0 && patched == 0 && v1 == NN_E_FORMAT && strstr(nn_last_error(), "not a version 2"),
+        CHECK(copied == 0 && patched == 0 && v1 == NN_E_FORMAT && strstr(nn_last_error(), "not a version 3"),
               "%s: a version 1 header is rejected: %s", tag, nn_last_error());
         const float *vnow = nn_logits(victim);
         CHECK(vbefore && nn_ctx_pos(victim) == vpos && vnow && memcmp(vbefore, vnow, (size_t)vocab * sizeof *vnow) == 0,
@@ -312,7 +312,8 @@ static uint64_t cache_floor_bytes(const char *ckpt) {
     char err[512];
     nn_weights_t *w = NULL;
     uint64_t bytes = 0;
-    if (nn_weights_open(&w, ckpt, 1, 0, err, sizeof err) == NN_OK) bytes = nn_xcache_floor_bytes(w);
+    if (nn_weights_open(&w, ckpt, 1, 0, NN_PRECISION_OFFICIAL, err, sizeof err) == NN_OK)
+        bytes = nn_xcache_floor_bytes(w);
     nn_weights_free(w, NULL);
     /* 1 byte fails the cached open instead of silently opening Full */
     return bytes ? bytes : 1;
@@ -328,8 +329,8 @@ static void cache_snapshot_case(const char *ckpt, const int32_t *ids, int n, con
     nn_exec_model_t *fm = NULL, *xm = NULL;
     nn_exec_ctx_t *fc = NULL, *xc = NULL, *fd = NULL, *xd = NULL;
     const uint64_t pool = cache_floor_bytes(ckpt);
-    int rc = nn_exec_model_open(&fm, ckpt, CTX, 0, 0, err, sizeof err);
-    int xr = nn_exec_model_open(&xm, ckpt, CTX, 0, pool, xe, sizeof xe);
+    int rc = nn_exec_model_open(&fm, ckpt, CTX, 0, 0, NN_PRECISION_OFFICIAL, err, sizeof err);
+    int xr = nn_exec_model_open(&xm, ckpt, CTX, 0, pool, NN_PRECISION_OFFICIAL, xe, sizeof xe);
     if (rc == NN_OK) rc = nn_exec_ctx_new(&fc, fm, err, sizeof err);
     if (xr == NN_OK) xr = nn_exec_ctx_new(&xc, xm, xe, sizeof xe);
     if (rc == NN_OK) rc = nn_exec_prefill(fc, ids, (size_t)n, 128, NULL, err, sizeof err);
@@ -366,6 +367,73 @@ static void cache_snapshot_case(const char *ckpt, const int32_t *ids, int n, con
     unlink(xp);
 }
 
+/* Snapshots carry the precision: one saved at one precision is rejected at the other with the
+ * identity-mismatch error, and a version 2 snapshot (no precision field) loads only at official. */
+static void precision_snapshot_case(const char *ckpt, const int32_t *ids, int n, const char *build) {
+    char comp[1400], offp[1400], legacy[1400];
+    snprintf(comp, sizeof comp, "%s/tests/ctx_compact.snap", build);
+    snprintf(offp, sizeof offp, "%s/tests/ctx_official.snap", build);
+    snprintf(legacy, sizeof legacy, "%s/tests/ctx_legacy.snap", build);
+    unlink(comp);
+    unlink(offp);
+    unlink(legacy);
+    const nn_open_opts_t oo = {.ctx = CTX, .chunk = 128, .precision = NN_PRECISION_OFFICIAL};
+    const nn_open_opts_t co = {.ctx = CTX, .chunk = 128, .precision = NN_PRECISION_COMPACT};
+    nn_model_t *om = NULL, *cm = NULL;
+    nn_ctx_t *oc = NULL, *cc = NULL, *ot = NULL, *ct = NULL;
+    int rc = nn_model_open(ckpt, &oo, &om);
+    const int xr = rc == NN_OK ? nn_model_open(ckpt, &co, &cm) : rc;
+    CHECK(rc == NN_OK && xr == NN_OK, "snapshot precision: both models open: %s",
+          rc == NN_OK && xr == NN_OK ? "" : nn_last_error());
+    if (rc == NN_OK && xr == NN_OK) {
+        CHECK(!strcmp(nn_model_precision(om), "official") && !strcmp(nn_model_precision(cm), "compact"),
+              "snapshot precision: nn_model_precision names each");
+        const int64_t vocab = nn_model_vocab(om);
+        oc = nn_ctx_new(om);
+        cc = nn_ctx_new(cm);
+        ot = nn_ctx_new(om);
+        ct = nn_ctx_new(cm);
+        const int pr = oc && cc && nn_prefill(oc, ids, (size_t)n, 0) == NN_OK &&
+                       nn_prefill(cc, ids, (size_t)n, 0) == NN_OK;
+        CHECK(pr, "snapshot precision: prefills run: %s", nn_last_error());
+        if (pr) {
+            CHECK(nn_ctx_save(cc, comp) == NN_OK && nn_ctx_save(oc, offp) == NN_OK,
+                  "snapshot precision: saves at both precisions: %s", nn_last_error());
+            const int same = nn_ctx_load(ct, comp) == NN_OK && nn_ctx_pos(ct) == n &&
+                             !memcmp(nn_logits(cc), nn_logits(ct), (size_t)vocab * 4);
+            CHECK(same, "snapshot precision: a compact snapshot loads at compact: %s", nn_last_error());
+            const int wrong = nn_ctx_load(ot, comp);
+            CHECK(wrong == NN_E_FORMAT && strstr(nn_last_error(), "different model") && nn_ctx_pos(ot) == 0,
+                  "snapshot precision: a compact snapshot is rejected at official: %s", nn_last_error());
+            const int wrong2 = nn_ctx_load(ct, offp);
+            CHECK(wrong2 == NN_E_FORMAT && strstr(nn_last_error(), "different model"),
+                  "snapshot precision: an official snapshot is rejected at compact: %s", nn_last_error());
+
+            /* a version 2 snapshot: the same bytes with the version back to 2 and no precision field */
+            const int copied = copy_file(offp, legacy);
+            const int patched = copied == 0 && patch_byte(legacy, 8, 2) == 0 && patch_byte(legacy, 116, 0) == 0 &&
+                                patch_byte(legacy, 117, 0) == 0 && patch_byte(legacy, 118, 0) == 0 &&
+                                patch_byte(legacy, 119, 0) == 0;
+            nn_ctx_reset(ot);
+            nn_ctx_reset(ct);
+            const int ok = patched && nn_ctx_load(ot, legacy) == NN_OK && nn_ctx_pos(ot) == n;
+            CHECK(ok, "snapshot precision: a version 2 snapshot loads at official: %s", nn_last_error());
+            const int rejected = patched && nn_ctx_load(ct, legacy) == NN_E_FORMAT &&
+                                 strstr(nn_last_error(), "different model");
+            CHECK(rejected, "snapshot precision: a version 2 snapshot is rejected at compact: %s", nn_last_error());
+        }
+    }
+    nn_ctx_free(ct);
+    nn_ctx_free(ot);
+    nn_ctx_free(cc);
+    nn_ctx_free(oc);
+    nn_model_close(cm);
+    nn_model_close(om);
+    unlink(comp);
+    unlink(offp);
+    unlink(legacy);
+}
+
 int main(int argc, char **argv) {
     (void)argc;
     if (access(PY, X_OK) != 0 || access("tools/ref/make_tiny.py", R_OK) != 0) {
@@ -400,6 +468,7 @@ int main(int argc, char **argv) {
     check_case(m, prompt, N_PROMPT, "wrapped", build);
     check_case(m, NULL, 0, "empty", build);
     cache_snapshot_case(ckpt, prompt, 96, build);
+    precision_snapshot_case(ckpt, prompt, 96, build);
 
     a = nn_ctx_new(m);
     b = nn_ctx_new(m);

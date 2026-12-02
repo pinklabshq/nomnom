@@ -7,6 +7,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#include <dispatch/dispatch.h>
+#include <fcntl.h>
 #include <unistd.h>
 
 #include "gpu/abi.h"
@@ -138,6 +141,11 @@ static uint64_t align_up(uint64_t x, uint64_t a) { return (x + a - 1) / a * a; }
 
 void nn_weights_budget_layers(const nn_weights_t *w, nn_budget_layer_t layers[NN_LAYERS]) {
     for (int l = 0; l < NN_LAYERS; l++) {
+        if (w->layer[l].xowned) {
+            layers[l] =
+                (nn_budget_layer_t){.xfmt = NN_QFMT_NVFP4, .bytes = w->layer[l].xbytes, .slot_bytes = 0, .fixed = 1};
+            continue;
+        }
         uint64_t bytes = 0, slot = 0;
         for (int p = 0; p < NN_XPARTS; p++) {
             bytes += w->layer[l].xsrc[p].raw * (uint64_t)w->dm.E;
@@ -182,8 +190,264 @@ static uint8_t *own_take(nn_weights_t *w, uint64_t n, uint64_t *off) {
     return w->own_p + *off;
 }
 
-static int fmt_of(st_dtype_t dt) { return dt == ST_BF16 ? NN_FMT_BF16 : dt == ST_F32 ? NN_FMT_F32 : 0; }
+/* Registers one matrix for the compact quantization pass, which needs the owned buffer's addresses
+ * and therefore only runs while binding. */
+static int add_qmat(nn_weights_t *w,
+                    const nn_qmat_t *m,
+                    uint8_t *codes,
+                    uint8_t *scales,
+                    float *factor,
+                    char *err,
+                    size_t errlen,
+                    const char *name) {
+    if (!w->binding) return 0;
+    if (m->K > NN_QROW_MAX)
+        return fail(NN_E_UNSUPPORTED, err, errlen, "%s: %lld columns exceed the encoder's row limit", name,
+                    (long long)m->K);
+    if (w->n_qt == w->cap_qt) {
+        const int cap = w->cap_qt ? 2 * w->cap_qt : 256;
+        nn_qmat_task_t *q = realloc(w->qt, (size_t)cap * sizeof *q);
+        if (!q) return fail(NN_E_IO, err, errlen, "out of memory");
+        w->qt = q;
+        w->cap_qt = cap;
+    }
+    nn_qmat_task_t *q = &w->qt[w->n_qt++];
+    memset(q, 0, sizeof *q);
+    q->m = *m;
+    q->codes = codes;
+    q->scales = scales;
+    q->factor = factor;
+    snprintf(q->name, sizeof q->name, "%s", name);
+    /* row ranges of about 1M weights: the factor needs the whole matrix's amax, so the pass reduces
+     * these back together before any code is written */
+    const int mat = w->n_qt - 1;
+    const int64_t K = m->K, per = K >= (1 << 20) ? 1 : (1 << 20) / K;
+    const int64_t n = (m->N + per - 1) / per;
+    if (w->n_qc + (int)n > w->cap_qc) {
+        int cap = w->cap_qc ? w->cap_qc : 256;
+        while (cap < w->n_qc + (int)n) cap *= 2;
+        nn_qchunk_t *c = realloc(w->qc, (size_t)cap * sizeof *c);
+        if (!c) return fail(NN_E_IO, err, errlen, "out of memory");
+        w->qc = c;
+        w->cap_qc = cap;
+    }
+    for (int64_t r = 0; r < m->N; r += per) {
+        w->qc[w->n_qc++] = (nn_qchunk_t){.mat = mat, .r0 = r, .r1 = r + per < m->N ? r + per : m->N, .amax = 0};
+    }
+    return 0;
+}
 
+/* Compact precision: the np source pieces (row-stacked into one [N, K] matrix) quantized to NVFP4 at
+ * open: codes [N, K/2] then scales [N, K/16] in the owned buffer, the factor over the whole matrix. */
+static int quantize_matrix(nn_weights_t *w,
+                           nn_wt_t *o,
+                           const hf_tensor_t *const *src,
+                           const int64_t *prows,
+                           int np,
+                           int64_t cols,
+                           char *err,
+                           size_t errlen,
+                           const char *name) {
+    if (np < 1 || np > 4) return fail(NN_E_UNSUPPORTED, err, errlen, "%s: %d source pieces", name, np);
+    nn_qmat_t m = {.K = cols, .n_pieces = np};
+    uint64_t bytes = 0;
+    for (int i = 0; i < np; i++) {
+        const hf_tensor_t *t = src[i];
+        /* a piece may be the leading rows of its tensor, as the unembedding's unpadded vocabulary is */
+        if (t->dtype != ST_BF16 || t->ndim != 2 || t->shape[0] < prows[i] || t->shape[1] != cols)
+            return fail(NN_E_FORMAT, err, errlen, "tensor %s: expected bf16 [%lld, %lld]", t->name, (long long)prows[i],
+                        (long long)cols);
+        m.piece[i] = (nn_qsrc_t){.fmt = NN_QSRC_BF16, .scales = NULL, .data = t->data, .rows = prows[i]};
+        m.N += prows[i];
+        bytes += (uint64_t)prows[i] * (uint64_t)cols * 2;
+    }
+    if (!m.N || cols % 16 || cols > NN_QROW_MAX)
+        return fail(NN_E_UNSUPPORTED, err, errlen, "%s: %lldx%lld cannot be quantized to NVFP4", name, (long long)m.N,
+                    (long long)cols);
+    const uint64_t nd = (uint64_t)m.N * (uint64_t)cols / 2, ns = (uint64_t)m.N * (uint64_t)cols / 16;
+    uint64_t co, so;
+    uint8_t *codes = own_take(w, nd, &co);
+    uint8_t *scales = own_take(w, ns, &so);
+    *o = (nn_wt_t){.fmt = NN_FMT_NVFP4, .rows = m.N, .cols = cols, .factor = 1.0f};
+    w->compact_saving += bytes > nd + ns ? bytes - (nd + ns) : 0;
+    if (!w->binding) return 0;
+    o->buf = o->sbuf = w->own;
+    o->off = co;
+    o->soff = so;
+    return add_qmat(w, &m, codes, scales, &o->factor, err, errlen, name);
+}
+
+typedef struct {
+    nn_weights_t *w;
+    int phase; /* 0: amax, 1: codes and scales */
+    _Atomic int next;
+} qrun_t;
+
+static void *quant_chunk_worker(void *arg) {
+    qrun_t *r = arg;
+    nn_weights_t *w = r->w;
+    for (int i; (i = atomic_fetch_add(&r->next, 1)) < w->n_qc;) {
+        const nn_qchunk_t *c = &w->qc[i];
+        const nn_qmat_task_t *t = &w->qt[c->mat];
+        if (r->phase == 0) w->qc[i].amax = nn_qmat_amax(&t->m, c->r0, c->r1);
+        else nn_nvfp4_rows(&t->m, *t->factor, c->r0, c->r1, t->codes, t->scales);
+    }
+    return NULL;
+}
+
+/* Runs one phase of the chunk list on every CPU, the calling thread included. */
+static void quant_chunks(nn_weights_t *w, int phase) {
+    int n = (int)sysconf(_SC_NPROCESSORS_ONLN);
+    if (n > 64) n = 64;
+    if (n > w->n_qc) n = w->n_qc;
+    if (n < 1) n = 1;
+    qrun_t r = {.w = w, .phase = phase};
+    pthread_t th[64];
+    int started = 0;
+    for (; started < n - 1; started++)
+        if (pthread_create(&th[started], NULL, quant_chunk_worker, &r) != 0) break;
+    quant_chunk_worker(&r);
+    for (int i = 0; i < started; i++) pthread_join(th[i], NULL);
+}
+
+typedef struct {
+    int fd;
+    uint64_t off, len;
+} qread_t;
+
+/* Reads the checkpoint bytes at p..p+len into the page cache as large reads, queued per shard. */
+static void queue_read(const nn_weights_t *w, const void *p, uint64_t len, qread_t **v, int *n, int *cap, int *fds) {
+    const uint8_t *b = p;
+    for (int i = 0; i < w->hf->n_shards; i++) {
+        const hf_shard_t *sh = &w->hf->shards[i];
+        if (b < sh->map || b + len > sh->map + sh->size || fds[i] < 0) continue;
+        const uint64_t piece = 8ull << 20;
+        for (uint64_t at = 0; at < len; at += piece) {
+            if (*n == *cap) {
+                const int c2 = *cap ? 2 * *cap : 256;
+                qread_t *q = realloc(*v, (size_t)c2 * sizeof *q);
+                if (!q) return;
+                *v = q;
+                *cap = c2;
+            }
+            (*v)[(*n)++] = (qread_t){fds[i], (uint64_t)(b - sh->map) + at, len - at < piece ? len - at : piece};
+        }
+        return;
+    }
+}
+
+/* The sources are mapped checkpoint pages a cold open would fault in one page at a time from every
+ * worker; reading them first in 8 MB pieces, many at once, runs the SSD at its full rate. */
+static void warm_sources(const nn_weights_t *w) {
+    int fds[HF_MAX_SHARDS];
+    for (int i = 0; i < HF_MAX_SHARDS; i++) fds[i] = i < w->hf->n_shards ? open(w->hf->shards[i].path, O_RDONLY) : -1;
+    qread_t *v = NULL;
+    int n = 0, cap = 0;
+    for (int i = 0; i < w->n_qt; i++)
+        for (int j = 0; j < w->qt[i].m.n_pieces; j++) {
+            const nn_qsrc_t *q = &w->qt[i].m.piece[j];
+            const uint64_t e = (uint64_t)q->rows * (uint64_t)w->qt[i].m.K;
+            queue_read(w, q->data,
+                       q->fmt == NN_QSRC_MXFP8 ? e
+                       : q->fmt == NN_QSRC_F32 ? 4 * e
+                                               : 2 * e,
+                       &v, &n, &cap, fds);
+            if (q->scales) queue_read(w, q->scales, e / 32, &v, &n, &cap, fds);
+        }
+    if (n)
+        dispatch_apply((size_t)n, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
+            static __thread uint8_t *buf;
+            if (!buf) buf = malloc(8u << 20);
+            if (buf) (void)!pread(v[i].fd, buf, (size_t)v[i].len, (off_t)v[i].off);
+        });
+    free(v);
+    for (int i = 0; i < HF_MAX_SHARDS; i++)
+        if (fds[i] >= 0) close(fds[i]);
+}
+
+/* Quantizes every registered matrix: amax over all rows sets each factor, then the codes and scales.
+ * The bytes do not depend on the thread count. */
+static int quantize_all(nn_weights_t *w, char *err, size_t errlen) {
+    if (!w->n_qt) return 0;
+    struct timespec a, b;
+    clock_gettime(CLOCK_MONOTONIC, &a);
+    warm_sources(w);
+    quant_chunks(w, 0);
+    for (int i = 0; i < w->n_qc; i++) {
+        nn_qmat_task_t *t = &w->qt[w->qc[i].mat];
+        t->amax = t->amax < 0 || w->qc[i].amax < 0 ? -1 : fmax(t->amax, w->qc[i].amax);
+    }
+    for (int i = 0; i < w->n_qt; i++) {
+        nn_qmat_task_t *t = &w->qt[i];
+        if (t->amax < 0) return fail(NN_E_FORMAT, err, errlen, "tensor %s holds a value that is not finite", t->name);
+        *t->factor = nn_nvfp4_factor(t->amax);
+    }
+    quant_chunks(w, 1);
+    clock_gettime(CLOCK_MONOTONIC, &b);
+    w->quant_s = (double)(b.tv_sec - a.tv_sec) + (double)(b.tv_nsec - a.tv_nsec) / 1e9;
+    return 0;
+}
+
+/* Compact precision: the four MXFP8 expert parts of layer l requantized to NVFP4, one factor per
+ * expert and matrix, into owned buffers the layer keeps resident. The bindings follow NN_XPART_*:
+ * w13 codes, w13 scales, w2 codes, w2 scales. */
+static int
+quantize_experts(nn_weights_t *w, nn_layer_wt_t *L, int l, const hf_tensor_t *const t[4], char *err, size_t errlen) {
+    const int64_t E = w->dm.E, D = w->dm.D, I = w->dm.I;
+    const int64_t rows[2] = {2 * I, D}, cols[2] = {D, I};
+    uint64_t n[4], off[4];
+    uint8_t *dst[4];
+    for (int k = 0; k < 2; k++) {
+        n[2 * k] = (uint64_t)rows[k] * (uint64_t)cols[k] / 2;
+        n[2 * k + 1] = (uint64_t)rows[k] * (uint64_t)cols[k] / 16;
+    }
+    uint64_t total = 0;
+    for (int p = 0; p < NN_XPARTS; p++) {
+        dst[p] = own_take(w, n[p] * (uint64_t)E, &off[p]);
+        total += n[p] * (uint64_t)E;
+    }
+    uint64_t foff;
+    uint8_t *fdst = own_take(w, (uint64_t)(2 * E) * 4, &foff);
+    L->xfmt = NN_QFMT_NVFP4;
+    L->xresident = 1;
+    L->xowned = 1;
+    L->xbytes = total;
+    memset(L->xsrc, 0, sizeof L->xsrc);
+    L->factors = (nn_wt_t){.fmt = NN_FMT_F32, .rows = 2, .cols = E, .factor = 1.0f};
+    uint64_t src = 0;
+    for (int p = 0; p < NN_XPARTS; p++) src += t[p]->nbytes;
+    w->compact_saving += src > total ? src - total : 0;
+    if (!w->binding) return 0;
+    L->factors.buf = L->factors.sbuf = w->own;
+    L->factors.off = L->factors.soff = foff;
+    uint64_t *tab = (uint64_t *)w->xtab.contents + (uint64_t)l * NN_XPARTS * E;
+    for (int p = 0; p < NN_XPARTS; p++) {
+        const uint64_t base = w->own.gpuAddress + off[p];
+        for (int64_t e = 0; e < E; e++) tab[p * E + e] = base + (uint64_t)e * n[p];
+    }
+    for (int64_t e = 0; e < E; e++)
+        for (int k = 0; k < 2; k++) {
+            nn_qmat_t m = {
+                .n_pieces = 1,
+                .N = rows[k],
+                .K = cols[k],
+                .piece = {{.fmt = NN_QSRC_MXFP8,
+                           .data = (const uint8_t *)t[2 * k]->data + (uint64_t)e * (t[2 * k]->nbytes / (uint64_t)E),
+                           .scales =
+                               (const uint8_t *)t[2 * k + 1]->data + (uint64_t)e * (t[2 * k + 1]->nbytes / (uint64_t)E),
+                           .rows = rows[k]}},
+            };
+            char name[96];
+            snprintf(name, sizeof name, "layers.%d.mlp.experts.%s[%lld]", l, k ? "w2" : "w13", (long long)e);
+            float *factor = ((float *)fdst) + k * E + e;
+            const int rc = add_qmat(w, &m, dst[2 * k] + (uint64_t)e * n[2 * k],
+                                    dst[2 * k + 1] + (uint64_t)e * n[2 * k + 1], factor, err, errlen, name);
+            if (rc) return rc;
+        }
+    return 0;
+}
+
+static int fmt_of(st_dtype_t dt) { return dt == ST_BF16 ? NN_FMT_BF16 : dt == ST_F32 ? NN_FMT_F32 : 0; }
 /* Finds the tensor named by fmt..., which must have one of the formats in fmts and the shape
  * [d0] / [d0, d1] / [d0, d1, d2] (ndim 1..3), except that a 2-D tensor may hold more rows than d0,
  * of which only the first d0 are read. */
@@ -302,8 +566,24 @@ resolve_rows(nn_weights_t *w, nn_wt_t *o, int64_t rows, int64_t cols, char *err,
     return bind(w, o, t, (uint64_t)rows * (uint64_t)cols * 2, err, errlen);
 }
 
+/* Compact precision: the tensor named by fmt..., a bf16 [d0, d1], quantized to NVFP4 at open. */
+static int
+resolve_quant(nn_weights_t *w, nn_wt_t *o, int64_t d0, int64_t d1, char *err, size_t errlen, const char *fmt, ...)
+    __attribute__((format(printf, 7, 8)));
+static int
+resolve_quant(nn_weights_t *w, nn_wt_t *o, int64_t d0, int64_t d1, char *err, size_t errlen, const char *fmt, ...) {
+    char name[160];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(name, sizeof name, fmt, ap);
+    va_end(ap);
+    const hf_tensor_t *t = tensor(w, name);
+    if (!t) return fail(NN_E_FORMAT, err, errlen, "tensor %s is missing", name);
+    return quantize_matrix(w, o, &t, &d0, 1, d1, err, errlen, name);
+}
+
 /* The input embedding. Cache mode keeps it in the shard map instead: embed_src locates its rows,
- * and no span or owned copy is planned. */
+ * and no span or owned copy is planned. Compact precision always quantizes it, so it stays resident. */
 static int resolve_embed(nn_weights_t *w, char *err, size_t errlen) {
     const hf_tensor_t *t = tensor(w, "embed.weight");
     if (!t) return fail(NN_E_FORMAT, err, errlen, "tensor embed.weight is missing");
@@ -311,11 +591,27 @@ static int resolve_embed(nn_weights_t *w, char *err, size_t errlen) {
         return fail(NN_E_FORMAT, err, errlen, "tensor %s: expected bf16 [%lld, %lld]", t->name, (long long)w->dm.V,
                     (long long)w->dm.D);
     const uint64_t row = (uint64_t)w->dm.D * 2;
+    w->embed_bytes = row * (uint64_t)w->dm.V;
+    if (w->compact) {
+        const int64_t rows = w->dm.V;
+        return quantize_matrix(w, &w->embed, &t, &rows, 1, w->dm.D, err, errlen, "embed.weight");
+    }
     w->embed = (nn_wt_t){.fmt = NN_FMT_BF16, .rows = w->dm.V, .cols = w->dm.D, .factor = 1.0f};
     w->embed_src = (nn_embed_src_t){.shard = t->shard_index, .off = t->offset, .row = row};
-    w->embed_bytes = row * (uint64_t)w->dm.V;
     if (w->xcached) return 0;
     return bind(w, &w->embed, t, w->embed_bytes, err, errlen);
+}
+
+/* The unembedding: only the first unpadded_vocab_size rows reach the logits (ambiguity 22). */
+static int resolve_unembed(nn_weights_t *w, char *err, size_t errlen) {
+    if (!w->compact) return resolve_rows(w, &w->unembed, w->dm.Vu, w->dm.D, err, errlen, "unembed.weight");
+    const hf_tensor_t *t = tensor(w, "unembed.weight");
+    if (!t) return fail(NN_E_FORMAT, err, errlen, "tensor unembed.weight is missing");
+    if (t->dtype != ST_BF16 || t->ndim != 2 || t->shape[0] < w->dm.Vu || t->shape[1] != w->dm.D)
+        return fail(NN_E_FORMAT, err, errlen, "tensor %s: expected bf16 [%lld, %lld]", t->name, (long long)w->dm.Vu,
+                    (long long)w->dm.D);
+    const int64_t rows = w->dm.Vu;
+    return quantize_matrix(w, &w->unembed, &t, &rows, 1, w->dm.D, err, errlen, "unembed.weight");
 }
 
 /* Copies the BF16 tensors parts[0..n) of layer l, each [rows_i, cols], one after another into the owned
@@ -502,9 +798,14 @@ static int load_experts(nn_weights_t *w, nn_layer_wt_t *L, int l, char *err, siz
                         st_dtype_name(want_dt[k]), (long long)E, (long long)rows[k], (long long)cols[k]);
         if (t[k]->nbytes % (uint64_t)E)
             return fail(NN_E_FORMAT, err, errlen, "tensor %s does not split into whole experts", t[k]->name);
-        L->xsrc[k] = (nn_xsrc_t){.shard = t[k]->shard_index, .off = t[k]->offset, .raw = t[k]->nbytes / (uint64_t)E};
-        w->expert_bytes += t[k]->nbytes;
+        if (!w->compact || nv) {
+            L->xsrc[k] =
+                (nn_xsrc_t){.shard = t[k]->shard_index, .off = t[k]->offset, .raw = t[k]->nbytes / (uint64_t)E};
+            w->expert_bytes += t[k]->nbytes;
+        }
     }
+    /* compact precision turns every MXFP8 expert layer into resident NVFP4, as the q4 converter did */
+    if (w->compact && !nv) return quantize_experts(w, L, l, t, err, errlen);
     L->xfmt = nv ? NN_QFMT_NVFP4 : NN_QFMT_MXFP8;
     __unsafe_unretained id<MTLBuffer> buf[NN_XPARTS] = {nil};
     uint64_t off[NN_XPARTS];
@@ -551,10 +852,13 @@ static int ctl_strides(nn_layer_wt_t *L, int l, char *err, size_t errlen) {
 }
 
 /* The message-gate kernels reach controller g's matrices at a fixed byte stride from controller 0's,
- * so the twelve controller matrices of a loop layer are copied down, forget, gain per controller. */
+ * so the twelve controller matrices of a loop layer are copied down, forget, gain per controller.
+ * Compact precision quantizes all twelve, or none: the kernels need one format, and forget and gain
+ * have rank columns, which only hold NVFP4 blocks when rank is a multiple of 16. */
 static int load_controllers(nn_weights_t *w, nn_layer_wt_t *L, int l, char *err, size_t errlen) {
     static const char *const ctl[4] = {"attn", "k", "v", "mlp"};
     const int64_t D = w->dm.D, rank = w->dm.rank;
+    const int q = w->compact && rank % 16 == 0;
     for (int c = 0; c < 4; c++) {
         char down[96], forget[96], gain[96];
         snprintf(down, sizeof down, "controllers.%s.down_weight", ctl[c]);
@@ -562,9 +866,17 @@ static int load_controllers(nn_weights_t *w, nn_layer_wt_t *L, int l, char *err,
         snprintf(gain, sizeof gain, "controllers.%s.gain_weight", ctl[c]);
         const char *const d1[1] = {down}, *const f1[1] = {forget}, *const g1[1] = {gain};
         int rc;
-        if ((rc = concat_bf16(w, &L->ctl_down[c], l, 1, d1, (const int64_t[]){rank}, 2 * D, err, errlen)) ||
-            (rc = concat_bf16(w, &L->ctl_forget[c], l, 1, f1, (const int64_t[]){D}, rank, err, errlen)) ||
-            (rc = concat_bf16(w, &L->ctl_gain[c], l, 1, g1, (const int64_t[]){D}, rank, err, errlen)))
+        if (q) {
+            if ((rc = resolve_quant(w, &L->ctl_down[c], rank, 2 * D, err, errlen,
+                                    "layers.%d.controllers.%s.down_weight", l, ctl[c])) ||
+                (rc = resolve_quant(w, &L->ctl_forget[c], D, rank, err, errlen,
+                                    "layers.%d.controllers.%s.forget_weight", l, ctl[c])) ||
+                (rc = resolve_quant(w, &L->ctl_gain[c], D, rank, err, errlen, "layers.%d.controllers.%s.gain_weight", l,
+                                    ctl[c])))
+                return rc;
+        } else if ((rc = concat_bf16(w, &L->ctl_down[c], l, 1, d1, (const int64_t[]){rank}, 2 * D, err, errlen)) ||
+                   (rc = concat_bf16(w, &L->ctl_forget[c], l, 1, f1, (const int64_t[]){D}, rank, err, errlen)) ||
+                   (rc = concat_bf16(w, &L->ctl_gain[c], l, 1, g1, (const int64_t[]){D}, rank, err, errlen)))
             return rc;
     }
     return w->binding ? ctl_strides(L, l, err, errlen) : 0;
@@ -614,19 +926,42 @@ static int load_layer(nn_weights_t *w, int l, char *err, size_t errlen) {
     if ((rc = resolve(w, o, f, nd, a, b, c, err, errlen, "layers.%d." __VA_ARGS__))) return rc
     static const char *const uq[4] = {"attn.wq_du.weight", "attn.gate_attn.weight", "attn.wr_du.weight",
                                       "attn.attn_sink_proj.weight"};
-    if ((rc = concat_bf16(w, &L->uq, l, 4, uq, (const int64_t[]){Dq, Dq, m->H * m->R, m->H}, D, err, errlen)))
-        return rc;
-    R(&L->wk, F_SEG, 2, Dkv, D, 0, "attn.wk_dv.weight", l);
-    R(&L->wv, F_SEG, 2, Dkv, D, 0, "attn.wv_dv.weight", l);
-    R(&L->wo, F_SEG, 2, D, Dq, 0, "attn.wo_ud.weight", l);
+    if (w->compact) {
+        const hf_tensor_t *t[4];
+        const int64_t rows[4] = {Dq, Dq, m->H * m->R, m->H};
+        for (int i = 0; i < 4; i++) {
+            char name[160];
+            snprintf(name, sizeof name, "layers.%d.%s", l, uq[i]);
+            if (!(t[i] = tensor(w, name))) return fail(NN_E_FORMAT, err, errlen, "tensor %s is missing", name);
+        }
+        char qname[64];
+        snprintf(qname, sizeof qname, "layers.%d.attn.uq_fused", l);
+        if ((rc = quantize_matrix(w, &L->uq, t, rows, 4, D, err, errlen, qname))) return rc;
+        if ((rc = resolve_quant(w, &L->wk, Dkv, D, err, errlen, "layers.%d.attn.wk_dv.weight", l)) ||
+            (rc = resolve_quant(w, &L->wv, Dkv, D, err, errlen, "layers.%d.attn.wv_dv.weight", l)) ||
+            (rc = resolve_quant(w, &L->wo, D, Dq, err, errlen, "layers.%d.attn.wo_ud.weight", l)))
+            return rc;
+    } else {
+        if ((rc = concat_bf16(w, &L->uq, l, 4, uq, (const int64_t[]){Dq, Dq, m->H * m->R, m->H}, D, err, errlen)))
+            return rc;
+        R(&L->wk, F_SEG, 2, Dkv, D, 0, "attn.wk_dv.weight", l);
+        R(&L->wv, F_SEG, 2, Dkv, D, 0, "attn.wv_dv.weight", l);
+        R(&L->wo, F_SEG, 2, D, Dq, 0, "attn.wo_ud.weight", l);
+    }
     R(&L->rel_proj, F_BF16, 2, m->R, m->X, 0, "attn.rel_logits_proj.proj", l);
     R(&L->rel_scale, F_BF16, 2, m->H, m->R, 0, "attn.rel_l2_clip.scale", l);
     R(&L->q_scale, F_BF16, 2, m->H, m->d, 0, "attn.q_l2_clip.scale", l);
     if (L->global) {
         R(&L->k_conv, F_BF16, 2, 4, Dkv, 0, "attn.k_sconv.static_w", l);
         R(&L->v_conv, F_BF16, 2, 4, Dkv, 0, "attn.v_sconv.static_w", l);
-        R(&L->k_dyn, F_SEG, 2, m->G * 4, D, 0, "attn.k_sconv.weight_proj", l);
-        R(&L->v_dyn, F_SEG, 2, m->G * 4, D, 0, "attn.v_sconv.weight_proj", l);
+        if (w->compact) {
+            if ((rc = resolve_quant(w, &L->k_dyn, m->G * 4, D, err, errlen, "layers.%d.attn.k_sconv.weight_proj", l)) ||
+                (rc = resolve_quant(w, &L->v_dyn, m->G * 4, D, err, errlen, "layers.%d.attn.v_sconv.weight_proj", l)))
+                return rc;
+        } else {
+            R(&L->k_dyn, F_SEG, 2, m->G * 4, D, 0, "attn.k_sconv.weight_proj", l);
+            R(&L->v_dyn, F_SEG, 2, m->G * 4, D, 0, "attn.v_sconv.weight_proj", l);
+        }
         R(&L->in_norm[0], F_BF16, 1, D, 0, 0, "q_input_norm.weight", l);
         R(&L->in_norm[1], F_BF16, 1, D, 0, 0, "k_input_norm.weight", l);
         R(&L->in_norm[2], F_BF16, 1, D, 0, 0, "v_input_norm.weight", l);
@@ -660,11 +995,14 @@ static int walk(nn_weights_t *w, char *err, size_t errlen) {
     const int64_t D = w->dm.D;
     w->own_at = 0;
     w->expert_bytes = 0;
+    w->compact_saving = 0;
+    w->n_qt = 0;
+    w->n_qc = 0;
     int rc = resolve_embed(w, err, errlen);
     if (rc == NN_OK) rc = resolve(w, &w->embed_norm, F_BF16, 1, D, 0, 0, err, errlen, "embed_norm.weight");
     if (rc == NN_OK) rc = resolve(w, &w->norm, F_BF16, 1, D, 0, 0, err, errlen, "norm.weight");
     /* only the first unpadded_vocab_size rows reach the logits (ambiguity 22) */
-    if (rc == NN_OK) rc = resolve_rows(w, &w->unembed, w->dm.Vu, D, err, errlen, "unembed.weight");
+    if (rc == NN_OK) rc = resolve_unembed(w, err, errlen);
     if (rc == NN_OK) rc = resolve(w, &w->out_query, F_F32, 1, D, 0, 0, err, errlen, "attn_res.output_query");
     for (int l = 0; rc == NN_OK && l < NN_LAYERS; l++) rc = load_layer(w, l, err, errlen);
     return rc;
@@ -691,12 +1029,21 @@ static void merge_spans(nn_weights_t *w) {
     w->n_spans = n + 1;
 }
 
-int nn_weights_open(
-    nn_weights_t **out, const char *dir, int experts_cached, uint64_t xcache_bytes, char *err, size_t errlen) {
+int nn_weights_open(nn_weights_t **out,
+                    const char *dir,
+                    int experts_cached,
+                    uint64_t xcache_bytes,
+                    int precision,
+                    char *err,
+                    size_t errlen) {
     *out = NULL;
+    if (precision != NN_PRECISION_OFFICIAL && precision != NN_PRECISION_COMPACT)
+        return fail(NN_E_ARG, err, errlen, "precision %d is not NN_PRECISION_OFFICIAL or NN_PRECISION_COMPACT",
+                    precision);
     nn_weights_t *w = calloc(1, sizeof *w);
     if (!w) return fail(NN_E_IO, err, errlen, "out of memory");
     w->xcached = experts_cached != 0;
+    w->compact = precision == NN_PRECISION_COMPACT;
     int rc = hf_open(&w->hf, dir, err, errlen);
     if (rc == NN_OK) rc = check_dims(&w->hf->cfg, &w->dm, err, errlen);
     if (rc == NN_OK) rc = verify_scales(w, err, errlen);
@@ -792,6 +1139,7 @@ int nn_weights_load(nn_weights_t *w, nn_gpu_t *g, size_t max_chunk, int experts_
         w->binding = 1;
         rc = walk(w, err, errlen);
     }
+    if (rc == NN_OK && w->compact) rc = quantize_all(w, err, errlen);
     if (rc == NN_OK) {
         NSMutableArray<id<MTLBuffer>> *all = [NSMutableArray arrayWithCapacity:(NSUInteger)w->n_chunks + 3];
         for (int i = 0; i < w->n_chunks; i++) [all addObject:w->chunk[i]];
@@ -814,6 +1162,8 @@ void nn_weights_free(nn_weights_t *w, nn_gpu_t *g) {
     free(w->cstart);
     free(w->cend);
     free(w->spans);
+    free(w->qt);
+    free(w->qc);
     w->msgq = nil;
     w->xtab = nil;
     w->own = nil;

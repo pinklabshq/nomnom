@@ -17,6 +17,7 @@ typedef struct {
     int port;
     int64_t ctx;
     const char *memory;
+    int precision; /* NN_PRECISION_OFFICIAL or NN_PRECISION_COMPACT */
     int parallel;     /* contexts, 1..NN_BATCH_MAX */
     int ignore_tools; /* accept requests with tool definitions and drop them */
     const char *prefix_cache;

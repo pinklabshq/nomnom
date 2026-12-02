@@ -741,7 +741,7 @@ static uint64_t cache_floor_bytes(const char *ckpt) {
     char err[512];
     nn_weights_t *w = NULL;
     uint64_t bytes = 0;
-    if (nn_weights_open(&w, ckpt, 1, 0, err, sizeof err) == NN_OK) bytes = nn_xcache_floor_bytes(w);
+    if (nn_weights_open(&w, ckpt, 1, 0, NN_PRECISION_OFFICIAL, err, sizeof err) == NN_OK) bytes = nn_xcache_floor_bytes(w);
     nn_weights_free(w, NULL);
     /* 1 byte fails the cached open instead of silently opening Full */
     return bytes ? bytes : 1;
@@ -753,8 +753,8 @@ static void cache_verify_case(const char *ckpt) {
     nn_exec_model_t *fm = NULL, *xm = NULL;
     nn_exec_ctx_t *fc = NULL, *xc = NULL;
     const uint64_t pool = cache_floor_bytes(ckpt);
-    int rc = nn_exec_model_open(&fm, ckpt, CTX, 0, 0, err, sizeof err);
-    int xr = nn_exec_model_open(&xm, ckpt, CTX, 0, pool, xe, sizeof xe);
+    int rc = nn_exec_model_open(&fm, ckpt, CTX, 0, 0, NN_PRECISION_OFFICIAL, err, sizeof err);
+    int xr = nn_exec_model_open(&xm, ckpt, CTX, 0, pool, NN_PRECISION_OFFICIAL, xe, sizeof xe);
     if (rc == NN_OK) rc = nn_exec_ctx_new(&fc, fm, err, sizeof err);
     if (xr == NN_OK) xr = nn_exec_ctx_new(&xc, xm, xe, sizeof xe);
     int32_t ids[24];
@@ -993,7 +993,7 @@ int main(int argc, char **argv) {
 
     char err[512];
     nn_exec_model_t *xm = NULL;
-    if (nn_exec_model_open(&xm, random_ckpt, CTX, 0, 0, err, sizeof err) == NN_OK) {
+    if (nn_exec_model_open(&xm, random_ckpt, CTX, 0, 0, NN_PRECISION_OFFICIAL, err, sizeof err) == NN_OK) {
         numerics(xm, 24, 4, 1);
         numerics(xm, 1020, 4, 1);
         numerics(xm, 1020, 8, 0);

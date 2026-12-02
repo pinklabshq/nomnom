@@ -8,10 +8,10 @@ No results at the checkpoint's own precision are published yet. Numbers go into 
 
 ```
 nomnom bench <model> [--prompt-tokens N (512)] [--decode N (128)] [--reps R (3, at most 50)] [--json]
-             [--memory SETTING[,SETTING...] (full)]
+             [--memory SETTING[,SETTING...] (full)] [--precision official|compact]
 ```
 
-The implementation is `apps/nomnom/cmd_bench.c`. It opens the model with a context of `max(N_prompt, N_decode) + 16` positions and one context, then runs `R + 1` repetitions; with `--memory` it does that once per setting (§1.4). Repetition 0 is a warm-up and is reported but excluded. The results are the **median** of repetitions 1..R.
+The implementation is `apps/nomnom/cmd_bench.c`. It opens the model with a context of `max(N_prompt, N_decode) + 16` positions and one context, then runs `R + 1` repetitions; with `--memory` it does that once per setting (§1.4). Repetition 0 is a warm-up and is reported but excluded. The results are the **median** of repetitions 1..R. `--precision` picks the checkpoint's own encodings (`official`, the default) or the NVFP4 quantization done at open (`compact`, `docs/architecture.md` §2.1); every row reports the precision it measured.
 
 Each repetition does two runs, each from an empty context (`nn_ctx_reset`):
 
@@ -223,6 +223,7 @@ For nomnom, start from a `--json` line of `nomnom bench` (one per setting with `
 | `load_ms` | `nn_model_open` time |
 | `memory` | the `--memory` setting the row measured |
 | `tier` | the plan that setting chose |
+| `precision` | `official` or `compact`, the model's precision |
 | `pool_gb` | expert-pool bytes the plan allocated, 0 in Full mode |
 | `miss_per_token` | pool misses during the decode run per generated token; `null` in Full mode |
 | `ssd_mbps` | expert bytes read during the decode run per second of reading; `null` in Full mode |

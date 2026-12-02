@@ -191,17 +191,20 @@ int nn_xhop_new(nn_xhop_t **out, nn_xcache_t *xc, nn_gpu_t *g, int chunk_max, ch
     h->w = xc->w;
     h->next = 1;
     h->chunk_max = chunk_max;
-    h->embed_row = (size_t)h->w->dm.D * 2;
+    /* a compact open quantizes the embedding, which then stays resident: there is no row to copy, and
+     * the ids buffer holds each large slot's token ids instead of the stage's row sequence */
+    h->embed_row = h->w->embed_src.row;
     pthread_mutex_init(&h->lock, NULL);
     pthread_cond_init(&h->cond, NULL);
-    h->embed_stage = nn_gpu_alloc(g, (size_t)nn_xhop_embed_stage_bytes(&h->w->dm, chunk_max), 0);
-    h->embed_ids = nn_gpu_alloc(g, (size_t)chunk_max * sizeof(int32_t), 0);
+    if (h->embed_row) h->embed_stage = nn_gpu_alloc(g, (size_t)nn_xhop_embed_stage_bytes(&h->w->dm, chunk_max), 0);
+    h->embed_ids = nn_gpu_alloc(g, (size_t)(h->embed_row ? 1 : 2) * (size_t)chunk_max * sizeof(int32_t), 0);
     h->embed_seq = malloc((size_t)chunk_max * sizeof *h->embed_seq);
     if (h->embed_seq)
         for (int i = 0; i < chunk_max; i++) h->embed_seq[i] = i;
-    if (h->embed_ids && h->embed_seq) memcpy(h->embed_ids.contents, h->embed_seq, (size_t)chunk_max * sizeof(int32_t));
+    if (h->embed_row && h->embed_ids && h->embed_seq)
+        memcpy(h->embed_ids.contents, h->embed_seq, (size_t)chunk_max * sizeof(int32_t));
     h->ev = [g->dev newSharedEvent];
-    if (!h->ev || !h->embed_stage || !h->embed_ids || !h->embed_seq) {
+    if (!h->ev || (h->embed_row && !h->embed_stage) || !h->embed_ids || !h->embed_seq) {
         snprintf(err, errlen, "expert cache event or embedding stage creation failed");
         nn_xhop_free(h);
         return NN_E_GPU;
@@ -285,6 +288,12 @@ nn_wt_t nn_xhop_embed_wt(const nn_xhop_t *h, size_t off, int rows) {
 const int32_t *nn_xhop_embed_seq(const nn_xhop_t *h) { return h->embed_seq; }
 
 id<MTLBuffer> nn_xhop_embed_ids(const nn_xhop_t *h) { return h->embed_ids; }
+
+size_t nn_xhop_embed_ids_copy(nn_xhop_t *h, int slot, const int32_t *ids, int n) {
+    const size_t off = (size_t)(slot & 1) * (size_t)h->chunk_max * sizeof(int32_t);
+    memcpy((uint8_t *)h->embed_ids.contents + off, ids, (size_t)n * sizeof *ids);
+    return off;
+}
 
 void nn_xhop_embed_copy(nn_xhop_t *h, const int32_t *ids, int n, size_t off) {
     const nn_embed_src_t es = h->w->embed_src;

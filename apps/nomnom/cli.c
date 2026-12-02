@@ -70,6 +70,19 @@ int cli_u64(const char *opt, const char *s, uint64_t *out) {
     return 0;
 }
 
+int cli_precision(const char *s, int *out) {
+    if (!strcmp(s, "official")) {
+        *out = NN_PRECISION_OFFICIAL;
+        return 0;
+    }
+    if (!strcmp(s, "compact")) {
+        *out = NN_PRECISION_COMPACT;
+        return 0;
+    }
+    fprintf(stderr, "--precision expects official or compact, got '%s'\n", s);
+    return -1;
+}
+
 char *cli_read_file(const char *path, size_t *len) {
     FILE *f = fopen(path, "rb");
     if (!f) return NULL;
@@ -118,6 +131,7 @@ int parse_common(cli_t *o, int argc, char **argv, int32_t max_tokens) {
         else if (OPT("--seed")) rc = cli_u64(a, v, &o->gen.seed);
         else if (OPT("--ctx")) rc = cli_i64(a, v, 1, INT64_MAX, &o->open.ctx);
         else if (OPT("--memory")) o->open.memory = v;
+        else if (OPT("--precision")) rc = cli_precision(v, &o->open.precision);
         else if (OPT("--stop")) {
             if (o->gen.n_stop == 8) {
                 fprintf(stderr, "at most 8 --stop strings\n");
@@ -162,9 +176,10 @@ void print_stats(const nn_stats_t *st) {
     const double de = st->decode_ms > 0 ? st->gen_tokens / (st->decode_ms / 1e3) : 0;
     fprintf(stderr,
             "prefill: %lld tok in %.1f ms (%.1f tok/s) | decode: %lld tok in %.1f ms (%.1f tok/s) | ttft %.1f ms | "
-            "kv %.1f MB | weights %.1f MB | load %.1f ms | rss %.0f MB\n",
+            "kv %.1f MB | weights %.1f MB | precision %s | load %.1f ms | rss %.0f MB\n",
             (long long)st->prompt_tokens, st->prefill_ms, pf, (long long)st->gen_tokens, st->decode_ms, de, st->ttft_ms,
-            st->kv_reserved_bytes / 1e6, st->weights_bytes / 1e6, st->load_ms, rss_mb());
+            st->kv_reserved_bytes / 1e6, st->weights_bytes / 1e6, st->precision ? st->precision : "official",
+            st->load_ms, rss_mb());
     if (st->xcache_bytes || st->xcache_resident_layers)
         fprintf(stderr,
                 "xcache: %s, %.2f GB pool (%.0f%% of experts), %lld layers resident | hits %lld | misses %lld | ssd "
