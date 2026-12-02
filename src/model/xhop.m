@@ -31,8 +31,10 @@ struct nn_xhop {
     nn_weights_t *w;
     id<MTLSharedEvent> ev;
     id<MTLBuffer> embed_stage;
+    id<MTLBuffer> embed_ids;
     int32_t *embed_seq;
     size_t embed_row;
+    int chunk_max;
     pthread_t thread;
     int thread_started, stop;
     uint64_t next;
@@ -174,7 +176,7 @@ static void *xhop_main(void *arg) {
     return NULL;
 }
 
-int nn_xhop_new(nn_xhop_t **out, nn_xcache_t *xc, nn_gpu_t *g, char *err, size_t errlen) {
+int nn_xhop_new(nn_xhop_t **out, nn_xcache_t *xc, nn_gpu_t *g, int chunk_max, char *err, size_t errlen) {
     *out = NULL;
     if (!xc || !g) {
         snprintf(err, errlen, "xcache hop service needs a pool and a GPU");
@@ -188,15 +190,18 @@ int nn_xhop_new(nn_xhop_t **out, nn_xcache_t *xc, nn_gpu_t *g, char *err, size_t
     h->xc = xc;
     h->w = xc->w;
     h->next = 1;
+    h->chunk_max = chunk_max;
     h->embed_row = (size_t)h->w->dm.D * 2;
     pthread_mutex_init(&h->lock, NULL);
     pthread_cond_init(&h->cond, NULL);
-    h->embed_stage = nn_gpu_alloc(g, (size_t)nn_xhop_embed_stage_bytes(&h->w->dm), 0);
-    h->embed_seq = malloc((size_t)NN_CHUNK_MAX * sizeof *h->embed_seq);
+    h->embed_stage = nn_gpu_alloc(g, (size_t)nn_xhop_embed_stage_bytes(&h->w->dm, chunk_max), 0);
+    h->embed_ids = nn_gpu_alloc(g, (size_t)chunk_max * sizeof(int32_t), 0);
+    h->embed_seq = malloc((size_t)chunk_max * sizeof *h->embed_seq);
     if (h->embed_seq)
-        for (int i = 0; i < NN_CHUNK_MAX; i++) h->embed_seq[i] = i;
+        for (int i = 0; i < chunk_max; i++) h->embed_seq[i] = i;
+    if (h->embed_ids && h->embed_seq) memcpy(h->embed_ids.contents, h->embed_seq, (size_t)chunk_max * sizeof(int32_t));
     h->ev = [g->dev newSharedEvent];
-    if (!h->ev || !h->embed_stage || !h->embed_seq) {
+    if (!h->ev || !h->embed_stage || !h->embed_ids || !h->embed_seq) {
         snprintf(err, errlen, "expert cache event or embedding stage creation failed");
         nn_xhop_free(h);
         return NN_E_GPU;
@@ -224,6 +229,7 @@ void nn_xhop_free(nn_xhop_t *h) {
     if (h->thread_started) pthread_join(h->thread, NULL);
     h->ev = nil;
     h->embed_stage = nil;
+    h->embed_ids = nil;
     free(h->embed_seq);
     pthread_cond_destroy(&h->cond);
     pthread_mutex_destroy(&h->lock);
@@ -253,16 +259,16 @@ id<MTLComputeCommandEncoder> nn_xhop_encode(nn_xhop_t *h,
     return encode_hop(h, cb, e, &r);
 }
 
-uint64_t nn_xhop_embed_stage_bytes(const nn_dims_t *dm) {
-    return (uint64_t)(2 * NN_CHUNK_MAX + NN_XHOP_EMBED_SMALL) * (uint64_t)dm->D * 2;
+uint64_t nn_xhop_embed_stage_bytes(const nn_dims_t *dm, int chunk_max) {
+    return (uint64_t)(2 * chunk_max + NN_XHOP_EMBED_SMALL) * (uint64_t)dm->D * 2;
 }
 
 size_t nn_xhop_embed_large_off(const nn_xhop_t *h, int slot) {
-    return (size_t)(slot & 1) * (size_t)NN_CHUNK_MAX * h->embed_row;
+    return (size_t)(slot & 1) * (size_t)h->chunk_max * h->embed_row;
 }
 
 size_t nn_xhop_embed_decode_off(const nn_xhop_t *h, int64_t pos) {
-    return 2 * (size_t)NN_CHUNK_MAX * h->embed_row + (size_t)(pos % NN_XHOP_EMBED_SMALL) * h->embed_row;
+    return 2 * (size_t)h->chunk_max * h->embed_row + (size_t)(pos % NN_XHOP_EMBED_SMALL) * h->embed_row;
 }
 
 nn_wt_t nn_xhop_embed_wt(const nn_xhop_t *h, size_t off, int rows) {
@@ -276,6 +282,8 @@ nn_wt_t nn_xhop_embed_wt(const nn_xhop_t *h, size_t off, int rows) {
 }
 
 const int32_t *nn_xhop_embed_seq(const nn_xhop_t *h) { return h->embed_seq; }
+
+id<MTLBuffer> nn_xhop_embed_ids(const nn_xhop_t *h) { return h->embed_ids; }
 
 void nn_xhop_embed_copy(nn_xhop_t *h, const int32_t *ids, int n, size_t off) {
     const nn_embed_src_t es = h->w->embed_src;

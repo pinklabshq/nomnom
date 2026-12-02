@@ -14,10 +14,11 @@
 #define EMBED 930000000ull  /* the input embedding, resident only in Full mode */
 #define EXPERTS 15670000000ull
 #define CTX 300000000ull
-#define SCRATCH 400000000ull
+#define SCRATCH 400000000ull        /* Full mode: prefill scratch plus the rollback capture */
+#define SCRATCH_CACHED 900000000ull /* cache mode: the longer chunk's scratch */
 #define STAGE 8000000ull
 #define FIXED (DENSE + CTX + SCRATCH)
-#define CACHE_FIXED (FIXED + STAGE)
+#define CACHE_FIXED (DENSE + CTX + SCRATCH_CACHED + STAGE)
 #define NEED_FULL (FIXED + EMBED + EXPERTS)
 #define LITE_CACHE ((uint64_t)(0.45 * (double)EXPERTS))
 #define BALANCED_CACHE ((uint64_t)(0.65 * (double)EXPERTS))
@@ -41,6 +42,7 @@ static nn_budget_in_t mac(uint64_t ram_gib, uint64_t ws) {
                             .experts = EXPERTS,
                             .ctx = CTX,
                             .scratch = SCRATCH,
+                            .scratch_cached = SCRATCH_CACHED,
                             .embed_stage = STAGE};
 }
 
@@ -267,6 +269,21 @@ int main(void) {
     }
 
     const nn_budget_in_t m24 = mac(24, WS24), m16 = mac(16, WS16);
+    {
+        /* a cache plan pays the longer chunk's scratch, so its pool shrinks by exactly that much */
+        nn_budget_in_t in = m24;
+        const nn_budget_req_t req = TIER(NN_BUDGET_AUTO);
+        nn_budget_t short_chunk, long_chunk;
+        char err[256];
+        in.scratch_cached = SCRATCH;
+        CHECK(nn_budget_plan(&in, &req, &short_chunk, err, sizeof err) == NN_OK, "scratch: short chunk plans");
+        in.scratch_cached = SCRATCH_CACHED;
+        CHECK(nn_budget_plan(&in, &req, &long_chunk, err, sizeof err) == NN_OK, "scratch: long chunk plans");
+        CHECK(long_chunk.cache == short_chunk.cache - (SCRATCH_CACHED - SCRATCH),
+              "a cache plan charges the longer prefill scratch (cache %llu, want %llu)",
+              (unsigned long long)long_chunk.cache,
+              (unsigned long long)(short_chunk.cache - (SCRATCH_CACHED - SCRATCH)));
+    }
     check_err("full past the default limit on 24 GB", m24, TIER(NN_BUDGET_FULL),
               (const uint64_t[]){NEED_FULL, WS24 - HEAD}, 2, "sudo sysctl iogpu.wired_limit_mb=19456");
     check_err("full on a 16 GB Mac, which cannot raise the limit that far", m16, TIER(NN_BUDGET_FULL),
@@ -336,11 +353,11 @@ int main(void) {
     }
     check_desc("Full", mac(48, WS48), TIER(NN_BUDGET_AUTO), "memory: full, all experts resident (18.90 GB)", NULL);
     check_desc("24 GB auto names the raised limit", m24, TIER(NN_BUDGET_AUTO),
-               "memory: auto, 15.53 GB expert cache (99%", "sudo sysctl iogpu.wired_limit_mb=19456");
+               "memory: auto, 15.03 GB expert cache (96%", "sudo sysctl iogpu.wired_limit_mb=19456");
     check_desc("the raised limit covers what other apps hold", busy(m24, 2000000000ull), TIER(NN_BUDGET_AUTO),
-               "memory: auto, 13.53 GB expert cache", "sudo sysctl iogpu.wired_limit_mb=21504");
+               "memory: auto, 13.03 GB expert cache", "sudo sysctl iogpu.wired_limit_mb=21504");
     check_desc("16 GB auto has no sysctl line: the limit cannot rise that far", m16, TIER(NN_BUDGET_AUTO),
-               "memory: auto, 7.91 GB expert cache (50% of experts), 2.30 GB dense", NULL);
+               "memory: auto, 7.41 GB expert cache (47% of experts), 2.30 GB dense", NULL);
     check_desc("a GB setting", m24, GBREQ(6000000000ull), "memory: 6.00 GB expert cache (38% of experts)",
                "sudo sysctl");
 

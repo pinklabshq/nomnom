@@ -69,11 +69,14 @@ int nn_model_open(const char *path, const nn_open_opts_t *opts, nn_model_t **out
         snprintf(g_err, sizeof g_err, "context of %lld positions is outside [1, %d]", (long long)ctx, NN_CTX_MAX);
         return NN_E_ARG;
     }
-    const int chunk = opts && opts->chunk ? opts->chunk : NN_CHUNK_MAX;
-    if (chunk < 1 || chunk > NN_CHUNK_MAX) {
-        snprintf(g_err, sizeof g_err, "prefill chunk of %d tokens is outside [1, %d]", chunk, NN_CHUNK_MAX);
+    /* the model's chunk max is not known before it opens: validate the widest any model takes, then
+     * recheck against the opened model's */
+    if (opts && (opts->chunk < 0 || opts->chunk > NN_CHUNK_MAX_CACHED)) {
+        snprintf(g_err, sizeof g_err, "prefill chunk of %d tokens is outside [1, %d]", opts->chunk,
+                 NN_CHUNK_MAX_CACHED);
         return NN_E_ARG;
     }
+    const int chunk = opts ? opts->chunk : 0;
     const double t0 = now_ms();
     const char *mem = opts && opts->memory ? opts->memory : "auto";
     nn_budget_req_t req;
@@ -95,6 +98,13 @@ int nn_model_open(const char *path, const nn_open_opts_t *opts, nn_model_t **out
         free(m);
         return rc;
     }
+    const int chunk_max = nn_exec_model_chunk_max(m->x);
+    if (chunk > chunk_max) {
+        snprintf(g_err, sizeof g_err, "prefill chunk of %d tokens is outside [1, %d]", chunk, chunk_max);
+        nn_exec_model_close(m->x);
+        free(m);
+        return NN_E_ARG;
+    }
     size_t tok_len = 0;
     char err[512];
     const int built = nn_tok_build(path, &m->tok_blob, &tok_len, err, sizeof err);
@@ -106,7 +116,7 @@ int nn_model_open(const char *path, const nn_open_opts_t *opts, nn_model_t **out
         free(m);
         return NN_E_FORMAT;
     }
-    m->chunk = chunk;
+    m->chunk = chunk ? chunk : chunk_max;
     m->load_ms = now_ms() - t0;
     m->memory = plan;
     m->memory_tier = nn_budget_tier_name(&plan);

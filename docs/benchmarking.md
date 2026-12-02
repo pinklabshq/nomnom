@@ -27,7 +27,7 @@ Details that affect comparisons:
 - **Greedy decoding.** No sampler runs. `nn_generate` runs prompt-lookup speculative steps (section 1.2): the GPU picks every row's token and each step is synchronous.
 - **Decode time is end to end.** For each `nn_generate`, `decode_ms` runs from its first decode step to its return, so it includes encoding, the GPU work, waiting, and the detokenization and callback of every token. Greedy and sampled generation measure it the same way. It is the rate a streaming client sees after the first token. A direct `nn_decode_step` adds only its own duration.
 - **Decode runs at short context.** Positions 1..N. Long-context decode is slower because global attention reads all earlier keys (section 4).
-- **Prefill runs in chunks** of up to 512 tokens, one command buffer per chunk (`docs/architecture.md` §4).
+- **Prefill runs in chunks** of up to 512 tokens (2048 in cache mode), one command buffer per chunk (`docs/architecture.md` §4).
 - **Load time** (`load_ms`, from `nn_model_open`) is reported once. On a cold page cache it is dominated by reading the shards; run once to warm it, or record which case you measured.
 
 Output, text form:
@@ -240,7 +240,7 @@ A result without the command, the revision and the power state is not a result.
 Speed changes that alter numerics (a lower precision, a different accumulation order, a fused kernel) need a quality number next to the speed number. `nomnom ppl` gives one.
 
 ```
-nomnom ppl <model> [<text-file>] [--ctx N (2048)] [--chunk N (512)] [--ref-fixtures DIR]
+nomnom ppl <model> [<text-file>] [--ctx N (2048)] [--chunk N (512, at most 2048)] [--ref-fixtures DIR]
            [--save-ref DIR [--topk K (64)] | --kl DIR] [--json]
 ```
 

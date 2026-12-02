@@ -476,18 +476,22 @@ void nn_pf_encode(id<MTLCommandBuffer> cb,
     /* T1 */
     nn_wt_t table = w->embed;
     const int32_t *eids = ids;
+    id<MTLBuffer> eids_buf = nil;
     if (xhop) {
         const size_t eo = nn_xhop_embed_large_off(xhop, embed_slot);
         nn_xhop_embed_copy(xhop, ids, T, eo);
         table = nn_xhop_embed_wt(xhop, eo, T);
         eids = nn_xhop_embed_seq(xhop);
+        eids_buf = nn_xhop_embed_ids(xhop);
     }
     const nn_embedt_args ea = {(int32_t)w->dm.D};
     PROF(&x, NN_PG_EMBED);
     sw(&x, &table, NN_EMBEDT_BUF_W);
     nn_set_buf(x.e, table.sbuf, table.soff, NN_EMBEDT_BUF_S);
     sx(&x, P->xa, NN_EMBEDT_BUF_OUT);
-    nn_set_bytes(x.e, eids, (NSUInteger)T * 4, NN_EMBEDT_BUF_IDS);
+    /* a chunk's ids are more than setBytes takes at the cache mode's chunk sizes */
+    if (eids_buf) nn_set_buf(x.e, eids_buf, 0, NN_EMBEDT_BUF_IDS);
+    else nn_set_bytes(x.e, eids, (NSUInteger)T * 4, NN_EMBEDT_BUF_IDS);
     nn_set_bytes(x.e, &ea, sizeof ea, NN_EMBEDT_BUF_ARGS);
     nn_dispatch(x.e, x.pp->embed, nn_cdiv(w->dm.D, NN_EMBED_TG), (NSUInteger)T, 1, NN_EMBED_TG);
     rmsw(&x, scratch, P->xa, &w->embed_norm, scratch, S(&x, 0), T);

@@ -34,7 +34,8 @@ typedef struct nn_snap nn_snap_t;
 
 typedef struct {
     int64_t ctx;    /* positions of each of the model's contexts; 0 = 4096, at most 32768 */
-    int chunk;      /* prompt tokens per batched GPU pass, 1..512; 0 = 512. 1 runs prompts token by token
+    int chunk;      /* prompt tokens per batched GPU pass, 1..the model's chunk max (512, or 2048 when
+                       expert layers stream); 0 = that max. 1 runs prompts token by token
                        through the decode graph (bit-identical to decode steps; batched passes match them
                        up to f32 summation order) */
     const char *memory; /* NULL or "auto": Full when it fits, otherwise the largest expert cache memory
