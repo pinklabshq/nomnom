@@ -1,9 +1,9 @@
 class Nomnom < Formula
   desc "Inference engine for Apple Silicon"
   homepage "https://github.com/pinklabshq/nomnom"
-  url "https://github.com/pinklabshq/nomnom/releases/download/v0.2.1/nomnom-darwin-arm64.tar.gz"
-  sha256 "43702d8d4a938b0d0f625c7062abc82941ccaa7f35c4ec4e29659c27d8445629"
-  version "0.2.1"
+  url "https://github.com/pinklabshq/nomnom/releases/download/v0.3.0/nomnom-darwin-arm64.tar.gz"
+  sha256 "94127e4e7f4e798e6c288d531f2760ec4d4e74448f2a1d1b7b0c671026285dac"
+  version "0.3.0"
   license "MIT"
 
   depends_on arch: :arm64
@@ -16,6 +16,6 @@ class Nomnom < Formula
   end
 
   test do
-    assert_match "nomnom 0.2.0", shell_output("#{bin}/nomnom --version")
+    assert_match "nomnom 0.3.0", shell_output("#{bin}/nomnom --version")
   end
 end
