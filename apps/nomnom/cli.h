@@ -66,6 +66,9 @@ int cli_i32(const char *opt, const char *s, int32_t lo, int32_t hi, int32_t *out
 int cli_i64(const char *opt, const char *s, int64_t lo, int64_t hi, int64_t *out);
 int cli_f32(const char *opt, const char *s, float lo, float hi, float *out);
 int cli_u64(const char *opt, const char *s, uint64_t *out);
+/* Parses NN_PRECISION_OFFICIAL ("official") or NN_PRECISION_COMPACT ("compact") into *out. 0, or -1
+ * after printing an error. */
+int cli_precision(const char *s, int *out);
 /* The whole file, malloc'd with one spare byte past its *len bytes; NULL when it cannot be read. */
 char *cli_read_file(const char *path, size_t *len);
 /* Errors for an argument a command does not accept. */

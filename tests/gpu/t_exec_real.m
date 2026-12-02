@@ -109,7 +109,7 @@ static int run_rows(const char *model, const int32_t *ids, int T, const float *w
     char err[512];
     nn_exec_model_t *m = NULL;
     nn_exec_ctx_t *c[3] = {NULL};
-    int rc = nn_exec_model_open(&m, model, LONG_POS + 2 * LONG_ROWS, 0, xcache, err, sizeof err);
+    int rc = nn_exec_model_open(&m, model, LONG_POS + 2 * LONG_ROWS, 0, xcache, NN_PRECISION_OFFICIAL, err, sizeof err);
     if (rc == NN_OK && xcache)
         printf("multi-row checks with %.0f GB of cache-mode expert memory:\n", (double)xcache / (1u << 30));
     for (int i = 0; rc == NN_OK && i < 3; i++) rc = nn_exec_ctx_new(&c[i], m, err, sizeof err);

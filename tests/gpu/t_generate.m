@@ -486,6 +486,7 @@ static int serve_snapshot_path(
     nn_sha256_t h;
     nn_sha256_init(&h);
     nn_sha256_update(&h, key, sizeof key);
+    hash_u64(&h, (uint64_t)NN_PRECISION_OFFICIAL);
     hash_u64(&h, (uint64_t)ctx);
     hash_u64(&h, n);
     nn_sha256_update(&h, ids, n * sizeof *ids);

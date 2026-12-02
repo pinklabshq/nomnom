@@ -8,9 +8,11 @@ static void usage(void) {
     fprintf(stderr, "usage: nomnom run (--model <model> | <checkpoint-dir>) --prompt <text>\n"
                     "                  [--chat [--system <text>] [--effort <level>]]\n"
                     "                  [-n N (256; 0 = until EOS)] [--temp T] [--top-k K] [--top-p P] [--min-p M]\n"
-                    "                  [--seed S] [--stop <text>]... [--ctx C] [--memory M] [--stats]\n"
+                    "                  [--seed S] [--stop <text>]... [--ctx C] [--memory M] [--precision P] [--stats]\n"
                     "model: inkling-2-mini, an org/repo id, or a checkpoint directory.\n"
                     "memory: auto (default), full, balanced, lite, or cache GB.\n"
+                    "precision: official (default) keeps the checkpoint's encodings; compact quantizes the dense\n"
+                    "weights and the MXFP8 expert layers to NVFP4 at load, which takes seconds.\n"
                     "--chat renders the prompt as one user turn and prints only the answer; on a terminal the\n"
                     "reasoning is shown dimmed.\n");
 }

@@ -1,6 +1,7 @@
 #include "nomnom/nomnom.h"
 
 #include <math.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -39,11 +40,44 @@ static double now_ms(void) {
     return (double)ts.tv_sec * 1e3 + (double)ts.tv_nsec / 1e6;
 }
 
+/* Inserts at the end of s's first line, where the plan's numbers live; drops the text when it does not fit. */
+static void line_insert(char *s, size_t n, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
+static void line_insert(char *s, size_t n, const char *fmt, ...) {
+    char add[192];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(add, sizeof add, fmt, ap);
+    va_end(ap);
+    char *nl = strchr(s, '\n');
+    const size_t at = nl ? (size_t)(nl - s) : strlen(s), len = strlen(s), m = strlen(add);
+    if (at + m + (len - at) + 1 > n) return;
+    memmove(s + at + m, s + at, len - at + 1);
+    memcpy(s + at, add, m);
+}
+
+/* Appends a new line to s; drops it when it does not fit. */
+static void line_add(char *s, size_t n, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
+static void line_add(char *s, size_t n, const char *fmt, ...) {
+    char add[192];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(add, sizeof add, fmt, ap);
+    va_end(ap);
+    const size_t len = strlen(s), m = strlen(add);
+    if (len + m + 2 > n) return;
+    snprintf(s + len, n - len, "\n%s", add);
+}
+
+/* The startup memory line: the quantization time a compact open paid, and, when an official open
+ * leaves less room than Lite, what compact precision would give back. */
+static void describe_open(nn_model_t *m, int precision);
+
 struct nn_model {
     nn_exec_model_t *x;
     nn_tok_t *tok; /* NULL when the checkpoint has no tiktoken/tokenizer.model */
     uint8_t *tok_blob;
     int chunk;
+    int precision;
     double load_ms;
     nn_budget_t memory;
     const char *memory_tier;
@@ -59,6 +93,17 @@ struct nn_ctx {
     int64_t last_row; /* prompt row whose logits nn_logits holds, -1 after a decode step */
     int have_logits;
 };
+
+static void describe_open(nn_model_t *m, int precision) {
+    const nn_exec_info_t *info = nn_exec_model_info(m->x);
+    if (info->quant_s > 0) line_insert(m->memory_desc, sizeof m->memory_desc, ", quantized in %.1f s", info->quant_s);
+    const nn_budget_t *p = &m->memory;
+    if (precision != NN_PRECISION_OFFICIAL || p->full || !p->experts || !p->compact_saving) return;
+    if (p->cache >= p->experts * 45 / 100) return;
+    line_add(m->memory_desc, sizeof m->memory_desc,
+             "compact precision would save %.2f GB of dense and expert weights: --precision compact",
+             (double)p->compact_saving / 1e9);
+}
 
 int nn_model_open(const char *path, const nn_open_opts_t *opts, nn_model_t **out) {
     if (!out) return fail(NN_E_ARG, "nn_model_open: out is NULL");
@@ -79,6 +124,11 @@ int nn_model_open(const char *path, const nn_open_opts_t *opts, nn_model_t **out
     const int chunk = opts ? opts->chunk : 0;
     const double t0 = now_ms();
     const char *mem = opts && opts->memory ? opts->memory : "auto";
+    const int precision = opts ? opts->precision : NN_PRECISION_OFFICIAL;
+    if (precision != NN_PRECISION_OFFICIAL && precision != NN_PRECISION_COMPACT) {
+        snprintf(g_err, sizeof g_err, "precision %d is not NN_PRECISION_OFFICIAL or NN_PRECISION_COMPACT", precision);
+        return NN_E_ARG;
+    }
     nn_budget_req_t req;
     if (nn_budget_parse(mem, &req) != 0) {
         snprintf(g_err, sizeof g_err,
@@ -88,12 +138,19 @@ int nn_model_open(const char *path, const nn_open_opts_t *opts, nn_model_t **out
     nn_model_t *m = calloc(1, sizeof *m);
     if (!m) return fail(NN_E_IO, "out of memory");
     nn_budget_t plan;
-    int rc = nn_exec_model_plan(path, ctx, &req, &plan, g_err, sizeof g_err);
+    int rc = nn_exec_model_plan(path, ctx, &req, precision, &plan, g_err, sizeof g_err);
     if (rc != NN_OK) {
         free(m);
         return rc;
     }
-    rc = nn_exec_model_open(&m->x, path, ctx, 0, plan.full ? 0 : plan.cache, g_err, sizeof g_err);
+    /* an official plan below Lite names what compact would save, which only a compact plan's walk counts */
+    if (precision == NN_PRECISION_OFFICIAL && !plan.full && plan.experts && plan.cache < plan.experts * 45 / 100) {
+        nn_budget_t cp;
+        char cerr[256];
+        if (nn_exec_model_plan(path, ctx, &req, NN_PRECISION_COMPACT, &cp, cerr, sizeof cerr) == NN_OK)
+            plan.compact_saving = cp.compact_saving;
+    }
+    rc = nn_exec_model_open(&m->x, path, ctx, 0, plan.full ? 0 : plan.cache, precision, g_err, sizeof g_err);
     if (rc != NN_OK) {
         free(m);
         return rc;
@@ -117,11 +174,13 @@ int nn_model_open(const char *path, const nn_open_opts_t *opts, nn_model_t **out
         return NN_E_FORMAT;
     }
     m->chunk = chunk ? chunk : chunk_max;
+    m->precision = precision;
     m->load_ms = now_ms() - t0;
     m->memory = plan;
     m->memory_tier = nn_budget_tier_name(&plan);
-    if (nn_budget_describe(&plan, m->memory_desc, sizeof m->memory_desc) != 0)
+    if (nn_budget_describe(&plan, m->memory_desc, sizeof m->memory_desc - 192) != 0)
         snprintf(m->memory_desc, sizeof m->memory_desc, "memory: %s", m->memory_tier);
+    describe_open(m, precision);
     *out = m;
     return NN_OK;
 }
@@ -136,6 +195,10 @@ void nn_model_close(nn_model_t *m) {
 
 const char *nn_model_family(const nn_model_t *m) { return m ? "inkling-2-mini" : NULL; }
 const char *nn_model_memory(const nn_model_t *m) { return m ? m->memory_desc : NULL; }
+const char *nn_model_precision(const nn_model_t *m) {
+    if (!m) return NULL;
+    return m->precision == NN_PRECISION_COMPACT ? "compact" : "official";
+}
 int64_t nn_model_vocab(const nn_model_t *m) { return m ? nn_exec_model_info(m->x)->vocab : 0; }
 int nn_model_eos(const nn_model_t *m, int32_t id) {
     return m && (id == nn_exec_model_info(m->x)->eos || (m->tok && nn_tok_is_eos(m->tok, id)));
@@ -155,6 +218,7 @@ nn_ctx_t *nn_ctx_new(nn_model_t *m) {
     c->st.weights_bytes = nn_exec_model_info(m->x)->weights_bytes;
     c->st.kv_reserved_bytes = nn_exec_ctx_kv_bytes(c->x);
     c->st.xcache_tier = m->memory_tier;
+    c->st.precision = nn_model_precision(m);
     if (!m->memory.full) {
         const uint64_t pool = m->memory.xsplit ? m->memory.x.pool_bytes : m->memory.cache;
         const uint64_t experts = m->memory.x.resident_bytes + m->memory.x.streamed_bytes;

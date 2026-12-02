@@ -48,8 +48,12 @@ size_t nn_xhop_embed_decode_off(const nn_xhop_t *h, int64_t pos);
 nn_wt_t nn_xhop_embed_wt(const nn_xhop_t *h, size_t off, int rows);
 /* int32 0..NN_CHUNK_MAX_CACHED-1: the row ids embed_gather_T reads when ids were copied into the stage */
 const int32_t *nn_xhop_embed_seq(const nn_xhop_t *h);
-/* those ids as a buffer, for a prefill chunk too long for setBytes */
+/* those ids as a buffer, for a prefill chunk too long for setBytes; without a stage (compact precision)
+ * it holds two large slots of token ids instead */
 id<MTLBuffer> nn_xhop_embed_ids(const nn_xhop_t *h);
+/* without a stage: copies a chunk's token ids into large slot (slot modulo 2) of the ids buffer and
+ * returns its byte offset */
+size_t nn_xhop_embed_ids_copy(nn_xhop_t *h, int slot, const int32_t *ids, int n);
 /* copies rows ids[0..n) bit for bit from the checkpoint map into the stage at off; the ids must already
  * have been validated */
 void nn_xhop_embed_copy(nn_xhop_t *h, const int32_t *ids, int n, size_t off);

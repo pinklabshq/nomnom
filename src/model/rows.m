@@ -714,7 +714,7 @@ void nn_rows_encode(id<MTLCommandBuffer> cb,
     /* T1 */
     nn_wt_t table = w->embed;
     const int32_t *eids = ids;
-    if (xhop) {
+    if (xhop && w->embed_src.row) {
         /* every writer of the large slots (prefill, multi-row steps) waits for its command buffers before
          * returning, and decode writes only the small ring, inside its own hop, so large slot 0 is free */
         const size_t eo = nn_xhop_embed_large_off(xhop, 0);

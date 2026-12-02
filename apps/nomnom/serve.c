@@ -127,6 +127,7 @@ struct server {
     uint64_t diskq_bytes;
     int diskq_closing;
     uint8_t model_key[32];
+    int precision; /* what the disk prefix key was built for */
     uint64_t n_req, n_admitted;
     pthread_mutex_t mu;
     pthread_cond_t work, idle;
@@ -347,6 +348,7 @@ static int disk_path(const server_t *s, const int32_t *ids, size_t n, char *out,
     nn_sha256_t h;
     nn_sha256_init(&h);
     nn_sha256_update(&h, s->model_key, sizeof s->model_key);
+    hash_u64(&h, (uint64_t)s->precision);
     hash_u64(&h, (uint64_t)s->ctx);
     hash_u64(&h, n);
     nn_sha256_update(&h, ids, n * sizeof *ids);
@@ -1271,6 +1273,7 @@ int nn_serve(const nn_serve_opts_t *o, char *err, size_t errsz) {
     server_t s = {.ctx = o->ctx,
                   .ignore_tools = o->ignore_tools,
                   .prefix_dir = o->prefix_cache,
+                  .precision = o->precision,
                   .prefix_budget = (uint64_t)(o->prefix_cache_gb ? o->prefix_cache_gb : 8) << 30};
     if (s.prefix_dir) {
         if (mkdir(s.prefix_dir, 0700) != 0 && errno != EEXIST) {
@@ -1292,7 +1295,7 @@ int nn_serve(const nn_serve_opts_t *o, char *err, size_t errsz) {
         snprintf(err, errsz, "host %s is not an IPv4 address", o->host);
         return -1;
     }
-    const nn_open_opts_t oo = {.ctx = o->ctx, .memory = o->memory};
+    const nn_open_opts_t oo = {.ctx = o->ctx, .memory = o->memory, .precision = o->precision};
     if (cli_open_model(o->artifact, &oo, &s.m) != NN_OK) {
         snprintf(err, errsz, "%s", nn_last_error());
         return -1;

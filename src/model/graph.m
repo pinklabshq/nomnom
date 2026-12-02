@@ -541,7 +541,7 @@ void nn_graph_encode(id<MTLCommandBuffer> cb,
     /* T1 */
     nn_wt_t table = w->embed;
     int row = id, byid = id < 0;
-    if (xhop) {
+    if (xhop && w->embed_src.row) {
         const size_t eo = nn_xhop_embed_decode_off(xhop, c->pos);
         table = nn_xhop_embed_wt(xhop, eo, 1);
         /* contexts share this ring and their pipelined steps need not be 16 positions apart, so even a

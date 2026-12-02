@@ -32,6 +32,11 @@ typedef struct nn_model nn_model_t;
 typedef struct nn_ctx nn_ctx_t;
 typedef struct nn_snap nn_snap_t;
 
+/* How much of the checkpoint the engine keeps as it stores it. Official uses the checkpoint's own
+ * encodings; compact quantizes the dense GEMV weights, the embedding, the unembedding and the MXFP8
+ * expert layers to NVFP4 on the CPU while the model opens. */
+enum { NN_PRECISION_OFFICIAL = 0, NN_PRECISION_COMPACT = 1 };
+
 typedef struct {
     int64_t ctx;    /* positions of each of the model's contexts; 0 = 4096, at most 32768 */
     int chunk;      /* prompt tokens per batched GPU pass, 1..the model's chunk max (512, or 2048 when
@@ -41,6 +46,7 @@ typedef struct {
     const char *memory; /* NULL or "auto": Full when it fits, otherwise the largest expert cache memory
                            leaves. "full" keeps every expert resident, "balanced" about 65% and "lite"
                            about 45%; a decimal number names cache GB, 4 or more. */
+    int precision;  /* NN_PRECISION_OFFICIAL (0) or NN_PRECISION_COMPACT */
 } nn_open_opts_t;
 
 /* A zero-initialized struct is valid: greedy decoding with every limit and
@@ -90,6 +96,7 @@ typedef struct {
     int64_t xcache_read_bytes;      /* expert bytes read from the checkpoint */
     double xcache_read_ms;          /* wall time reading expert bytes */
     double xcache_hop_ms;           /* wall time in expert-cache service thread work */
+    const char *precision;          /* "official" or "compact"; a static string */
 } nn_stats_t;
 
 typedef struct {
@@ -112,6 +119,7 @@ int nn_model_open(const char *path, const nn_open_opts_t *opts, nn_model_t **out
 void nn_model_close(nn_model_t *m);
 const char *nn_model_family(const nn_model_t *m);  /* a static string; NULL for a NULL model */
 const char *nn_model_memory(const nn_model_t *m);  /* startup memory-plan description, owned by the model */
+const char *nn_model_precision(const nn_model_t *m); /* "official" or "compact"; NULL for a NULL model */
 int64_t nn_model_vocab(const nn_model_t *m);       /* logits per row: the unpadded vocabulary */
 int nn_model_eos(const nn_model_t *m, int32_t id); /* nonzero if id ends generation */
 

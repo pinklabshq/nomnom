@@ -55,7 +55,7 @@ split_rest(const nn_budget_layer_t *layers, int n, const uint8_t *resident, int 
     split_rest_t r = {0, 0};
     uint64_t slot[2] = {0, 0};
     for (int i = 0; i < n; i++) {
-        if (resident[i] || i == except) continue;
+        if (resident[i] || i == except || layers[i].fixed) continue;
         if (layers[i].bytes > UINT64_MAX - r.streamed) {
             r.streamed = UINT64_MAX;
         } else r.streamed += layers[i].bytes;
@@ -78,9 +78,15 @@ void nn_budget_resident_layers(const nn_budget_layer_t *layers,
                                uint8_t *resident,
                                nn_budget_split_t *out) {
     memset(resident, 0, (size_t)n);
-    uint64_t res = 0;
+    uint64_t res = 0, fixed = 0;
+    for (int l = 0; l < n; l++) {
+        if (!layers[l].fixed) continue;
+        resident[l] = 1;
+        fixed += layers[l].bytes;
+    }
     for (int pass = 0; pass < 3; pass++) {
         for (int l = 0; l < n; l++) {
+            if (layers[l].fixed) continue;
             const int loop = l >= loop_start && l < loop_end;
             const int q = layers[l].xfmt;
             const int take = pass == 0 ? loop : pass == 1 ? !loop && q == NN_QFMT_NVFP4 : !loop && q == NN_QFMT_MXFP8;
@@ -97,7 +103,7 @@ void nn_budget_resident_layers(const nn_budget_layer_t *layers,
 done:;
     const split_rest_t rest = split_rest(layers, n, resident, -1, E);
     *out = (nn_budget_split_t){.nresident = 0,
-                               .resident_bytes = res,
+                               .resident_bytes = fixed + res,
                                .pool_bytes = rest.streamed ? bytes - res : 0,
                                .streamed_bytes = rest.streamed,
                                .floor_bytes = rest.floor};
@@ -160,6 +166,8 @@ static uint64_t plan_limit(const nn_budget_in_t *in) {
 
 static void fill_split(const nn_budget_in_t *in, nn_budget_t *out) {
     out->dense = in->dense;
+    out->experts = in->experts;
+    out->compact_saving = in->compact_saving;
     out->weight_bytes = in->dense + in->embed + in->experts;
     out->full_bytes = out->weight_bytes + in->ctx + in->scratch;
     out->raise_mb = !out->full && out->full_bytes > gpu_limit(in) && out->full_bytes <= ram_limit(in)

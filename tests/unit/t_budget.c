@@ -248,8 +248,68 @@ static void check_split(void) {
           "split: description names resident layers and the pool: %s", d);
 }
 
+/* Compact precision: the four MXFP8-derived layers are resident NVFP4 and part of dense, so the split
+ * never streams them, counts them as resident, and leaves them out of Full's expert bytes. */
+static void check_compact(void) {
+    nn_budget_layer_t x[24];
+    tiny_layers(x);
+    for (int i = 20; i < 24; i++)
+        x[i] = (nn_budget_layer_t){.xfmt = NN_QFMT_NVFP4, .bytes = 300, .slot_bytes = 0, .fixed = 1};
+    uint8_t resident[24];
+    nn_budget_split_t sp;
+    const uint64_t want = 2200, fixed = 4 * 300;
+    nn_budget_resident_layers(x, 24, 6, 18, 4, want, resident, &sp);
+    uint64_t streamed = 0, rnf = 0;
+    int nfix = 0, nres = 0;
+    for (int i = 0; i < 24; i++) {
+        const int f = i >= 20;
+        nfix += f && resident[i];
+        nres += !f && resident[i];
+        if (f) {
+            CHECK(resident[i], "compact: fixed layer %d is resident", i);
+        } else if (resident[i]) {
+            rnf += x[i].bytes;
+        } else {
+            streamed += x[i].bytes;
+        }
+    }
+    CHECK(nfix == 4 && sp.nresident == 4 + nres && sp.streamed_bytes == streamed &&
+              sp.resident_bytes == fixed + rnf && sp.pool_bytes == want - rnf,
+          "compact: the split streams no fixed layer (nresident %d, streamed %llu, resident %llu, pool %llu)",
+          sp.nresident, (unsigned long long)sp.streamed_bytes, (unsigned long long)sp.resident_bytes,
+          (unsigned long long)sp.pool_bytes);
+
+    /* a plan over that split: Full counts the compact dense bytes and the streamable experts */
+    const uint64_t dense = DENSE + fixed, experts = EXPERTS - 4 * 400;
+    nn_budget_in_t in = mac(48, WS48);
+    in.dense = dense;
+    in.embed = 0;
+    in.embed_stage = 0;
+    in.experts = experts;
+    in.compact_saving = EMBED + 4 * 400 - fixed;
+    in.xlayers = x;
+    in.n_xlayers = 24;
+    in.loop_start = 6;
+    in.loop_end = 18;
+    in.xE = 4;
+    nn_budget_t b;
+    char err[256] = "";
+    CHECK(nn_budget_plan(&in, &TIER(NN_BUDGET_AUTO), &b, err, sizeof err) == NN_OK && b.full &&
+              b.dense == dense && b.experts == experts && b.weight_bytes == dense + experts &&
+              b.compact_saving == in.compact_saving,
+          "compact: Full adds the compact dense bytes to the streamable experts (dense %llu, experts %llu)",
+          (unsigned long long)b.dense, (unsigned long long)b.experts);
+
+    const nn_budget_req_t lite = TIER(NN_BUDGET_LITE);
+    CHECK(nn_budget_plan(&in, &lite, &b, err, sizeof err) == NN_OK && !b.full && b.xsplit && b.x.nresident >= 4 &&
+              b.x.pool_bytes == (b.x.streamed_bytes ? b.cache - (b.x.resident_bytes - fixed) : 0),
+          "compact: a cache plan keeps the fixed layers out of the pool (nresident %d, pool %llu)",
+          b.x.nresident, (unsigned long long)b.x.pool_bytes);
+}
+
 int main(void) {
     check_split();
+    check_compact();
     for (size_t i = 0; i < sizeof CASES / sizeof *CASES; i++) {
         const plan_case_t *t = &CASES[i];
         const nn_budget_in_t in = mac(t->ram_gib, t->ws);

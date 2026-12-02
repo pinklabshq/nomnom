@@ -11,6 +11,7 @@
 #include "gpu/abi.h"
 #include "gpu/device.h"
 #include "model/budget.h"
+#include "model/quant.h"
 
 /* the Inkling-2 layout the graph implements (docs/inkling2.md §1.2); the open rejects others */
 #define NN_LAYERS 24
@@ -64,6 +65,23 @@ typedef struct {
     uint64_t off, row; /* file offset of row 0 and bytes per row */
 } nn_embed_src_t;
 
+/* One matrix compact precision quantizes at open: the whole matrix across its source pieces and the
+ * owned buffer region its codes and scales go to. */
+typedef struct {
+    nn_qmat_t m;
+    uint8_t *codes, *scales;
+    float *factor; /* the nn_wt_t's field, filled after the amax pass */
+    double amax;
+    char name[96];
+} nn_qmat_task_t;
+
+/* A row range of one of those matrices: the unit the quantization pass splits across threads. */
+typedef struct {
+    int mat;
+    int64_t r0, r1;
+    double amax;
+} nn_qchunk_t;
+
 typedef struct {
     int global, loop;
     nn_wt_t uq; /* [wq | gate_attn | wr | attn_sink] rows */
@@ -78,6 +96,8 @@ typedef struct {
     uint32_t ctl_stride[2], ctl_sstride[2];
     int xfmt;                  /* NN_QFMT_* */
     int xresident;             /* cache mode keeps every expert of this layer resident */
+    int xowned;                /* compact: the NVFP4 experts live in the owned buffer, always resident */
+    uint64_t xbytes;           /* compact: every expert's bytes in the owned buffer */
     nn_xsrc_t xsrc[NN_XPARTS]; /* checkpoint source of each expert part */
     nn_wt_t factors;           /* NVFP4: f32 [2, E], row 0 w13, row 1 w2 */
 } nn_layer_wt_t;
@@ -98,17 +118,25 @@ typedef struct nn_weights {
     int n_spans, cap_spans;
     uint64_t own_bytes, own_at;
     uint8_t *own_p;
-    id<MTLBuffer> own;  /* tensors the checkpoint splits or misaligns, and the expert factors */
+    id<MTLBuffer> own;  /* tensors the checkpoint splits or misaligns, the expert factors, and compact's
+                           quantized codes and scales */
     id<MTLBuffer> xtab; /* u64 [NN_LAYERS][NN_XPARTS][E]: expert part GPU addresses */
     int binding;
     int xcached;              /* streamed experts stay out of the weight residency set for the pool */
-    nn_budget_split_t xsplit; /* cache mode's resident/streamed expert split */
-    uint64_t expert_bytes;    /* every expert tensor byte in the checkpoint */
+    int compact;              /* NN_PRECISION_COMPACT: quantized to NVFP4 at open */
+    nn_budget_split_t xsplit; /* cache mode's resident/streamed split */
+    uint64_t expert_bytes;    /* every streamable expert tensor byte in the checkpoint */
+    uint64_t compact_saving;  /* checkpoint bytes compact precision does not keep */
+    double quant_s;           /* wall time of a compact open's quantization */
+    nn_qmat_task_t *qt;       /* compact: the matrices to quantize, filled while binding */
+    int n_qt, cap_qt;
+    nn_qchunk_t *qc;          /* compact: their row ranges, the quantization pass's work list */
+    int n_qc, cap_qc;
     id<MTLBuffer> msgq;       /* f32 [NN_LOOP_LAYERS][4][D]: q, k, v, mlp message queries (§2.1, ambiguity 11) */
     id residency;
     size_t bytes;             /* resident weight bytes */
     uint64_t embed_bytes;     /* checkpoint bytes of the input embedding, resident or not */
-    nn_embed_src_t embed_src; /* where cache mode reads one row */
+    nn_embed_src_t embed_src; /* where cache mode reads one row; row is 0 when the embedding stays resident */
     nn_wt_t embed, embed_norm, norm, unembed, out_query;
     nn_layer_wt_t layer[NN_LAYERS];
 } nn_weights_t;
@@ -116,9 +144,14 @@ typedef struct nn_weights {
 /* Opens the checkpoint directory dir and checks every tensor the graph reads; nothing touches the GPU
  * yet, and bytes is what nn_weights_load will keep resident. experts_cached nonzero is cache mode and
  * xcache_bytes is its whole expert-memory budget, split into resident layers and the streamed pool.
- * NN_OK, or NN_E_* with err set. */
-int nn_weights_open(
-    nn_weights_t **out, const char *dir, int experts_cached, uint64_t xcache_bytes, char *err, size_t errlen);
+ * precision is NN_PRECISION_OFFICIAL or NN_PRECISION_COMPACT. NN_OK, or NN_E_* with err set. */
+int nn_weights_open(nn_weights_t **out,
+                    const char *dir,
+                    int experts_cached,
+                    uint64_t xcache_bytes,
+                    int precision,
+                    char *err,
+                    size_t errlen);
 /* Wraps the tensors read in place in buffers of at most max_chunk bytes each (0 = the device limit; a
  * tensor larger than max_chunk gets a buffer of its own), fills the copied ones and makes all of it
  * resident. experts_cached must match the open; then streamed experts stay out of both and their xtab
