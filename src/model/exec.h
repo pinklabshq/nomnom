@@ -29,8 +29,8 @@ typedef struct {
 #define NN_INFLIGHT 8
 
 /* Plans the checkpoint's memory use before any GPU buffer exists: its byte split, the device's working
- * set, the GPU memory other processes hold, the physical memory, one context of ctx positions and the
- * fixed scratch, through nn_budget_plan. NN_OK, or NN_E_* with err set. */
+ * set, the GPU memory other processes hold, the physical memory, the RAM held and the app memory now,
+ * one context of ctx positions and the fixed scratch, through nn_budget_plan. NN_OK, or NN_E_* with err set. */
 int nn_exec_model_plan(
     const char *path, int64_t ctx, const nn_budget_req_t *req, nn_budget_t *out, char *err, size_t errlen);
 

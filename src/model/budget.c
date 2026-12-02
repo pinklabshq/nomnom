@@ -138,11 +138,33 @@ static uint64_t gpu_limit(const nn_budget_in_t *in) {
     return in->ws > taken ? in->ws - taken : 0;
 }
 
+/* the RAM the model may wire before the apps already running run out of memory; wiring past it
+ * starves macOS, which can kill the model or restart the Mac */
+static uint64_t ram_limit(const nn_budget_in_t *in) {
+    const uint64_t taken = in->held + in->apps / 2 + ((uint64_t)NN_APP_RESERVE_MB << 20);
+    return in->ram > taken ? in->ram - taken : 0;
+}
+
+/* the app memory to close so need fits beside the apps (each byte closed frees half a byte of room),
+ * or 0 when need already fits or closing every app would not be enough */
+static uint64_t close_apps(const nn_budget_in_t *in, uint64_t need) {
+    const uint64_t rl = ram_limit(in);
+    if (need <= rl || 2 * (need - rl) > in->apps) return 0;
+    return 2 * (need - rl);
+}
+
+static uint64_t plan_limit(const nn_budget_in_t *in) {
+    const uint64_t g = gpu_limit(in), r = ram_limit(in);
+    return g < r ? g : r;
+}
+
 static void fill_split(const nn_budget_in_t *in, nn_budget_t *out) {
     out->dense = in->dense;
     out->weight_bytes = in->dense + in->embed + in->experts;
     out->full_bytes = out->weight_bytes + in->ctx + in->scratch;
-    out->raise_mb = !out->full && out->full_bytes > gpu_limit(in) ? raise_mb(in, out->full_bytes) : 0;
+    out->raise_mb = !out->full && out->full_bytes > gpu_limit(in) && out->full_bytes <= ram_limit(in)
+                        ? raise_mb(in, out->full_bytes)
+                        : 0;
 }
 
 static void set_full(const nn_budget_in_t *in, nn_budget_tier_t tier, nn_budget_t *out) {
@@ -151,19 +173,28 @@ static void set_full(const nn_budget_in_t *in, nn_budget_tier_t tier, nn_budget_
 }
 
 int nn_budget_plan(const nn_budget_in_t *in, const nn_budget_req_t *req, nn_budget_t *out, char *err, size_t errlen) {
-    const uint64_t limit = gpu_limit(in);
+    const uint64_t limit = plan_limit(in);
     const uint64_t fixed = in->dense + in->ctx + in->scratch;
     const uint64_t cache_fixed = fixed + in->embed_stage;
     const uint64_t need_full = fixed + in->embed + in->experts;
     const int full_fits = need_full <= limit;
     const uint64_t room = limit > cache_fixed ? limit - cache_fixed : 0;
+    const uint64_t rl = ram_limit(in);
 
     uint64_t want = 0;
     switch (req->tier) {
     case NN_BUDGET_FULL:
         if (!full_fits) {
-            const uint64_t mb = raise_mb(in, need_full);
-            if (mb)
+            const uint64_t mb = need_full <= rl ? raise_mb(in, need_full) : 0;
+            const uint64_t close = close_apps(in, need_full);
+            if (close)
+                snprintf(err, errlen,
+                         "full keeps every expert resident and needs %.2f GB, but the apps running now leave %.2f GB "
+                         "of this Mac's memory for it; close apps using about %.2f GB%s, or use auto, balanced or "
+                         "lite",
+                         (double)need_full / 1e9, (double)rl / 1e9, (double)close / 1e9,
+                         need_full > gpu_limit(in) ? " and raise the GPU wired limit" : "");
+            else if (mb)
                 snprintf(err, errlen,
                          "full keeps every expert resident and needs %.2f GB of GPU memory, but %.2f GB is left "
                          "for it; use auto, balanced or lite, or raise the limit until the next reboot with:\n"
@@ -202,11 +233,29 @@ int nn_budget_plan(const nn_budget_in_t *in, const nn_budget_req_t *req, nn_budg
                  (double)want / 1e9);
         return NN_E_UNSUPPORTED;
     }
+    if (req->tier != NN_BUDGET_AUTO && want > room && rl < gpu_limit(in) && close_apps(in, cache_fixed + want)) {
+        snprintf(err, errlen,
+                 "a %.2f GB expert cache needs %.2f GB with the dense weights, one context and the fixed scratch, "
+                 "but the apps running now leave %.2f GB of this Mac's memory for it; close apps using about %.2f "
+                 "GB, or use auto, which takes the largest cache that fits",
+                 (double)want / 1e9, (double)(cache_fixed + want) / 1e9, (double)rl / 1e9,
+                 (double)close_apps(in, cache_fixed + want) / 1e9);
+        return NN_E_UNSUPPORTED;
+    }
     if (req->tier != NN_BUDGET_AUTO && want > room) {
         snprintf(err, errlen,
                  "a %.2f GB expert cache needs %.2f GB of GPU memory with the dense weights, one context and the "
                  "fixed scratch, but %.2f GB is left for it; use auto, which takes the largest cache that fits",
                  (double)want / 1e9, (double)(cache_fixed + want) / 1e9, (double)limit / 1e9);
+        return NN_E_UNSUPPORTED;
+    }
+    if (want < NN_BUDGET_FLOOR && rl < gpu_limit(in) && close_apps(in, cache_fixed + NN_BUDGET_FLOOR)) {
+        snprintf(err, errlen,
+                 "the apps running now leave %.2f GB of this Mac's memory for the model, less than the %.2f GB the "
+                 "smallest expert cache (4.00 GB) needs with the dense weights, one context and the fixed scratch; "
+                 "close apps using about %.2f GB",
+                 (double)rl / 1e9, (double)(cache_fixed + NN_BUDGET_FLOOR) / 1e9,
+                 (double)close_apps(in, cache_fixed + NN_BUDGET_FLOOR) / 1e9);
         return NN_E_UNSUPPORTED;
     }
     if (want < NN_BUDGET_FLOOR) {

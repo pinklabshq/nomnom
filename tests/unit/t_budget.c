@@ -1,5 +1,5 @@
 /* t_budget - the memory budget plan: the request parser, Full versus an expert cache sized by the GPU
- * working set on realistic Macs, the floor, the cap at the checkpoint's expert bytes, the error
+ * working set and the RAM the running apps leave on realistic Macs, the floor, the cap at the checkpoint's expert bytes, the error
  * messages' numbers and the startup description. */
 #include <math.h>
 #include <stdint.h>
@@ -48,6 +48,18 @@ static nn_budget_in_t busy(nn_budget_in_t in, uint64_t gpu_used) {
     in.gpu_used = gpu_used;
     return in;
 }
+
+static nn_budget_in_t mem_in_use(nn_budget_in_t in, uint64_t held, uint64_t anon) {
+    in.held = held;
+    in.apps = anon;
+    return in;
+}
+
+/* a 24 GB Mac with a browser, an editor and chat apps open: 3.33 GB wired, 1.21 GB in the compressor,
+ * 10.1 GB of app memory */
+#define BUSY_HELD 4540000000ull
+#define BUSY_APPS 10100000000ull
+#define BUSY_ROOM 14569191040ull /* 24 GiB - 4.54 GB - 10.1 GB / 2 - 1.5 GiB */
 
 typedef struct {
     const char *what;
@@ -270,6 +282,40 @@ int main(void) {
     check_err("other apps' GPU memory counts: full at the raised limit with 3 GB in use elsewhere",
               busy(mac(24, WS24_RAISED), 3000000000ull), TIER(NN_BUDGET_FULL), (const uint64_t[]){NEED_FULL}, 1,
               "beside what other apps hold");
+    check_err("other apps' RAM counts: full at the raised limit on a busy Mac",
+              mem_in_use(mac(24, WS24_RAISED), BUSY_HELD, BUSY_APPS), TIER(NN_BUDGET_FULL),
+              (const uint64_t[]){NEED_FULL, BUSY_ROOM, 2 * (NEED_FULL - BUSY_ROOM)}, 3, "close apps");
+    check_err("full at the default limit on a busy Mac also needs the limit raised",
+              mem_in_use(mac(24, WS24), BUSY_HELD, BUSY_APPS), TIER(NN_BUDGET_FULL),
+              (const uint64_t[]){NEED_FULL, BUSY_ROOM, 2 * (NEED_FULL - BUSY_ROOM)}, 3, "and raise the GPU wired limit");
+    check_err("balanced at the raised limit on a busier Mac names the apps",
+              mem_in_use(mac(24, WS24_RAISED), BUSY_HELD, 13000000000ull), TIER(NN_BUDGET_BALANCED),
+              (const uint64_t[]){BALANCED_CACHE, CACHE_FIXED + BALANCED_CACHE, 13119191040ull,
+                                 2 * (CACHE_FIXED + BALANCED_CACHE - 13119191040ull)},
+              4, "close apps");
+    check_err("auto below the floor on a busy 16 GB Mac names the apps",
+              mem_in_use(mac(16, WS16), 3000000000ull, 11500000000ull), TIER(NN_BUDGET_AUTO),
+              (const uint64_t[]){6819256448ull, CACHE_FIXED + NN_BUDGET_FLOOR,
+                                 2 * (CACHE_FIXED + NN_BUDGET_FLOOR - 6819256448ull)},
+              3, "close apps");
+    {
+        nn_budget_t b;
+        char err[256] = "";
+        const nn_budget_in_t in = mem_in_use(mac(24, WS24_RAISED), BUSY_HELD, BUSY_APPS);
+        const nn_budget_req_t req = TIER(NN_BUDGET_AUTO);
+        const int rc = nn_budget_plan(&in, &req, &b, err, sizeof err);
+        CHECK(rc == NN_OK && !b.full && b.cache == BUSY_ROOM - CACHE_FIXED && !b.raise_mb,
+              "auto on a busy Mac at the raised limit caches what its RAM leaves, with no sysctl hint (cache %llu, "
+              "want %llu, raise %llu)",
+              (unsigned long long)b.cache, (unsigned long long)(BUSY_ROOM - CACHE_FIXED),
+              (unsigned long long)b.raise_mb);
+        const nn_budget_in_t quiet = mem_in_use(mac(24, WS24_RAISED), 2500000000ull, 3000000000ull);
+        CHECK(nn_budget_plan(&quiet, &req, &b, err, sizeof err) == NN_OK && b.full,
+              "auto on a quiet Mac at the raised limit is Full");
+        const nn_budget_in_t dflt = mem_in_use(mac(24, WS24), BUSY_HELD, BUSY_APPS);
+        CHECK(nn_budget_plan(&dflt, &req, &b, err, sizeof err) == NN_OK && !b.raise_mb,
+              "no sysctl hint when the raised limit would not fit beside the apps running");
+    }
 
     check_desc("an explicit tier on a Mac where Full fits has no sysctl line", mac(48, WS48), TIER(NN_BUDGET_LITE),
                "memory: lite, 7.05 GB expert cache", NULL);

@@ -34,7 +34,7 @@ Requirements: Apple Silicon, macOS 15 or later, and 24 GB of memory or more reco
 `run`, `chat`, `serve`, `ppl` and `bench` accept `--memory` (`bench` measures once per setting; `docs/benchmarking.md` §1.4):
 
 - `auto` (the default): Full when it fits, otherwise the largest expert cache memory leaves
-- `full`: every expert resident; when it does not fit, the error names the `sudo sysctl iogpu.wired_limit_mb=<N>` value that would make room until the next reboot
+- `full`: every expert resident; when it does not fit, the error names the `sudo sysctl iogpu.wired_limit_mb=<N>` value that would make room until the next reboot, or how much app memory to free when the apps running leave too little RAM
 - `balanced`: about 65% of the expert bytes in the cache
 - `lite`: about 45%
 - a number: cache size in GB, 4 or more, such as `--memory 7.5`
