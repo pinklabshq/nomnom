@@ -1,11 +1,11 @@
 # nomnom
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![License: Elastic-2.0](https://img.shields.io/badge/License-Elastic--2.0-blue.svg)](LICENSE)
 [![ci](https://github.com/pinklabshq/nomnom/actions/workflows/ci.yml/badge.svg)](https://github.com/pinklabshq/nomnom/actions/workflows/ci.yml)
 
 nomnom is an inference engine for Apple Silicon, written in C11, Objective-C and Metal. It runs transformer models directly on the GPU instead of through a general graph framework: one process, no Python at runtime.
 
-Today the engine supports one model family, [Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini): a 26.4B-parameter mixture-of-experts model with a looped core. It runs the official checkpoint at its own precision: bf16 dense tensors and the unembedding, and the checkpoint's NVFP4 and MXFP8 experts. The model layer and kernels are built around its forward pass; support for more families is the next step.
+Today the engine supports one model family, [Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini): a 26.4B-parameter mixture-of-experts model with a looped core. By default it runs the official checkpoint at its own precision: bf16 dense tensors and the unembedding, and the checkpoint's NVFP4 and MXFP8 experts. `--precision compact` quantizes the rest to NVFP4 while the model opens. The model layer and kernels are built around its forward pass; support for more families is the next step.
 
 Two commands give you an OpenAI-compatible endpoint for local agents:
 
@@ -29,7 +29,7 @@ Homebrew installs a prebuilt macOS arm64 binary; no compiler is needed. To insta
 
 Upgrade with `brew upgrade nomnom`.
 
-Requirements: Apple Silicon, macOS 15 or later, and 24 GB of memory or more recommended; smaller Macs run with a smaller expert cache. By default `auto` opens the model with every expert resident when that fits memory, and otherwise with as large an expert cache as memory leaves; the rest stream from the checkpoint. A 24 GB Mac can run without changing the GPU wired limit.
+Requirements: Apple Silicon, macOS 15 or later, and 16 GB of memory or more. By default `auto` opens the model with every expert resident when that fits memory, and otherwise with as large an expert cache as memory leaves; the other experts stream from the checkpoint on the SSD. No setting needs `sudo`: raising the GPU wired limit only matters for running every expert resident at official precision.
 
 `run`, `chat`, `serve`, `ppl` and `bench` accept `--memory` (`bench` measures once per setting; `docs/benchmarking.md` §1.4):
 
@@ -43,11 +43,37 @@ Requirements: Apple Silicon, macOS 15 or later, and 24 GB of memory or more reco
 nomnom serve --model inkling-2-mini --memory balanced
 ```
 
-`run`, `chat`, `serve`, `ppl` and `bench` also accept `--precision official|compact`. `official` (the default) runs the checkpoint's own encodings. `compact` quantizes the dense GEMV weights, the embedding, the unembedding and the MXFP8 expert layers to NVFP4 on the CPU while the model opens, which takes a few seconds and keeps fewer weight bytes: a smaller Mac fits more experts resident or a larger cache, and the four requantized expert layers are always resident. Inference runs NVFP4 kernels throughout; the quality difference is measured separately.
+`run`, `chat`, `serve`, `ppl` and `bench` also accept `--precision official|compact`. `official` (the default) runs the checkpoint's own encodings. `compact` quantizes the dense GEMV weights, the embedding, the unembedding and the MXFP8 expert layers to NVFP4 on the CPU while the model opens, which takes about 4 s on an M4 Pro and nothing is written to disk. The weights it keeps are about 4.2 GB smaller, so a Mac holds more experts in the same memory, and the four requantized expert layers stay resident. Compact computes exactly what the earlier q4 build did. Against official precision, on a 27,904-token mix of English, French, C code and chat:
+
+| | official | compact |
+|---|---:|---:|
+| mean NLL (nats) | 1.3807 | 1.3914 (+0.78%) |
+| perplexity | 3.978 | 4.021 |
+| top-1 accuracy | 71.69% | 71.40% |
+| top-1 agreement with official | | 94.4% |
+| mean KL from official | | 0.037 |
 
 ```bash
 nomnom run --model inkling-2-mini --memory lite --precision compact --prompt "Hello"
 ```
+
+### Memory tiers
+
+Decode speed by setting, measured on an M4 Pro with 24 GB, AC power and other apps open, at the default GPU wired limit (`nomnom bench --memory <setting>`, tg128 in tokens per second, speculative decoding off so the numbers show the per-token cost; the checkpoint's pages are dropped from the page cache before each setting, so expert misses read the SSD):
+
+| `--memory` | official | compact |
+|---|---:|---:|
+| 4 | 8.2 | 12.9 |
+| 6 | 11.3 | 28.1 |
+| 8 | 14.5 | 38.4 |
+| 10 | 19.3 | 50.7 |
+| `lite` | 12.8 | 19.7 |
+| `balanced` | 13.5 | 28.1 |
+| `auto` | 22.4 (4.2 GB cache) | 64.7 (every expert resident) |
+
+`auto` depends on the memory the running apps leave; on a quieter Mac official `auto` reached 29-37 tok/s with speculation on, and official Full, which needs the wired limit raised on a 24 GB Mac, decodes at about 40 with speculation on. Prompt-lookup speculation adds to all of these when the output repeats the prompt: copying text at `lite` runs at 18.6 tok/s against 10.6 without it. In cache mode a prompt runs in chunks of 2048 tokens, so a 4096-token prompt at `lite` prefills at about 330 tok/s.
+
+Estimates for other Macs, not measured: a 16 GB Mac leaves room for about a 6 GB cache, which the table puts near 11 tok/s at official precision and 25-28 with `--precision compact`; a 32 GB Mac or larger runs official Full without changing the wired limit. A slower SSD lowers the cache rows and a GPU with less memory bandwidth lowers every row. If you run `nomnom bench --memory auto,lite,6` (add `--precision compact` for a second set) on another Mac, please post the output in an issue with the chip and memory size.
 
 ## Run
 
@@ -141,7 +167,7 @@ Protocol, per-run spread, memory flags, failed loads and raw records: [bench/res
 - Contexts up to 32,768 tokens.
 - Up to 16 sequences per decode step; the server decodes 16 requests together and queues the rest.
 - Apple Silicon and macOS 15 or later only.
-- The checkpoint's precision only: bf16 dense tensors and the unembedding, the checkpoint's NVFP4 and MXFP8 experts. There is no quantizer and no 4-bit build.
+- Two precisions: the checkpoint's own (bf16 dense tensors and the unembedding, NVFP4 and MXFP8 experts) and `compact`, NVFP4 quantized at open. There is no other quantization.
 - No speculative decoding with the model's bundled MTP drafter yet; prompt lookup is the implemented path.
 - The C API is pre-1.0 and may change.
 
