@@ -63,7 +63,8 @@ typedef struct {
     uint64_t embed;                   /* every input embedding byte in the checkpoint */
     uint64_t experts;                 /* every expert byte in the checkpoint */
     uint64_t ctx;                     /* one context */
-    uint64_t scratch;                 /* prefill scratch plus the rollback capture */
+    uint64_t scratch;                 /* prefill scratch plus the rollback capture in Full mode */
+    uint64_t scratch_cached;          /* the same in cache mode, where the chunk is longer */
     uint64_t embed_stage;             /* cache mode's embedding staging; only a cache plan pays it */
     const nn_budget_layer_t *xlayers; /* NULL: no resident-layer split */
     int n_xlayers, loop_start, loop_end;

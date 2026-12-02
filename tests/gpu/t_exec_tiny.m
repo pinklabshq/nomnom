@@ -6,6 +6,7 @@
  * compares, per position: the experts each of the 48 visits selects, the hidden state after each visit and the logits.
  * Batched prefill in chunks of 512 and 7 tokens is held to the same bounds, as the whole prompt and as half the prompt
  * continued by decode steps; chunk 1 is the token-by-token path, which must reproduce the decode steps bit for bit.
+ * Cache mode prefills in longer chunks: a 640-token chunk must be bit-identical to Full mode's 512 + 128.
  * Multi-row steps are held to the bounds against the decode steps' logits: independent contexts at mixed positions,
  * consecutive tokens of one context, and runs of several contexts in one step. Streams generating greedily
  * through nn_step_batch, admitted and retired at different steps, must follow what each generates alone.
@@ -1255,6 +1256,45 @@ static void run_cache(const char *ckpt, const fixture_t *fx) {
     run_cache_one(ckpt, fx, cache_split_bytes(ckpt, 1), CACHE_ALL, 0);
 }
 
+static void run_cache_chunk(const char *ckpt, const fixture_t *fx) {
+    enum { CTX = 768, N = 640 };
+    char err[512], xerr[512];
+    nn_exec_model_t *fm = NULL, *xm = NULL;
+    nn_exec_ctx_t *fc = NULL, *xc = NULL;
+    int rc = nn_exec_model_open(&fm, ckpt, CTX, 0, 0, err, sizeof err);
+    if (rc == NN_OK) rc = nn_exec_model_open(&xm, ckpt, CTX, 0, cache_floor_bytes(ckpt), err, sizeof err);
+    expect("cache chunk: Full and cache models open at ctx 768", rc == NN_OK, "%s", rc == NN_OK ? " " : err);
+    if (rc != NN_OK) goto done_models;
+    expect("cache chunk: Full takes 512-token chunks, cache mode 2048",
+           nn_exec_model_chunk_max(fm) == NN_CHUNK_MAX && nn_exec_model_chunk_max(xm) == NN_CHUNK_MAX_CACHED, "%d/%d",
+           nn_exec_model_chunk_max(fm), nn_exec_model_chunk_max(xm));
+    rc = nn_exec_ctx_new(&fc, fm, err, sizeof err);
+    if (rc == NN_OK) rc = nn_exec_ctx_new(&xc, xm, xerr, sizeof xerr);
+    expect("cache chunk: contexts open", rc == NN_OK, "%s", rc == NN_OK ? " " : err);
+    if (rc != NN_OK) goto done_ctx;
+    expect("cache chunk: Full rejects a 513-token chunk",
+           nn_exec_prefill(fc, fx->ids, 1, NN_CHUNK_MAX + 1, NULL, err, sizeof err) == NN_E_ARG, "%s", err);
+    {
+        int32_t *ids = malloc((size_t)N * sizeof *ids);
+        float *fr = malloc((size_t)N * (size_t)fx->Vu * 4), *xr = malloc((size_t)N * (size_t)fx->Vu * 4);
+        for (int i = 0; i < N; i++) ids[i] = fx->ids[i % fx->T];
+        rc = ids && fr && xr ? nn_exec_prefill(fc, ids, N, NN_CHUNK_MAX, fr, err, sizeof err) : NN_E_IO;
+        const int xrc = ids && fr && xr ? nn_exec_prefill(xc, ids, N, N, xr, xerr, sizeof xerr) : NN_E_IO;
+        expect("cache chunk: 640 tokens in one chunk bit-identical to Full's 512 + 128",
+               rc == NN_OK && xrc == NN_OK && !memcmp(fr, xr, (size_t)N * (size_t)fx->Vu * 4), "rc %d/%d %s", rc, xrc,
+               xrc == NN_OK ? "" : xerr);
+        free(ids);
+        free(fr);
+        free(xr);
+    }
+done_ctx:
+    nn_exec_ctx_free(fc);
+    nn_exec_ctx_free(xc);
+done_models:
+    nn_exec_model_close(fm);
+    nn_exec_model_close(xm);
+}
+
 static void free_fixture(fixture_t *fx) {
     free(fx->ids);
     free_trace(&fx->ref);
@@ -1288,6 +1328,7 @@ static void run_file(const char *ckpt, const char *fxdir, int bench) {
         run_api(m, &fx, logits);
         run_chunked(ckpt, &fx, logits);
         run_cache(ckpt, &fx);
+        run_cache_chunk(ckpt, &fx);
         run_short_ctx(ckpt, &fx, logits);
         static const int chunks[2] = {512, 7};
         for (int i = 0; i < 2; i++) {

@@ -97,7 +97,7 @@ The default bind is localhost. `--host 0.0.0.0` exposes the server to your netwo
 ## Why it is fast
 
 - **The checkpoint's own precision.** Dense tensors and the unembedding stay bf16, and the experts keep their NVFP4 and MXFP8 encodings. When every expert does not fit, a bounded resident pool holds recently used experts and the rest stream straight from the checkpoint.
-- **Batched prefill.** Prompt chunks of up to 512 tokens run as one command buffer with batched GEMM and attention kernels.
+- **Batched prefill.** Prompt chunks of up to 512 tokens (2048 when experts stream from the cache) run as one command buffer with batched GEMM and attention kernels.
 - **Speculative decode.** Prompt-lookup drafting is always on: one multi-row step verifies the drafts and the target's own next token.
 - **Continuous batching.** Up to 16 requests decode in one pass over the weights; new requests join between steps.
 - **Reference-checked.** A Python reference is bit-exact with HF transformers; the engine is compared at every one of the 48 layer visits, and every Metal kernel against a scalar C reference.
@@ -124,7 +124,7 @@ Protocol, per-run spread, memory flags, failed loads and raw records: [bench/res
 
 1. `nn_model_open` maps the checkpoint's shards and wraps the tensors the graph reads in no-copy Metal buffers; a residency set keeps them on the GPU.
 2. A token makes 48 layer visits. Local-attention visits keep a 1024-row ring; global visits keep every position.
-3. A prompt runs in chunks of up to 512 tokens, one command buffer per chunk. A decode step is one command buffer with one serial compute encoder, and routing stays on the GPU.
+3. A prompt runs in chunks of up to 512 tokens (2048 in cache mode), one command buffer per chunk. A decode step is one command buffer with one serial compute encoder, and routing stays on the GPU.
 4. Prompt-lookup speculative decoding verifies up to 16 rows, the drafts plus the target's own pick, in one multi-row step; a rejected tail is rolled back.
 
 [docs/architecture.md](docs/architecture.md) covers the request path, memory and limits; [docs/kernels.md](docs/kernels.md) covers the kernels.

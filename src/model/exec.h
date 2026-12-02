@@ -22,8 +22,12 @@ typedef struct {
     int64_t weights_bytes; /* file bytes wrapped into GPU buffers */
 } nn_exec_info_t;
 
-/* largest prefill chunk: embed_gather_T's ids go in through setBytes, which takes at most 4 KB */
+/* largest prefill chunk in Full mode: embed_gather_T's ids go in through setBytes, which takes at most 4 KB */
 #define NN_CHUNK_MAX 512
+
+/* largest prefill chunk in cache mode, where a chunk reads each streamed layer's missing experts once
+ * and the ids come from a buffer: 744 MB of scratch against 189 MB at NN_CHUNK_MAX */
+#define NN_CHUNK_MAX_CACHED 2048
 
 /* token-by-token prompt command buffers allowed before the encoder waits for the oldest */
 #define NN_INFLIGHT 8
@@ -44,6 +48,9 @@ int nn_exec_model_open(
     nn_exec_model_t **out, const char *path, int64_t ctx, size_t max_chunk, uint64_t xcache, char *err, size_t errlen);
 void nn_exec_model_close(nn_exec_model_t *m);
 const nn_exec_info_t *nn_exec_model_info(const nn_exec_model_t *m);
+/* largest prefill chunk nn_exec_prefill takes: NN_CHUNK_MAX, or NN_CHUNK_MAX_CACHED when any expert
+ * layer streams through the cache */
+int nn_exec_model_chunk_max(const nn_exec_model_t *m);
 
 typedef struct {
     uint64_t pool_bytes;
@@ -100,8 +107,8 @@ int nn_exec_ctx_load(
 int nn_exec_run(nn_exec_ctx_t *c, const int32_t *ids, size_t n, float *rows, char *err, size_t errlen);
 const float *nn_exec_logits(const nn_exec_ctx_t *c); /* f32 [vocab] of the last token run */
 
-/* nn_exec_run in chunks of up to `chunk` tokens (1..NN_CHUNK_MAX), each chunk one pass of the batched
- * prefill kernels; chunk 1 or a single token runs token by token through nn_exec_run. The KV
+/* nn_exec_run in chunks of up to `chunk` tokens (1..nn_exec_model_chunk_max), each chunk one pass of the
+ * batched prefill kernels; chunk 1 or a single token runs token by token through nn_exec_run. The KV
  * caches, conv states and position end as token-by-token runs leave them; logits differ from those
  * by f32 summation order only. The first batched call allocates the prefill scratch, halving the
  * chunk while the weights, the context and the scratch would exceed the device's recommended

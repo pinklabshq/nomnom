@@ -175,7 +175,7 @@ static void set_full(const nn_budget_in_t *in, nn_budget_tier_t tier, nn_budget_
 int nn_budget_plan(const nn_budget_in_t *in, const nn_budget_req_t *req, nn_budget_t *out, char *err, size_t errlen) {
     const uint64_t limit = plan_limit(in);
     const uint64_t fixed = in->dense + in->ctx + in->scratch;
-    const uint64_t cache_fixed = fixed + in->embed_stage;
+    const uint64_t cache_fixed = in->dense + in->ctx + in->scratch_cached + in->embed_stage;
     const uint64_t need_full = fixed + in->embed + in->experts;
     const int full_fits = need_full <= limit;
     const uint64_t room = limit > cache_fixed ? limit - cache_fixed : 0;

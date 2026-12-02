@@ -7,6 +7,7 @@
 
 #include "cli.h"
 #include "kl.h"
+#include "model/exec.h"
 
 static void usage(void) {
     fprintf(stderr,
@@ -367,7 +368,7 @@ int cmd_ppl(int argc, char **argv) {
     for (int i = 0; i < argc && !bad; i++) {
         const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
         if (!strcmp(a, "--ctx") && v) bad = cli_i32(a, argv[++i], 2, 32768, &ctx);
-        else if (!strcmp(a, "--chunk") && v) bad = cli_i32(a, argv[++i], 1, 512, &chunk);
+        else if (!strcmp(a, "--chunk") && v) bad = cli_i32(a, argv[++i], 1, NN_CHUNK_MAX_CACHED, &chunk);
         else if (!strcmp(a, "--ref-fixtures") && v) ref = argv[++i];
         else if (!strcmp(a, "--save-ref") && v) save_dir = argv[++i];
         else if (!strcmp(a, "--kl") && v) kl_dir = argv[++i];

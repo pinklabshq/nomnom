@@ -29,6 +29,7 @@ struct nn_exec_model {
     nn_xhop_t *xhop;
     uint64_t xcache_bytes;
     int xmode;
+    int chunk_max;
     nn_pipes_t pipes;
     nn_exec_info_t info;
     int64_t ctx;
@@ -63,7 +64,7 @@ struct nn_exec_ctx {
 static uint64_t resident_bytes(const nn_exec_model_t *m, int n) {
     const nn_dims_t *dm = &m->w->dm;
     const uint64_t rb = nn_rollback_layout(dm, nn_rows_unsupported(m->w) ? 1 : NN_RB_MAX).total;
-    const uint64_t stage = m->xmode ? nn_xhop_embed_stage_bytes(dm) : 0;
+    const uint64_t stage = m->xmode ? nn_xhop_embed_stage_bytes(dm, m->chunk_max) : 0;
     return (uint64_t)m->w->bytes + m->xcache_bytes + stage + (uint64_t)n * nn_ctx_bytes(dm, m->ctx) + rb +
            (n > 1 ? nn_rows_layout(dm, NN_ROWS_MAX, m->ctx).total : 0);
 }
@@ -71,7 +72,7 @@ static uint64_t resident_bytes(const nn_exec_model_t *m, int n) {
 /* Weights, one context and a full prefill chunk's scratch must fit the GPU working set before anything
  * is mapped. The fix names a wired limit that leaves the system NN_OS_RESERVE_MB. */
 static int fits(const nn_exec_model_t *m, char *err, size_t errlen) {
-    const uint64_t need = resident_bytes(m, 1) + nn_pf_layout(&m->w->dm, NN_CHUNK_MAX).total;
+    const uint64_t need = resident_bytes(m, 1) + nn_pf_layout(&m->w->dm, m->chunk_max).total;
     const uint64_t have = m->gpu->dev.recommendedMaxWorkingSetSize;
     if (need <= have) return NN_OK;
     const uint64_t mib = 1ull << 20;
@@ -143,6 +144,8 @@ int nn_exec_model_plan(
         return NN_E_GPU;
     }
     const uint64_t rb = nn_rollback_layout(&w->dm, nn_rows_unsupported(w) ? 1 : NN_RB_MAX).total;
+    /* the cache plan pays the longer chunk's prefill scratch and embedding stage */
+    const uint64_t scratch_cached = nn_pf_layout(&w->dm, NN_CHUNK_MAX_CACHED).total + rb;
     /* the IOKit figure is device-wide: leave out what this process already holds, such as another model */
     const uint64_t used = gpu_in_use(), own = (uint64_t)dev.currentAllocatedSize;
     uint64_t held, apps;
@@ -160,7 +163,8 @@ int nn_exec_model_plan(
         .experts = w->expert_bytes,
         .ctx = nn_ctx_bytes(&w->dm, ctx),
         .scratch = nn_pf_layout(&w->dm, NN_CHUNK_MAX).total + rb,
-        .embed_stage = nn_xhop_embed_stage_bytes(&w->dm),
+        .scratch_cached = scratch_cached,
+        .embed_stage = nn_xhop_embed_stage_bytes(&w->dm, NN_CHUNK_MAX_CACHED),
         .xlayers = xlayers,
         .n_xlayers = NN_LAYERS,
         .loop_start = NN_LOOP_START,
@@ -184,12 +188,13 @@ static int open_with_weights(
     m->ctx = ctx;
     m->xmode = xcache != 0;
     m->xcache_bytes = xcache ? w->xsplit.pool_bytes : 0;
+    m->chunk_max = m->xmode && w->xsplit.streamed_bytes ? NN_CHUNK_MAX_CACHED : NN_CHUNK_MAX;
     m->w = w;
     int rc = nn_gpu_init(&m->gpu, err, errlen) == 0 ? NN_OK : NN_E_GPU;
     if (rc == NN_OK) rc = fits(m, err, errlen);
     if (rc == NN_OK) rc = nn_weights_load(m->w, m->gpu, max_chunk, xcache != 0, err, errlen);
     if (rc == NN_OK && xcache) rc = nn_xcache_new(&m->xc, m->w, m->gpu, m->xcache_bytes, err, errlen);
-    if (rc == NN_OK && xcache) rc = nn_xhop_new(&m->xhop, m->xc, m->gpu, err, errlen);
+    if (rc == NN_OK && xcache) rc = nn_xhop_new(&m->xhop, m->xc, m->gpu, m->chunk_max, err, errlen);
     if (rc == NN_OK) rc = nn_pipes_init(&m->pipes, m->gpu, &m->w->dm, err, errlen);
     if (rc == NN_OK) {
         const nn_dims_t *dm = &m->w->dm;
@@ -229,6 +234,8 @@ void nn_exec_model_close(nn_exec_model_t *m) {
 
 const nn_exec_info_t *nn_exec_model_info(const nn_exec_model_t *m) { return &m->info; }
 
+int nn_exec_model_chunk_max(const nn_exec_model_t *m) { return m ? m->chunk_max : 0; }
+
 void nn_exec_model_xcache_stats(const nn_exec_model_t *m, nn_exec_xcache_stats_t *out) {
     if (!out) return;
     memset(out, 0, sizeof *out);
@@ -249,7 +256,7 @@ void nn_exec_model_xcache_stats(const nn_exec_model_t *m, nn_exec_xcache_stats_t
 static int ctx_room(const nn_exec_model_t *m, char *err, size_t errlen) {
     if (!m->live) return NN_OK;
     const uint64_t have = m->gpu->dev.recommendedMaxWorkingSetSize;
-    const uint64_t scratch = nn_pf_layout(&m->w->dm, NN_CHUNK_MAX).total + (m->head ? m->head.length : 0);
+    const uint64_t scratch = nn_pf_layout(&m->w->dm, m->chunk_max).total + (m->head ? m->head.length : 0);
     if (resident_bytes(m, m->live + 1) + scratch <= have) return NN_OK;
     int fit = m->live;
     while (fit > 1 && resident_bytes(m, fit) + scratch > have) fit--;
@@ -975,8 +982,8 @@ static int pf_head(nn_exec_model_t *m, char *err, size_t errlen) {
 
 int nn_exec_prefill(nn_exec_ctx_t *c, const int32_t *ids, size_t n, int chunk, float *rows, char *err, size_t errlen) {
     nn_exec_model_t *m = c->m;
-    if (chunk < 1 || chunk > NN_CHUNK_MAX) {
-        snprintf(err, errlen, "prefill chunk %d is outside [1, %d]", chunk, NN_CHUNK_MAX);
+    if (chunk < 1 || chunk > m->chunk_max) {
+        snprintf(err, errlen, "prefill chunk %d is outside [1, %d]", chunk, m->chunk_max);
         return NN_E_ARG;
     }
     if (chunk == 1 || n <= 1) return nn_exec_run(c, ids, n, rows, err, errlen);
