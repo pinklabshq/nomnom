@@ -10,6 +10,9 @@
 #define HTTP_MAX_HEADER 16384
 #define HTTP_MAX_BODY (8 << 20)
 #define HTTP_MAX_STOP 4
+#define HTTP_MAX_LISTEN 4
+
+struct sockaddr;
 
 typedef struct {
     const char *artifact;
@@ -17,11 +20,14 @@ typedef struct {
     int port;
     int64_t ctx;
     const char *memory;
-    int precision; /* NN_PRECISION_OFFICIAL or NN_PRECISION_COMPACT */
+    int precision;    /* NN_PRECISION_OFFICIAL or NN_PRECISION_COMPACT */
     int parallel;     /* contexts, 1..NN_BATCH_MAX */
+    int parallel_set; /* nonzero when --parallel was explicitly specified */
     int ignore_tools; /* accept requests with tool definitions and drop them */
     const char *prefix_cache;
     int64_t prefix_cache_gb;
+    const char *api_key; /* NULL/empty = unauthenticated (or NOMNOM_API_KEY env) */
+    int cors;            /* emit CORS headers and handle OPTIONS preflight */
 } nn_serve_opts_t;
 
 /* Serves until SIGINT or SIGTERM. 0, or -1 with err set. */
@@ -30,7 +36,10 @@ int nn_serve(const nn_serve_opts_t *o, char *err, size_t errsz);
 typedef struct {
     char method[8], path[256]; /* path without the query string */
     int64_t content_length;    /* -1 when absent */
-    char *body;                /* malloc'd and NUL-terminated when content_length > 0 */
+    char auth[1024];           /* Authorization header value, NUL-terminated */
+    int auth_seen;
+    int auth_overflow;
+    char *body; /* malloc'd and NUL-terminated when content_length > 0 */
     size_t body_len;
 } http_req_t;
 
@@ -87,6 +96,20 @@ int http_parse_gen(const char *body, size_t len, int chat, http_gen_req_t *r, ch
 void http_gen_req_free(http_gen_req_t *r);
 
 const char *http_reason(int code); /* the status line's reason phrase */
+
+/* Constant-time Bearer token check; 1 when api_key is NULL/empty or matches r->auth. */
+int http_bearer_ok(const http_req_t *r, const char *api_key);
+
+/* 1 when sa is an IPv4 127.0.0.0/8 or IPv6 ::1 loopback address. */
+int http_is_loopback(const struct sockaddr *sa);
+
+/* Validates that host resolves to at least one TCP stream address. 0, or -1 with err set. */
+int http_host_valid(const char *host, int port, char *err, size_t errsz);
+
+/* Resolves host:port with getaddrinfo and binds+listens up to max_fds sockets (supporting
+ * IPv4, IPv6, and multi-address names like localhost). Returns bound fd count (> 0), or -1
+ * with err set. Sets *non_loopback nonzero if any bound address is not loopback. */
+int http_bind_listeners(const char *host, int port, int *fds, int max_fds, int *non_loopback, char *err, size_t errsz);
 
 typedef struct {
     char *p;

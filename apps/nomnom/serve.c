@@ -23,6 +23,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <time.h>
 #include <unistd.h>
 #include <utime.h>
@@ -110,6 +111,8 @@ struct server {
     const char *family;
     int64_t ctx;
     int ignore_tools;
+    const char *api_key;
+    int cors;
     reply_parts_t parts;
     nn_ctx_t *pool[NN_BATCH_MAX];
     job_t *slot[NN_BATCH_MAX];
@@ -119,6 +122,7 @@ struct server {
     size_t n_cached[NN_BATCH_MAX];
     uint64_t used[NN_BATCH_MAX], clock;
     int n_pool, batch; /* contexts per step: n_pool, or 1 when the file has no batched kernels */
+    int pf_cur;        /* round-robin cursor across prefilling slots */
     const char *prefix_dir;
     uint64_t prefix_budget;
     pthread_mutex_t diskq_mu;
@@ -146,12 +150,19 @@ static int send_all(int fd, const char *p, size_t n) {
     return 0;
 }
 
-static void respond(int fd, int code, const char *ctype, const char *body, size_t n) {
-    char head[256];
-    const int hl = snprintf(head, sizeof head,
-                            "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
-                            code, http_reason(code), ctype, n);
-    if (send_all(fd, head, (size_t)hl) == 0) send_all(fd, body, n);
+#define CORS_HEADERS                                                                                                   \
+    "Access-Control-Allow-Origin: *\r\n"                                                                               \
+    "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"                                                             \
+    "Access-Control-Allow-Headers: Authorization, Content-Type, *\r\n"                                                 \
+    "Access-Control-Max-Age: 86400\r\n"
+
+static void respond_ex(int fd, int code, int cors, const char *extra, const char *ctype, const char *body, size_t n) {
+    char head[768], clen[48] = "";
+    if (code != 204) snprintf(clen, sizeof clen, "Content-Length: %zu\r\n", n);
+    const int hl = snprintf(head, sizeof head, "HTTP/1.1 %d %s\r\n%s%s%s%s%s%sConnection: close\r\n\r\n", code,
+                            http_reason(code), ctype ? "Content-Type: " : "", ctype ? ctype : "", ctype ? "\r\n" : "",
+                            extra ? extra : "", clen, cors ? CORS_HEADERS : "");
+    if (hl > 0 && (size_t)hl < sizeof head && send_all(fd, head, (size_t)hl) == 0 && n) send_all(fd, body, n);
 }
 
 static void error_json(http_buf_t *b, int code, const char *msg) {
@@ -161,13 +172,15 @@ static void error_json(http_buf_t *b, int code, const char *msg) {
                 code >= 500 && code != 501 ? "server_error" : "invalid_request_error", code);
 }
 
-static void respond_error(int fd, int code, const char *msg) {
+static void respond_error_ex(int fd, int code, int cors, const char *extra, const char *msg) {
     http_buf_t b = {0};
     error_json(&b, code, msg);
-    if (b.oom) respond(fd, 500, "text/plain", "out of memory", sizeof "out of memory" - 1);
-    else respond(fd, code, "application/json", b.p, b.len);
+    if (b.oom) respond_ex(fd, 500, cors, NULL, "text/plain", "out of memory", sizeof "out of memory" - 1);
+    else respond_ex(fd, code, cors, extra, "application/json", b.p, b.len);
     free(b.p);
 }
+
+static void respond_error(int fd, int code, int cors, const char *msg) { respond_error_ex(fd, code, cors, NULL, msg); }
 
 /* "data: {...}\n\n" with the chunk fields shared by every event, then extra */
 static void put_event(http_buf_t *b, const job_t *j, const char *extra, const char *text, size_t len, const char *fin) {
@@ -748,8 +761,6 @@ static void take(server_t *s, job_t *j, int32_t id) {
     if (rc != NN_OK || done) finish(s, j, 0, rc, NULL);
 }
 
-/* Prompt tokens, earliest admitted prompts first: all of them while nothing is generating, else up
- * to PF_SLICE. A finished prompt is cached and gives its first token. */
 /* the prompt positions worth a disk snapshot: the system message's and the whole prompt's last
  * DISK_CACHE_STEP boundaries */
 static int disk_point(const job_t *j, size_t at) {
@@ -764,17 +775,38 @@ static size_t disk_next(const job_t *j) {
     return last > j->fed ? last : 0;
 }
 
+/* Prompt tokens: one model prefill chunk when nothing is decoding (512 in Full mode, up to 2048 in
+ * cache mode), or PF_SLICE while requests are decoding; round-robin across prefilling slots so
+ * arriving prompts interleave within one chunk and client disconnects abort promptly. */
 static void prefill(server_t *s) {
-    size_t budget = SIZE_MAX;
+    int decoding = 0;
     for (int k = 0; k < s->n_pool; k++)
-        if (s->slot[k] && s->slot[k]->fed == s->slot[k]->n_ids) budget = PF_SLICE;
-    while (budget) {
-        job_t *j = NULL;
-        for (int k = 0; k < s->n_pool; k++) {
-            job_t *x = s->slot[k];
-            if (x && x->fed < x->n_ids && (!j || x->seq < j->seq)) j = x;
+        if (s->slot[k] && s->slot[k]->fed == s->slot[k]->n_ids) {
+            decoding = 1;
+            break;
         }
-        if (!j) return;
+    size_t budget = decoding ? PF_SLICE : (size_t)nn_model_chunk(s->m);
+    if (!budget) budget = PF_SLICE;
+    while (budget) {
+        int picked = -1;
+        for (int off = 0; off < s->n_pool; off++) {
+            const int k = (s->pf_cur + off) % s->n_pool;
+            job_t *x = s->slot[k];
+            if (x && x->fed < x->n_ids) {
+                picked = k;
+                break;
+            }
+        }
+        if (picked < 0) return;
+        job_t *j = s->slot[picked];
+        s->pf_cur = (picked + 1) % s->n_pool;
+        pthread_mutex_lock(&s->mu);
+        const int gone = j->gone || g_quit;
+        pthread_mutex_unlock(&s->mu);
+        if (gone) {
+            finish(s, j, 0, NN_OK, NULL);
+            continue;
+        }
         size_t end = j->fed < j->n_sys ? j->n_sys : j->n_ids;
         const size_t point = s->prefix_dir ? disk_next(j) : 0;
         if (point && point < end) end = point;
@@ -790,6 +822,13 @@ static void prefill(server_t *s) {
         if (s->prefix_dir && disk_point(j, j->fed)) disk_save(s, j, j->fed);
         if (j->fed == j->n_sys) cache(s, j, j->n_sys);
         if (j->fed < j->n_ids) continue;
+        pthread_mutex_lock(&s->mu);
+        const int gone_after = j->gone || g_quit;
+        pthread_mutex_unlock(&s->mu);
+        if (gone_after) {
+            finish(s, j, 0, NN_OK, NULL);
+            continue;
+        }
         const int32_t first = nn_gen_pick(j->g, nn_logits(c));
         cache(s, j, j->n_ids);
         take(s, j, first);
@@ -1070,24 +1109,47 @@ static void *scheduler(void *arg) {
     return NULL;
 }
 
+/* waits on cv for up to ms; a signal may land on a Metal thread, so waiters wake to look at g_quit */
+static void wait_ms(pthread_cond_t *cv, pthread_mutex_t *mu, int ms) {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_nsec += (long)ms * 1000000L;
+    ts.tv_sec += ts.tv_nsec / 1000000000L;
+    ts.tv_nsec %= 1000000000L;
+    pthread_cond_timedwait(cv, mu, &ts);
+}
+
+static int peer_gone(int fd) {
+    struct pollfd pf = {fd, POLLIN, 0};
+    if (poll(&pf, 1, 0) <= 0) return 0;
+    if (pf.revents & (POLLERR | POLLNVAL)) return 1;
+    if (pf.revents & (POLLIN | POLLHUP)) {
+        char ch;
+        const ssize_t r = recv(fd, &ch, 1, MSG_PEEK | MSG_DONTWAIT);
+        if (r == 0) return 1;
+        if (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) return 1;
+    }
+    return 0;
+}
+
 static void handle_gen(server_t *s, int fd, const http_req_t *rq, int chat) {
     job_t *j = calloc(1, sizeof *j);
     if (!j) {
-        respond_error(fd, 500, "out of memory");
+        respond_error(fd, 500, s->cors, "out of memory");
         return;
     }
     char err[512];
     *j = (job_t){.s = s, .chat = chat, .at = -1, .last = -1, .t0 = now_s(), .created = (long long)time(NULL)};
     pthread_cond_init(&j->cv, NULL);
     if (http_parse_gen(rq->body, rq->body_len, chat, &j->r, err, sizeof err) != 0) {
-        respond_error(fd, 400, err);
+        respond_error(fd, 400, s->cors, err);
         goto done;
     }
     j->stream = j->r.stream;
     pthread_mutex_lock(&s->mu);
     if (s->closing) {
         pthread_mutex_unlock(&s->mu);
-        respond_error(fd, 503, "the server is shutting down");
+        respond_error(fd, 503, s->cors, "the server is shutting down");
         goto done;
     }
     snprintf(j->id, sizeof j->id, "%s-%llu", chat ? "chatcmpl" : "cmpl", (unsigned long long)++s->n_req);
@@ -1099,22 +1161,37 @@ static void handle_gen(server_t *s, int fd, const http_req_t *rq, int chat) {
     const int refused = j->state == JOB_DONE && j->code;
     pthread_mutex_unlock(&s->mu);
     if (refused) {
-        respond_error(fd, j->code, j->err);
+        respond_error(fd, j->code, s->cors, j->err);
         goto done;
     }
     int gone = 0;
     if (j->stream) {
-        static const char head[] = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n"
-                                   "Connection: close\r\n\r\n";
+        char head[512];
+        const int hl = snprintf(head, sizeof head,
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n"
+                                "%sConnection: close\r\n\r\n",
+                                s->cors ? CORS_HEADERS : "");
         http_buf_t b = {0};
         if (chat) put_event(&b, j, "\"delta\":{\"role\":\"assistant\",\"content\":\"\"}", NULL, 0, NULL);
-        gone = b.oom || send_all(fd, head, sizeof head - 1) != 0 || send_all(fd, b.p, b.len) != 0;
+        gone = b.oom || hl < 0 || (size_t)hl >= sizeof head || send_all(fd, head, (size_t)hl) != 0 ||
+               send_all(fd, b.p, b.len) != 0;
         free(b.p);
     }
     for (int done = 0; !done;) {
         pthread_mutex_lock(&s->mu);
         j->gone |= gone;
-        while (!j->out.len && j->state != JOB_DONE) pthread_cond_wait(&j->cv, &s->mu);
+        while (!j->out.len && j->state != JOB_DONE) {
+            wait_ms(&j->cv, &s->mu, 100);
+            if (!gone && j->state != JOB_DONE) {
+                pthread_mutex_unlock(&s->mu);
+                const int peer_bad = peer_gone(fd);
+                pthread_mutex_lock(&s->mu);
+                if (peer_bad) {
+                    gone = 1;
+                    j->gone = 1;
+                }
+            }
+        }
         http_buf_t out = j->out;
         j->out = (http_buf_t){.oom = out.oom};
         done = j->state == JOB_DONE;
@@ -1134,7 +1211,7 @@ static void handle_gen(server_t *s, int fd, const http_req_t *rq, int chat) {
     if (j->content.oom || j->reasoning.oom || j->out.oom || (rc != NN_OK && rc != NN_E_CTX)) {
         const char *msg = rc != NN_OK && rc != NN_E_CTX ? j->err : "out of memory";
         if (!j->stream) {
-            respond_error(fd, 500, msg);
+            respond_error(fd, 500, s->cors, msg);
         } else {
             http_buf_t b = {0};
             PUT(&b, "data: ");
@@ -1190,8 +1267,8 @@ static void handle_gen(server_t *s, int fd, const http_req_t *rq, int chat) {
                 ",\"finish_reason\":\"%s\"}],\"usage\":{\"prompt_tokens\":%zu,\"completion_tokens\":%lld,"
                 "\"total_tokens\":%lld,\"prompt_tokens_details\":{\"cached_tokens\":%zu}}}",
                 j->finish, j->n_ids, (long long)j->n_tokens, (long long)j->n_ids + j->n_tokens, j->cached);
-    if (b.oom) respond_error(fd, 500, "out of memory");
-    else respond(fd, 200, "application/json", b.p, b.len);
+    if (b.oom) respond_error(fd, 500, s->cors, "out of memory");
+    else respond_ex(fd, 200, s->cors, NULL, "application/json", b.p, b.len);
     free(b.p);
 done:
     pthread_cond_destroy(&j->cv);
@@ -1216,27 +1293,31 @@ static void handle_conn(server_t *s, int fd) {
                           : rc == 431 ? "the request headers are over 16 KiB"
                           : rc == 501 ? "Transfer-Encoding is not supported; send Content-Length"
                                       : "malformed request";
-        respond_error(fd, rc, msg);
+        respond_error(fd, rc, s->cors, msg);
         return;
     }
     const int get = !strcmp(rq.method, "GET"), post = !strcmp(rq.method, "POST");
     const int chat = !strcmp(rq.path, "/v1/chat/completions"), compl = !strcmp(rq.path, "/v1/completions");
-    if (get && !strcmp(rq.path, "/health")) {
-        respond(fd, 200, "application/json", "{\"status\":\"ok\"}", sizeof "{\"status\":\"ok\"}" - 1);
+    if (s->cors && !strcmp(rq.method, "OPTIONS")) {
+        respond_ex(fd, 204, s->cors, NULL, NULL, "", 0);
+    } else if (get && !strcmp(rq.path, "/health")) {
+        respond_ex(fd, 200, s->cors, NULL, "application/json", "{\"status\":\"ok\"}", sizeof "{\"status\":\"ok\"}" - 1);
+    } else if (s->api_key && !http_bearer_ok(&rq, s->api_key)) {
+        respond_error_ex(fd, 401, s->cors, "WWW-Authenticate: Bearer\r\n", "invalid or missing API key");
     } else if (get && !strcmp(rq.path, "/v1/models")) {
         char body[256];
         const int n = snprintf(body, sizeof body,
                                "{\"object\":\"list\",\"data\":[{\"id\":\"%s\",\"object\":\"model\",\"owned_by\":"
                                "\"nomnom\"}]}",
                                s->family);
-        respond(fd, 200, "application/json", body, (size_t)n);
+        respond_ex(fd, 200, s->cors, NULL, "application/json", body, (size_t)n);
     } else if (post && (chat || compl)) {
-        if (rq.content_length <= 0) respond_error(fd, 400, "a JSON body with Content-Length is required");
+        if (rq.content_length <= 0) respond_error(fd, 400, s->cors, "a JSON body with Content-Length is required");
         else handle_gen(s, fd, &rq, chat);
     } else if (chat || compl || !strcmp(rq.path, "/health") || !strcmp(rq.path, "/v1/models")) {
-        respond_error(fd, 405, "method not allowed");
+        respond_error(fd, 405, s->cors, "method not allowed");
     } else {
-        respond_error(fd, 404, "not found");
+        respond_error(fd, 404, s->cors, "not found");
     }
     free(rq.body);
 }
@@ -1259,19 +1340,13 @@ static void *connection(void *arg) {
     return NULL;
 }
 
-/* waits on cv for up to ms; a signal may land on a Metal thread, so waiters wake to look at g_quit */
-static void wait_ms(pthread_cond_t *cv, pthread_mutex_t *mu, int ms) {
-    struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
-    ts.tv_nsec += (long)ms * 1000000L;
-    ts.tv_sec += ts.tv_nsec / 1000000000L;
-    ts.tv_nsec %= 1000000000L;
-    pthread_cond_timedwait(cv, mu, &ts);
-}
-
 int nn_serve(const nn_serve_opts_t *o, char *err, size_t errsz) {
+    const char *api_key = o->api_key && *o->api_key ? o->api_key : getenv("NOMNOM_API_KEY");
+    if (api_key && !*api_key) api_key = NULL;
     server_t s = {.ctx = o->ctx,
                   .ignore_tools = o->ignore_tools,
+                  .api_key = api_key,
+                  .cors = o->cors,
                   .prefix_dir = o->prefix_cache,
                   .precision = o->precision,
                   .prefix_budget = (uint64_t)(o->prefix_cache_gb ? o->prefix_cache_gb : 8) << 30};
@@ -1290,11 +1365,7 @@ int nn_serve(const nn_serve_opts_t *o, char *err, size_t errsz) {
             return -1;
         }
     }
-    struct sockaddr_in addr = {.sin_family = AF_INET, .sin_port = htons((uint16_t)o->port)};
-    if (inet_pton(AF_INET, o->host, &addr.sin_addr) != 1) {
-        snprintf(err, errsz, "host %s is not an IPv4 address", o->host);
-        return -1;
-    }
+    if (http_host_valid(o->host, o->port, err, errsz) != 0) return -1;
     const nn_open_opts_t oo = {.ctx = o->ctx, .memory = o->memory, .precision = o->precision};
     if (cli_open_model(o->artifact, &oo, &s.m) != NN_OK) {
         snprintf(err, errsz, "%s", nn_last_error());
@@ -1303,7 +1374,9 @@ int nn_serve(const nn_serve_opts_t *o, char *err, size_t errsz) {
     s.family = nn_model_family(s.m);
     int32_t *probe = NULL;
     size_t n_probe = 0;
-    int ret = -1, lfd = -1, sched = 0, disk_thread_on = 0;
+    int lfds[HTTP_MAX_LISTEN];
+    for (int i = 0; i < HTTP_MAX_LISTEN; i++) lfds[i] = -1;
+    int ret = -1, n_listen = 0, non_loopback = 0, sched = 0, disk_thread_on = 0;
     pthread_t sched_thread, disk_thread;
     pthread_mutex_init(&s.mu, NULL);
     pthread_cond_init(&s.work, NULL);
@@ -1316,19 +1389,29 @@ int nn_serve(const nn_serve_opts_t *o, char *err, size_t errsz) {
         goto done;
     }
     reply_parts_init(&s.parts, s.m);
-    while (s.n_pool < o->parallel && (s.pool[s.n_pool] = nn_ctx_new(s.m))) s.n_pool++;
+    int target_pool = o->parallel > 0 ? o->parallel : NN_BATCH_MAX;
+    if (target_pool > NN_BATCH_MAX) target_pool = NN_BATCH_MAX;
+    if (!o->parallel_set) {
+        uint64_t mem_bytes = 0;
+        size_t mem_len = sizeof mem_bytes;
+        if (sysctlbyname("hw.memsize", &mem_bytes, &mem_len, NULL, 0) == 0 && mem_bytes > 0 &&
+            mem_bytes <= (24ULL << 30) && target_pool > 4)
+            target_pool = 4;
+    }
+    while (s.n_pool < target_pool && (s.pool[s.n_pool] = nn_ctx_new(s.m))) s.n_pool++;
     if (!s.n_pool) {
         snprintf(err, errsz, "%s", nn_last_error());
         goto done;
     }
-    if (s.n_pool < o->parallel) fprintf(stderr, "nomnom serve: %s\n", nn_last_error());
+    if (o->parallel_set && s.n_pool < target_pool) fprintf(stderr, "nomnom serve: %s\n", nn_last_error());
     s.batch = s.n_pool;
-    const int one = 1;
-    if ((lfd = socket(AF_INET, SOCK_STREAM, 0)) < 0 || setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one) ||
-        bind(lfd, (struct sockaddr *)&addr, sizeof addr) != 0 || listen(lfd, MAX_CONN) != 0) {
-        snprintf(err, errsz, "listen on %s:%d: %s", o->host, o->port, strerror(errno));
-        goto done;
-    }
+    n_listen = http_bind_listeners(o->host, o->port, lfds, HTTP_MAX_LISTEN, &non_loopback, err, errsz);
+    if (n_listen <= 0) goto done;
+    if (non_loopback && !s.api_key)
+        fprintf(stderr,
+                "nomnom serve: warning: listening on non-loopback address %s without --api-key (or NOMNOM_API_KEY); "
+                "requests are unauthenticated\n",
+                o->host);
     if (s.prefix_dir) {
         disk_evict(&s);
         if (pthread_create(&disk_thread, NULL, disk_writer, &s) != 0) {
@@ -1346,8 +1429,10 @@ int nn_serve(const nn_serve_opts_t *o, char *err, size_t errsz) {
     sigemptyset(&sa.sa_mask);
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGTERM, &sa, NULL);
-    fprintf(stderr, "nomnom serve: %s (%s, ctx %lld, %d requests at a time) on http://%s:%d\n", o->artifact, s.family,
-            (long long)o->ctx, s.n_pool, o->host, o->port);
+    const int ipv6 = strchr(o->host, ':') != NULL;
+    fprintf(stderr, "nomnom serve: %s (%s, ctx %lld, %d requests at a time) on http://%s%s%s:%d\n", o->artifact,
+            s.family, (long long)o->ctx, s.n_pool, ipv6 ? "[" : "", o->host, ipv6 ? "]" : "", o->port);
+    const int one = 1;
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
@@ -1355,31 +1440,40 @@ int nn_serve(const nn_serve_opts_t *o, char *err, size_t errsz) {
         pthread_mutex_lock(&s.mu);
         while (s.conns >= MAX_CONN && !g_quit) wait_ms(&s.idle, &s.mu, 250);
         pthread_mutex_unlock(&s.mu);
-        struct pollfd pf = {lfd, POLLIN, 0};
-        if (g_quit || poll(&pf, 1, 250) <= 0) continue;
-        const int fd = accept(lfd, NULL, NULL);
-        if (fd < 0) continue;
-        const struct timeval tv = {SEND_TIMEOUT_S, 0};
-        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
-        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
-        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
-        conn_t *c = malloc(sizeof *c);
-        pthread_t t;
-        pthread_mutex_lock(&s.mu);
-        if (c) *c = (conn_t){&s, fd};
-        if (c && pthread_create(&t, &attr, connection, c) == 0) {
-            s.conns++;
-        } else {
-            free(c);
-            close(fd);
+        struct pollfd pf[HTTP_MAX_LISTEN];
+        for (int i = 0; i < n_listen; i++) pf[i] = (struct pollfd){lfds[i], POLLIN, 0};
+        if (g_quit || poll(pf, (nfds_t)n_listen, 250) <= 0) continue;
+        for (int i = 0; i < n_listen && !g_quit; i++) {
+            if (!(pf[i].revents & POLLIN)) continue;
+            pthread_mutex_lock(&s.mu);
+            const int full = s.conns >= MAX_CONN;
+            pthread_mutex_unlock(&s.mu);
+            if (full) break;
+            const int fd = accept(lfds[i], NULL, NULL);
+            if (fd < 0) continue;
+            const struct timeval tv = {SEND_TIMEOUT_S, 0};
+            setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+            setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+            setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+            conn_t *c = malloc(sizeof *c);
+            pthread_t t;
+            pthread_mutex_lock(&s.mu);
+            if (c) *c = (conn_t){&s, fd};
+            if (c && pthread_create(&t, &attr, connection, c) == 0) {
+                s.conns++;
+            } else {
+                free(c);
+                close(fd);
+            }
+            pthread_mutex_unlock(&s.mu);
         }
-        pthread_mutex_unlock(&s.mu);
     }
     pthread_attr_destroy(&attr);
     fprintf(stderr, "nomnom serve: shutting down\n");
     ret = 0;
 done:
-    if (lfd >= 0) close(lfd);
+    for (int i = 0; i < n_listen; i++)
+        if (lfds[i] >= 0) close(lfds[i]);
     pthread_mutex_lock(&s.mu);
     s.closing = 1;
     pthread_cond_signal(&s.work);

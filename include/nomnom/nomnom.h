@@ -38,15 +38,15 @@ typedef struct nn_snap nn_snap_t;
 enum { NN_PRECISION_OFFICIAL = 0, NN_PRECISION_COMPACT = 1 };
 
 typedef struct {
-    int64_t ctx;    /* positions of each of the model's contexts; 0 = 4096, at most 32768 */
-    int chunk;      /* prompt tokens per batched GPU pass, 1..the model's chunk max (512, or 2048 when
-                       expert layers stream); 0 = that max. 1 runs prompts token by token
-                       through the decode graph (bit-identical to decode steps; batched passes match them
-                       up to f32 summation order) */
+    int64_t ctx;        /* positions of each of the model's contexts; 0 = 4096, at most 32768 */
+    int chunk;          /* prompt tokens per batched GPU pass, 1..the model's chunk max (512, or 2048 when
+                           expert layers stream); 0 = that max. 1 runs prompts token by token
+                           through the decode graph (bit-identical to decode steps; batched passes match them
+                           up to f32 summation order) */
     const char *memory; /* NULL or "auto": Full when it fits, otherwise the largest expert cache memory
                            leaves. "full" keeps every expert resident, "balanced" about 65% and "lite"
                            about 45%; a decimal number names cache GB, 4 or more. */
-    int precision;  /* NN_PRECISION_OFFICIAL (0) or NN_PRECISION_COMPACT */
+    int precision;      /* NN_PRECISION_OFFICIAL (0) or NN_PRECISION_COMPACT */
 } nn_open_opts_t;
 
 /* A zero-initialized struct is valid: greedy decoding with every limit and
@@ -117,11 +117,12 @@ typedef int (*nn_token_cb_t)(void *user, int32_t id, const char *text, size_t le
  * nn_model_close. */
 int nn_model_open(const char *path, const nn_open_opts_t *opts, nn_model_t **out);
 void nn_model_close(nn_model_t *m);
-const char *nn_model_family(const nn_model_t *m);  /* a static string; NULL for a NULL model */
-const char *nn_model_memory(const nn_model_t *m);  /* startup memory-plan description, owned by the model */
+const char *nn_model_family(const nn_model_t *m);    /* a static string; NULL for a NULL model */
+const char *nn_model_memory(const nn_model_t *m);    /* startup memory-plan description, owned by the model */
 const char *nn_model_precision(const nn_model_t *m); /* "official" or "compact"; NULL for a NULL model */
-int64_t nn_model_vocab(const nn_model_t *m);       /* logits per row: the unpadded vocabulary */
-int nn_model_eos(const nn_model_t *m, int32_t id); /* nonzero if id ends generation */
+int nn_model_chunk(const nn_model_t *m);             /* max prompt tokens per prefill chunk; 0 for NULL */
+int64_t nn_model_vocab(const nn_model_t *m);         /* logits per row: the unpadded vocabulary */
+int nn_model_eos(const nn_model_t *m, int32_t id);   /* nonzero if id ends generation */
 
 /* NULL on error. A model holds as many live contexts as fit in the GPU's
  * working set: the first always fits (nn_model_open checked it); each further

@@ -9,6 +9,7 @@ Published numbers go into `bench/results/` (section 6) or `bench/perf-ledger.md`
 ```
 nomnom bench <model> [--prompt-tokens N (512)] [--decode N (128)] [--reps R (3, at most 50)] [--json]
              [--memory SETTING[,SETTING...] (full)] [--precision official|compact]
+             [--synthetic] [--text FILE]...
 ```
 
 The implementation is `apps/nomnom/cmd_bench.c`. It opens the model with a context of `max(N_prompt, N_decode) + 16` positions and one context, then runs `R + 1` repetitions; with `--memory` it does that once per setting (§1.4). Repetition 0 is a warm-up and is reported but excluded. The results are the **median** of repetitions 1..R. `--precision` picks the checkpoint's own encodings (`official`, the default) or the NVFP4 quantization done at open (`compact`, `docs/architecture.md` §2.1); every row reports the precision it measured.
@@ -23,7 +24,7 @@ Each repetition does two runs, each from an empty context (`nn_ctx_reset`):
 
 Details that affect comparisons:
 
-- **Token ids are synthetic.** A fixed linear congruential sequence over ids 1000..50999, the ordinary-text range. They are not a real prompt. Routing depends on the tokens, so a real prompt may route differently; the expert bytes read per token are the same (8 per visit), but cache locality may differ.
+- **Prompts default to a built-in prose/code fixture.** By default `nomnom bench` tokenizes an embedded English prose and C code fixture (repeating to `--prompt-tokens`, or falling back to synthetic IDs when a checkpoint has no tokenizer). Pass `--text FILE` to benchmark a custom file, or `--synthetic` for the fixed linear congruential sequence over ids 1000..50999 (used for historical micro-tests and synthetic baseline comparisons).
 - **Greedy decoding.** No sampler runs. `nn_generate` runs prompt-lookup speculative steps (section 1.2): the GPU picks every row's token and each step is synchronous.
 - **Decode time is end to end.** For each `nn_generate`, `decode_ms` runs from its first decode step to its return, so it includes encoding, the GPU work, waiting, and the detokenization and callback of every token. Greedy and sampled generation measure it the same way. It is the rate a streaming client sees after the first token. A direct `nn_decode_step` adds only its own duration.
 - **Decode runs at short context.** Positions 1..N. Long-context decode is slower because global attention reads all earlier keys (section 4).
@@ -59,7 +60,7 @@ For each count N, through the library API (no HTTP): N contexts are reset, their
 | step ms | wall time per batched step |
 | TTFT mean, max | from the start of the repetition to each stream's first token; stream i waits for the i prompts before it, as requests arriving together do |
 
-Prompts are windows of the `--text` files, stream i from file `i mod count` at its own offset; without `--text` they are synthetic ids. Text prompts lead to realistic continuations; synthetic ones select fewer distinct experts per step and overstate throughput (`docs/multirow.md` §1). The model opens with contexts of `prompt + decode + 16` positions. N = 1 runs synchronous single-row decode steps, one per call, so it is slower than the `tg` number.
+Prompts are windows of the `--text` files, stream i from file `i mod count` at its own offset; without `--text` they use the built-in prose/code fixture, or synthetic ids with `--synthetic`. Text prompts lead to realistic continuations; synthetic ones select fewer distinct experts per step and overstate throughput (`docs/multirow.md` §1). The model opens with contexts of `prompt + decode + 16` positions. N = 1 runs synchronous single-row decode steps, one per call, so it is slower than the `tg` number.
 
 ### 1.2 Speculative decoding and split attention
 

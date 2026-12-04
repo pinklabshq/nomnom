@@ -199,6 +199,7 @@ const char *nn_model_precision(const nn_model_t *m) {
     if (!m) return NULL;
     return m->precision == NN_PRECISION_COMPACT ? "compact" : "official";
 }
+int nn_model_chunk(const nn_model_t *m) { return m ? m->chunk : 0; }
 int64_t nn_model_vocab(const nn_model_t *m) { return m ? nn_exec_model_info(m->x)->vocab : 0; }
 int nn_model_eos(const nn_model_t *m, int32_t id) {
     return m && (id == nn_exec_model_info(m->x)->eos || (m->tok && nn_tok_is_eos(m->tok, id)));

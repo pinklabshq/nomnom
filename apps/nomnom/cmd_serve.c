@@ -15,12 +15,16 @@ int cmd_serve(int argc, char **argv) {
         if (!strcmp(a, "--port") && v) bad = cli_i32(a, argv[++i], 1, 65535, &so.port);
         else if (!strcmp(a, "--host") && v) so.host = argv[++i];
         else if (!strcmp(a, "--ctx") && v) bad = cli_i64(a, argv[++i], 1, INT64_MAX, &so.ctx);
-        else if (!strcmp(a, "--parallel") && v) bad = cli_i32(a, argv[++i], 1, NN_BATCH_MAX, &so.parallel);
-        else if (!strcmp(a, "--memory") && v) so.memory = argv[++i];
+        else if (!strcmp(a, "--parallel") && v) {
+            bad = cli_i32(a, argv[++i], 1, NN_BATCH_MAX, &so.parallel);
+            so.parallel_set = 1;
+        } else if (!strcmp(a, "--memory") && v) so.memory = argv[++i];
         else if (!strcmp(a, "--precision") && v) bad = cli_precision(argv[++i], &so.precision);
         else if (!strcmp(a, "--ignore-tools")) so.ignore_tools = 1;
         else if (!strcmp(a, "--prefix-cache") && v) so.prefix_cache = argv[++i];
         else if (!strcmp(a, "--prefix-cache-gb") && v) bad = cli_i64(a, argv[++i], 1, 1024, &so.prefix_cache_gb);
+        else if (!strcmp(a, "--api-key") && v) so.api_key = argv[++i];
+        else if (!strcmp(a, "--cors")) so.cors = 1;
         else if (!strcmp(a, "--model") && v) {
             if (model) {
                 fprintf(stderr, "--model given twice\n");
@@ -39,7 +43,8 @@ int cmd_serve(int argc, char **argv) {
         fprintf(
             stderr,
             "usage: nomnom serve (--model <model> | <checkpoint-dir>) [--host 127.0.0.1] [--port 8080] [--ctx 16384] "
-            "[--parallel %d] [--memory M] [--precision P] [--ignore-tools] [--prefix-cache DIR] [--prefix-cache-gb 8]\n"
+            "[--parallel %d] [--memory M] [--precision P] [--ignore-tools] [--prefix-cache DIR] [--prefix-cache-gb 8] "
+            "[--api-key KEY] [--cors]\n"
             "model: inkling-2-mini, an org/repo id, or a checkpoint directory.\n"
             "memory: auto (default), full, balanced, lite, or cache GB.\n"
             "precision: official (default) or compact (NVFP4 at load).\n"
@@ -47,7 +52,9 @@ int cmd_serve(int argc, char **argv) {
             "one per request decoded at once, the others cache recent prompts\n"
             "--ignore-tools: answer requests that define tools as plain chat, without calling them\n"
             "--prefix-cache: cache 512-token prompt prefixes in DIR across server processes, evicting LRU\n"
-            "snapshots over --prefix-cache-gb GiB\n",
+            "snapshots over --prefix-cache-gb GiB\n"
+            "--api-key: require Authorization: Bearer KEY (defaults to NOMNOM_API_KEY if set)\n"
+            "--cors: send Access-Control-Allow-* headers and answer OPTIONS preflight requests\n",
             NN_BATCH_MAX);
         return 2;
     }

@@ -1,7 +1,10 @@
 #include "http.h"
 
+#include <arpa/inet.h>
 #include <errno.h>
 #include <math.h>
+#include <netdb.h>
+#include <netinet/in.h>
 #include <poll.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -10,6 +13,7 @@
 #include <strings.h>
 #include <sys/socket.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "util/json.h"
 #include "util/json_dom.h"
@@ -71,6 +75,18 @@ int http_parse_head(const char *buf, size_t n, http_req_t *r) {
             }
             if (r->content_length >= 0 && r->content_length != len) return 400;
             r->content_length = len;
+        }
+        if (name_len == 13 && strncasecmp(p, "authorization", 13) == 0) {
+            if (r->auth_seen) return 400;
+            r->auth_seen = 1;
+            const size_t vlen = (size_t)(ve - v);
+            if (vlen >= sizeof r->auth) {
+                r->auth_overflow = 1;
+                r->auth[0] = 0;
+            } else {
+                memcpy(r->auth, v, vlen);
+                r->auth[vlen] = 0;
+            }
         }
     }
     return r->content_length > HTTP_MAX_BODY ? 413 : 0;
@@ -678,7 +694,9 @@ void http_gen_req_free(http_gen_req_t *r) {
 const char *http_reason(int code) {
     switch (code) {
     case 200: return "OK";
+    case 204: return "No Content";
     case 400: return "Bad Request";
+    case 401: return "Unauthorized";
     case 404: return "Not Found";
     case 405: return "Method Not Allowed";
     case 408: return "Request Timeout";
@@ -688,4 +706,122 @@ const char *http_reason(int code) {
     case 503: return "Service Unavailable";
     default: return "Internal Server Error";
     }
+}
+
+int http_bearer_ok(const http_req_t *r, const char *api_key) {
+    if (!api_key || !*api_key) return 1;
+    if (!r || r->auth_overflow || strncasecmp(r->auth, "Bearer", 6) != 0) return 0;
+    const char *got = r->auth + 6;
+    if (*got != ' ' && *got != '\t') return 0;
+    while (*got == ' ' || *got == '\t') got++;
+    const size_t glen = strlen(got), klen = strlen(api_key);
+    volatile unsigned char diff = glen != klen ? 1 : 0;
+    for (size_t i = 0; i < klen; i++) {
+        const unsigned char g = i < glen ? (unsigned char)got[i] : 0;
+        diff |= g ^ (unsigned char)api_key[i];
+    }
+    return diff == 0;
+}
+
+int http_is_loopback(const struct sockaddr *sa) {
+    if (!sa) return 0;
+    if (sa->sa_family == AF_INET) {
+        const uint32_t addr = ntohl(((const struct sockaddr_in *)sa)->sin_addr.s_addr);
+        return (addr >> 24) == 127;
+    }
+    if (sa->sa_family == AF_INET6) {
+        const struct in6_addr *a6 = &((const struct sockaddr_in6 *)sa)->sin6_addr;
+        if (IN6_IS_ADDR_LOOPBACK(a6)) return 1;
+        if (IN6_IS_ADDR_V4MAPPED(a6)) {
+            uint32_t v4 = 0;
+            memcpy(&v4, a6->s6_addr + 12, 4);
+            return (ntohl(v4) >> 24) == 127;
+        }
+        return 0;
+    }
+    return 0;
+}
+
+static int resolve_host(const char *host, int port, struct addrinfo **out, char *err, size_t errsz) {
+    *out = NULL;
+    if (!host || !*host) {
+        snprintf(err, errsz, "missing host");
+        return -1;
+    }
+    if (port < 0 || port > 65535) {
+        snprintf(err, errsz, "invalid port %d", port);
+        return -1;
+    }
+    char pstr[16];
+    snprintf(pstr, sizeof pstr, "%d", port);
+    struct addrinfo hints = {.ai_family = AF_UNSPEC, .ai_socktype = SOCK_STREAM, .ai_flags = AI_PASSIVE};
+    const int rc = getaddrinfo(host, pstr, &hints, out);
+    if (rc != 0 || !*out) {
+        snprintf(err, errsz, "host %s: %s", host, rc ? gai_strerror(rc) : "no addresses");
+        if (*out) {
+            freeaddrinfo(*out);
+            *out = NULL;
+        }
+        return -1;
+    }
+    return 0;
+}
+
+int http_host_valid(const char *host, int port, char *err, size_t errsz) {
+    struct addrinfo *res = NULL;
+    if (resolve_host(host, port, &res, err, errsz) != 0) return -1;
+    freeaddrinfo(res);
+    return 0;
+}
+
+int http_bind_listeners(const char *host, int port, int *fds, int max_fds, int *non_loopback, char *err, size_t errsz) {
+    if (non_loopback) *non_loopback = 0;
+    if (!fds || max_fds < 1) {
+        snprintf(err, errsz, "invalid listener buffer");
+        return -1;
+    }
+    struct addrinfo *res = NULL;
+    if (resolve_host(host, port, &res, err, errsz) != 0) return -1;
+    int has_v4 = 0, has_v6 = 0;
+    for (const struct addrinfo *p = res; p; p = p->ai_next) {
+        if (p->ai_family == AF_INET) has_v4 = 1;
+        else if (p->ai_family == AF_INET6) has_v6 = 1;
+    }
+    int n = 0, last_err = 0, partial_err = 0;
+    for (const struct addrinfo *p = res; p && n < max_fds; p = p->ai_next) {
+        if (p->ai_family != AF_INET && p->ai_family != AF_INET6) continue;
+        const int fd = socket(p->ai_family, p->ai_socktype, p->ai_protocol);
+        if (fd < 0) {
+            last_err = errno;
+            partial_err = errno;
+            continue;
+        }
+        const int one = 1;
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+        /* When getaddrinfo returns both IPv6 and IPv4 (e.g. localhost), keep IPv6 v6-only so
+         * both sockets bind without colliding on IPv4-mapped ports. */
+        if (p->ai_family == AF_INET6 && has_v4 && has_v6) setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof one);
+        if (bind(fd, p->ai_addr, p->ai_addrlen) != 0 || listen(fd, 64) != 0) {
+            last_err = errno;
+            close(fd);
+            if (last_err == EADDRINUSE || last_err == EACCES) {
+                for (int k = 0; k < n; k++) close(fds[k]);
+                freeaddrinfo(res);
+                snprintf(err, errsz, "listen on %s:%d: %s", host, port, strerror(last_err));
+                return -1;
+            }
+            partial_err = last_err;
+            continue;
+        }
+        if (non_loopback && !http_is_loopback(p->ai_addr)) *non_loopback = 1;
+        fds[n++] = fd;
+    }
+    freeaddrinfo(res);
+    if (!n) {
+        snprintf(err, errsz, "listen on %s:%d: %s", host, port, strerror(last_err ? last_err : EADDRNOTAVAIL));
+        return -1;
+    }
+    if (partial_err)
+        fprintf(stderr, "nomnom serve: warning: partial bind on %s:%d (%s)\n", host, port, strerror(partial_err));
+    return n;
 }

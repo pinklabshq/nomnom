@@ -26,6 +26,29 @@ static double median(double *v, int n) {
     return n & 1 ? v[n / 2] : 0.5 * (v[n / 2 - 1] + v[n / 2]);
 }
 
+/* deterministic built-in prose + C code fixture so default bench exercises realistic MoE routing */
+static const char BUILTIN_BENCH_TEXT[] =
+    "When on board H.M.S. Beagle, as naturalist, I was much struck with certain facts in the distribution "
+    "of the inhabitants of South America, and in the geological relations of the present to the past "
+    "inhabitants of that continent. These facts seemed to me to throw some light on the origin of species, "
+    "that mystery of mysteries, as it has been called by one of our greatest philosophers. On my return home, "
+    "it occurred to me, in 1837, that something might perhaps be made out on this question by patiently "
+    "accumulating and reflecting on all sorts of facts which could possibly have any bearing on it.\n\n"
+    "static int binary_search(const int *a, int n, int target) {\n"
+    "    int lo = 0, hi = n;\n"
+    "    while (lo < hi) {\n"
+    "        int mid = lo + (hi - lo) / 2;\n"
+    "        if (a[mid] < target) lo = mid + 1;\n"
+    "        else hi = mid;\n"
+    "    }\n"
+    "    return lo < n && a[lo] == target ? lo : -1;\n"
+    "}\n\n"
+    "A mixture-of-experts transformer replaces each dense feed-forward block with a learned router and a set "
+    "of parallel expert networks. For every token, the router scores all experts and selects only the top few "
+    "to execute, multiplying total parameter capacity without scaling per-token floating-point work. On "
+    "unified-memory Apple Silicon, decode throughput is bounded by the weight bytes read per token rather "
+    "than compute, while multi-token prefill chunks amortize each weight read across the full batch.\n";
+
 /* deterministic ids from the ordinary-text range of the vocabulary; seed picks the sequence */
 static void synth_ids(int32_t *ids, int n, int64_t vocab, uint64_t seed) {
     uint64_t x = 0x243F6A8885A308D3ull + seed * 0x9E3779B97F4A7C15ull;
@@ -58,18 +81,20 @@ static void usage(void) {
     fprintf(stderr,
             "usage: nomnom bench (--model <model> | <checkpoint-dir>) [--prompt-tokens N (512)] [--decode N (128)]\n"
             "                    [--reps R (3, at most %d)] [--memory SETTING[,SETTING...] (full)]\n"
-            "                    [--precision official|compact] [--json]\n"
-            "                    [--streams N,N,... [--text FILE]...]\n"
+            "                    [--precision official|compact] [--synthetic] [--json]\n"
+            "                    [--streams N,N,...] [--text FILE]...\n"
             "model: inkling-2-mini, an org/repo id, or a checkpoint directory.\n"
             "--memory measures once per setting in order: auto, full, balanced, lite, or an expert-cache GB. It "
             "opens\nthe model, measures it and closes it per setting; before every setting but full the "
             "checkpoint's pages\nare dropped from the page cache, so a cache-mode row's expert reads are SSD "
             "reads.\n"
             "Prefill and TTFT run an N-token prompt in an empty context; decode generates from a one-token "
-            "prompt. One warm-up rep, then the median of R reps; token ids are synthetic.\n"
+            "prompt. One warm-up rep, then the median of R reps; prompts use a built-in prose/code fixture "
+            "(or --text FILE, or --synthetic for uniform random ids).\n"
             "--streams runs each N (1..%d) concurrent greedy streams instead: N prompts of --prompt-tokens "
             "(32 by default here) prefilled one after another, then --decode batched steps (nn_step_batch) of "
-            "all N. Prompts are windows of the --text files (stream i reads file i mod count), or synthetic.\n",
+            "all N. Prompts come from --text files (stream i reads file i mod count), the built-in fixture, "
+            "or --synthetic.\n",
             MAX_REPS, NN_BATCH_MAX);
 }
 
@@ -173,10 +198,13 @@ static int streams_rep(nn_model_t *m, nn_ctx_t **c, int32_t *const *prompts, int
     return 0;
 }
 
-/* stream i's prompt: a window of text i mod nt, spread over the text, or synthetic ids */
-static int stream_prompts(nn_model_t *m, const char *const *texts, int nt, int n, int pp, int32_t **out) {
+/* stream i's prompt: a window of text i mod nt, spread over the text, built-in fixture, or synthetic ids */
+static int
+stream_prompts(nn_model_t *m, const char *const *texts, int nt, int synthetic, int n, int pp, int32_t **out) {
     int32_t *tok[MAX_TEXTS] = {0};
     size_t ntok[MAX_TEXTS] = {0};
+    int32_t *builtin = NULL;
+    size_t n_builtin = 0;
     int rc = 0;
     for (int f = 0; f < nt && !rc; f++) {
         size_t len = 0;
@@ -187,16 +215,31 @@ static int stream_prompts(nn_model_t *m, const char *const *texts, int nt, int n
         rc = !buf || !tok[f] || ntok[f] <= (size_t)pp;
         free(buf);
     }
+    if (!rc && !nt && !synthetic) {
+        const int trc = nn_tokenize(m, BUILTIN_BENCH_TEXT, strlen(BUILTIN_BENCH_TEXT), &builtin, &n_builtin);
+        if (trc != NN_OK && trc != NN_E_UNSUPPORTED) {
+            fprintf(stderr, "bench: %s\n", nn_last_error());
+            rc = 1;
+        } else if (trc == NN_E_UNSUPPORTED || !n_builtin) {
+            free(builtin);
+            builtin = NULL;
+            synthetic = 1;
+        }
+    }
     for (int i = 0; i < n && !rc; i++) {
         if (!(out[i] = malloc((size_t)pp * sizeof *out[i]))) {
             rc = 1;
-        } else if (!nt) {
+        } else if (synthetic) {
             synth_ids(out[i], pp, nn_model_vocab(m), (uint64_t)i);
+        } else if (!nt) {
+            const size_t off = (size_t)i * 37 % n_builtin;
+            for (int k = 0; k < pp; k++) out[i][k] = builtin[(off + (size_t)k) % n_builtin];
         } else {
             const int f = i % nt, k = i / nt, per = (n + nt - 1) / nt;
             memcpy(out[i], tok[f] + (ntok[f] - (size_t)pp) * (size_t)k / (size_t)per, (size_t)pp * sizeof *out[i]);
         }
     }
+    free(builtin);
     for (int f = 0; f < nt; f++) free(tok[f]);
     return rc;
 }
@@ -272,7 +315,17 @@ static void print_streams_table(const row_t *rows, int n, const streams_res_t *r
 }
 
 /* the pp/tg/TTFT measurement on an open model; prints its reps and row, fills r */
-static int bench_plain(nn_model_t *m, int pp, int tg, int reps, int json, const char *head, const char *tag, row_t *r) {
+static int bench_plain(nn_model_t *m,
+                       const char *const *texts,
+                       int nt,
+                       int synthetic,
+                       int pp,
+                       int tg,
+                       int reps,
+                       int json,
+                       const char *head,
+                       const char *tag,
+                       row_t *r) {
     nn_ctx_t *c = nn_ctx_new(m);
     int32_t *ids = malloc((size_t)pp * sizeof *ids);
     if (!c || !ids) {
@@ -281,7 +334,43 @@ static int bench_plain(nn_model_t *m, int pp, int tg, int reps, int json, const 
         nn_ctx_free(c);
         return 1;
     }
-    synth_ids(ids, pp, nn_model_vocab(m), 0);
+    if (nt > 0) {
+        size_t len = 0;
+        char *buf = cli_read_file(texts[0], &len);
+        int32_t *tok = NULL;
+        size_t ntok = 0;
+        if (!buf) fprintf(stderr, "bench: cannot read %s\n", texts[0]);
+        else if (nn_tokenize(m, buf, len, &tok, &ntok) != NN_OK) fprintf(stderr, "bench: %s\n", nn_last_error());
+        else if (!ntok) fprintf(stderr, "bench: %s produced no tokens\n", texts[0]);
+        free(buf);
+        if (!tok || !ntok) {
+            free(tok);
+            free(ids);
+            nn_ctx_free(c);
+            return 1;
+        }
+        for (int i = 0; i < pp; i++) ids[i] = tok[(size_t)i % ntok];
+        free(tok);
+    } else if (!synthetic) {
+        int32_t *tok = NULL;
+        size_t ntok = 0;
+        const int trc = nn_tokenize(m, BUILTIN_BENCH_TEXT, strlen(BUILTIN_BENCH_TEXT), &tok, &ntok);
+        if (trc == NN_OK && ntok > 0) {
+            for (int i = 0; i < pp; i++) ids[i] = tok[(size_t)i % ntok];
+            free(tok);
+        } else {
+            free(tok);
+            if (trc != NN_E_UNSUPPORTED) {
+                fprintf(stderr, "bench: %s\n", nn_last_error());
+                free(ids);
+                nn_ctx_free(c);
+                return 1;
+            }
+            synth_ids(ids, pp, nn_model_vocab(m), 0);
+        }
+    } else {
+        synth_ids(ids, pp, nn_model_vocab(m), 0);
+    }
     double pf[MAX_REPS + 1], de[MAX_REPS + 1], ttft[MAX_REPS + 1];
     int64_t spec_steps[MAX_REPS + 1] = {0}, spec_drafted[MAX_REPS + 1] = {0};
     int64_t spec_accepted[MAX_REPS + 1] = {0}, spec_plain[MAX_REPS + 1] = {0};
@@ -358,6 +447,7 @@ static int run_streams(nn_model_t *m,
                        int nn,
                        const char *const *texts,
                        int nt,
+                       int synthetic,
                        int pp,
                        int tg,
                        int reps,
@@ -375,13 +465,17 @@ static int run_streams(nn_model_t *m,
     if (have < nmax) {
         fprintf(stderr, "bench: %d of %d contexts: %s\n", have, nmax, nn_last_error());
         ret = 1;
-    } else if (stream_prompts(m, texts, nt, nmax, pp, prompts) != 0) {
+    } else if (stream_prompts(m, texts, nt, synthetic, nmax, pp, prompts) != 0) {
         ret = 1;
     }
     if (!ret && !json)
         printf(
             "%sstreams: prompts of %d tokens (%s), %d batched greedy steps; contexts of %lld positions, %.3f GB each\n",
-            tag, pp, nt ? "text" : "synthetic", tg, (long long)(pp + tg + 16), nn_stats(c[0])->kv_reserved_bytes / 1e9);
+            tag, pp,
+            nt          ? "text"
+            : synthetic ? "synthetic"
+                        : "fixture",
+            tg, (long long)(pp + tg + 16), nn_stats(c[0])->kv_reserved_bytes / 1e9);
     int64_t misses = 0, gen = 0, bytes = 0;
     double read_ms = 0;
     for (int k = 0; k < nn && !ret; k++) {
@@ -440,7 +534,7 @@ static int run_streams(nn_model_t *m,
 int cmd_bench(int argc, char **argv) {
     const char *path = NULL, *model = NULL, *texts[MAX_TEXTS];
     char mem[MAX_MEM][MEM_LEN];
-    int pp = 0, tg = 128, reps = 3, json = 0, ns[MAX_LIST], nn = 0, nt = 0, nmem = 0;
+    int pp = 0, tg = 128, reps = 3, json = 0, synthetic = 0, ns[MAX_LIST], nn = 0, nt = 0, nmem = 0;
     int precision = NN_PRECISION_OFFICIAL, bad = 0;
     for (int i = 0; i < argc && !bad; i++) {
         const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
@@ -448,6 +542,7 @@ int cmd_bench(int argc, char **argv) {
         else if (!strcmp(a, "--decode") && v) bad = cli_i32(a, argv[++i], 1, INT32_MAX - 16, &tg);
         else if (!strcmp(a, "--reps") && v) bad = cli_i32(a, argv[++i], 1, MAX_REPS, &reps);
         else if (!strcmp(a, "--json")) json = 1;
+        else if (!strcmp(a, "--synthetic")) synthetic = 1;
         else if (!strcmp(a, "--memory") && v) bad = parse_mem(argv[++i], mem, &nmem);
         else if (!strcmp(a, "--precision") && v) bad = cli_precision(argv[++i], &precision);
         else if (!strcmp(a, "--streams") && v) bad = parse_list(a, argv[++i], ns, &nn);
@@ -465,8 +560,9 @@ int cmd_bench(int argc, char **argv) {
     }
     if (!path) path = model;
     if (!bad && !path) fprintf(stderr, "missing model\n");
-    if (!bad && nt && !nn) fprintf(stderr, "--text needs --streams\n");
-    if (bad || !path || (nt && !nn)) {
+    if (!bad && nt && synthetic) fprintf(stderr, "--synthetic cannot be combined with --text\n");
+    if (!bad && nt > 1 && !nn) fprintf(stderr, "multiple --text files need --streams\n");
+    if (bad || !path || (nt && synthetic) || (nt > 1 && !nn)) {
         usage();
         return 2;
     }
@@ -524,8 +620,8 @@ int cmd_bench(int argc, char **argv) {
             snprintf(head, sizeof head,
                      "\"model\":\"%s\",\"chip\":\"%s\",\"mem_gb\":%.0f,\"macos\":\"%s\",\"power\":\"%s\"",
                      nn_model_family(m), chip, mem_bytes / 1073741824.0, os, power);
-        if (nn) rc |= run_streams(m, ns, nn, texts, nt, pp, tg, reps, json, head, tag, r, &sres[k]);
-        else rc |= bench_plain(m, pp, tg, reps, json, head, tag, r);
+        if (nn) rc |= run_streams(m, ns, nn, texts, nt, synthetic, pp, tg, reps, json, head, tag, r, &sres[k]);
+        else rc |= bench_plain(m, texts, nt, synthetic, pp, tg, reps, json, head, tag, r);
         nn_model_close(m);
     }
     if (!json) {
