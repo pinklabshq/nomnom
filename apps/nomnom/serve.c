@@ -153,15 +153,15 @@ static int send_all(int fd, const char *p, size_t n) {
 #define CORS_HEADERS                                                                                                   \
     "Access-Control-Allow-Origin: *\r\n"                                                                               \
     "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"                                                             \
-    "Access-Control-Allow-Headers: Authorization, Content-Type\r\n"                                                    \
+    "Access-Control-Allow-Headers: Authorization, Content-Type, *\r\n"                                                 \
     "Access-Control-Max-Age: 86400\r\n"
 
 static void respond_ex(int fd, int code, int cors, const char *extra, const char *ctype, const char *body, size_t n) {
-    char head[768];
-    const int hl =
-        snprintf(head, sizeof head, "HTTP/1.1 %d %s\r\n%s%s%s%sContent-Length: %zu\r\n%sConnection: close\r\n\r\n",
-                 code, http_reason(code), ctype ? "Content-Type: " : "", ctype ? ctype : "", ctype ? "\r\n" : "",
-                 extra ? extra : "", n, cors ? CORS_HEADERS : "");
+    char head[768], clen[48] = "";
+    if (code != 204) snprintf(clen, sizeof clen, "Content-Length: %zu\r\n", n);
+    const int hl = snprintf(head, sizeof head, "HTTP/1.1 %d %s\r\n%s%s%s%s%s%sConnection: close\r\n\r\n", code,
+                            http_reason(code), ctype ? "Content-Type: " : "", ctype ? ctype : "", ctype ? "\r\n" : "",
+                            extra ? extra : "", clen, cors ? CORS_HEADERS : "");
     if (hl > 0 && (size_t)hl < sizeof head && send_all(fd, head, (size_t)hl) == 0 && n) send_all(fd, body, n);
 }
 
@@ -761,8 +761,6 @@ static void take(server_t *s, job_t *j, int32_t id) {
     if (rc != NN_OK || done) finish(s, j, 0, rc, NULL);
 }
 
-/* Prompt tokens, earliest admitted prompts first: all of them while nothing is generating, else up
- * to PF_SLICE. A finished prompt is cached and gives its first token. */
 /* the prompt positions worth a disk snapshot: the system message's and the whole prompt's last
  * DISK_CACHE_STEP boundaries */
 static int disk_point(const job_t *j, size_t at) {
@@ -777,10 +775,18 @@ static size_t disk_next(const job_t *j) {
     return last > j->fed ? last : 0;
 }
 
-/* Prompt tokens, up to PF_SLICE per scheduler turn in round-robin across prefilling slots so
- * arriving prompts interleave within one slice and client disconnects abort promptly. */
+/* Prompt tokens: one model prefill chunk when nothing is decoding (512 in Full mode, up to 2048 in
+ * cache mode), or PF_SLICE while requests are decoding; round-robin across prefilling slots so
+ * arriving prompts interleave within one chunk and client disconnects abort promptly. */
 static void prefill(server_t *s) {
-    size_t budget = PF_SLICE;
+    int decoding = 0;
+    for (int k = 0; k < s->n_pool; k++)
+        if (s->slot[k] && s->slot[k]->fed == s->slot[k]->n_ids) {
+            decoding = 1;
+            break;
+        }
+    size_t budget = decoding ? PF_SLICE : (size_t)nn_model_chunk(s->m);
+    if (!budget) budget = PF_SLICE;
     while (budget) {
         int picked = -1;
         for (int off = 0; off < s->n_pool; off++) {
@@ -1113,6 +1119,19 @@ static void wait_ms(pthread_cond_t *cv, pthread_mutex_t *mu, int ms) {
     pthread_cond_timedwait(cv, mu, &ts);
 }
 
+static int peer_gone(int fd) {
+    struct pollfd pf = {fd, POLLIN, 0};
+    if (poll(&pf, 1, 0) <= 0) return 0;
+    if (pf.revents & (POLLERR | POLLNVAL)) return 1;
+    if (pf.revents & (POLLIN | POLLHUP)) {
+        char ch;
+        const ssize_t r = recv(fd, &ch, 1, MSG_PEEK | MSG_DONTWAIT);
+        if (r == 0) return 1;
+        if (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) return 1;
+    }
+    return 0;
+}
+
 static void handle_gen(server_t *s, int fd, const http_req_t *rq, int chat) {
     job_t *j = calloc(1, sizeof *j);
     if (!j) {
@@ -1165,8 +1184,7 @@ static void handle_gen(server_t *s, int fd, const http_req_t *rq, int chat) {
             wait_ms(&j->cv, &s->mu, 100);
             if (!gone && j->state != JOB_DONE) {
                 pthread_mutex_unlock(&s->mu);
-                struct pollfd pf = {fd, 0, 0};
-                const int peer_bad = poll(&pf, 1, 0) > 0 && (pf.revents & (POLLERR | POLLNVAL));
+                const int peer_bad = peer_gone(fd);
                 pthread_mutex_lock(&s->mu);
                 if (peer_bad) {
                     gone = 1;
@@ -1411,8 +1429,9 @@ int nn_serve(const nn_serve_opts_t *o, char *err, size_t errsz) {
     sigemptyset(&sa.sa_mask);
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGTERM, &sa, NULL);
-    fprintf(stderr, "nomnom serve: %s (%s, ctx %lld, %d requests at a time) on http://%s:%d\n", o->artifact, s.family,
-            (long long)o->ctx, s.n_pool, o->host, o->port);
+    const int ipv6 = strchr(o->host, ':') != NULL;
+    fprintf(stderr, "nomnom serve: %s (%s, ctx %lld, %d requests at a time) on http://%s%s%s:%d\n", o->artifact,
+            s.family, (long long)o->ctx, s.n_pool, ipv6 ? "[" : "", o->host, ipv6 ? "]" : "", o->port);
     const int one = 1;
     pthread_attr_t attr;
     pthread_attr_init(&attr);
@@ -1426,6 +1445,10 @@ int nn_serve(const nn_serve_opts_t *o, char *err, size_t errsz) {
         if (g_quit || poll(pf, (nfds_t)n_listen, 250) <= 0) continue;
         for (int i = 0; i < n_listen && !g_quit; i++) {
             if (!(pf[i].revents & POLLIN)) continue;
+            pthread_mutex_lock(&s.mu);
+            const int full = s.conns >= MAX_CONN;
+            pthread_mutex_unlock(&s.mu);
+            if (full) break;
             const int fd = accept(lfds[i], NULL, NULL);
             if (fd < 0) continue;
             const struct timeval tv = {SEND_TIMEOUT_S, 0};

@@ -388,6 +388,12 @@ static void test_auth_and_net(void) {
     CHECK(head("GET /v1/models HTTP/1.1\r\nAuthorization: bearer topsecret\r\n\r\n", &r) == 0 &&
               http_bearer_ok(&r, "topsecret"),
           "case-insensitive Bearer scheme");
+    CHECK(head("GET /v1/models HTTP/1.1\r\nAuthorization: Bearer   \t topsecret\r\n\r\n", &r) == 0 &&
+              http_bearer_ok(&r, "topsecret"),
+          "multiple spaces/tabs after Bearer");
+    CHECK(head("GET /v1/models HTTP/1.1\r\nAuthorization: Bearertopsecret\r\n\r\n", &r) == 0 &&
+              !http_bearer_ok(&r, "topsecret"),
+          "Bearer without whitespace rejected");
     CHECK(head("GET /v1/models HTTP/1.1\r\nAuthorization: Basic dXNlcjpwYXNz\r\n\r\n", &r) == 0 &&
               !http_bearer_ok(&r, "dXNlcjpwYXNz"),
           "non-Bearer scheme rejected");

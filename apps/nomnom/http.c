@@ -710,8 +710,10 @@ const char *http_reason(int code) {
 
 int http_bearer_ok(const http_req_t *r, const char *api_key) {
     if (!api_key || !*api_key) return 1;
-    if (!r || r->auth_overflow || strncasecmp(r->auth, "Bearer ", 7) != 0) return 0;
-    const char *got = r->auth + 7;
+    if (!r || r->auth_overflow || strncasecmp(r->auth, "Bearer", 6) != 0) return 0;
+    const char *got = r->auth + 6;
+    if (*got != ' ' && *got != '\t') return 0;
+    while (*got == ' ' || *got == '\t') got++;
     const size_t glen = strlen(got), klen = strlen(api_key);
     volatile unsigned char diff = glen != klen ? 1 : 0;
     for (size_t i = 0; i < klen; i++) {
@@ -785,12 +787,13 @@ int http_bind_listeners(const char *host, int port, int *fds, int max_fds, int *
         if (p->ai_family == AF_INET) has_v4 = 1;
         else if (p->ai_family == AF_INET6) has_v6 = 1;
     }
-    int n = 0, last_err = 0;
+    int n = 0, last_err = 0, partial_err = 0;
     for (const struct addrinfo *p = res; p && n < max_fds; p = p->ai_next) {
         if (p->ai_family != AF_INET && p->ai_family != AF_INET6) continue;
         const int fd = socket(p->ai_family, p->ai_socktype, p->ai_protocol);
         if (fd < 0) {
             last_err = errno;
+            partial_err = errno;
             continue;
         }
         const int one = 1;
@@ -801,6 +804,13 @@ int http_bind_listeners(const char *host, int port, int *fds, int max_fds, int *
         if (bind(fd, p->ai_addr, p->ai_addrlen) != 0 || listen(fd, 64) != 0) {
             last_err = errno;
             close(fd);
+            if (last_err == EADDRINUSE || last_err == EACCES) {
+                for (int k = 0; k < n; k++) close(fds[k]);
+                freeaddrinfo(res);
+                snprintf(err, errsz, "listen on %s:%d: %s", host, port, strerror(last_err));
+                return -1;
+            }
+            partial_err = last_err;
             continue;
         }
         if (non_loopback && !http_is_loopback(p->ai_addr)) *non_loopback = 1;
@@ -811,5 +821,7 @@ int http_bind_listeners(const char *host, int port, int *fds, int max_fds, int *
         snprintf(err, errsz, "listen on %s:%d: %s", host, port, strerror(last_err ? last_err : EADDRNOTAVAIL));
         return -1;
     }
+    if (partial_err)
+        fprintf(stderr, "nomnom serve: warning: partial bind on %s:%d (%s)\n", host, port, strerror(partial_err));
     return n;
 }

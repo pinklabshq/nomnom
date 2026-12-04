@@ -129,7 +129,7 @@ nomnom run --model inkling-2-mini --memory lite --precision compact --prompt "He
 **`bench`:**
 - `--prompt-tokens <N>` (`512`, or `32` with `--streams`), `--decode <N>` (`128`), `--reps <R>` (`3`, max `50`)
 - `--memory <setting[,setting...]>` (default `full`; evicts checkpoint pages from the OS page cache before each non-`full` setting)
-- `--streams <N[,N...]>` (`1..16` concurrent batched streams), `--text <file>` (prompt tokens from file instead of synthetic IDs)
+- `--streams <N[,N...]>` (`1..16` concurrent batched streams), `--text <file>` (prompt tokens from file), `--synthetic` (uniform random token IDs instead of the built-in prose/code fixture)
 - `--json`
 
 **`ppl`:**
