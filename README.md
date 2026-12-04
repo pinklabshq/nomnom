@@ -50,7 +50,7 @@ nomnom chat --model inkling-2-mini
 
 ### OpenAI-Compatible Server
 
-`nomnom serve` listens on `http://127.0.0.1:8080/v1` and exposes `/v1/chat/completions`, `/v1/completions`, `/v1/models`, and `/health`. Any non-empty API key is accepted.
+`nomnom serve` listens on `http://127.0.0.1:8080/v1` and exposes `/v1/chat/completions`, `/v1/completions`, `/v1/models`, and `/health`. By default no API key is required; pass `--api-key <key>` (or set `NOMNOM_API_KEY`) to require `Authorization: Bearer <key>`.
 
 ```bash
 curl -s http://127.0.0.1:8080/v1/chat/completions \
@@ -58,7 +58,7 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
   -d '{"model":"inkling-2-mini","messages":[{"role":"user","content":"Explain mixture-of-experts in two sentences."}],"max_tokens":256,"reasoning_effort":"low"}'
 ```
 
-Responses return text in `choices[0].message.content`, reasoning separately in `reasoning_content`, and function tools as OpenAI `tool_calls`. `--host 0.0.0.0` exposes the server on your network without authentication; use only on trusted networks.
+Responses return text in `choices[0].message.content`, reasoning separately in `reasoning_content`, and function tools as OpenAI `tool_calls`. Use `--host 0.0.0.0` (with `--api-key`) to expose the server on your network, and `--cors` to enable CORS preflight and browser access.
 
 ### Commands
 
@@ -111,9 +111,11 @@ nomnom run --model inkling-2-mini --memory lite --precision compact --prompt "He
 ### Command Options
 
 **`serve`:**
-- `--host <addr>` (`127.0.0.1`), `--port <port>` (`8080`)
+- `--host <host|ip>` (`127.0.0.1`; supports `localhost`, IPv4, and IPv6), `--port <port>` (`8080`)
 - `--ctx <tokens>` (`16384`, max `32768`)
-- `--parallel <N>` (`16` max concurrent decode slots; fewer if working set exceeds GPU memory)
+- `--parallel <N>` (up to `4` by default on <= 24 GB Macs, up to `16` on larger Macs; fewer if working set exceeds GPU memory)
+- `--api-key <key>` (require bearer auth on `/v1/*`; falls back to `NOMNOM_API_KEY`)
+- `--cors` (add `Access-Control-Allow-*` headers and answer `OPTIONS` preflight)
 - `--ignore-tools` (answer requests that pass tool definitions as plain chat)
 - `--prefix-cache <dir>`, `--prefix-cache-gb <N>` (`8` GiB LRU cache of 512-token prompt prefix snapshots across restarts)
 
@@ -127,7 +129,7 @@ nomnom run --model inkling-2-mini --memory lite --precision compact --prompt "He
 **`bench`:**
 - `--prompt-tokens <N>` (`512`, or `32` with `--streams`), `--decode <N>` (`128`), `--reps <R>` (`3`, max `50`)
 - `--memory <setting[,setting...]>` (default `full`; evicts checkpoint pages from the OS page cache before each non-`full` setting)
-- `--streams <N[,N...]>` (`1..16` concurrent batched streams) with `--text <file>`
+- `--streams <N[,N...]>` (`1..16` concurrent batched streams), `--text <file>` (prompt tokens from file instead of synthetic IDs)
 - `--json`
 
 **`ppl`:**

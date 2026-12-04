@@ -59,7 +59,7 @@ static void usage(void) {
             "usage: nomnom bench (--model <model> | <checkpoint-dir>) [--prompt-tokens N (512)] [--decode N (128)]\n"
             "                    [--reps R (3, at most %d)] [--memory SETTING[,SETTING...] (full)]\n"
             "                    [--precision official|compact] [--json]\n"
-            "                    [--streams N,N,... [--text FILE]...]\n"
+            "                    [--streams N,N,...] [--text FILE]...\n"
             "model: inkling-2-mini, an org/repo id, or a checkpoint directory.\n"
             "--memory measures once per setting in order: auto, full, balanced, lite, or an expert-cache GB. It "
             "opens\nthe model, measures it and closes it per setting; before every setting but full the "
@@ -272,7 +272,16 @@ static void print_streams_table(const row_t *rows, int n, const streams_res_t *r
 }
 
 /* the pp/tg/TTFT measurement on an open model; prints its reps and row, fills r */
-static int bench_plain(nn_model_t *m, int pp, int tg, int reps, int json, const char *head, const char *tag, row_t *r) {
+static int bench_plain(nn_model_t *m,
+                       const char *const *texts,
+                       int nt,
+                       int pp,
+                       int tg,
+                       int reps,
+                       int json,
+                       const char *head,
+                       const char *tag,
+                       row_t *r) {
     nn_ctx_t *c = nn_ctx_new(m);
     int32_t *ids = malloc((size_t)pp * sizeof *ids);
     if (!c || !ids) {
@@ -281,7 +290,26 @@ static int bench_plain(nn_model_t *m, int pp, int tg, int reps, int json, const 
         nn_ctx_free(c);
         return 1;
     }
-    synth_ids(ids, pp, nn_model_vocab(m), 0);
+    if (nt > 0) {
+        size_t len = 0;
+        char *buf = cli_read_file(texts[0], &len);
+        int32_t *tok = NULL;
+        size_t ntok = 0;
+        if (!buf) fprintf(stderr, "bench: cannot read %s\n", texts[0]);
+        else if (nn_tokenize(m, buf, len, &tok, &ntok) != NN_OK) fprintf(stderr, "bench: %s\n", nn_last_error());
+        else if (!ntok) fprintf(stderr, "bench: %s produced no tokens\n", texts[0]);
+        free(buf);
+        if (!tok || !ntok) {
+            free(tok);
+            free(ids);
+            nn_ctx_free(c);
+            return 1;
+        }
+        for (int i = 0; i < pp; i++) ids[i] = tok[(size_t)i % ntok];
+        free(tok);
+    } else {
+        synth_ids(ids, pp, nn_model_vocab(m), 0);
+    }
     double pf[MAX_REPS + 1], de[MAX_REPS + 1], ttft[MAX_REPS + 1];
     int64_t spec_steps[MAX_REPS + 1] = {0}, spec_drafted[MAX_REPS + 1] = {0};
     int64_t spec_accepted[MAX_REPS + 1] = {0}, spec_plain[MAX_REPS + 1] = {0};
@@ -465,8 +493,8 @@ int cmd_bench(int argc, char **argv) {
     }
     if (!path) path = model;
     if (!bad && !path) fprintf(stderr, "missing model\n");
-    if (!bad && nt && !nn) fprintf(stderr, "--text needs --streams\n");
-    if (bad || !path || (nt && !nn)) {
+    if (!bad && nt > 1 && !nn) fprintf(stderr, "multiple --text files need --streams\n");
+    if (bad || !path || (nt > 1 && !nn)) {
         usage();
         return 2;
     }
@@ -525,7 +553,7 @@ int cmd_bench(int argc, char **argv) {
                      "\"model\":\"%s\",\"chip\":\"%s\",\"mem_gb\":%.0f,\"macos\":\"%s\",\"power\":\"%s\"",
                      nn_model_family(m), chip, mem_bytes / 1073741824.0, os, power);
         if (nn) rc |= run_streams(m, ns, nn, texts, nt, pp, tg, reps, json, head, tag, r, &sres[k]);
-        else rc |= bench_plain(m, pp, tg, reps, json, head, tag, r);
+        else rc |= bench_plain(m, texts, nt, pp, tg, reps, json, head, tag, r);
         nn_model_close(m);
     }
     if (!json) {

@@ -45,6 +45,15 @@ static void test_head(void) {
     CHECK(http_parse_head(nul, sizeof nul - 1, &r) == 400, "NUL in headers");
     CHECK(http_head_end("GET / HTTP/1.1\r\n\r\nbody", 22) == 18 && http_head_end("GET / HTTP/1.1\r\n\r", 17) == 0,
           "header end found only when complete");
+    CHECK(head("GET /v1/models HTTP/1.1\r\nauthorization:   Bearer secret-123 \r\n\r\n", &r) == 0 && r.auth_seen &&
+              !r.auth_overflow && !strcmp(r.auth, "Bearer secret-123"),
+          "Authorization header captured");
+    CHECK(head("GET /v1/models HTTP/1.1\r\nAuthorization: Bearer a\r\nAuthorization: Bearer b\r\n\r\n", &r) == 400,
+          "duplicate Authorization rejected");
+    char long_auth[1200];
+    snprintf(long_auth, sizeof long_auth, "GET /v1/models HTTP/1.1\r\nAuthorization: Bearer %01050d\r\n\r\n", 0);
+    CHECK(head(long_auth, &r) == 0 && r.auth_overflow && !http_bearer_ok(&r, "x"),
+          "oversized Authorization flagged and rejected");
 }
 
 typedef struct {
@@ -367,6 +376,70 @@ static void test_json_out(void) {
     free(b.p);
 }
 
+static void test_auth_and_net(void) {
+    http_req_t r;
+    CHECK(head("GET /v1/models HTTP/1.1\r\nAuthorization: Bearer topsecret\r\n\r\n", &r) == 0, "parse auth request");
+    CHECK(http_bearer_ok(&r, NULL) && http_bearer_ok(&r, ""), "empty key disables auth");
+    CHECK(http_bearer_ok(&r, "topsecret"), "matching bearer token");
+    CHECK(!http_bearer_ok(&r, "topsecre"), "shorter key rejected");
+    CHECK(!http_bearer_ok(&r, "topsecret1"), "longer key rejected");
+    CHECK(!http_bearer_ok(&r, "topsecrxt"), "same-length wrong key rejected");
+
+    CHECK(head("GET /v1/models HTTP/1.1\r\nAuthorization: bearer topsecret\r\n\r\n", &r) == 0 &&
+              http_bearer_ok(&r, "topsecret"),
+          "case-insensitive Bearer scheme");
+    CHECK(head("GET /v1/models HTTP/1.1\r\nAuthorization: Basic dXNlcjpwYXNz\r\n\r\n", &r) == 0 &&
+              !http_bearer_ok(&r, "dXNlcjpwYXNz"),
+          "non-Bearer scheme rejected");
+    CHECK(head("GET /v1/models HTTP/1.1\r\n\r\n", &r) == 0 && !http_bearer_ok(&r, "topsecret"),
+          "missing Authorization rejected");
+    CHECK(!strcmp(http_reason(204), "No Content") && !strcmp(http_reason(401), "Unauthorized"),
+          "204 and 401 reason phrases");
+
+    struct sockaddr_in v4_lo = {.sin_family = AF_INET};
+    inet_pton(AF_INET, "127.0.0.1", &v4_lo.sin_addr);
+    CHECK(http_is_loopback((const struct sockaddr *)&v4_lo), "127.0.0.1 is loopback");
+    inet_pton(AF_INET, "127.0.42.9", &v4_lo.sin_addr);
+    CHECK(http_is_loopback((const struct sockaddr *)&v4_lo), "127.0.42.9 is loopback");
+    inet_pton(AF_INET, "0.0.0.0", &v4_lo.sin_addr);
+    CHECK(!http_is_loopback((const struct sockaddr *)&v4_lo), "0.0.0.0 is non-loopback");
+    inet_pton(AF_INET, "192.168.1.10", &v4_lo.sin_addr);
+    CHECK(!http_is_loopback((const struct sockaddr *)&v4_lo), "192.168.1.10 is non-loopback");
+
+    struct sockaddr_in6 v6 = {.sin6_family = AF_INET6};
+    inet_pton(AF_INET6, "::1", &v6.sin6_addr);
+    CHECK(http_is_loopback((const struct sockaddr *)&v6), "::1 is loopback");
+    inet_pton(AF_INET6, "::", &v6.sin6_addr);
+    CHECK(!http_is_loopback((const struct sockaddr *)&v6), ":: is non-loopback");
+
+    char err[256];
+    CHECK(http_host_valid("127.0.0.1", 8080, err, sizeof err) == 0, "127.0.0.1 valid");
+    CHECK(http_host_valid("localhost", 8080, err, sizeof err) == 0, "localhost valid");
+    CHECK(http_host_valid("::1", 8080, err, sizeof err) == 0, "::1 valid");
+    CHECK(http_host_valid("", 8080, err, sizeof err) != 0, "empty host rejected");
+    CHECK(http_host_valid("nonexistent.invalid", 8080, err, sizeof err) != 0, "unresolvable host rejected");
+
+    static const char *const HOSTS[] = {"127.0.0.1", "::1", "localhost"};
+    for (size_t i = 0; i < sizeof HOSTS / sizeof HOSTS[0]; i++) {
+        int fds[HTTP_MAX_LISTEN], non_loopback = 1;
+        for (int k = 0; k < HTTP_MAX_LISTEN; k++) fds[k] = -1;
+        const int n = http_bind_listeners(HOSTS[i], 0, fds, HTTP_MAX_LISTEN, &non_loopback, err, sizeof err);
+        CHECK(n >= 1 && !non_loopback, "bind %s on ephemeral port: %s", HOSTS[i], n < 1 ? err : "ok");
+        for (int k = 0; k < n; k++) {
+            struct sockaddr_storage ss;
+            socklen_t sl = sizeof ss;
+            CHECK(getsockname(fds[k], (struct sockaddr *)&ss, &sl) == 0, "getsockname %s[%d]", HOSTS[i], k);
+            const int cfd = socket(ss.ss_family, SOCK_STREAM, 0);
+            CHECK(cfd >= 0 && connect(cfd, (const struct sockaddr *)&ss, sl) == 0, "connect to %s[%d]", HOSTS[i], k);
+            const int afd = accept(fds[k], NULL, NULL);
+            CHECK(afd >= 0, "accept on %s[%d]", HOSTS[i], k);
+            if (afd >= 0) close(afd);
+            if (cfd >= 0) close(cfd);
+            close(fds[k]);
+        }
+    }
+}
+
 int main(int argc, char **argv) {
     (void)argv;
     if (argc > 1) return 2;
@@ -375,6 +448,7 @@ int main(int argc, char **argv) {
     test_body();
     test_json_out();
     test_usage_event();
+    test_auth_and_net();
     printf(g_fail ? "FAILED %d\n" : "all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }
