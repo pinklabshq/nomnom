@@ -1,6 +1,6 @@
 {
   "name": "@pinklabshq/nomnom",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Inference engine for Apple Silicon",
   "license": "MIT",
   "os": [
