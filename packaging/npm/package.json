@@ -17,13 +17,10 @@
   },
   "files": [
     "bin",
-    "install.js",
+    "lib",
     "checksums.json",
     "README.md"
   ],
-  "scripts": {
-    "postinstall": "node install.js"
-  },
   "repository": {
     "type": "git",
     "url": "git+https://github.com/pinklabshq/nomnom.git"
